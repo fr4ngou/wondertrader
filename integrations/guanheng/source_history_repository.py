@@ -69,9 +69,14 @@ class PreparedHistoryRepository:
 
     def find(self, query, preferred, *, deadline, byte_budget, clock=time.monotonic):
         """同次读取实际完整收据；只扫描本证券，不把窗口正文复制成第二份价格索引。"""
+        exact_key, exact_path = self.directory(query)
+        exact = self._read_receipt(exact_path, query, deadline, byte_budget, clock)
+        if exact is not None and exact['published'] is not None and exact['published'].get('reconciled_day') is not None:
+            # 同一完整日只有一个窗口身份。已发布整日时，往日回执不参与本次选择。
+            return [(exact_key, exact)], {exact_key: exact} if exact_key == preferred else {}
         candidates, states = [], {}
         for path in self.directories(query):
-            state = self._read_receipt(path, query, deadline, byte_budget, clock)
+            state = exact if path == exact_path else self._read_receipt(path, query, deadline, byte_budget, clock)
             if state is None:
                 continue
             selected = state['query']

@@ -148,6 +148,12 @@ class NativePartialRecoveryTests(unittest.TestCase):
                 path.write_bytes(captured + bar(grid[-1]))
                 with patch.object(market, '_closed_grid', return_value=[]):  # 历史RPC仍将同日视为不可用。
                     self.assertEqual(market.recover_local_day(query, grid, str(cache)), 240)
+                # 往日回执可以耗尽共享扫描预算，本次已发布完整日仍能独立原生读回。
+                older = dict(query, **{'from': 202611250931, 'to': 202611251500})
+                _, older_path = market.repository.directory(older)
+                older_path.mkdir()
+                with (older_path / 'receipt.json').open('wb') as receipt:
+                    receipt.truncate(configuration['preparation']['max_bytes'] + 1)
                 digest = hashlib.sha256(declaration.read_bytes()).hexdigest()
                 reader = RecoveredSourceMarket(dict(mode='source-recovered', base=configuration['base'],
                     producer=dict(path=str(declaration), sha256=digest)))
