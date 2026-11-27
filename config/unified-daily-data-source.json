@@ -446,7 +446,7 @@
       "source": "integrations/guanheng/daily_gap_plan.py"
     },
     "integrations/guanheng/daily_gap_update.py": {
-      "sha256": "7b4f4b7d0e263751f907307d5928baa481730db6dadefe6013b3043fae3c5e06",
+      "sha256": "58a10b6405a10319bf5377ae22b47c1fbbea4e0b927005fa99f18a6e151b71e0",
       "source": "integrations/guanheng/daily_gap_update.py"
     },
     "integrations/guanheng/daily_generation.py": {
@@ -798,5 +798,5 @@
     "config/unified-daily-python-files.json",
     "LICENSE"
   ],
-  "version": "0.2.0a1+unified.66"
+  "version": "0.2.0a1+unified.67"
 }

@@ -1,13 +1,14 @@
 """数据侧原缓存缺口计划/分项推进；复用原HPR客户端，所有未知任务保持身份。"""
 from datetime import date, datetime, timedelta
 import hashlib
+import logging
 import math
 from pathlib import Path
 from threading import Lock
 import time
 
 from ..guanheng_market_client import strict_json
-from .market_generation import read_fixed, encode
+from .market_generation import _replace_pointer, read_fixed, encode
 from .security_reference import SecurityReference
 from .daily_gap_plan import load_gap_plan, write_gap_plan, collect_protected_requests
 
@@ -15,7 +16,7 @@ from .daily_gap_plan import load_gap_plan, write_gap_plan, collect_protected_req
 def _save(path, value):
     pending = path.with_suffix(path.suffix + '.pending')
     pending.write_bytes(encode(value))
-    pending.replace(path)
+    _replace_pointer(pending, path)
 
 
 def _day(value):
@@ -317,6 +318,27 @@ def advance_gap_plan(plan, directory, preparation_owner, *, deadline, max_tasks,
         cursor = previous_progress['next_index']
         if type(cursor) is not int or not 0 <= cursor < max(1, len(tasks)):
             raise ValueError('daily gap progress cursor invalid')
+    checkpoint_warned = False
+
+    def publish_checkpoint(value):
+        nonlocal checkpoint_warned
+        try:
+            _save(progress_file, value)
+        except PermissionError as error:
+            if getattr(error, 'winerror', None) != 32:
+                raise
+            pending_cleanup = 'removed'
+            try:
+                progress_file.with_suffix('.json.pending').unlink(missing_ok=True)
+            except PermissionError as cleanup_error:
+                if getattr(cleanup_error, 'winerror', None) != 32:
+                    raise
+                pending_cleanup = 'deferred'
+            # 进度是续跑提示，逐项已确认回报先持久化，旧光标可以安全接续。
+            if not checkpoint_warned:
+                logging.getLogger(__name__).warning('daily_gap_progress_sharing_violation winerror=32 next_index=%d pending_cleanup=%s',
+                                                    value['next_index'], pending_cleanup)
+                checkpoint_warned = True
     metadata, anchor, generations = _gap_hpr_metadata(preparation_owner, directory, deadline)
     metadata_lock = Lock()
     guarded_owner = MarketDailyPreparation(
@@ -393,8 +415,8 @@ def advance_gap_plan(plan, directory, preparation_owner, *, deadline, max_tasks,
                         request_id=original['request']['request_id']if original is not None else None,coverage='unknown')
                 rows.append(row);cursor=(task['index']+1)%max(1,len(tasks))
                 _save(observations/('%06d.json'%task['index']),dict(plan_sha256=plan['sha256'],row=row))
-                _save(directory/'PROGRESS.json',dict(schema='guanheng.daily-gap-progress.v1',plan_sha256=plan['sha256'],
-                    state='observing',next_index=cursor,rows=rows,coverage='unconfirmed_until_readback'))
+                publish_checkpoint(dict(schema='guanheng.daily-gap-progress.v1',plan_sha256=plan['sha256'],
+                    state='observing',next_index=cursor,rows=[],coverage='unconfirmed_until_readback'))  # 单项观察已落盘，此处只保存续跑位置。
                 if on_progress is not None:on_progress(row)
     result = dict(
         schema='guanheng.daily-gap-progress.v1',  # 本轮分项观察结果，与原源端执行状态分别保存。
@@ -403,5 +425,5 @@ def advance_gap_plan(plan, directory, preparation_owner, *, deadline, max_tasks,
         state='stopped' if cancelled() else 'observed',  # 仅描述外部本轮生命周期，未声称计划全部完成。
         rows=rows,  # 本轮实际核查/调用的原身份及固定结果。
         coverage='unconfirmed_until_readback')  # SDK准备返回独立于缓存内容覆盖。
-    _save(directory / 'PROGRESS.json', result)
+    publish_checkpoint(result)
     return result
