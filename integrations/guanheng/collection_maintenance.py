@@ -1,7 +1,6 @@
 """原采集管理循环的分钟覆盖/闭合日恢复；行情接收线程继续仅交付原Writer。"""
 from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
-import hashlib
 from pathlib import Path
 import threading
 import time
@@ -257,11 +256,17 @@ class MinuteCollectionMaintenance:
                             return
                     recovery_status = 'source_query_pending'
                     result = self.producer.call(dict(api_version=API_VERSION, action='history.source-query', request=query))
+                    source_code = result['status']['code']
                     labels = [bar['minute'] for bar in result['data'].get('bars', [])]
-                    preferred = hashlib.sha256(canonical({k: query[k] for k in ('exchange', 'code', 'from', 'to')})).hexdigest()
-                    recovery_status = 'source_registry_pending'
-                    candidates, unused = self.producer.repository.find(query, preferred,
-                        deadline=self.clock() + self.c['interval_seconds'], byte_budget=[self.producer.c['max_bytes']], clock=self.clock)
+                    complete = False
+                    if source_code == 'Ok' and labels == grid:
+                        recovery_status = 'source_registry_pending'
+                        # 完整证明只属于本次原窗口；部分结果保留原请求等待下一轮。
+                        state = self.producer.repository.read_window(query,
+                            deadline=self.clock() + self.c['interval_seconds'],
+                            byte_budget=[self.producer.c['max_bytes']], clock=self.clock)
+                        published = state['published'] if state is not None else None
+                        complete = published is not None and published.get('reconciled_day') is not None
                 except SourcePending:
                     # 只读注册扫描暂无完成证明；保留原窗口，下轮照常读回并核证。
                     row.update(state='recovery_pending', recovered_count=None,
@@ -269,9 +274,6 @@ class MinuteCollectionMaintenance:
                     self.retry_at[key] = self.clock() + self.c['retry_seconds']
                     self.next_step = self.clock() + self.c['interval_seconds']
                     return
-                proven = any(state['published'].get('reconciled_day') is not None for unused, state in candidates)
-                source_code = result['status']['code']
-                complete = source_code == 'Ok' and labels == grid and proven
                 recovery_status = 'source_window_incomplete' if source_code == 'Ok' and not complete else source_code
                 row.update(state='recovered' if complete else 'recovery_pending',
                            recovered_count=len(labels) if complete else None,

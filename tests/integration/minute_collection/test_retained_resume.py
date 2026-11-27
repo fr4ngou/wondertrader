@@ -397,8 +397,8 @@ class RetainedResumeTests(unittest.TestCase):
         worker.clock = lambda: now[0]
         worker.producer.c['max_bytes'] = 4096
         worker.producer.base = SimpleNamespace(expected_minutes=lambda symbol, day: [202610220931])
-        worker.producer.repository = SimpleNamespace(find=lambda *args, **kwargs: (
-            [(None, {'published': {'reconciled_day': key[1]}})], {}))
+        worker.producer.repository = SimpleNamespace(read_window=lambda *args, **kwargs:
+            {'published': {'reconciled_day': key[1]}})
         requests = []
 
         def query(request):
@@ -424,23 +424,37 @@ class RetainedResumeTests(unittest.TestCase):
         worker.producer.c['max_bytes'] = 4096
         minute = 202610220931
         worker.producer.base = SimpleNamespace(expected_minutes=lambda symbol, day: [minute, minute + 1])
-        published = []
-        worker.producer.repository = SimpleNamespace(find=lambda *args, **kwargs: (published, {}))
+        full_labels = has_receipt = False
+        receipt_checks = []
+
+        def read_window(query, **kwargs):
+            receipt_checks.append(query)
+            return {'published': {'reconciled_day': key[1]}} if has_receipt else None
+
+        worker.producer.repository = SimpleNamespace(read_window=read_window)
         requests = []
 
         def query(request):
             requests.append(request)
-            values = [minute, minute + 1] if published else [minute]
+            values = [minute, minute + 1] if full_labels else [minute]
             return dict(status=dict(code='Ok'), data={'bars': [{'minute': value} for value in values]})
 
         worker.producer.call = query
         worker.step()
         self.assertEqual(worker.rows[key]['recovery_status'], 'source_window_incomplete')
         self.assertEqual(worker.rows[key]['state'], 'recovery_pending')
-        published.append((None, {'published': {'reconciled_day': key[1]}}))
+        self.assertEqual(receipt_checks, [])
+        full_labels = True
         now[0] += 61.
         worker.step()
         self.assertEqual(requests[0], requests[1])
+        self.assertEqual(receipt_checks, [requests[1]['request']])
+        self.assertEqual(worker.rows[key]['state'], 'recovery_pending')
+        has_receipt = True
+        now[0] += 61.
+        worker.step()
+        self.assertEqual(requests[0], requests[2])
+        self.assertEqual(receipt_checks, [requests[1]['request'], requests[2]['request']])
         self.assertEqual(worker.rows[key]['state'], 'recovered')
         self.assertEqual(worker.rows[key]['recovered_count'], 2)
 
@@ -455,7 +469,7 @@ class RetainedResumeTests(unittest.TestCase):
         def deadline(*args, **kwargs):
             raise SourcePending('source registry deadline')
 
-        worker.producer.repository = SimpleNamespace(find=deadline)
+        worker.producer.repository = SimpleNamespace(read_window=deadline)
         worker.step(source_ready=True)
         self.assertEqual(worker.rows[key]['recovery_status'], 'source_registry_pending')
         self.assertEqual(worker.retry_at, {key: 160.})
