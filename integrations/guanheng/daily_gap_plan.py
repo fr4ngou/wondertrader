@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import time
 from threading import Event
+from typing import NamedTuple
 
 from ..guanheng_market_client import strict_json
 from .market_generation import encode, read_fixed
@@ -206,12 +207,16 @@ def inspect_gap_plan(path, *, expected_sha256=None, deadline=None, cancelled=lam
     return dict(path=str(path), sha256=hashlib.sha256(raw).hexdigest()), value
 
 
-def load_gap_plan(descriptor, *, deadline=None, cancelled=lambda: False):
-    """所有计划消费者共用类型/字节/SHA合同；deadline沿外层原D传递。"""
+def _plan_path(descriptor):
     if (type(descriptor) is not dict or set(descriptor) != {'path', 'sha256'}
             or type(descriptor['path']) is not str or not Path(descriptor['path']).is_absolute()):
         raise ValueError('daily gap plan descriptor invalid')
-    return inspect_gap_plan(descriptor['path'], expected_sha256=descriptor['sha256'],
+    return Path(descriptor['path'])
+
+
+def load_gap_plan(descriptor, *, deadline=None, cancelled=lambda: False):
+    """所有计划消费者共用类型/字节/SHA合同；deadline沿外层原D传递。"""
+    return inspect_gap_plan(_plan_path(descriptor), expected_sha256=descriptor['sha256'],
                             deadline=deadline, cancelled=cancelled)[1]
 
 
@@ -232,6 +237,42 @@ def terminal_hpr_paths(plan):
     return {row['slot'] for row in plan['protected_requests']
             if row['operation_id']=='market.history_prepare'
             and row['execution_state'] in ('call_returned','not_executed')}
+
+
+class PriorGapPlan(NamedTuple):
+    """已核计划中后继用于发现原请求的精简视图，由日线发布进程持有。"""
+
+    authorized_to: str  # 原计划授权末日 YYYYMMDD，区分是否还可能影响本轮缓存。
+    symbols: tuple[str, ...]  # 沿已核原索引排列的 QMT 证券标识。
+    terminal_slots: tuple[str, ...]  # 已核执行终态的原 HPR 槽路径，覆盖仍需回读。
+
+
+class GapPlanHistory:
+    """唯一日线发布者在本进程复用原不可变计划的核验；实际派发仍读完整原件。"""
+
+    def __init__(self):
+        self._plans = {}
+        self._terminal_slots = {}  # 同一原槽常出现在多个计划中，本进程只保留一份路径字符串。
+
+    @staticmethod
+    def _stamp(path):
+        info = path.stat()
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def read(self, descriptor, *, deadline, cancelled):
+        _controls(deadline, cancelled)
+        path = _plan_path(descriptor)
+        stamp = (descriptor['sha256'], self._stamp(path))
+        previous = self._plans.get(path)
+        if previous is not None and previous[0] == stamp:
+            return previous[1]
+        plan = load_gap_plan(descriptor, deadline=deadline, cancelled=cancelled)
+        if self._stamp(path) != stamp[1]:
+            raise ValueError('daily gap plan file changed')
+        result = PriorGapPlan(plan['authorized_to'], tuple(row['symbol'] for row in plan['tasks']),
+                              tuple(self._terminal_slots.setdefault(slot, slot) for slot in terminal_hpr_paths(plan)))
+        self._plans[path] = (stamp, result)
+        return result
 
 
 def restore_gap_plan(path, *, capture, snapshot_id, authorized_from, authorized_to,

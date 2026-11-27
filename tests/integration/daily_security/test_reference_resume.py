@@ -123,7 +123,7 @@ class ReferenceResumeTests(unittest.TestCase):
                 return self.result(DETAILS, slot, data, kwargs)
         return Source()
 
-    def prices(self, configuration, day, directory, *, publisher, deadline, cancelled, previous_requests):
+    def prices(self, configuration, day, directory, *, publisher, deadline, cancelled, previous_requests, gap_history=None):
         self.assertIsNotNone(publisher._lock)
         self.assertEqual(deadline, self.monotonic+60)
         output = Path(directory); output.mkdir(parents=True, exist_ok=True)

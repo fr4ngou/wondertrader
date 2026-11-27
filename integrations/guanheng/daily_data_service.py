@@ -21,6 +21,7 @@ from integrations.guanheng.daily_data_update import run_update, _save, _load
 from integrations.guanheng.data_process_diagnostics import DataFailureDiagnostic
 from integrations.guanheng.daily_data_inputs import prepare_report_inputs, prepare_update
 from integrations.guanheng.daily_input_recovery import observe_input_reads, close_input_discovery, registered_requests
+from integrations.guanheng.daily_gap_plan import GapPlanHistory
 from integrations.guanheng.market_generation import GenerationPublisher, read_fixed, read_generation
 from integrations.guanheng_market_client import strict_json
 
@@ -283,6 +284,7 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                               discovery={},  # 未完成目录迭代及其开始观察的目标日，退出租约前关闭。
                               discovered=set())  # 已完整发现过的根；用于区分待发现与已确认无新槽。
             input_resources.callback(close_input_discovery, read_state)
+            gap_history = GapPlanHistory()
             while not stopped():
                 now = datetime.now(timezone.utc) if clock is None else clock()
                 calendar = _load(config['template']['calendar'])
@@ -465,7 +467,7 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
 
                             report_phase('price_first')
                             price_result=price_refresh(config,day,Path(price_entry['price_request']).parent,
-                                publisher=publisher,deadline=deadline,cancelled=price_cancelled,
+                                publisher=publisher,deadline=deadline,cancelled=price_cancelled,gap_history=gap_history,
                                 # 新根首轮也继承配置中原请求的保护区间，INDEX及价格记录按同一身份去重。
                                 previous_requests=list(dict.fromkeys([
                                     *config['inputs'].get('previous_requests',()),*registered,*prior_prices])))
@@ -487,7 +489,7 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                             previous_publication = history_requests[-1] if history_requests else None
                             prepared = prepare_update(config, day, work / 'inputs', deadline=deadline,
                                 cancelled=stopped, previous_requests=previous, published_price_receipt=price_result,
-                                previous_publication=previous_publication,
+                                previous_publication=previous_publication, gap_history=gap_history,
                                 prior_price_requests=[p for row in index.values()for p in
                                     [*row.get('price_history_requests',[]),*([row['price_request']]if row.get('price_request')else[])]
                                     if Path(p).is_file()], **public_request_options)
