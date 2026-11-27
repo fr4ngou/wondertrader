@@ -132,6 +132,36 @@ class RetainedResumeTests(unittest.TestCase):
         self.assertEqual(self.fixture.executions,1)
         self.assertEqual([path.rsplit('/',1)[-1]for _,path in self.fixture.calls],['lookup','consumed'])
 
+    def test_consumed_result_is_referenced_and_replayed_without_source(self):
+        self.complete()
+        self.owner.resume_read_responsibility(time.monotonic() + 2)
+        saved = decode((self.directory / 'receipt.json').read_bytes())['before']['pages'][0]
+        original = self.slot.read_bytes()
+        self.assertIsNotNone(saved['result'])
+        self.reads.compact_capture({'pages': [saved]})
+        self.assertTrue(saved['consumed'])
+        self.assertIsNone(saved['result'])
+        self.assertEqual(saved['request']['request_id'], self.rid)
+        self.assertEqual(saved['retained_result_sha256'], decode(original)['result']['result_body_sha256'])
+        self.fixture.calls.clear()
+        self.assertTrue(self.reads.saved_reply(saved)['ok'])
+        self.assertTrue(self.reads.observe(saved, self.save, time.monotonic() + 2)['ok'])
+        self.assertEqual(self.fixture.calls, [])
+        self.assertEqual(self.slot.read_bytes(), original)
+        saved['retained_result_sha256'] = '0' * 64
+        with self.assertRaises(ValueError):
+            self.reads.saved_reply(saved)
+
+    def test_window_save_honors_the_configured_budget(self):
+        self.owner.c['max_bytes'] = 3 * 1024 * 1024
+        self.state['diagnostic_fixture'] = 'x' * (2 * 1024 * 1024)
+        self.owner._save(self.directory, self.state)
+        self.assertGreater((self.directory / 'receipt.json').stat().st_size, 2 * 1024 * 1024)
+        self.owner.c['max_bytes'] = 2 * 1024 * 1024
+        with self.assertRaisesRegex(SourcePreparationBudget, 'window receipt exceeds byte budget'):
+            self.owner._save(self.directory, self.state)
+        self.assertEqual(decode((self.directory / 'receipt.json').read_bytes()), self.state)
+
     def test_unknown_original_keeps_identity_and_only_looks_up(self):
         before=self.slot.read_bytes()
         result=self.owner.resume_read_responsibility(time.monotonic()+.05)
@@ -179,10 +209,13 @@ class RetainedResumeTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.owner.resume_read_responsibility(time.monotonic()+2)
         self.assertEqual(self.fixture.calls,[])
 
-    def test_successful_saved_page_reuses_full_validated_result_without_slot_io(self):
-        self.complete();self.owner.resume_read_responsibility(time.monotonic()+2)
-        record=decode((self.directory/'receipt.json').read_bytes())['before']['pages'][0]
-        self.fixture.calls.clear();original=self.slot.read_bytes();self.slot.unlink()
+    def test_legacy_inline_proof_survives_a_missing_slot(self):
+        self.complete()
+        self.owner.resume_read_responsibility(time.monotonic() + 2)
+        original = self.slot.read_bytes()
+        record = dict(decode(original), retained_slot=str(self.slot))
+        self.fixture.calls.clear()
+        self.slot.unlink()
         reply=self.reads.observe(record,lambda:self.fail('unchanged success must not rewrite'),time.monotonic()+2)
         self.assertTrue(reply['ok']);self.assertEqual(self.fixture.calls,[])
         self.slot.write_bytes(original)

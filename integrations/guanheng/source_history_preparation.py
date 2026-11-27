@@ -178,7 +178,10 @@ class SourcePreparingMarket:
         return retained_resume_state('scanning',scanned_windows=scanned)
 
     def _save(self,directory,state):
-        raw=canonical(state);require(len(raw)<=self.c['max_bytes'])
+        raw = canonical(state)
+        file_limit = min(self.c['max_bytes'], 16777216)  # 私有写入接口支持的最大单文件字节数。
+        if len(raw) > file_limit:
+            raise SourcePreparationBudget('window receipt exceeds byte budget')
         count=temporary_count=0
         for path in directory.iterdir():
             count+=1;require(count<=2*self.c['max_import_attempts']+1)
@@ -186,7 +189,8 @@ class SourcePreparingMarket:
                 temporary_count+=1
         require(temporary_count<self.c['max_import_attempts'])
         temporary=directory/('receipt-'+uuid4().hex+'.tmp')
-        write_private_new(temporary,raw);os.replace(temporary,directory/'receipt.json')
+        write_private_new(temporary, raw, maximum_bytes=file_limit)
+        os.replace(temporary, directory/'receipt.json')
 
     def _state(self,query):
         selected={key:query[key]for key in ('exchange','code','from','to')}
@@ -579,6 +583,9 @@ class SourcePreparingMarket:
         new_capture=not reads or generation_changed or expired_capture or reads[-1]['verified']
         if new_capture:
             followup.admit(tracking,self.follow,self.source.uptime.seconds())
+            if reads and self.c.get('retained_reads', False):
+                # 新一轮开始后，上轮已交接页只用于追溯。未确认页继续由原ID恢复。
+                self.reads.compact_capture(reads[-1]['capture'])
             reads.append(dict(capture=None,verified=False,empty=False))
             self._save(directory,state)
         capture=reads[-1]

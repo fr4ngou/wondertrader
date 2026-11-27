@@ -67,6 +67,10 @@ class ReadFixture:
     def saved_reply(self, record):
         return record['result']
 
+    def compact_capture(self, capture):
+        # 替身只投影结果，没有独立原保留文件。
+        pass
+
     def can_replace_local_plan(self, record):
         return not record['attempted'] and record['request']['request_id'] is None
 

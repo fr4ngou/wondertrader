@@ -216,6 +216,8 @@ preparation可选新增follow_up，缺少时原行为保持；提供时必须精
 
 journal_records/journal_bytes声明该workspace需要的Host配置容量，不能代表动态空余额或自动预约。最坏任务记录数为max_windows*(1+(2+max_attempts)*max_pages)，字节下界按每条(bound max_request_bytes + max_result_bytes +16384)计算；首次原HPR准入前及后续绑定变更时核本声明足够，实际Host同配置及共享占用由部署独立核验，Host原背压保持。原配置不自动扩容/删除Journal。
 
+窗口保留本轮完整结果，便于中断后立即续读和发布。进入下一轮时，前一轮已经交接的分页核对原保留文件，正文一致则在窗口中只留原请求、原文件位置及结果摘要。任何未确认页仍按原 ID 接续。原文件缺失或内容不同则保留窗口现有正文。已退出活跃处理的证据从原保留文件核对请求、来源及结果摘要后回读，旧进程仍可从同一窗口处理本轮、下载及未决请求。窗口提交显式采用配置字节预算和私有写入接口的单文件上限，达到上限报告本窗口背压。
+
 ### 发布和公开结果
 
 原HPR返回后原after仍按原合同读一轮；空缓存保存empty且等待下次公开查询。保留客户端已持久交接终态且原HPR结论为preparation_unknown时，仍用同一下载请求及原回执，直接进入只读after；尚未交接完整终态的原请求继续查询原ID。排程间隔内/未决结果时，无档案返回Pending；已有值返回Partial，原preparation_request_id保留。跟踪次数/总期限/时钟/容量耗尽时停止后续来源调用，已有值继续Partial并说明预算原因，无可读值返回Backpressure。下载原Unknown继续Unknown，不能为表示预算而改写其终态；reason说明跟踪已耗尽。
