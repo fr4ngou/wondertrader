@@ -404,7 +404,7 @@ class AnalysisWindowProducer:
                         if self.auxiliary_directory is not None:
                             if self._auxiliary_refresh is None:
                                 self._auxiliary_refresh = AuxiliaryRefresh(self.auxiliary_directory,
-                                    seed_directory=self.auxiliary_seed_directory)
+                                    seed_directory=self.auxiliary_seed_directory, record_cache=self._auxiliary_cache)
                             refresh = self._auxiliary_refresh.refresh(days, symbols,
                                 deadline=self._effective(deadline), check=lambda: self._check(deadline))
                         history_snapshot = None

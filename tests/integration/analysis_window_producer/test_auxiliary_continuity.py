@@ -81,6 +81,22 @@ class StoreAndRefresh(unittest.TestCase):
             self.assertEqual((self.root/name).read_bytes(),raw)
         self.assertNotEqual(first['body_sha256'],revised['body_sha256'])
 
+    def test_refresh_and_publication_share_verified_originals(self):
+        self.capture(shares_body('1200000'))
+        cache = {}
+        owner = AuxiliaryRefresh(self.root, record_cache=cache)
+        self.addCleanup(owner.close)
+        with patch('guanheng_analysis_window_producer.auxiliary_store.gzip.open', wraps=gzip.open) as originals, \
+                patch('guanheng_analysis_window_producer.auxiliary_refresh.capture', side_effect=OSError('isolated')):
+            def refresh():
+                return owner.refresh([DAY], {SYMBOL}, deadline=time.monotonic()+10, check=lambda:None, max_requests=1)
+            first = refresh()
+            facts = observed_publications(self.root, [DAY], cache=cache)
+            self.assertEqual(len(facts), 1)
+            self.assertEqual(refresh()['sources'], first['sources'])
+            self.assertEqual(observed_publications(self.root, [DAY], cache=cache), facts)
+            self.assertEqual(originals.call_count, 1)
+
     def test_restart_preserves_retry_and_resume_after_unpublished(self):
         owner = AuxiliaryRefresh(self.root)
         with patch('guanheng_analysis_window_producer.official_auxiliary.urlopen',return_value=Response(b'{"result":[]}')):
