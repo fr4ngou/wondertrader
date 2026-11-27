@@ -114,8 +114,31 @@ Status check_profile(const QmtHttpProfile& profile)
     return {};
 
 }
+std::string snapshot_reason(const SnapshotMappingError& error)
+{
+    return std::string(error.what())+":"+error.field+(error.symbol.empty()?"":":"+error.symbol);
+}
+namespace
+{
+std::string snapshot_source_values(const rapidjson::Value& row)
+{
+    if(!row.IsObject())return R"({"row":"invalid_type"})";
+    rapidjson::StringBuffer buffer;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    writer.StartObject();
+    for(const auto* key:{"time","open","high","low","lastPrice","lastClose","volume","amount"}) {
+        writer.Key(key);
+        const auto value=row.FindMember(key);
+        if(value==row.MemberEnd())writer.String("missing");
+        else if(value->value.IsNumber())value->value.Accept(writer);
+        else writer.String("invalid_type");
+    }
+    writer.EndObject();
+    return buffer.GetString();
+}
+}
 std::vector<MarketSnapshot> map_ticks(const std::vector<std::string>& codes,const std::string& data_json,
-    const QmtHttpProfile& profile,const SourceSession& source,bool omit_unformed,std::string* rejected_ohlc)
+    const QmtHttpProfile& profile,const SourceSession& source,bool omit_unformed,std::vector<SnapshotRejection>* rejected)
 {
     if(codes.empty()||codes.size()>200)throw SnapshotMappingError("batch_size");
     rapidjson::Document data;
@@ -130,37 +153,37 @@ std::vector<MarketSnapshot> map_ticks(const std::vector<std::string>& codes,cons
         try{symbol=qmt_symbol(code);}
         catch(const std::invalid_argument&){throw SnapshotMappingError("request_symbol");}
         if(!requested.insert(symbol).second)throw SnapshotMappingError("duplicate_symbol",symbol);
+        const auto found=data.FindMember(symbol.c_str());
+        if(found==data.MemberEnd())throw SnapshotMappingError("coverage");
+        const auto& row=found->value;
         const auto* field="row";
         try {
-        const auto& row=member(data,symbol.c_str());
-        field="time";
-        const auto time=from_epoch(epoch_of(row),true);MarketSnapshot snapshot{};snapshot.source=source;
-        snapshot.full_cumulative=true;snapshot.source_time_verified=true;auto& tick=snapshot.tick;
-        const auto dot=code.find('.');std::memcpy(tick.exchg,code.data(),dot);std::memcpy(tick.code,code.data()+dot+1,6);
-        tick.action_date=tick.trading_date=date_of(time);tick.action_time=(time.wHour*10000+time.wMinute*100+time.wSecond)*1000+time.wMilliseconds;
-        const auto read=[&](const char* key){field=key;return number(row,key);};
-        tick.price=read("lastPrice");tick.open=read("open");tick.high=read("high");tick.low=read("low");tick.pre_close=read("lastClose");
-        if(tick.pre_close<=0)throw std::invalid_argument("昨收价非法");
-        tick.total_volume=read("volume")*profile.volume_to_shares;
-        tick.total_turnover=read("amount")*profile.amount_to_yuan;
-        // 沪深开盘前完整原快照可能只有昨收区间和竞价参考价，尚无当日OHLC。
-        // 仅此精确形状跳过投递；保留原结果消费责任，不生成/修补WT tick。
-        if(omit_unformed && time.wHour<10 && (time.wHour<9 || time.wMinute<30)
-            && tick.open==0 && tick.total_volume==0 && tick.total_turnover==0
-            && tick.price>0 && tick.high==tick.pre_close && tick.low==tick.pre_close)
-            continue;
-        if(tick.total_volume<0||!std::isfinite(tick.total_volume))throw SnapshotMappingError("volume",symbol);
-        if(tick.total_turnover<0||!std::isfinite(tick.total_turnover))throw SnapshotMappingError("amount",symbol);
-        field="ohlc";
-        try { validate_prices(tick.open,tick.high,tick.low,tick.price,tick.total_volume,tick.total_turnover); }
-        catch(const std::invalid_argument&) {
-            if(!rejected_ohlc)throw;
-            if(rejected_ohlc->empty())*rejected_ohlc=symbol;
-            continue;
+            if(!row.IsObject())throw std::invalid_argument("快照行必须为对象");
+            field="time";
+            const auto time=from_epoch(epoch_of(row),true);MarketSnapshot snapshot{};snapshot.source=source;
+            snapshot.full_cumulative=true;snapshot.source_time_verified=true;auto& tick=snapshot.tick;
+            const auto dot=code.find('.');std::memcpy(tick.exchg,code.data(),dot);std::memcpy(tick.code,code.data()+dot+1,6);
+            tick.action_date=tick.trading_date=date_of(time);tick.action_time=(time.wHour*10000+time.wMinute*100+time.wSecond)*1000+time.wMilliseconds;
+            const auto read=[&](const char* key){field=key;return number(row,key);};
+            tick.price=read("lastPrice");tick.open=read("open");tick.high=read("high");tick.low=read("low");tick.pre_close=read("lastClose");
+            if(tick.pre_close<=0)throw std::invalid_argument("昨收价非法");
+            tick.total_volume=read("volume")*profile.volume_to_shares;
+            if(tick.total_volume<0||!std::isfinite(tick.total_volume))throw std::invalid_argument("成交量非法");
+            tick.total_turnover=read("amount")*profile.amount_to_yuan;
+            if(tick.total_turnover<0||!std::isfinite(tick.total_turnover))throw std::invalid_argument("成交额非法");
+            // 开盘前原快照可能尚无当日OHLC，完整零成交行保留消费责任但不投递。
+            if(omit_unformed && time.wHour<10 && (time.wHour<9 || time.wMinute<30)
+                && tick.open==0 && tick.total_volume==0 && tick.total_turnover==0
+                && tick.price>0 && tick.high==tick.pre_close && tick.low==tick.pre_close)
+                continue;
+            field="ohlc";
+            validate_prices(tick.open,tick.high,tick.low,tick.price,tick.total_volume,tick.total_turnover);
+            snapshots.push_back(std::move(snapshot));
+        } catch(const std::invalid_argument&) {
+            const SnapshotMappingError error(field,symbol);
+            if(!rejected)throw error;
+            rejected->push_back({code,snapshot_reason(error),snapshot_source_values(row)});
         }
-        snapshots.push_back(std::move(snapshot));
-        } catch(const SnapshotMappingError&) {throw;}
-        catch(const std::invalid_argument&) {throw SnapshotMappingError(field,symbol);}
     }
     return snapshots;
 }

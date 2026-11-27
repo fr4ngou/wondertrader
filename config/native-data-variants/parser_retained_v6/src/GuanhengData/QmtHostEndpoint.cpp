@@ -2,6 +2,7 @@
 #include "QmtTickMapping.h"
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <type_traits>
 #include <stdexcept>
 
@@ -12,8 +13,7 @@ namespace
 Status fail(ErrorCode code,const char* reason){return {code,reason};}
 Status snapshot_failure(const qmt_mapping::SnapshotMappingError& error)
 {
-    return {ErrorCode::InvalidInput,std::string("qmt_host_snapshot_invalid:")+error.field+
-        (error.symbol.empty()?"":":"+error.symbol)};
+    return {ErrorCode::InvalidInput,qmt_mapping::snapshot_reason(error)};
 }
 bool retryable_snapshot(const Status& status){
     if(status.code==ErrorCode::Pending||status.code==ErrorCode::Timeout||status.code==ErrorCode::SubmissionUnknown)return true;
@@ -168,13 +168,11 @@ Status QmtHostEndpoint::read_snapshots(const std::vector<std::string>& codes,
                 original_error_=fail(ErrorCode::StaleSession,"qmt_host_source_changed");return original_error_;
             }
             try{
-                std::string rejected_ohlc;
-                auto mapped=qmt_mapping::map_ticks(held_codes_,held_->result.data_json,profile_,source_,true,
-                                                   replaced?nullptr:&rejected_ohlc);
+                std::vector<qmt_mapping::SnapshotRejection> rejected;
+                auto mapped=qmt_mapping::map_ticks(held_codes_,held_->result.data_json,profile_,source_,true,&rejected);
                 if(!replaced) {
                     held_snapshots_=std::move(mapped);
-                    if(!rejected_ohlc.empty())
-                        held_status_.reason=snapshot_failure(qmt_mapping::SnapshotMappingError("ohlc",rejected_ohlc)).reason;
+                    held_rejections_=std::move(rejected);
                 }
             }catch(const qmt_mapping::SnapshotMappingError& error){held_status_=snapshot_failure(error);}
         }
@@ -213,8 +211,10 @@ Status QmtHostEndpoint::pump(std::size_t limit,std::uint32_t milliseconds)
         // retained轮询层识别原结果/ACK等待并保持连接；原事件时间由消费者核验。
         if(!status.ok())return status;
         // 已退订的旧请求仍须确认消费；完成后按本代订阅准入，不交付旧证券。
+        auto rejected=std::exchange(held_rejections_, {});
         if(original_codes!=batch)continue;
-        if(snapshot_rejection_.empty())snapshot_rejection_=std::move(status.reason);
+        snapshot_rejections_.insert(snapshot_rejections_.end(),std::make_move_iterator(rejected.begin()),
+                                    std::make_move_iterator(rejected.end()));
         // 已确认消费的整批先记轮转进度；投递阶段用完预算也要让后续证券获得下轮机会。
         cursor_=(cursor_+size)%codes.size();
         i+=size;
