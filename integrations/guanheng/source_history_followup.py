@@ -6,6 +6,10 @@ import math
 from .source_history_transport import SourcePending,require
 
 
+# 既有收据记录的停查原因同时包含本机挂钟偏差，当前重新核对运行计时。
+_CLOCK_ANCHOR_STOP = 'follow-up clock continuity is unavailable'
+
+
 class FollowUpExhausted(ValueError):
     """明确后续观测额度已耗尽；不会授第二个下载。"""
 
@@ -28,33 +32,42 @@ def capacity(settings,windows,pages,limits):
         raise FollowUpExhausted('follow-up Host Journal capacity declaration is insufficient')
 
 
-def reading(uptime,wall):
-    require(type(uptime)in(int,float)and math.isfinite(uptime)and uptime>=0
-        and type(wall)in(int,float)and math.isfinite(wall)and wall>=0)
-    return int(uptime*1000),int((wall-uptime)*1000)
+def _uptime_ms(uptime):
+    require(type(uptime)in(int,float)and math.isfinite(uptime)and uptime>=0)
+    return int(uptime*1000)
 
 
 def initial(settings,uptime,wall):
-    now,anchor=reading(uptime,wall)
+    now=_uptime_ms(uptime)
     return dict(start_ms=now,deadline_ms=now+int(settings['total_seconds']*1000),last_ms=now,
-        next_ms=now+int(settings['interval_seconds']*1000),anchor_ms=anchor,runs=0,reads=[],stopped_reason=None)
+        next_ms=now+int(settings['interval_seconds']*1000),anchor_ms=int((wall-uptime)*1000),
+        runs=0,reads=[],stopped_reason=None)
 
 
-def admit(state,settings,uptime,wall):
-    """调用者在任何来源交换前持久化本次消费；重启继续同一截止。"""
-    now,anchor=reading(uptime,wall)
+def remaining_seconds(state,uptime):
+    """未完续查和换代后首次派发共用原运行计时与截止，不消费新次数。"""
+    now = _uptime_ms(uptime)
+    if state['stopped_reason']is not None:
+        require(type(state['stopped_reason'])is str and 1<=len(state['stopped_reason'])<=256)
+        if state['stopped_reason'] != _CLOCK_ANCHOR_STOP:
+            raise FollowUpExhausted(state['stopped_reason'])
+    if now<state['last_ms']:
+        raise FollowUpExhausted('follow-up uptime moved backward')
+    if now>=state['deadline_ms']:raise FollowUpExhausted('follow-up original total deadline exhausted')
+    return (state['deadline_ms']-now)/1000
+
+
+def admit(state,settings,uptime):
+    """来源交换前持久化本次消费，间隔和截止沿原运行计时。"""
+    now=_uptime_ms(uptime)
     require(type(state)is dict and set(state)=={'start_ms','deadline_ms','last_ms','next_ms','anchor_ms','runs','reads','stopped_reason'})
     require(all(type(state[k])is int for k in('start_ms','deadline_ms','last_ms','next_ms','anchor_ms','runs'))
         and state['deadline_ms']==state['start_ms']+int(settings['total_seconds']*1000)
         and 0<=state['runs']<=settings['max_attempts']and type(state['reads'])is list
         and len(state['reads'])<=state['runs']and state['start_ms']<=state['last_ms']
         and state['next_ms']==state['last_ms']+int(settings['interval_seconds']*1000))
-    if state['stopped_reason']is not None:
-        require(type(state['stopped_reason'])is str and 1<=len(state['stopped_reason'])<=256)
-        raise FollowUpExhausted(state['stopped_reason'])
-    if now<state['last_ms']or abs(anchor-state['anchor_ms'])>5000:
-        raise FollowUpExhausted('follow-up clock continuity is unavailable')
-    if now>=state['deadline_ms']:raise FollowUpExhausted('follow-up original total deadline exhausted')
+    remaining_seconds(state,uptime)
     if state['runs']>=settings['max_attempts']:raise FollowUpExhausted('follow-up attempt budget exhausted')
     if now<state['next_ms']:raise SourcePending('follow-up minimum interval has not elapsed')
-    state.update(last_ms=now,next_ms=now+int(settings['interval_seconds']*1000),runs=state['runs']+1)
+    state.update(last_ms=now,next_ms=now+int(settings['interval_seconds']*1000),
+                 runs=state['runs']+1,stopped_reason=None)

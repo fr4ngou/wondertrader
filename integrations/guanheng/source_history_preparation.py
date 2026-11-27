@@ -234,7 +234,9 @@ class SourcePreparingMarket:
     def _reads(self,state,phase,directory,symbol,start,end,deadline,*,holder=None,expected_binding=None):
         save=lambda:self._save(directory,state)
         holder=state if holder is None else holder
+        verified = holder.get('verified', False)
         if holder[phase]is None:
+            require(not verified)
             metadata=self.source.binding(deadline)
             if expected_binding is not None and metadata['binding'] != expected_binding:
                 raise SourcePending('source changed before readback started')
@@ -266,8 +268,8 @@ class SourcePreparingMarket:
                 and args['max_rows']==limits['max_rows']and(last.date()-cursor.date()).days<limits['max_calendar_days']
                 and int((last-cursor).total_seconds()/60)+1<args['max_rows'])
             cursor=last+timedelta(minutes=1)
-            result=self.reads.observe(record,save,deadline)
-            require(result['ok']is True)
+            result = self.reads.saved_reply(record) if verified else self.reads.observe(record,save,deadline)
+            require(result is not None and result['ok'] is True)
             data=result['data'];args=record['request']['arguments']
             require(type(data)is dict and set(data)=={'schema_version','symbol','period','start_time','end_time','max_rows','rows','coverage','source_options'}
                 and data['schema_version']=='qmt.history-1m.v1'and data['symbol']==symbol and data['period']=='1m'
@@ -281,7 +283,7 @@ class SourcePreparingMarket:
                 rows.append(checked);previous=checked[0];require(len(rows)<=self.c['max_rows'])
         require(cursor==end+timedelta(minutes=1))
         # 完整窗口读前后来源固定；新代不能把旧片重标为本次来源。
-        if not holder.get('verified',False):require(self.source.binding(deadline)['binding']==holder[phase]['binding'])
+        if not verified:require(self.source.binding(deadline)['binding']==holder[phase]['binding'])
         return rows,holder[phase]['binding']
 
     def _capacity(self,limits,pages=None):
@@ -435,6 +437,14 @@ class SourcePreparingMarket:
     def _selected_query(self,request,deadline):
         return self.published_reader.query(request,deadline)
 
+    def _frozen_followup(self, state):
+        tracking = state['follow_up']
+        if not tracking or not tracking['reads']:
+            return None
+        capture = tracking['reads'][-1]
+        complete = capture.get('complete', False) if self.closed_day_recovery else not capture['empty']
+        return capture if capture['verified'] and complete else None
+
     def _window(self,query,deadline):
         """选择范围之外的源工作只在这个显式有限窗口推进，原HPR至多一次。"""
         symbol=query['code']+('.SH'if query['exchange']=='SSE'else'.SZ')
@@ -443,6 +453,9 @@ class SourcePreparingMarket:
         target=min(query['limit'],capacity)
         unused,directory,state=self._state(query)
         if state['published']is not None and(not self.closed_day_recovery or state['published'].get('reconciled_day')is not None):return state
+        if self.follow and self._frozen_followup(state) is not None:
+            self._continue_readback(state, directory, symbol, start, end, deadline)
+            return state
         if state['empty']or state['published']is not None:
             if self.follow:
                 if self.closed_day_recovery and self._prepare_after_reconnect(
@@ -508,6 +521,10 @@ class SourcePreparingMarket:
         replace=prepare is None or self.reads.can_replace_local_plan(prepare)
         if not replace and prepare['binding']!=binding:
             return False
+        try:
+            deadline = min(deadline, self.clock() + followup.remaining_seconds(tracking, self.source.uptime.seconds()))
+        except followup.FollowUpExhausted:
+            return False  # 交下游续查记录原停因；已派发的身份继续由原读取交接负责。
         metadata=self.source.binding(deadline)
         if metadata['binding']!=binding:
             return False
@@ -515,10 +532,7 @@ class SourcePreparingMarket:
         if replace:
             self._capacity(metadata['limits'],len(capture['pages']))
             start_text=start.strftime('%Y%m%d%H%M00');end_text=end.strftime('%Y%m%d%H%M00')
-            remaining=tracking['deadline_ms']/1000-self.source.uptime.seconds()
-            if tracking['stopped_reason'] is not None or remaining<=0:
-                return False
-            arguments=self.source.prepare_arguments(symbol,start_text,end_text,metadata,min(deadline,self.clock()+remaining))
+            arguments=self.source.prepare_arguments(symbol,start_text,end_text,metadata,deadline)
             state['prepare']=self.reads.plan('market.history_prepare',arguments,metadata,deadline,directory)
             self._save(directory,state)
         rows,binding=self._read_after_prepare(state,directory,symbol,start,end,deadline,binding=binding)
@@ -536,15 +550,22 @@ class SourcePreparingMarket:
         try:
             self._follow_up(state, directory, symbol, start, end, deadline, active)
         except (followup.FollowUpExhausted, SourcePreparationBudget) as error:
-            state['follow_up']['stopped_reason'] = str(error)
-            self._save(directory, state)
-            raise SourcePreparationBudget(str(error)) from None
+            reason = str(error)
+            if state['follow_up']['stopped_reason'] != reason:
+                state['follow_up']['stopped_reason'] = reason
+                self._save(directory, state)
+            raise SourcePreparationBudget(reason) from None
 
     def _follow_up(self,state,directory,symbol,start,end,deadline,active=None):
         """空/部分观测后只读；新capture先留额度，原HPR及原请求终态保持。"""
         tracking=state['follow_up'];require(tracking is not None)
         reads=tracking['reads']
-        frozen=bool(reads and reads[-1]['verified']and(reads[-1].get('complete',False)if self.closed_day_recovery else not reads[-1]['empty']))
+        frozen = self._frozen_followup(state)
+        if frozen is not None:
+            # 完整页与绑定已落盘，导入走自己的截止，来源重新连接也不重读。
+            rows, binding = self._reads(state, 'capture', directory, symbol, start, end, deadline, holder=frozen)
+            self._publish(state, directory, symbol, rows, binding, deadline)
+            return
         generation_changed = False
         if self.closed_day_recovery:
             previous_capture = reads[-1]['capture'] if reads else None
@@ -555,15 +576,14 @@ class SourcePreparingMarket:
                 generation_changed = previous_capture is not None
         expired_capture = self.closed_day_recovery and reads and reads[-1]['capture'] is not None and any(
             page.get('read_end') == READ_TICKET_ENDED for page in reads[-1]['capture']['pages'])
-        new_capture=not reads or generation_changed or expired_capture or(reads[-1]['verified']and not frozen)
+        new_capture=not reads or generation_changed or expired_capture or reads[-1]['verified']
         if new_capture:
-            frozen = False
-            followup.admit(tracking,self.follow,self.source.uptime.seconds(),self.wall_clock())
+            followup.admit(tracking,self.follow,self.source.uptime.seconds())
             reads.append(dict(capture=None,verified=False,empty=False))
             self._save(directory,state)
         capture=reads[-1]
-        read_deadline=deadline if frozen else min(deadline,self.clock()+max(0,
-            tracking['deadline_ms']/1000-self.source.uptime.seconds()))
+        remaining = followup.remaining_seconds(tracking, self.source.uptime.seconds())
+        read_deadline = min(deadline, self.clock() + remaining)
         with self.source.rpc_budget(self.follow['rpc_timeout_seconds']):
             rows,binding=self._reads(state,'capture',directory,symbol,start,end,read_deadline,holder=capture,expected_binding=active)
         if self.clock()>=read_deadline:raise SourcePending('follow-up readback returned after deadline')

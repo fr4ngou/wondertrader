@@ -104,6 +104,35 @@ class ReadFixture:
         return result
 
 
+class FollowupClockTests(unittest.TestCase):
+    def test_uptime_reversal_after_recording_attempt_sends_no_source_read(self):
+        source = SourceFixture()
+        settings = dict(interval_seconds=60, total_seconds=86400, max_attempts=15, rpc_timeout_seconds=10)
+        tracking = preparation.followup.initial(settings, source.now, 1700001000)
+        original_deadline = tracking['deadline_ms']
+        preparation.followup.admit(tracking, settings, source.now + 61)
+        tracking['reads'].append(dict(capture=None, verified=False, empty=False))
+        source.now = 10  # 原额度落盘后重启，新的运行计时还没有到原水位。
+        market = preparation.SourcePreparingMarket.__new__(preparation.SourcePreparingMarket)
+        market.source = source
+        market.closed_day_recovery = True
+        market.follow = settings
+        market.clock = source.seconds
+        state = dict(follow_up=tracking, before=dict(binding=source.metadata['binding']), after=None)
+        first = preparation.stamp(202611030931)
+        last = preparation.stamp(202611031500)
+
+        with patch.object(market, '_reads', side_effect=AssertionError('source read attempted')) as reads, \
+                patch.object(market, '_save') as save:
+            for _ in range(2):
+                with self.assertRaisesRegex(preparation.SourcePreparationBudget, 'uptime moved backward'):
+                    market._continue_readback(state, Path('unused'), '510300.SH', first, last, source.now + 10)
+            reads.assert_not_called()
+            save.assert_called_once()
+        self.assertEqual(tracking['runs'], 1)
+        self.assertEqual(tracking['deadline_ms'], original_deadline)
+
+
 @unittest.skipUnless(os.environ.get('MCC_NATIVE_FIXTURE'), 'requires explicit fixed native fixture')
 class NativePartialRecoveryTests(unittest.TestCase):
     def test_closed_day_advances_even_when_old_receipts_exhaust_selection_budget(self):
@@ -113,6 +142,7 @@ class NativePartialRecoveryTests(unittest.TestCase):
         parent.mkdir(parents=True, exist_ok=True)
         configuration = json.loads(Path(os.environ['MCC_NATIVE_FIXTURE']).read_bytes())
         source = SourceFixture()
+        wall_offset = 0
         with tempfile.TemporaryDirectory(dir=parent) as root:
             root = Path(root)
             configuration['preparation'].update(workspace=str(root / 'recovery'), max_bytes=180000)
@@ -120,7 +150,7 @@ class NativePartialRecoveryTests(unittest.TestCase):
             declaration.write_bytes(preparation.canonical(configuration))
             with patch.object(preparation, 'BoundHistorySource', return_value=source), \
                     patch.object(preparation, 'HistoryReadOperations', ReadFixture):
-                market = preparation.SourcePreparingMarket(configuration, wall_clock=lambda: 1700000000 + source.now)
+                market = preparation.SourcePreparingMarket(configuration, wall_clock=lambda: 1700000000 + source.now + wall_offset)
             try:
                 grid = market.base.expected_minutes('SSE.510300', '2026-11-03')
                 self.assertEqual(len(grid), 240)
@@ -139,14 +169,31 @@ class NativePartialRecoveryTests(unittest.TestCase):
                     market._registered_windows(request, market.repository.directory(query)[0],
                         market.clock() + market.c['timeout_seconds'], [market.c['max_bytes']])
                 self.assertEqual(market.recover_source_day(query, grid), 0)
-                _, _, partial = market._state(query)
+                _, directory, partial = market._state(query)
                 self.assertEqual(partial['published']['count'], len(grid) - 1)
+                # 生产旧收据已经把挂钟偏移固化为停止原因。保留窗口与原下载身份。
+                partial['follow_up']['stopped_reason'] = 'follow-up clock continuity is unavailable'
+                market._save(directory, partial)
+                wall_offset = 13
                 source.now += market.follow['interval_seconds'] + 1
                 source.rows = complete
-                self.assertEqual(market.recover_source_day(query, grid), len(grid))
+                # 完整回报已保存，但原导入未完成。之后来源离线、原续查截止也已过。
+                with patch.object(market, '_publish', side_effect=preparation.SourcePending('fixture import interrupted')):
+                    with self.assertRaisesRegex(preparation.SourcePending, 'import interrupted'):
+                        market.recover_source_day(query, grid)
+                _, _, frozen = market._state(query)
+                self.assertTrue(frozen['follow_up']['reads'][-1]['complete'])
+                source.now = frozen['follow_up']['deadline_ms']/1000 + 1
+                observed_before_publish = list(source.observed_ids)
+                with patch.object(source, 'binding', side_effect=AssertionError('source binding requested')):
+                    self.assertEqual(market.recover_source_day(query, grid), len(grid))
+                self.assertEqual(source.observed_ids, observed_before_publish)
                 _, _, restored = market._state(query)
                 self.assertEqual(restored['window_id'], partial['window_id'])
                 self.assertEqual(restored['prepare'], partial['prepare'])
+                self.assertEqual(restored['follow_up']['deadline_ms'], partial['follow_up']['deadline_ms'])
+                self.assertEqual(restored['follow_up']['runs'], 1)
+                self.assertIsNone(restored['follow_up']['stopped_reason'])
                 observed_ids = list(source.observed_ids)
                 self.assertTrue(observed_ids)
                 self.assertEqual(market.recover_source_day(query, grid), len(grid))
