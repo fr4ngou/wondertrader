@@ -191,33 +191,53 @@ class SnapshotPublisherTests(unittest.TestCase):
             if runtime.reader is not None:
                 runtime.reader.close()
 
-    def test_nonsharing_io_still_fails_and_records_safe_phase_type_winerror(self):
+    def test_display_disk_full_keeps_supervision_and_recovers(self):
         directory = self.root / 'io-failure'
         config = self.configuration()
-        runtime = BoundedRuntime(directory, {})
-        original, denied = entry.replace_status, []
-        def deny_once(candidate, target):
-            if target.exists() and not denied:
-                denied.append(True)
-                error = PermissionError(errno.EACCES, 'PRIVATE_ACCOUNT_AND_TOKEN')
-                error.winerror = 5
-                raise error
-            return original(candidate, target)
-        try:
-            with patch.object(entry, 'Runtime', return_value=runtime), \
-                    patch.object(entry, 'replace_status', side_effect=deny_once):
-                self.assertEqual(entry.run(config, 'b' * 64, directory, str(uuid4())), 2)
-            self.assertLessEqual(runtime.checks, 40)
-            self.assertEqual(runtime.close_calls, [2])
-            diagnostic = json.loads((directory / 'diagnostic.json').read_bytes())
-            self.assertEqual(diagnostic['failure'], dict(phase='loop_status_publish',
-                exception_type='PermissionError', errno=errno.EACCES, winerror=5))
-            self.assertNotIn('PRIVATE', json.dumps(diagnostic))
-            self.assertNotIn(str(directory), json.dumps(diagnostic))
-            self.assertEqual(json.loads((directory / 'failure.json').read_bytes())['error_code'], 'runtime_failure')
-        finally:
-            if runtime.reader is not None:
-                runtime.reader.close()
+        control_id, sha = str(uuid4()), 'b' * 64
+        identity = dict(control_id=control_id, instance_id=config.instance_id, configuration_sha256=sha)
+        runtime = BoundedRuntime(directory, identity)
+        original = entry.replace_status
+        events = [threading.Event() for unused in range(3)]
+        attempts = []
+
+        def write(candidate, target):
+            if not target.exists():
+                return original(candidate, target)
+            revision = json.loads(candidate.read_bytes())['revision']
+            attempts.append(revision)
+            attempt = len(attempts)
+            if attempt <= 2:
+                # 前一份完整快照保留，模拟后台状态发布卷无空间。
+                self.assertEqual(json.loads(target.read_bytes())['revision'], 0)
+                events[attempt - 1].set()
+                raise OSError(errno.ENOSPC, 'PRIVATE_ACCOUNT_AND_TOKEN')
+            original(candidate, target)
+            events[2].set()
+
+        def wait_close(seconds):
+            if seconds and 2 <= runtime.checks <= 4:
+                self.assertTrue(events[runtime.checks - 2].wait(5))
+            return runtime.closed
+
+        runtime.wait_close_request = wait_close
+        with patch.object(entry, 'Runtime', return_value=runtime), patch.object(entry, 'replace_status', side_effect=write):
+            self.assertEqual(entry.run(config, sha, directory, control_id), 0)
+        self.assertEqual(runtime.checks, 40)
+        self.assertEqual(runtime.close_calls, [2])
+        self.assertEqual(attempts[:3], [1, 2, 3])
+        self.assertTrue(json.loads((directory / 'closed.json').read_bytes())['components_closed'])
+        self.assertFalse((directory / 'failure.json').exists())
+        self.assertTrue(flush_process_logs(5))
+        body = (self.root / 'process-events.jsonl').read_text(encoding='utf8')
+        self.assertNotIn('PRIVATE', body)
+        rows = [json.loads(line) for line in body.splitlines()]
+        selected = [row for row in rows if row['event'] in ('runtime_status_publish_failed', 'runtime_status_publish_recovered')]
+        self.assertEqual([row['event'] for row in selected], ['runtime_status_publish_failed', 'runtime_status_publish_recovered'])
+        for row in selected:
+            self.assertEqual((row['phase'], row['errno'], row['control_id']),
+                             ('loop_status_publish', errno.ENOSPC, control_id))
+        self.assertEqual(selected[1]['captured_at'], selected[0]['captured_at'])
 
     def test_background_keeps_latest_candidate_during_blocked_write(self):
         entered, release, latest = (threading.Event() for _ in range(3))
@@ -233,7 +253,7 @@ class SnapshotPublisherTests(unittest.TestCase):
                 latest.set()
             return True
 
-        writer = BackgroundSnapshotPublisher(SimpleNamespace(publish_bytes=publish))
+        writer = BackgroundSnapshotPublisher(publish)
         try:
             writer.submit({'revision': 0})
             self.assertTrue(entered.wait(5))

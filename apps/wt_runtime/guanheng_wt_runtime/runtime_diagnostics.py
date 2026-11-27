@@ -74,6 +74,7 @@ class FailureDiagnostic:
         self.failure = None  # 首次异常的纯值分类；None表示未观察异常，后续清理错误独立保存。
         self.cleanup_failure = None  # 首个清理异常的纯值分类；已捕获与继续抛出的清理错误共用同一槽。
         self._first_error = None  # 仅在本次退出期间比较异常对象身份；收口释放，避免把同一异常重抛计成新错。
+        self._status_failure = None  # 状态投影的一次连续发布故障；只保存脱敏纯值，随成功恢复清空。
 
     def __enter__(self):
         return self
@@ -93,6 +94,20 @@ class FailureDiagnostic:
             self.process_log.runtime_exception(details, pid=self.identity['pid'])
         except Exception:
             pass
+
+    def publish_live_status(self, publish, value):
+        """运行中的展示写盘失败保留上次快照，下一周期照常发布。"""
+        try:
+            published = publish(value)
+        except OSError as error:
+            if self._status_failure is None:
+                self._status_failure = _runtime_exception(_event('loop_status_publish', error), error)
+                self.process_log.runtime_status_publication(self._status_failure, pid=self.identity['pid'], recovered=False)
+            return False
+        if published and self._status_failure is not None:
+            self.process_log.runtime_status_publication(self._status_failure, pid=self.identity['pid'], recovered=True)
+            self._status_failure = None
+        return published
 
     def __exit__(self, kind, error, traceback):
         if isinstance(error, Exception):
@@ -321,6 +336,12 @@ class ProcessEventLog:
         """提交运行包提取的脱敏异常证据；沿用进程日志队列及落盘预算。"""
         with self._lock:
             self._append('runtime_exception', dict(details, pid=_process_number(pid)))
+
+    def runtime_status_publication(self, details, *, pid, recovered):
+        """恢复事件携带原首错，初次日志也受磁盘故障影响时仍可定位。"""
+        event = 'runtime_status_publish_recovered' if recovered else 'runtime_status_publish_failed'
+        with self._lock:
+            self._append(event, dict(details, pid=_process_number(pid), level='INFO' if recovered else 'ERROR'))
 
     def broker_query(self, *, kind, rows, previously_applied, unbound, new_fills,
                      duplicate_fills, applied_orders, pending, receive_ms, projection_ms, deferred):

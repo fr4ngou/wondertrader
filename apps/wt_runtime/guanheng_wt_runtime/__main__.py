@@ -103,7 +103,8 @@ def run(config, configuration_sha256, directory, control_id, *, lease_root=None)
                 diagnostic.phase = 'ready_publish'
                 _publish(directory, 'ready.json', {'schema': 'guanheng.wt-runtime-ready.v1', **identity})
                 background = BackgroundSnapshotPublisher(
-                    snapshots, initial_published=initial_status if initial_published else None)
+                    lambda raw: diagnostic.publish_live_status(snapshots.publish_bytes, raw),
+                    initial_published=initial_status if initial_published else None)
                 diagnostic.phase = 'stop_poll'
                 while not runtime.wait_close_request(0):
                     diagnostic.phase = 'loop_status_snapshot'
