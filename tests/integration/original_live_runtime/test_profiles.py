@@ -542,10 +542,23 @@ def calendar_publication(root,*,bad=False):
     return NS(current_file=current)
 
 
-def test_calendar_uses_official_owner_and_verified_next_session(tmp_path):
+@pytest.mark.parametrize('clock_offset_seconds', [-7, 7])
+def test_calendar_uses_official_owner_and_verified_next_session(tmp_path, monkeypatch, clock_offset_seconds):
+    from guanheng_market_client import market_snapshot
     from guanheng_wt_runtime.original_signal_runtime import read_original_publication
-    value=read_original_publication(calendar_publication(tmp_path),deadline=time.monotonic()+2)
-    assert value.eligible_date=='2026-11-09'
+
+    publication = calendar_publication(tmp_path)
+    receipt = datetime.fromisoformat('2026-11-06T16:00:00+08:00')
+
+    class ReaderClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (receipt + timedelta(seconds=clock_offset_seconds)).astimezone(tz)
+
+    # 同一已发布快照交给不同步的读取端，仍以交易日历决定可用交易日。
+    monkeypatch.setattr(market_snapshot, 'datetime', ReaderClock)
+    value = read_original_publication(publication, deadline=time.monotonic()+2)
+    assert value.eligible_date == '2026-11-09'
 
 
 def test_calendar_rebound_snapshot_still_rejects_wrong_official_verification(tmp_path):
