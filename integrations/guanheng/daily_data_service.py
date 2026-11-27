@@ -232,6 +232,17 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
     close_deadline = None
     diagnostic = DataFailureDiagnostic(lambda name, value: _save(directory / name, value),
         control_id=control_id, configuration_sha256=configuration['sha256'], role='daily_data')
+    retry_diagnostic = None
+    retry_date = None
+
+    def record_retry_failure(day, phase, failure):
+        nonlocal retry_diagnostic, retry_date
+        if retry_diagnostic is None or retry_date != day:
+            retry_date = day
+            retry_diagnostic = DataFailureDiagnostic(
+                lambda _name, value: _save(directory / 'retry-diagnostic.json', dict(value, market_date=day)),
+                control_id=control_id, configuration_sha256=configuration['sha256'], role='daily_data')
+        retry_diagnostic.capture(phase, failure)
 
     def stopped():
         nonlocal close_deadline
@@ -343,6 +354,7 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                 except InterruptedError:
                     break
                 except Exception as failure:
+                    record_retry_failure(day, 'input_recovery', failure)
                     input_recovery_failed = True
                     status['state'] = 'update_failed'
                     status['input_recovery_error_type'] = type(failure).__name__  # 原件损坏等明确阻断，未吞成成功。
@@ -402,7 +414,11 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                     if observation_id:
                         report_observation_repair(observation_repository, entry['observation_repair'], day)
 
+                    cycle_phase = 'cycle_start'
+
                     def report_phase(phase):
+                        nonlocal cycle_phase
+                        cycle_phase = phase
                         if observation_id and time.monotonic() < deadline and not stopped():
                             repair = entry['observation_repair']
                             if repair.get('phase') != phase:
@@ -480,6 +496,7 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                             _save(index_path,index);_save(directory/'status.json',status)
                         if not request_file.exists():
                             if reports is not None:
+                                cycle_phase = 'reports'
                                 reports.result()  # 报表归还采集日志后，原owner才领取、核对并发布。
                             report_phase('inputs')
                             previous=list(config['inputs'].get('previous_requests',[]))
@@ -522,9 +539,13 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                             entry['observation_repair'].pop('phase', None)
                         if index[day]['continuation_required']:retry_at=time.monotonic()+config['retry_seconds']
                         status.update(state='waiting', active_date=None, last_success=day)
+                        if retry_diagnostic is not None:
+                            retry_diagnostic.finish()
+                            retry_diagnostic = None
                     except InterruptedError:
                         status.update(state='stopping')
                     except Exception as failure:
+                        record_retry_failure(day, cycle_phase, failure)
                         status.update(state='update_failed', error_type=type(failure).__name__,error_code=getattr(failure,'code',None))
                         index[day].update(
                             state='failed',  # 当前轮次失败，原CURRENT与已成功阶段保留。
@@ -570,6 +591,8 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                 raise
         finally:
             diagnostic.finish()
+            if retry_diagnostic is not None:
+                retry_diagnostic.finish()
 
 
 def main():

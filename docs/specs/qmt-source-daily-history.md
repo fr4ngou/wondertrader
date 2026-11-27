@@ -134,6 +134,8 @@ WT 定日事实的 `inputs.public_facts.baostock_daily_timeout_seconds` 为可�
 
 UDI-R20：控制代ready/status/stop/closed使用独立control_id。正常停止在阶段检查点或原有界调用完成后收束，释放连接、Reader、事实LRU和发布锁；原未知副作用保持原身份。closed记录入口上下文退出，实际进程树、EOF、线程和Job句柄关闭另取父owner收据。每日已成功任务重启后直接等待；失败按有限retry_seconds续接同任务。日志只记录固定阶段/异常类型及计数。
 
+可重试的日更前置核验和日更轮次失败在进入等待前写入控制代私有 `retry-diagnostic.json`，保留同一市场日恢复发布前的首次失败、阶段、时间和受控源码位置。后继失败不能覆盖该首错，错误链不写异常文本、配置内容或原请求正文。诊断写入失败仍沿原节拍重试，后续失败可补写尚未落盘的首错。正常日更不新增诊断写入，终止诊断继续沿 `diagnostic.json` 保存。
+
 UDI-R21：facts、gap-plan、snapshot共用不可变输出阶段事务。固定任务写锁内先登记尝试UUID，准备器在独立新尝试目录构建；完成marker及其全套输出核对后保存提交结果。marker已完成而阶段提交前中断时核对并采用原输出；未完成或半份marker的旧尝试保留，新尝试不改旧HPR槽。已提交结果变化明确失败；每阶段至多16个尝试，超限保留当前版本。共享CONFIGURATION、INDEX、REQUEST、STATE及活动ready/status均在原发布租约内写入，同目录原子替换复用R10的Windows语义。控制代独有的closed/failure收据在上下文退出后登记实际关闭事实，独有控制目录不抢占共享任务身份。阶段事务的schema/name/attempts/result分别表示合同版本、准备器名称、有界尝试目录身份和已提交描述符；None表示尚未提交。
 
 UDI-R22：构建后继原生版本时，旧档存在则必须声明同一原文件Reader的library/sha256，身份进入任务INTENT。旧价格键在本次输入完全缺席时，沿旧DSB、完整provenance、复权参考和质量声明保留到新目录；成员是否属于当日池由快照members另行决定。CSV完整身份相同的原文件继续直接复用；发生变化的键通过原Reader核旧日期集合，新来源遗漏任一旧日期时明确拒绝该候选，保留当前版本，不用新复权参考拼接旧分析价。新结果input_rows为本次捕获行数，rows包括沿用的退出/缺项证券历史，retained_price_files为沿用旧价格键数量；三者分别登记，不把旧数据计入新股票池覆盖。原生读取与写入资源在同一轮finally关闭。

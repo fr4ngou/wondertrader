@@ -184,6 +184,10 @@ class InputRecoveryTests(unittest.TestCase):
                     service.serve(descriptor, root/control, control, once=True,
                                   clock=lambda: datetime.fromisoformat('2026-11-04T16:00:00+08:00'))
                 self.assertEqual(json.loads((root/control/'status.json').read_bytes())['input_recovery_error_type'], 'FileNotFoundError')
+                diagnostic = json.loads((root/control/'retry-diagnostic.json').read_bytes())
+                self.assertEqual(diagnostic['market_date'], '2026-11-04')
+                self.assertEqual(diagnostic['failure']['phase'], 'input_recovery')
+                self.assertEqual(diagnostic['failure']['exception_type'], 'FileNotFoundError')
                 observe.assert_not_called()
                 update.assert_not_called()
 

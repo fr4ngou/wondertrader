@@ -13,7 +13,15 @@ _ROOT = Path(__file__).parent
 _PHASES = frozenset(('control_directory', 'configuration', 'credential', 'native_start',
     'daily_update_start', 'http_start', 'ready_publish', 'daily_update_check', 'daily_update_stop', 'daily_update_close',
     'stop_read', 'serving', 'close', 'receipt_publish', 'data_serve', 'data_resources_close',
-    'data_close_receipt_publish'))
+    'data_close_receipt_publish', 'input_recovery', 'cycle_start', 'price_first', 'reports', 'inputs', 'parent',
+    'gap_plan', 'gap_requests', 'readback', 'quality', 'native', 'prices', 'snapshot', 'publishing'))
+_PROTOCOL_MODULE = 'guanheng_qmt_shm_agent.protocol'
+_DEPENDENCY_FRAMES = {
+    _PROTOCOL_MODULE: 'protocol.py',
+    'guanheng_qmt_shm.bound': 'bound.py',
+    'guanheng_qmt_shm.read_retention_client': 'read_retention_client.py',
+    'guanheng_qmt_shm.market_daily_preparation': 'market_daily_preparation.py',
+}
 _TYPES = (TimeoutError, PermissionError, FileNotFoundError, ConnectionError, BrokenPipeError,
           OSError, ValueError, TypeError, KeyError, RuntimeError, AssertionError, OverflowError,
           MemoryError, Exception, BaseException)
@@ -29,14 +37,19 @@ def _exception(error):
     cursor = error.__traceback__
     while cursor is not None:
         source = Path(cursor.tb_frame.f_code.co_filename)
-        if source.parent == _ROOT and re.fullmatch(r'[a-z][a-z0-9_]{0,63}\.py', source.name):
+        dependency = _DEPENDENCY_FRAMES.get(cursor.tb_frame.f_globals.get('__name__'))
+        if dependency == source.name or (
+                source.parent == _ROOT and re.fullmatch(r'[a-z][a-z0-9_]{0,63}\.py', source.name)):
             frames.append(dict(file=source.name, line=cursor.tb_lineno))
         cursor = cursor.tb_next
+    kind = type(error)
+    category = ('ProtocolError' if (kind.__module__, kind.__name__) == (_PROTOCOL_MODULE, 'ProtocolError')
+                else next(base.__name__ for base in _TYPES if isinstance(error, base)))
     return dict(
-        exception_type=next(kind.__name__ for kind in _TYPES if isinstance(error, kind)),  # 有限内置异常类别。
+        exception_type=category,  # 固定标准异常类别及已知来源协议类别。
         errno=_number(getattr(error, 'errno', None)) if isinstance(error, OSError) else None,  # 原系统errno。
         winerror=_number(getattr(error, 'winerror', None)) if isinstance(error, OSError) else None,  # 原Windows错误码。
-        frames=list(frames))  # 最近8处本包文件名与行号，路径和源码行保持私有。
+        frames=list(frames))  # 最近8处已知源码文件名与行号，路径和源码行保持私有。
 
 
 def _context(phase, error):
@@ -94,6 +107,7 @@ class DataFailureDiagnostic:
             if self._failure is None:
                 self._failure = _context(phase, error)
                 self._failure_id = id(error)
+            if self._published is None:
                 self._flush()
         except BaseException:
             pass

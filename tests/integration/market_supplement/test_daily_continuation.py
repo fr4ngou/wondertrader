@@ -603,6 +603,66 @@ def test_price_first_current_survives_public_source_timeout(tmp_path,monkeypatch
     state=json.loads((Path(config['directory'])/'INDEX.json').read_bytes())[DAYS[-1]]
     assert state['price_state']=='published' and state['state']=='failed'
     assert json.loads((control/'failure.json').read_bytes())['owner_closed'] is True
+    diagnostic = json.loads((control / 'retry-diagnostic.json').read_bytes())
+    assert diagnostic['market_date'] == DAYS[-1]
+    assert diagnostic['failure']['phase'] == ('reports' if report_queue else 'inputs')
+
+
+@pytest.mark.parametrize('first_write_fails', [False, True])
+def test_daily_price_retry_preserves_first_protocol_failure_before_next_attempt(tmp_path, monkeypatch, first_write_fails):
+    from guanheng_qmt_shm_agent.protocol import decode
+    import integrations.guanheng.daily_price_refresh as price
+
+    config, *_ = owner_fixture(tmp_path)
+    config['price_scope'] = dict(baseline_reference=config['template']['security_reference'],
+        reference_connection={}, scope={}, authorized_from='20261104', maximum_history_rows=2000)
+    descriptor = write(tmp_path / 'daily.json', config)
+    current = Path(config['template']['publication_directory']) / 'CURRENT.json'
+    current.parent.mkdir(exist_ok=True)
+    current.write_bytes(b'previous publication')
+    control_id = str(uuid4())
+    (tmp_path / 'controls').mkdir()
+    directory = tmp_path / 'controls' / control_id
+    calls = []
+    diagnostics = []
+    diagnostic_writes = []
+    secret = 'PRIVATE_SOURCE_CREDENTIAL_TEST'
+    save = service._save
+
+    def publish(path, value):
+        if path.name == 'retry-diagnostic.json':
+            diagnostic_writes.append(True)
+            if first_write_fails and len(diagnostic_writes) == 1:
+                raise OSError('synthetic diagnostic write failure')
+        return save(path, value)
+
+    def refresh(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            decode(secret.encode())
+        diagnostic = directory / 'retry-diagnostic.json'
+        diagnostics.append(diagnostic.read_text(encoding='utf-8') if diagnostic.exists() else None)
+        if len(calls) == 2:
+            raise ValueError('later failure cannot replace the first')
+        service._save(directory / 'stop.json', dict(schema='guanheng.daily-data-stop.v1',
+            control_id=control_id, deadline=time.monotonic()+5))
+        raise InterruptedError('requested stop')
+
+    monkeypatch.setattr(price, 'price_refresh', refresh)
+    monkeypatch.setattr(service, '_save', publish)
+    service.serve(descriptor, directory, control_id, as_of=DAYS[-1])
+    assert calls == [True, True, True]
+    before_retry, raw = diagnostics
+    assert raw and before_retry == (None if first_write_fails else raw)
+    assert len(diagnostic_writes) == (2 if first_write_fails else 1)
+    first = json.loads(raw)
+    assert secret not in raw and str(tmp_path) not in raw
+    assert first['market_date'] == DAYS[-1]
+    assert first['failure']['phase'] == 'price_first'
+    assert first['failure']['exception_type'] == 'ProtocolError'
+    assert any(frame['file'] == 'protocol.py' for frame in first['failure']['frames'])
+    assert not (directory / 'diagnostic.json').exists()
+    assert (directory / 'closed.json').exists()
 
 
 def test_stage_request_share_keeps_original_total_and_next_round_continues(tmp_path):
