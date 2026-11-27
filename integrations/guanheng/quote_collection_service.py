@@ -223,11 +223,23 @@ def serve(configuration, configuration_sha256, control_directory, control_id):
                     for frame in extract_tb(exception.__traceback__, limit=-8)]))
     publish = partial(publish_projection, control_directory)
     projection_errors = {}
+    last_maintenance_content = None
 
     def publish_observation(name, snapshot):
+        nonlocal last_maintenance_content
         # 状态文件可重建。写失败保留旧快照，采集和其余文件继续，下一周期自然重试。
         try:
-            publish(name, snapshot(), True)
+            value = snapshot()
+            content = None
+            if name == 'minute-maintenance.json':
+                # 只忽略顶层发布时间。逐证券观测时间和所有进度字段仍参与比较。
+                content = {key: item for key, item in value.items() if key != 'observed_at'}
+                if (content == last_maintenance_content and name not in projection_errors
+                        and (control_directory / name).is_file()):
+                    return
+            publish(name, value, True)
+            if content is not None:
+                last_maintenance_content = content
         except Exception as exception:
             kind = next(kind.__name__ for kind in (PermissionError, FileNotFoundError, TimeoutError, OSError,
                         ValueError, TypeError, RuntimeError, Exception) if isinstance(exception, kind))

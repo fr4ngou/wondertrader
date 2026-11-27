@@ -11,8 +11,9 @@ from guanheng_wt_runtime.quote_collection_process import QuoteCollectionProcess,
 from integrations.guanheng import collection_maintenance, quote_collection_service
 
 
-@pytest.mark.parametrize('failed_projection', ('status.json', 'coverage.json', 'minute-maintenance.json'))
-def test_projection_write_failure_preserves_collection_and_retries(tmp_path, monkeypatch, capsys, failed_projection):
+@pytest.fixture
+def running_collector(tmp_path, monkeypatch):
+    """以真实私有文件发布验证采集入口，仅替换上游数据和运行节拍。"""
     service = quote_collection_service
     control_id = str(uuid4())
     control = tmp_path / control_id
@@ -22,21 +23,31 @@ def test_projection_write_failure_preserves_collection_and_retries(tmp_path, mon
     collection = Mock(closed_complete=True)
     collection.status.return_value = collection_status
     maintenance = Mock()
-    maintenance.snapshot.side_effect = lambda: dict(completed=maintenance.step.call_count)
     native = json.dumps({'basefiles': {'contract': str(tmp_path / 'contracts.json')}}).encode()
     monkeypatch.setattr(service, '_configuration', lambda *args: (
         dict(archive_session=None, maintenance={'path': str(tmp_path / 'maintenance.json'), 'sha256': '0' * 64},
              status_interval_seconds=5), {'symbols': ['510300.SH']}, native, tmp_path, tmp_path))
-    # 使用运行入口的真实私有文件发布。仅替换外部采集、历史请求和行情合约读取。
     monkeypatch.setattr(service, '_read', Mock(return_value=b'{}'))
     monkeypatch.setattr(service, '_WriterOwnership', Mock())
     monkeypatch.setattr(service, 'QuoteCollection', Mock(return_value=collection))
     monkeypatch.setattr(collection_maintenance, 'MinuteCollectionMaintenance', Mock(return_value=maintenance))
-    stop = Mock(side_effect=[None, None, None, 100])
+    stop = Mock()
     monkeypatch.setattr(service, '_stop', stop)
     ticks = iter(range(0, 50, 5))
     monkeypatch.setattr(service, 'time', SimpleNamespace(monotonic=lambda: next(ticks), time=lambda: 1, sleep=Mock()))
+    return SimpleNamespace(service=service, control_id=control_id, control=control,
+                           collection=collection, maintenance=maintenance, stop=stop)
 
+
+@pytest.mark.parametrize('failed_projection', ('status.json', 'coverage.json', 'minute-maintenance.json'))
+def test_projection_write_failure_preserves_collection_and_retries(tmp_path, monkeypatch, capsys, failed_projection,
+                                                                  running_collector):
+    service = running_collector.service
+    control = running_collector.control
+    collection = running_collector.collection
+    maintenance = running_collector.maintenance
+    maintenance.snapshot.side_effect = lambda: dict(completed=maintenance.step.call_count)
+    running_collector.stop.side_effect = [None, None, None, 100]
     publish = service.publish_projection
     attempts = []
     sibling_files = []
@@ -52,7 +63,7 @@ def test_projection_write_failure_preserves_collection_and_retries(tmp_path, mon
         return publish(directory, name, value, replace)
 
     monkeypatch.setattr(service, 'publish_projection', write)
-    assert service.serve(tmp_path, '0' * 64, control, control_id) == 0
+    assert service.serve(tmp_path, '0' * 64, control, running_collector.control_id) == 0
     assert attempts == [failed_projection] * 3
     assert sibling_files == [name for name in names if name != failed_projection]
     assert collection.check_health.call_count == maintenance.step.call_count == 3
@@ -63,6 +74,39 @@ def test_projection_write_failure_preserves_collection_and_retries(tmp_path, mon
     log = capsys.readouterr().err
     assert log.count(f'GH_COLLECTION_PROJECTION {failed_projection} failed PermissionError - -') == 1
     assert log.count(f'GH_COLLECTION_PROJECTION {failed_projection} recovered') == 1
+
+
+def test_maintenance_publishes_changed_content_and_recovers_missing_file(tmp_path, monkeypatch, running_collector):
+    service = running_collector.service
+    control = running_collector.control
+    name = 'minute-maintenance.json'
+    publish = service.publish_projection
+    attempts = []
+    heartbeats = []
+    states = iter(((100, 90), (101, 90), (102, 92), (103, 90), (104, 90), (105, 90)))
+    running_collector.stop.side_effect = [None] * 6 + [100]
+
+    def snapshot():
+        observed_at, row_observed_at = next(states)
+        if observed_at == 105:
+            (control / name).unlink()
+        return dict(observed_at=observed_at, rows=[dict(observed_at=row_observed_at)])
+
+    def write(directory, file, value, replace=False):
+        if file == 'status.json':
+            heartbeats.append(file)
+        if file == name:
+            attempts.append(value['observed_at'])
+            if value['observed_at'] == 102:
+                raise PermissionError('status destination unavailable')
+        return publish(directory, file, value, replace)
+
+    running_collector.maintenance.snapshot.side_effect = snapshot
+    monkeypatch.setattr(service, 'publish_projection', write)
+    assert service.serve(tmp_path, '0' * 64, control, running_collector.control_id) == 0
+    assert attempts == [100, 102, 103, 105]
+    assert len(heartbeats) == 6
+    assert json.loads((control / name).read_bytes())['observed_at'] == 105
 
 
 def test_projection_recovery_logs_do_not_stop_the_managed_collector(tmp_path):

@@ -244,7 +244,7 @@ class MinuteCollectionMaintenance:
                         recovery_status = 'source_local_pending'
                         count = self.producer.recover_local_day(query, grid, local_cache)
                         if count or day == today:
-                            row.update(state='recovered' if count else 'recovery_pending',
+                            self.rows[key] = dict(row, state='recovered' if count else 'recovery_pending',
                                        recovered_count=count or None,
                                        recovery_status='source_local_complete' if count else 'source_local_incomplete',
                                        recovery_observed_at=self.wall_clock())
@@ -269,13 +269,13 @@ class MinuteCollectionMaintenance:
                         complete = published is not None and published.get('reconciled_day') is not None
                 except SourcePending:
                     # 只读注册扫描暂无完成证明；保留原窗口，下轮照常读回并核证。
-                    row.update(state='recovery_pending', recovered_count=None,
+                    self.rows[key] = dict(row, state='recovery_pending', recovered_count=None,
                                recovery_status=recovery_status, recovery_observed_at=self.wall_clock())
                     self.retry_at[key] = self.clock() + self.c['retry_seconds']
                     self.next_step = self.clock() + self.c['interval_seconds']
                     return
                 recovery_status = 'source_window_incomplete' if source_code == 'Ok' and not complete else source_code
-                row.update(state='recovered' if complete else 'recovery_pending',
+                self.rows[key] = dict(row, state='recovered' if complete else 'recovery_pending',
                            recovered_count=len(labels) if complete else None,
                            recovery_status=recovery_status, recovery_observed_at=self.wall_clock())
                 if not complete:
@@ -283,7 +283,7 @@ class MinuteCollectionMaintenance:
         self.next_step = self.clock() + self.c['interval_seconds']
 
     def snapshot(self):
-        """可丢弃重建的旁路状态；原收据和Reader决定实际完成事实。"""
+        """供发布端保留上一份明细。行与续查状态更新时始终替换对象。"""
         require(threading.get_ident() == self.owner)
         rows = [value for unused, value in sorted(self.rows.items())]
         return dict(schema='qmt.collection-minute-maintenance.v1', observed_at=self.wall_clock(),

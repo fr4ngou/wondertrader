@@ -410,11 +410,13 @@ class RetainedResumeTests(unittest.TestCase):
         worker.producer.call = query
         worker.step(source_ready=True)
         self.assertEqual(worker.rows[key]['recovery_status'], 'source_query_pending')
+        pending_row = worker.rows[key]
         self.assertEqual(worker.retry_at, {key: 160.})
         self.assertFalse(worker.closed)
         now[0] = 161.
         worker.step(source_ready=True)
         self.assertEqual(requests[0], requests[1])
+        self.assertEqual(pending_row['recovery_status'], 'source_query_pending')
         self.assertEqual(worker.rows[key]['state'], 'recovered')
 
     def test_readable_old_archive_remains_incomplete_until_source_is_proven(self):
