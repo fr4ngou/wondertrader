@@ -117,6 +117,15 @@ class NativePartialRecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=parent) as root:
             root = Path(root)
             configuration['preparation']['workspace'] = str(root / 'store')
+            # WT 忽略不相干的时段旧条目。本证券直接查回执的路径仍应可用。
+            references = configuration['base']['minute_native']['basefiles']
+            for name, legacy in (('session', {}), ('commodity', [])):
+                table = json.loads(Path(references[name]['path']).read_bytes())
+                table['TEST_UNUSED_LEGACY'] = legacy
+                raw = preparation.canonical(table)
+                target = root / (name + '.json')
+                target.write_bytes(raw)
+                references[name] = dict(path=str(target), sha256=hashlib.sha256(raw).hexdigest())
             declaration = root / 'producer.json'
             declaration.write_bytes(preparation.canonical(configuration))
             cache = root / 'cache'
@@ -163,6 +172,24 @@ class NativePartialRecoveryTests(unittest.TestCase):
                     self.assertEqual([row['minute'] for row in reply['data']['bars']], grid)
                     self.assertEqual(reply['data']['metadata']['source']['instance_id'], 'local-dat')
                     self.assertTrue(all(row['volume'] == 42 for row in reply['data']['bars']))
+                    # 裁切、早一分钟的区间和跨日最近五根均由同一整日原件证明。
+                    for first, last, limit, expected in (
+                            (grid[-5], grid[-1], 240, grid[-5:]),
+                            (grid[10], grid[29], 240, grid[10:30]),
+                            (202611260930, grid[-1], 240, grid),
+                            (202611250931, grid[-1], 5, grid[-5:])):
+                        partial = dict(query, **{'from': first, 'to': last}, limit=limit)
+                        with patch.object(reader.base, 'expected_minutes',
+                                          side_effect=AssertionError('查回执不应额外读取原生行情')):
+                            response = reader.call(dict(request, request=partial))
+                        self.assertEqual(response['status']['code'], 'Ok', partial)
+                        self.assertEqual([row['minute'] for row in response['data']['bars']], expected)
+                        self.assertEqual(response['data']['bars'],
+                                         [row for row in reply['data']['bars'] if row['minute'] in expected])
+                    # 原件不涵盖的区间仍沿原重叠逻辑，不能以整日证明掩盖相邻日期。
+                    outside = dict(query, **{'from': 202611250931, 'to': grid[-1]}, limit=241)
+                    response = reader.call(dict(request, request=outside))
+                    self.assertEqual(response['status']['code'], 'Unavailable')
                     _, where, prior = market._state(query)
                     thumbprint = (where / 'receipt.json').read_bytes()
                     self.assertEqual(market.recover_local_day(query, grid, str(cache)), 240)

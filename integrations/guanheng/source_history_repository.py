@@ -67,16 +67,26 @@ class PreparedHistoryRepository:
     def count(self):
         return sum(1 for unused in self.directories())
 
-    def find(self, query, preferred, *, deadline, byte_budget, clock=time.monotonic):
+    def find(self, query, preferred, *, deadline, byte_budget, clock=time.monotonic, covering_window=None):
         """同次读取实际完整收据；只扫描本证券，不把窗口正文复制成第二份价格索引。"""
         exact_key, exact_path = self.directory(query)
         exact = self._read_receipt(exact_path, query, deadline, byte_budget, clock)
         if exact is not None and exact['published'] is not None and exact['published'].get('reconciled_day') is not None:
             # 同一完整日只有一个窗口身份。已发布整日时，往日回执不参与本次选择。
             return [(exact_key, exact)], {exact_key: exact} if exact_key == preferred else {}
+        checked = {exact_path: exact}
+        if covering_window is not None and self.partitioned and exact_path.parent.is_dir():
+            covering = covering_window(query)
+            if covering is not None:
+                key, path = self.directory(covering)
+                if path != exact_path:
+                    state = self._read_receipt(path, query, deadline, byte_budget, clock)
+                    if state is not None and state['published'] and state['published'].get('reconciled_day') is not None:
+                        return [(key, state)], {key: state} if key == preferred else {}
+                    checked[path] = state
         candidates, states = [], {}
         for path in self.directories(query):
-            state = exact if path == exact_path else self._read_receipt(path, query, deadline, byte_budget, clock)
+            state = checked[path] if path in checked else self._read_receipt(path, query, deadline, byte_budget, clock)
             if state is None:
                 continue
             selected = state['query']

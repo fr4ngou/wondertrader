@@ -61,6 +61,30 @@ class RecoveredSourceMarket:
             self.close()
             raise
 
+    def _covering_window(self, query):
+        """沿同一交易时段定位末日整日窗口，仅在其能完整回答查询时使用。"""
+        security = query['exchange'] + '.' + query['code']
+        try:
+            sections = self.base.minute_session_sections(security)
+        except (OSError, ValueError, TypeError, KeyError):
+            return None  # 固定时段提示暂不可用时保留原查找。
+        if not sections:
+            return None
+        day, tail = divmod(query['to'], 10000)
+        first_hour, first_minute = divmod(sections[0][0] + 1, 60)
+        last_hour, last_minute = divmod(sections[-1][1], 60)
+        first = day * 10000 + first_hour * 100 + first_minute
+        last = day * 10000 + last_hour * 100 + last_minute
+        if not first <= query['to'] <= last:
+            return None
+        if query['from'] < first:
+            tail_hour, tail_minute = divmod(tail, 100)
+            cutoff = tail_hour * 60 + tail_minute
+            count = sum(max(0, min(cutoff, end) - start) for start, end in sections)
+            if count < query['limit']:
+                return None  # 请求的更早部分仍可能提供所需数据。
+        return dict(query, **{'from': first, 'to': last})
+
     def call(self, request):
         require(threading.get_ident() == self.owner and not self.closed)
         request = validate_request(decode(canonical(request)))
@@ -78,7 +102,7 @@ class RecoveredSourceMarket:
                 marker = read_fixed(self.repository.root / 'configuration.json', maximum=c['max_bytes'])
                 require(marker == canonical(self.producer))
             candidates, unused = self.repository.find(request['request'], None, deadline=deadline,
-                byte_budget=[c['max_bytes']], clock=self.clock)
+                byte_budget=[c['max_bytes']], clock=self.clock, covering_window=self._covering_window)
             prepared = self.reader.batches(candidates, request, deadline)
             data = select_sources(chain(prepared, native_batches),
                 request['request'], preferred_ranges=recovery_preferences(candidates))

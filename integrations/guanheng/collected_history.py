@@ -20,6 +20,29 @@ from .source_history_selection import SourceSelectionConflict, select_sources
 from .source_market import NativeSourceMarket, _metadata, _minute, _require, _hash
 
 
+def _daytime_sections(session):
+    """固定日间时段转为分钟坐标，只用于定位预先核验的原收据。"""
+    if type(session) is not dict or session.get('offset', 0) != 0 or type(session.get('sections')) is not list:
+        return ()
+    result = []
+    for section in session['sections']:
+        if type(section) is not dict:
+            return ()
+        bounds = []
+        for label in (section.get('from'), section.get('to')):
+            if type(label) is not int:
+                return ()
+            hours, minutes = divmod(label, 100)
+            if not (0 <= hours < 24 and 0 <= minutes < 60):
+                return ()
+            bounds.append(hours * 60 + minutes)
+        start, end = bounds
+        if start >= end or (result and start < result[-1][1]):
+            return ()
+        result.append((start, end))
+    return tuple(result)
+
+
 class CollectedSourceMarket:
     """服务线程拥有原Reader；每次按当前DSB内容读取，归档追加后立即可见。
 
@@ -74,6 +97,7 @@ class CollectedSourceMarket:
             self._minute_native = (None if config.get('minute_native') is None else
                 strict_json(encode_json(config['minute_native'])))  # 显式固定原NMR配置；省略沿原DSB，调用方修改不改变本实例。
             self._minute_codes = {}  # 本次原collection允许的规范身份到真实基础资料标准代码。
+            self._minute_sections = None  # 固定基础资料的日间时段取键提示，按市场和品种缓存。
             if self._minute_native is not None:
                 from .market_generation import read_fixed
                 profile = self._minute_native
@@ -202,6 +226,30 @@ class CollectedSourceMarket:
         finally:
             reader.close()
             self._active_reader = None
+
+    def minute_session_sections(self, security):
+        """读取同一合约和品种资料中的普通日间时段，无需启动原生行情Reader。"""
+        self._check()
+        code = self._minute_codes.get(security)
+        if code is None:
+            return ()
+        if self._minute_sections is None:
+            from .market_generation import read_fixed
+            basefiles = self._minute_native['basefiles']
+            tables = {}
+            for name in ('session', 'commodity'):
+                fixed = basefiles[name]
+                tables[name] = strict_json(read_fixed(fixed['path'], maximum=16777216, identity=fixed['sha256']))
+                if type(tables[name]) is not dict:
+                    return ()
+            sessions = {name: _daytime_sections(value) for name, value in tables['session'].items()}
+            self._minute_sections = {
+                (exchange, product): sessions.get(value.get('session'), ())
+                for exchange, products in tables['commodity'].items() if type(products) is dict
+                for product, value in products.items()
+                if type(value) is dict and type(value.get('session')) is str}
+        exchange, product, unused = code.split('.')
+        return self._minute_sections.get((exchange, product), ())
 
     def source_batches(self, request):
         """交原值批次给最终选择器；完整日选择前保留各自数据，避免提前冲突丢失今日值。"""
