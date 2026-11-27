@@ -644,6 +644,29 @@ def test_report_preparation_survives_restart_without_qmt_or_repeat_fetch(tmp_pat
     assert all('reportName' not in params for _,params in fetch.calls[len(before):])
 
 
+@pytest.mark.parametrize('remaining', [0, 1])
+def test_full_daily_capture_continues_reports_deferred_by_prefetch_budget(tmp_path, remaining):
+    targets = plan(('margin_purchase', 'CN.MARGIN_REPORT'), ('etf_total_shares', 'SSE.510300'), required=False)
+    objects = ContentStore(tmp_path / 'raw')
+    work = tmp_path / 'supplement'
+    prefetch = FrozenFetch()
+    prefetch.budget.max_requests = 1
+    if remaining == 0:
+        prefetch.budget.request()  # 预取额度先被其他来源用尽，当日融资也要由完整阶段接续。
+    capture.collect_supplement(targets, DAYS[-1], DAYS, work, objects=objects, fetch=prefetch,
+        qmt_transport=None, calendar_coverage=(DAYS[0], DAYS[-1]), deadline=time.monotonic()+20, reports_only=True)
+    state = json.loads((work / 'STATE.json').read_bytes())
+    assert state['report_preparation']['observed'] == remaining
+    assert len(prefetch.calls) == remaining
+
+    full = FrozenFetch()
+    result = _load(collect_at(targets, DAYS[-1], DAYS, work, objects, full, QmtTransport()))
+    assert result['complete']
+    assert all(row in result['rows'] for row in state['rows'].values())
+    finance = [params for _, params in full.calls if params.get('reportName') == 'RPTA_WEB_MARGIN_DAILYTRADE']
+    assert [params['filter'].split("'")[1] for params in finance] == list(reversed(DAYS))[remaining:]
+
+
 def test_report_prepares_while_price_is_in_flight_and_only_owner_publishes(tmp_path,monkeypatch):
     from integrations.guanheng import daily_price_refresh as price
     config,*_=owner_fixture(tmp_path)
