@@ -71,8 +71,8 @@ def _instance_lease(directory, instance_id, lease_root):
 def run(config, configuration_sha256, directory, control_id, *, lease_root=None):
     """持续运行直到原stop收据/系统信号；不设来源配对60秒窗口。
 
-    运行长期存在，各组件自己的业务请求及关闭仍有独立预算。发生故障时退出，
-    不自动重启或重新提交金融命令；原未知责任留在原组件持久状态中。
+    各组件自己的请求和关闭保留独立预算。执行器异常退出后继续监督组合实例，
+    交易接续与原结果未知的委托仍由原组件恢复入口负责。
     """
     _sha(configuration_sha256)
     _require(str(UUID(control_id)) == control_id)
@@ -152,6 +152,8 @@ def run(config, configuration_sha256, directory, control_id, *, lease_root=None)
                     if snapshots is not None:
                         diagnostic.phase = 'final_status_snapshot'
                         snapshot = runtime.status()
+                        if snapshot.get('error_code') == 'component_runtime_execution':
+                            failed = failed or 'component_runtime'
                         diagnostic.phase = 'final_status_publish'
                         final_status = {**snapshot, **identity}
                         if not snapshots.publish(final_status):

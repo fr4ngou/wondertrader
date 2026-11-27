@@ -249,11 +249,16 @@ class Runtime:
         return True
 
     def check(self):
-        """核原组件健康；组件换代期间继续处理停止请求和其它组件状态。"""
+        """返回监督是否继续；状态另行表达组件换代和执行故障。"""
         for index, (name, owner) in enumerate(self._owners):
             if not self._check_component(index, owner):
                 with self._lock:
-                    self._state, self._error = 'faulted', 'component_runtime_' + name
+                    self._state = 'faulted'
+                    self._error = self._error or 'component_runtime_' + name
+                # 执行 owner 已记录子进程退出并负责回收。保留其它组件推进，旧交易责任仍归原 owner。
+                if (self.config.components[index][1].kind == 'execution' and len(self._owners) > 1
+                        and owner.status().get('error_code') == 'unexpected_exit'):
+                    continue
                 return False
         return True
 
@@ -281,18 +286,22 @@ class Runtime:
         success = True
         for index in reversed(range(len(owners))):
             name, owner = owners[index]
+            error = 'component_close_' + name
             try:
                 owner.request_close()
                 recovery = self._recoveries.get(index)
                 # 已冻结owner列表；换代未退出时保持原资源责任，不并行调用同一个close。
                 recovery_joined = recovery is None or recovery[0].join_until(end, clock=self._clock)
                 closed = recovery_joined and owner.close(max(0, end - self._clock()))
+                # 显式停止可先于下一次健康检查，仍保留原执行器退出原因。
+                if not closed and name == 'execution' and owner.status().get('error_code') == 'unexpected_exit':
+                    error = 'component_runtime_execution'
             except Exception:
                 closed = False
             if not closed:
                 success = False
                 with self._lock:
-                    self._error = self._error or 'component_close_' + name
+                    self._error = self._error or error
         with self._lock:
             self._state = 'closed' if success else 'faulted'
         return success
