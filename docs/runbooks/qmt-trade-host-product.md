@@ -10,6 +10,22 @@
 
 准备原交易配置与原 operation policy，使用新私有目录保存通信 SQLite、配对材料与控制收据。明确配置 SDK profile、账户业务绑定、允许操作、写开关、预算以及原金融规则。IPC 和 HTTP 凭据由配置中声明的环境变量传入外部准备进程；报告仅保存配置摘要和字段定义。
 
+### 配置单卷实例
+
+选定支持持久化 ACL 的 Windows 本机固定卷作为实例卷。将 `--output` 指向实例目录下尚不存在的 `pair`，将私有交易配置的 `journal_path` 指向同一实例目录下的通信库，例如 `C:\WT\private\qmt-trade-01\communication.sqlite`。单卷实例的 Host 使用 `listen_host=127.0.0.1`。配对接受主配置显式声明的写开关，用合成账户做离线资格核验时可以同时测试两种开关值。
+
+用已安装的终端外 Host Python 创建实例根，为通信库及后续文件设置可继承的私有 ACL。将 `$Root` 换成部署选定的绝对路径，其父目录应已存在。
+
+```powershell
+$Root = 'C:\WT\private\qmt-trade-01'
+& $HostPython -I -B -c 'import sys; from guanheng_qmt_shm.private_files import create_private_control_directory; create_private_control_directory(sys.argv[1], inherit=True)' $Root
+$Pair = Join-Path $Root 'pair'
+```
+
+把下面命令的 `--output` 设为 `$Pair`。配对会冻结 Host 安装源码摘要，已有配对需要保留与它匹配的 Host/Agent 安装。为新配对准备独立安装目录即可保留旧实例的启动来源。
+
+### 生成和核验
+
 在实际安装的 Host Python 下执行：
 
 ```text
@@ -24,6 +40,8 @@ pythonw.exe -I -B -m guanheng_qmt_shm.trade_cli verify --directory <配对目录
 ## WT 一次启动
 
 建立 `qmt.trade-host-process.v1` descriptor，记录本次 Host pythonw 路径及 SHA、pair manifest SHA、installed_agent、control_root、启动/停止预算与输出上限。将 descriptor 路径和 SHA 放入独立 WT 的 `components.trade_host`，kind 固定为 qmt_trade。原 `components.host` 继续管理 read/HPR。
+
+单卷实例的 WT 仅声明 `trade_host`，解释器、控制目录、配对和代际文件按 [PERSIST-01](../specs/wt-private-persistence.md#persist-01-路径与开发规则)配置在选定卷。需要原生执行、受管迁移或其他组件时，沿各组件的卷与接续契约部署。新机的 `qmt_prepare.ps1`、`qmt_start.ps1` 专用于只读组合。
 
 独立 WT 按 host → trade_host → history → collection → execution 启动，按逆序关闭。操作员使用 WT 安装入口启动整个声明运行配置，Host 由 WT owner 带起。QMT 登录后运行已核的同一份策略正文；Host 会持续等待来源，来源晚于 60 秒仍可认证。Host ready 只表示监听成功，业务就绪以原 trade-status 和账户查询为准。
 

@@ -16,6 +16,8 @@ WT 独立运行包拥有交易 Host 子进程；Host 拥有现有交易 Journal�
 
 离线配对接口：`create_product_pair(config, *, credentials, output, sdk_metadata, stdlib_license, reconnect_seconds, installed_agent=None, market=None)`。它准入原交易配置与显式写开关，冻结安装源、3.6.8 原件、policy 和正文，生成全新受当前用户 ACL 保护的目录；不创建 Journal、通信或 SDK owner。`verify_product_pair(directory, *, installed_agent=None)` 静态重建完整正文并核对每个输入字节。
 
+部署者用 `--output` 和主配置的 `journal_path` 分别指定配对目录和通信库。单卷实例使用支持持久化 ACL 的 Windows 本机固定卷，配对与通信库在同一私有父目录，Host 监听 `127.0.0.1`。该布局支持关闭或显式开启写入。开启写入时，通信库配置使用解析后的实际路径，已有通信库、SQLite 附属文件和 owner 锁须为普通单链接文件且使用实际文件名。配对生成和核验共用准入。既有 E 卷配对继续按原部署路径及控制目录契约核验。
+
 配对 schema 为 `qmt.trade-product-pair.v1`，私有部署 schema 为 `qmt.trade-deployment.v1`。生成材料沿原产品形态包含 `manifest.json`、`deployment.json`、`policy.json`、`strategy.py`、可读 `host.py` 及 CPython 许可。manifest 的 `qualified_in_qmt=false`、`order_ready=false` 表示材料身份，不代替运行时能力。原写配置显式声明，原交易结果未知处理继续生效。
 
 安装后入口：`pythonw -I -B -m guanheng_qmt_shm.trade_cli pair|verify|run`。默认显示帮助；`run` 只消费通过核验的私有配对目录。HTTP/HMAC 和 SHM 凭据只由外部 Host 持有，QMT 正文以内存形式持有配对所需参数，运行期文件和网络调用为零。
@@ -57,7 +59,7 @@ Host 使用同一原 Journal 路径，原请求 ID、command_id、命令摘要�
 | THP-R7 | 交易常驻服务保存本次首个已认证 HTTP 404 的固定操作类别、允许的错误类别、原读取ID、正文摘要及同机单调时间；至正常或异常关闭后，在原私有控制目录附属发布 missing-response.json。保持原HTTP响应、请求身份、截止、关闭资格及金融准入；诊断正文保留单条记录，不保存账户、凭据、任意URL或业务明细 |
 | THP-R8 | 账户读取HTTP外层的可选execution_deadline_uptime_ms仅收紧首次排队期限；重复原ID/正文/B沿原事务返回同一记录、不续期。Source原正文和能力不变，金融命令沿原准入，具体再投递边界按[QAR-R5](qmt-shm-account-read.md) |
 | THP-R9 | 内置SHM已经发出的业务调用等待原业务截止，多个未完成责任取最早截止；空闲及单帧发送继续原I/O预算。只读原排队上界与原保留票据在Journal域内冻结成单调截止，跨线程和UTC跳变不续期；停止只能收紧。领取结果保留原None/四元组契约与原请求身份，普通和Bulk关闭均收束原责任。见[等待窗口修正](../evidence/2026-11-04-qmt-host-reply-wait.md) |
-
 | THP-R10 | 账户只读结果保存超期后，继续核同一原查询与持久结果；核查本身超期时沿原 Host 节拍重查，停止后受原关闭截止约束。原结果保存截止不续期，校验冲突保留故障，金融命令不重发。私有日志按请求摘要记录队列、验证、锁、事务处理、提交和核查耗时及失败阶段。 |
+| THP-R11 | 用合成账户在配置指定的本机固定卷完成 `pair → verify`，核对主配置、Host 快照和生成策略的写开关一致。离线流程仅生成配对材料。核验同实例通信库、原 E 卷布局以及共享卷、跨目录写入和链接文件拒绝条件 |
 
 实施顺序：整体产品主路径、必要恢复与异常、独立审查、离线制品与交接。真实 QMT、现场 Journal、现有采集及 ETF/HPR 任务保持原运行状态。合成交易资格与真实委托、生产切换分别记录。
