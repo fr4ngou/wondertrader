@@ -222,6 +222,31 @@ def serve(configuration, configuration_sha256, control_directory, control_id):
             frames=[dict(file=Path(frame.filename).name, function=frame.name, line=frame.lineno)
                     for frame in extract_tb(exception.__traceback__, limit=-8)]))
     publish = partial(publish_projection, control_directory)
+    projection_errors = {}
+
+    def publish_observation(name, snapshot):
+        # 状态文件可重建。写失败保留旧快照，采集和其余文件继续，下一周期自然重试。
+        try:
+            publish(name, snapshot(), True)
+        except Exception as exception:
+            kind = next(kind.__name__ for kind in (PermissionError, FileNotFoundError, TimeoutError, OSError,
+                        ValueError, TypeError, RuntimeError, Exception) if isinstance(exception, kind))
+            failure = (kind, getattr(exception, 'winerror', None), getattr(exception, 'errno', None))
+            if projection_errors.get(name) == failure:
+                return
+            projection_errors[name] = failure
+            kind, winerror, errno = failure
+            numbers = (str(code) if type(code) is int and 0 <= code <= 99999 else '-' for code in (winerror, errno))
+            message = ' '.join((name, 'failed', kind, *numbers))
+        else:
+            if projection_errors.pop(name, None) is None:
+                return
+            message = f'{name} recovered'
+        try:
+            print(f'GH_COLLECTION_PROJECTION {message}', file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass  # 诊断输出不可写时仍由采集循环继续交付原行情。
+
     try:
         value, settings, native_raw, native_directory, data_root = _configuration(configuration, configuration_sha256)
         create_private_directory(control_directory); directory_created = True
@@ -277,17 +302,17 @@ def serve(configuration, configuration_sha256, control_directory, control_id):
                     from integrations.guanheng.current_day import publish_current_day_observation
                     publish_current_day_observation(collection,data_root,control_directory,
                         control_id=control_id,configuration_sha256=configuration_sha256)
-                publish('status.json', dict(schema='qmt.quote-collector-status.v1', control_id=control_id,
+                publish_observation('status.json', lambda: dict(schema='qmt.quote-collector-status.v1', control_id=control_id,
                         pid=os.getpid(), configuration_sha256=configuration_sha256,
-                        observed_wall_time=time.time(), collection=snapshot), True)
+                        observed_wall_time=time.time(), collection=snapshot))
                 # 独立有界投影不改变原status/ready合同；源、接收和发布时刻分别保留。
-                publish('coverage.json', dict(
+                publish_observation('coverage.json', lambda: dict(
                     schema='qmt.quote-collector-coverage.v1',  # 本代旁路只读投影，原状态格式保持。
                     control_id=control_id, pid=os.getpid(),  # 原采集子代身份，不是额外owner。
                     configuration_sha256=configuration_sha256,  # 固定本次原配置。
-                    coverage=coverage.snapshot(time.time())), True)  # 每证券纯时间/计数，总8MiB。
+                    coverage=coverage.snapshot(time.time())))  # 每证券纯时间/计数，总8MiB。
                 if maintenance is not None:
-                    publish('minute-maintenance.json', maintenance.snapshot(), True)
+                    publish_observation('minute-maintenance.json', maintenance.snapshot)
                 stage = 'collection'
                 next_status = now + value['status_interval_seconds']
             if maintenance is not None:

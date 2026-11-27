@@ -20,6 +20,8 @@ EOF在内存形成尾行/流摘要后沿原回收，日志异步留存。`snapsh
 
 交易 Host 领取失败的原 RPC 回报时，受管日志解析固定 `trade_reply_interrupted` 事件，保存原命令摘要、固定 RPC 原因及投递状态。账户结果持久超期与续核结果使用 `account_read_finish_recovery`，保留原请求摘要和固定处置。合格诊断帧走既有日志队列，普通输出限额仍计入非诊断正文。原 Journal 继续负责确认、原命令身份及未知结果。
 
+行情采集的周期状态文件发布失败与恢复使用 `collection_projection_failed` 和 `collection_projection_recovered`。事件保存固定文件名、错误类别和系统错误码，沿同一有界队列落盘。仅采集子进程标准错误中的合格完整诊断行独立计量，间歇恢复持续运行，其他字节继续计入原普通输出限额。
+
 原审查的慢I/O及重叠轮转反例已加入回归：阻塞fsync时原停止/截止/管道EOF继续，两个实际隐藏进程共享系列仍守容量且记录写失败。七项及原CLI七项和独立delta复查通过；额外自然退出不调用drain也留下完整四条事件。实现已随[Runtime14.4](../releases/2026-11-06-runtime14-auxiliary-live.md)普通安装采用，保留原封存覆盖；Native与TradeHost新事件已实际落盘。[日线21](../releases/2026-11-06-daily21-reference-resume-live.md)的新版外部运行器同样沿此公共owner记录SourceMarketProcess，业务更新仍由日线状态及原请求/结果说明。
 
 ## 独立观衡Web日志

@@ -186,7 +186,10 @@ class ProcessEventLog:
     _critical_events = frozenset(('process_started', 'process_failure', 'process_closed', 'stream_exception'))
     DEFAULT_MAX_BYTES = 1024 * 1024
     DEFAULT_BACKUPS = 3
-    _structured_stderr = (b'GH_TRADE_REPLY_INTERRUPTED ', b'GH_ACCOUNT_READ_FINISH ', b'GH_ACCOUNT_READ_IO ')
+    _structured_stderr = {
+        'trade-host-process': (b'GH_TRADE_REPLY_INTERRUPTED ', b'GH_ACCOUNT_READ_FINISH ', b'GH_ACCOUNT_READ_IO '),
+        'qmt-quote-collector-process': (b'GH_COLLECTION_PROJECTION ',),
+    }
 
     def __init__(self, root, control_id, component, *, max_bytes=DEFAULT_MAX_BYTES, backups=DEFAULT_BACKUPS):
         if not 4096 <= max_bytes <= 16*1024*1024 or type(backups) is not int or not 1 <= backups <= 8:
@@ -200,7 +203,7 @@ class ProcessEventLog:
         self._oversize = [False, False]  # 超长行丢弃到下个换行，避免截断正文被当作异常。
         self._hashes = [hashlib.sha256(), hashlib.sha256()]  # 整条流摘要，不保留原文。
         self._sizes = [0, 0]  # 实际消费字节数，区别于受限内存前缀长度。
-        self._structured_bytes = 0  # 本代交易Host严格准入的stderr诊断字节，独立走有界日志队列。
+        self._structured_bytes = 0  # 本代严格准入的stderr诊断字节，独立走有界日志队列。
         self._frames = [[], []]  # 每条流最多八个已知模块的行位置，不保存路径、源码或局部变量。
         self._errors = 0  # 日志写入失败次数；不覆盖原业务失败或改变交易语义。
         self._written = 0  # 本代成功落盘事件数，供验真核查日志是否实际工作。
@@ -346,6 +349,18 @@ class ProcessEventLog:
         # 只解析标准异常类别和Windows错误码；秘密出现在正文、普通输出或自定义
         # 异常类名时均丢弃。完整输出仅形成摘要，不写入日志或公开状态。
         line = raw.decode('utf8', errors='replace').strip()
+        if index == 1 and self.component == 'qmt-quote-collector-process' and len(raw) <= 160 and raw.endswith(b'\n'):
+            wire = raw.removesuffix(b'\n').removesuffix(b'\r').decode('utf8', errors='replace')
+            projection = re.fullmatch(r'GH_COLLECTION_PROJECTION (status|coverage|minute-maintenance)\.json '
+                r'(recovered|failed ([a-zA-Z]{1,32}) (-|[0-9]{1,5}) (-|[0-9]{1,5}))', wire)
+            if projection and (projection[3] is None or projection[3] in self._exceptions):
+                recovered = projection[3] is None
+                self._append('collection_projection_recovered' if recovered else 'collection_projection_failed', dict(
+                    level='INFO' if recovered else 'ERROR', file=projection[1]+'.json',
+                    exception_type=projection[3], winerror=int(projection[4]) if projection[4] not in (None, '-') else None,
+                    errno=int(projection[5]) if projection[5] not in (None, '-') else None))
+                self._structured_bytes += len(raw)
+                return
         if index == 1 and self.component == 'trade-host-process' and len(raw) <= 160 and raw.endswith(b'\n'):
             wire = raw.removesuffix(b'\n').removesuffix(b'\r').decode('utf8', errors='replace')
             reply = re.fullmatch(r'GH_TRADE_REPLY_INTERRUPTED '
@@ -411,12 +426,13 @@ class ProcessEventLog:
                         self._line(index, bytes(pending))
                     pending.clear()
                     self._oversize[index] = False
-            if index != 1 or self.component != 'trade-host-process':
+            prefixes = self._structured_stderr.get(self.component, ())
+            if index != 1 or not prefixes:
                 return self._sizes[index]
             pending = self._pending[index]
             # 仅暂缓可能的固定诊断帧；无效整行或超长仍回到原输出预算。
             provisional = len(pending) if len(pending) <= 160 and any(
-                prefix.startswith(pending) or pending.startswith(prefix) for prefix in self._structured_stderr) else 0
+                prefix.startswith(pending) or pending.startswith(prefix) for prefix in prefixes) else 0
             return self._sizes[index] - self._structured_bytes - provisional
 
     def finish(self, index):
