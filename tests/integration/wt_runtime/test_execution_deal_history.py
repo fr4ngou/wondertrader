@@ -1,4 +1,5 @@
 """跨日券商成交来源及原 R22 周期路径。"""
+import ctypes as C
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -8,7 +9,26 @@ from guanheng_wt_runtime.execution_configured import RetainedStrategy
 from guanheng_wt_runtime.execution_cycle_source import _digest, queried_opening_cycle
 from guanheng_wt_runtime.execution_deal_export import _native_trade_id, verify_export, _EXPORT_FIELDS
 from guanheng_wt_runtime.execution_deal_history import ClosedDealHistory, SCHEMA, SHANGHAI
-from guanheng_wt_runtime.execution_strategy import BrokerTradeValue
+from guanheng_wt_runtime.execution_strategy import BrokerTradeValue, CtaRuntime, _BrokerTradeFacts
+
+
+def test_native_trade_projection_keeps_receipts_after_publication_clock_rollback():
+    def read_trades(out, rows, capacity, written):
+        facts = _BrokerTradeFacts(0, 1, 1, 0, 1, 6000, 1, 6000, 1, 2000)
+        C.memmove(out, C.byref(facts), C.sizeof(facts))
+        row = rows[0]
+        row.symbol, row.trade_id, row.order_id = NATIVE.encode(), b'trade', b'order'
+        row.trade_date, row.is_buy, row.trade_time = 20261105, 1, 93102000
+        row.first_live_revision, row.received_ms = 1, 6000
+        row.quantity, row.price, row.amount = 20, 10.01, 200.20
+        C.cast(written, C.POINTER(C.c_uint32))[0] = 1
+        return 0
+
+    bridge = SimpleNamespace(_broker_trades_abi=1, _broker_trades_v2=False,
+                             _runtime=SimpleNamespace(gh_cta_broker_trades_read=read_trades))
+    trades = CtaRuntime.broker_trades(bridge)
+    assert trades.query_received_ms == trades.trades[0].received_ms == 6000
+    assert trades.published_epoch_ms == 2000
 
 
 SYMBOL = '159780.SZ'

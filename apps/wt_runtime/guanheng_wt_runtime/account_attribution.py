@@ -390,7 +390,8 @@ class AttributionCoordinator:
             try:
                 self.allocation.observe_account(snapshot, deadline=deadline)
             except AllocationError as error:
-                if error.reason in ('account_position_mismatch', 'account_sellable_mismatch', 'account_freeze_unbound'):
+                if error.reason in ('account_position_mismatch', 'account_sellable_mismatch',
+                                    'account_freeze_unbound', 'account_future_day', 'account_stale'):
                     return error.reason
                 raise
             self._account_fingerprint = fingerprint

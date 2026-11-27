@@ -6,12 +6,12 @@ import json
 from time import monotonic
 from uuid import uuid4
 from types import SimpleNamespace
-from dataclasses import replace
 from hashlib import sha256
 
 import pytest
 
 from guanheng_wt_runtime.account_allocation import AccountAllocation, AccountSnapshot, BookIdentity, OwnedPosition, StrategySeed
+from guanheng_wt_runtime import account_allocation
 from guanheng_wt_runtime.account_attribution import AttributionBridge, AttributionCoordinator, NativeEvent, NativeReply
 from guanheng_wt_runtime.strategy_state import StrategyStateWrite
 
@@ -548,22 +548,44 @@ def test_duplicate_target_epoch_and_inbox_unknown_does_not_starve_later_terminal
 
 
 def test_real_native_broker_value_refresh_has_stable_revision_and_unlocks_t1(tmp_path):
-    from guanheng_wt_runtime.execution_strategy import BrokerObservationValue, BrokerPositionValue
+    from guanheng_wt_runtime.execution_strategy import CtaRuntime, _BrokerFacts
     book, coordinator, bridge = setup(tmp_path, day='2026-11-04', following='2026-11-05', now='2026-11-04T01:32:00+00:00')
     command = prepared(coordinator, bridge, known_at='2026-11-03T07:00:00+00:00')
     source = dict(command, source_kind='query-result', source_sha256='d'*64, trading_date=20261104)
     assert send(bridge, 8, dict(source, trade_id='nqh1.settlement-test', quantity=20, price_cny='10.01',
                               amount_cny='200.20', trade_time=93102000, fee_cny=None))[0] == 0
     # 新完整P/A晚于实际D接收，次日Source明确20份可卖；原按交易日历的lot才成熟。
-    now = datetime(2026, 11, 5, 1, 31, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 4, 16, 0, 3, tzinfo=timezone.utc)
     coordinator._utcnow = lambda: now
     stamp = int(now.timestamp()*1000)
-    broker = BrokerObservationValue(True, True, 9, stamp, 10, stamp, stamp,
-        2000000, 1999799.8, (BrokerPositionValue(CODE, True, 10020, 10020),))
-    context = SimpleNamespace(event=SimpleNamespace(tdate=20261105), broker_observation=lambda: broker)
+    facts = _BrokerFacts(0, 1, 1, 1, 9, stamp, 10, stamp, stamp-4000, 2000000, 1999799.8)
+
+    def read_broker(out, rows, capacity, written):
+        C.memmove(out, C.byref(facts), C.sizeof(facts))
+        rows[0].symbol, rows[0].is_long = CODE.encode(), 1
+        rows[0].quantity = rows[0].sellable = 10020
+        C.cast(written, C.POINTER(C.c_uint32))[0] = 1
+        return 0
+
+    native = SimpleNamespace(_broker_abi=1, _runtime=SimpleNamespace(gh_cta_broker_read=read_broker))
+    context = SimpleNamespace(event=SimpleNamespace(tdate=20261105),
+                              broker_observation=lambda: CtaRuntime.broker_observation(native))
+    before = book.strategy_observation('new', deadline=end())
+
+    class RolledBackClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 4, 15, 59, 59, tzinfo=timezone.utc).astimezone(tz)
+
+    # 深夜跨日时账户已到次日，本机日期短暂回拨。重查同一账户观察前，账与可卖额度保留原值。
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(account_allocation, 'datetime', RolledBackClock)
+        assert coordinator.observe_context(context, deadline=end(), max_age_seconds=30) == 'account_future_day'
+    assert book.strategy_observation('new', deadline=end()) == before
+    assert before.strategy.positions[0].sellable == 0
     assert coordinator.observe_context(context, deadline=end(), max_age_seconds=30) is None
     revision = book.strategy_observation('new', deadline=end()).account_revision
-    broker = replace(broker, published_epoch_ms=stamp+1)
+    facts.published_epoch_ms = stamp+1
     assert coordinator.observe_context(context, deadline=end(), max_age_seconds=30) is None
     assert book.strategy_observation('new', deadline=end()).account_revision == revision
     with pytest.MonkeyPatch.context() as patch:
@@ -573,6 +595,13 @@ def test_real_native_broker_value_refresh_has_stable_revision_and_unlocks_t1(tmp
         assert coordinator.observe_context(context, deadline=end(), max_age_seconds=30) is None
         assert coordinator.strategy_state('new', deadline=end()).account_revision == revision
     assert book.view('new', deadline=end()).positions[0].sellable == 20
+    qualified = book.strategy_observation('new', deadline=end())
+    # 回拨期间新查询也可能以昨日接收时间到达，不回退已入账的结算日。
+    now = RolledBackClock.now(timezone.utc)
+    facts.position_revision, facts.account_revision = 11, 12
+    facts.position_received_ms = facts.account_received_ms = int(now.timestamp()*1000)
+    assert coordinator.observe_context(context, deadline=end(), max_age_seconds=30) == 'account_stale'
+    assert book.strategy_observation('new', deadline=end()) == qualified
 
 
 def test_new_intent_waits_for_native_commit_and_inflight_authorization_keeps_original_plan(tmp_path):
