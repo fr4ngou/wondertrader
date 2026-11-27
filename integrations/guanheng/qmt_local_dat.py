@@ -19,6 +19,11 @@ from .price_quality import PriceRangeQuality
 from .qmt_dat_layout import MAGIC, RECORD_BYTES, DATASET_VERSION, COUNTERS
 
 SHANGHAI=timezone(timedelta(hours=8))
+_SECONDS_PER_DAY = 24 * 60 * 60
+_SHANGHAI_OFFSET = int(SHANGHAI.utcoffset(None).total_seconds())
+_EPOCH_DATE = date(1970, 1, 1)
+_MINUTE_FIRST_SECOND = (date(1992, 1, 1) - _EPOCH_DATE).days * _SECONDS_PER_DAY - _SHANGHAI_OFFSET
+_MINUTE_END_SECOND = (date(2100, 1, 1) - _EPOCH_DATE).days * _SECONDS_PER_DAY - _SHANGHAI_OFFSET
 MAX_FILE_BYTES=268435456
 DEFAULT_TOTAL_ROWS=10000000
 
@@ -128,6 +133,10 @@ def _record_values(raw, offset):
 def _export_one(root,symbol,csv_path,max_rows,max_input_bytes,block_records,period='1m',*,from_date=None,to_date=None,max_scan_rows=None,
                 dates=None,consume=None,check=lambda:None):
     start,end,selection=_date_window(from_date,to_date)
+    first_day = (start - _EPOCH_DATE).days if start is not None else None
+    last_day = (end - _EPOCH_DATE).days if end is not None else None
+    wanted_days = {(day - _EPOCH_DATE).days for day in dates} if dates is not None else None
+    daily = period == '1d'
     code,market=symbol.split('.')
     directory_name,unused,unused2,unused3=_period(period)
     directory=root/market/directory_name;_ordinary(root/market,True);_ordinary(directory,True)
@@ -169,13 +178,18 @@ def _export_one(root,symbol,csv_path,max_rows,max_input_bytes,block_records,peri
             for offset in range(0,size,RECORD_BYTES):
                 seconds=struct.unpack_from('<I',block,offset)[0]
                 _need(seconds%60==0 and (previous is None or seconds>previous),'minute_order')
-                label=datetime.fromtimestamp(seconds,SHANGHAI)
-                # 日线日期范围由uint32纪元秒及零点+08标签推出；分钟沿原范围。
-                _need(period=='1d' or 1992<=label.year<=2099,'timestamp')
-                if period=='1d':_need(not (label.hour or label.minute or label.second),'timestamp')
+                # 所有标签仍按北京时间验证，区间外记录只省略时间对象转换。
+                local_seconds = seconds + _SHANGHAI_OFFSET
+                if daily:
+                    _need(local_seconds % _SECONDS_PER_DAY == 0, 'timestamp')
+                else:
+                    _need(_MINUTE_FIRST_SECOND <= seconds < _MINUTE_END_SECOND, 'timestamp')
                 previous=seconds;observed+=1
-                if (start is not None and label.date()<start) or (end is not None and label.date()>end):continue
-                if dates is not None and label.date() not in dates:continue
+                local_day = local_seconds // _SECONDS_PER_DAY
+                if (first_day is not None and local_day < first_day or last_day is not None and local_day > last_day
+                        or wanted_days is not None and local_day not in wanted_days):
+                    continue
+                label=datetime.fromtimestamp(seconds,SHANGHAI)
                 _need(selected<max_rows,'budget')
                 prices,volume,amount=_record_values(block,offset)
                 op,high,low,close=prices
