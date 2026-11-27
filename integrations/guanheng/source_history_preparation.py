@@ -303,6 +303,29 @@ class SourcePreparingMarket:
         actual=[label(datetime.fromtimestamp(row[0]/1000,SHANGHAI))for row in rows]
         return bool(expected)and actual==expected
 
+    def _source_window(self, query, start, end):
+        first = max(start, end - timedelta(minutes=self.c['max_window_minutes'] - 1))
+        return dict(query, **{'from': label(first)})
+
+    def recover_source_day(self, query, grid):
+        """维护线程直接接续日历选定的窗口，返回有整日发布证明的分钟数。"""
+        self._check()
+        require(self.closed_day_recovery and grid and query['from'] == grid[0]
+                and query['to'] == grid[-1] and query['limit'] == len(grid))
+        symbol = query['code'] + ('.SH' if query['exchange'] == 'SSE' else '.SZ')
+        if 'symbols' in self.c and symbol not in self.c['symbols']:
+            return 0
+        deadline = self.clock() + self.c['timeout_seconds']
+        window = self._source_window(query, stamp(query['from']), stamp(query['to']))
+        state = self._window(window, deadline)
+        published = state['published']
+        if published is None or published.get('reconciled_day') is None:
+            return 0
+        # 已有回执仍沿同一原生读口确认，避免把已丢失的归档标为恢复。
+        self._select(state['window_id'], published, symbol)
+        result = self._selected_query(dict(api_version=API_VERSION, action='history.source-query', request=query), deadline)
+        return len(grid) if result['status']['code'] == 'Ok' and [row['minute'] for row in result['data']['bars']] == grid else 0
+
     def recover_local_day(self, query, grid, cache_root):
         """原窗口写入者用一次本地读取完成整日恢复；完整原收据可直接续用。"""
         from .qmt_local_dat import CacheExportError, read_minute_grid
@@ -601,7 +624,7 @@ class SourcePreparingMarket:
         if 'symbols'in self.c and symbol not in self.c['symbols']:return self.base.call(request)
         deadline=self.clock()+self.c['timeout_seconds'];budget=[self.c['max_bytes']]
         start,end=stamp(query['from']),stamp(query['to'])
-        window=dict(query,**{'from':label(max(start,end-timedelta(minutes=self.c['max_window_minutes']-1)))})
+        window=self._source_window(query,start,end)
         preferred=hashlib.sha256(canonical({key:window[key]for key in('exchange','code','from','to')})).hexdigest()
         original=data=None;phase='Archive';reason='原档案选择；覆盖未知';state=None
         try:

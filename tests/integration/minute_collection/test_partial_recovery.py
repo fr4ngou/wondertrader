@@ -106,6 +106,65 @@ class ReadFixture:
 
 @unittest.skipUnless(os.environ.get('MCC_NATIVE_FIXTURE'), 'requires explicit fixed native fixture')
 class NativePartialRecoveryTests(unittest.TestCase):
+    def test_closed_day_advances_even_when_old_receipts_exhaust_selection_budget(self):
+        from integrations.guanheng.recovered_history import RecoveredSourceMarket
+
+        parent = Path('E:/workspace/wondertrader-qa/minute-collection-regressions')
+        parent.mkdir(parents=True, exist_ok=True)
+        configuration = json.loads(Path(os.environ['MCC_NATIVE_FIXTURE']).read_bytes())
+        source = SourceFixture()
+        with tempfile.TemporaryDirectory(dir=parent) as root:
+            root = Path(root)
+            configuration['preparation'].update(workspace=str(root / 'recovery'), max_bytes=180000)
+            declaration = root / 'producer.json'
+            declaration.write_bytes(preparation.canonical(configuration))
+            with patch.object(preparation, 'BoundHistorySource', return_value=source), \
+                    patch.object(preparation, 'HistoryReadOperations', ReadFixture):
+                market = preparation.SourcePreparingMarket(configuration, wall_clock=lambda: 1700000000 + source.now)
+            try:
+                grid = market.base.expected_minutes('SSE.510300', '2026-11-03')
+                self.assertEqual(len(grid), 240)
+                query = dict(exchange='SSE', code='510300', **{'from': grid[0], 'to': grid[-1]}, limit=len(grid))
+                for shift in (10000, 20000):
+                    old_query = dict(query, **{'from': query['from'] - shift, 'to': query['to'] - shift})
+                    _, directory, state = market._state(old_query)
+                    state['fixture_padding'] = 'x' * 100000
+                    market._save(directory, state)
+                complete = [dict(time=int(preparation.stamp(label).timestamp() * 1000),
+                    open=4., high=4.01, low=3.99, close=4., volume=100., amount=400.) for label in grid]
+                source.rows = complete[:-1]
+                request = dict(api_version=API_VERSION, action='history.source-query', request=query)
+                # 通用读口组装多个范围时会触及额度，维护推进只需要目标日自己的收据。
+                with self.assertRaises(preparation.SourcePreparationBudget):
+                    market._registered_windows(request, market.repository.directory(query)[0],
+                        market.clock() + market.c['timeout_seconds'], [market.c['max_bytes']])
+                self.assertEqual(market.recover_source_day(query, grid), 0)
+                _, _, partial = market._state(query)
+                self.assertEqual(partial['published']['count'], len(grid) - 1)
+                source.now += market.follow['interval_seconds'] + 1
+                source.rows = complete
+                self.assertEqual(market.recover_source_day(query, grid), len(grid))
+                _, _, restored = market._state(query)
+                self.assertEqual(restored['window_id'], partial['window_id'])
+                self.assertEqual(restored['prepare'], partial['prepare'])
+                observed_ids = list(source.observed_ids)
+                self.assertTrue(observed_ids)
+                self.assertEqual(market.recover_source_day(query, grid), len(grid))
+                self.assertEqual(source.observed_ids, observed_ids)
+                self.assertEqual(source.prepares, 1)
+                with patch.object(market, '_selected_query', return_value=dict(status=dict(code='Unavailable'))):
+                    self.assertEqual(market.recover_source_day(query, grid), 0)
+                reader = RecoveredSourceMarket(dict(mode='source-recovered', base=configuration['base'],
+                    producer=dict(path=str(declaration), sha256=hashlib.sha256(declaration.read_bytes()).hexdigest())))
+                try:
+                    response = reader.call(request)
+                    self.assertEqual(response['status']['code'], 'Ok', response['status'])
+                    self.assertEqual([row['minute'] for row in response['data']['bars']], grid)
+                finally:
+                    reader.close()
+            finally:
+                market.close()
+
     def test_same_day_local_cache_becomes_authoritative_without_waiting_for_midnight(self):
         import struct
         from integrations.guanheng.qmt_dat_layout import MAGIC, RECORD_BYTES

@@ -6,10 +6,12 @@ import threading
 import time
 
 from guanheng_qmt_shm_agent.protocol import canonical, decode
-from ..guanheng_market_client import API_VERSION
+from ..guanheng_market_client import MarketUnavailable
 from .collection_minute_reader import CollectionMinuteReader
 from .market_generation import read_fixed, read_generation
+from .models import IntegrationUnavailable
 from .security_reference import _descriptor, _reference_catalog, _calendar
+from .source_history_preparation import SourcePreparationBudget
 from .source_history_transport import SourcePending, require
 from .source_history_reads import retained_resume_state
 
@@ -255,30 +257,19 @@ class MinuteCollectionMaintenance:
                             self.next_step = self.clock() + (0 if more_local else self.c['interval_seconds'])
                             return
                     recovery_status = 'source_query_pending'
-                    result = self.producer.call(dict(api_version=API_VERSION, action='history.source-query', request=query))
-                    source_code = result['status']['code']
-                    labels = [bar['minute'] for bar in result['data'].get('bars', [])]
-                    complete = False
-                    if source_code == 'Ok' and labels == grid:
-                        recovery_status = 'source_registry_pending'
-                        # 完整证明只属于本次原窗口；部分结果保留原请求等待下一轮。
-                        state = self.producer.repository.read_window(query,
-                            deadline=self.clock() + self.c['interval_seconds'],
-                            byte_budget=[self.producer.c['max_bytes']], clock=self.clock)
-                        published = state['published'] if state is not None else None
-                        complete = published is not None and published.get('reconciled_day') is not None
+                    count = self.producer.recover_source_day(query, grid)
                 except SourcePending:
-                    # 只读注册扫描暂无完成证明；保留原窗口，下轮照常读回并核证。
-                    self.rows[key] = dict(row, state='recovery_pending', recovered_count=None,
-                               recovery_status=recovery_status, recovery_observed_at=self.wall_clock())
-                    self.retry_at[key] = self.clock() + self.c['retry_seconds']
-                    self.next_step = self.clock() + self.c['interval_seconds']
-                    return
-                recovery_status = 'source_window_incomplete' if source_code == 'Ok' and not complete else source_code
-                self.rows[key] = dict(row, state='recovered' if complete else 'recovery_pending',
-                           recovered_count=len(labels) if complete else None,
+                    count = 0  # 原窗口持有已派发请求，下一轮继续观察同一身份。
+                except SourcePreparationBudget:
+                    count, recovery_status = 0, 'Backpressure'
+                except (OSError, ValueError, KeyError, TypeError, MarketUnavailable, IntegrationUnavailable):
+                    count, recovery_status = 0, 'Unavailable'
+                else:
+                    recovery_status = 'source_window_complete' if count else 'source_window_incomplete'
+                self.rows[key] = dict(row, state='recovered' if count else 'recovery_pending',
+                           recovered_count=count or None,
                            recovery_status=recovery_status, recovery_observed_at=self.wall_clock())
-                if not complete:
+                if not count:
                     self.retry_at[key] = self.clock() + self.c['retry_seconds']
         self.next_step = self.clock() + self.c['interval_seconds']
 

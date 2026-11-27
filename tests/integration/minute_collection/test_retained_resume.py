@@ -17,7 +17,7 @@ from guanheng_qmt_shm.read_retention_journal import RetainedReadJournal
 from guanheng_qmt_shm import bound
 from types import SimpleNamespace
 from integrations.guanheng.source_history_reads import HistoryReadOperations
-from integrations.guanheng.source_history_preparation import SourcePreparingMarket,SourcePending
+from integrations.guanheng.source_history_preparation import SourcePreparingMarket,SourcePending,SourcePreparationBudget
 from integrations.guanheng.source_history_repository import PreparedHistoryRepository
 from tests.integration.qmt_shm_trading.test_trade_capabilities import CONTROL,read_entries
 from guanheng_qmt_shm.read_retention_client import RetainedReadClient,RetainedReadPending
@@ -282,13 +282,11 @@ class RetainedResumeTests(unittest.TestCase):
         now=[100.];worker.clock=lambda:now[0]
         retry_key=('SSE.510300','2026-10-22');worker.retry_at={retry_key:0}
         worker.rows[retry_key]=dict(state='missing')
-        worker.producer.c['max_bytes']=4096
         worker.producer.base=SimpleNamespace(expected_minutes=lambda symbol,day:[202610220931])
-        worker.producer.repository=SimpleNamespace(find=lambda *args,**kwargs:([],{}))
-        def call(request):
-            calls.append(request['request']['exchange']+'.'+request['request']['code'])
-            return dict(status=dict(code='Pending'),data={})
-        worker.producer.call=call
+        def recover(query, grid):
+            calls.append(query['exchange']+'.'+query['code'])
+            return 0
+        worker.producer.recover_source_day = recover
         for unused in range(4):
             worker.step(source_ready=True);now[0]+=2
         self.assertEqual(calls,['resume',retry_key[0],'resume',new_key[0]])
@@ -325,17 +323,14 @@ class RetainedResumeTests(unittest.TestCase):
             worker.step(source_ready=False)  # 重扫同一批缺口，仍只派发一次。
         self.assertEqual(len(worker.queued), 3)
         worker.symbols = []  # 保留真实批次产生的队列，单独核对后续派发。
-        worker.producer.c['max_bytes'] = 4096
         worker.producer.base = SimpleNamespace(expected_minutes=lambda symbol, day: [minute])
-        worker.producer.repository = SimpleNamespace(find=lambda *args, **kwargs: ([], {}))
         calls = []
 
-        def query(request):
-            payload = request['request']
-            calls.append((payload['exchange'] + '.' + payload['code'], payload['from']))
-            return dict(status=dict(code='Pending'), data={})
+        def recover(query, grid):
+            calls.append((query['exchange'] + '.' + query['code'], query['from']))
+            return 0
 
-        worker.producer.call = query
+        worker.producer.recover_source_day = recover
         for _ in range(3):
             now[0] += 2.
             worker.step(source_ready=True)
@@ -395,19 +390,16 @@ class RetainedResumeTests(unittest.TestCase):
         worker, key = self.maintenance(lambda deadline: dict(state='empty'))
         now = [100.]
         worker.clock = lambda: now[0]
-        worker.producer.c['max_bytes'] = 4096
         worker.producer.base = SimpleNamespace(expected_minutes=lambda symbol, day: [202610220931])
-        worker.producer.repository = SimpleNamespace(read_window=lambda *args, **kwargs:
-            {'published': {'reconciled_day': key[1]}})
         requests = []
 
-        def query(request):
-            requests.append(request)
+        def recover(query, grid):
+            requests.append(query)
             if len(requests) == 1:
                 raise SourcePending('retained original history observation pending')
-            return dict(status=dict(code='Ok'), data={'bars': [{'minute': 202610220931}]})
+            return len(grid)
 
-        worker.producer.call = query
+        worker.producer.recover_source_day = recover
         worker.step(source_ready=True)
         self.assertEqual(worker.rows[key]['recovery_status'], 'source_query_pending')
         pending_row = worker.rows[key]
@@ -419,61 +411,41 @@ class RetainedResumeTests(unittest.TestCase):
         self.assertEqual(pending_row['recovery_status'], 'source_query_pending')
         self.assertEqual(worker.rows[key]['state'], 'recovered')
 
-    def test_readable_old_archive_remains_incomplete_until_source_is_proven(self):
+    def test_incomplete_window_is_retried_until_published(self):
         worker, key = self.maintenance(lambda deadline: dict(state='idle'))
         now = [100.]
         worker.clock = lambda: now[0]
-        worker.producer.c['max_bytes'] = 4096
         minute = 202610220931
         worker.producer.base = SimpleNamespace(expected_minutes=lambda symbol, day: [minute, minute + 1])
-        full_labels = has_receipt = False
-        receipt_checks = []
-
-        def read_window(query, **kwargs):
-            receipt_checks.append(query)
-            return {'published': {'reconciled_day': key[1]}} if has_receipt else None
-
-        worker.producer.repository = SimpleNamespace(read_window=read_window)
+        has_receipt = False
         requests = []
 
-        def query(request):
-            requests.append(request)
-            values = [minute, minute + 1] if full_labels else [minute]
-            return dict(status=dict(code='Ok'), data={'bars': [{'minute': value} for value in values]})
+        def recover(query, grid):
+            requests.append(query)
+            return len(grid) if has_receipt else 0
 
-        worker.producer.call = query
+        worker.producer.recover_source_day = recover
         worker.step()
         self.assertEqual(worker.rows[key]['recovery_status'], 'source_window_incomplete')
-        self.assertEqual(worker.rows[key]['state'], 'recovery_pending')
-        self.assertEqual(receipt_checks, [])
-        full_labels = True
-        now[0] += 61.
-        worker.step()
-        self.assertEqual(requests[0], requests[1])
-        self.assertEqual(receipt_checks, [requests[1]['request']])
         self.assertEqual(worker.rows[key]['state'], 'recovery_pending')
         has_receipt = True
         now[0] += 61.
         worker.step()
-        self.assertEqual(requests[0], requests[2])
-        self.assertEqual(receipt_checks, [requests[1]['request'], requests[2]['request']])
+        self.assertEqual(requests[0], requests[1])
         self.assertEqual(worker.rows[key]['state'], 'recovered')
         self.assertEqual(worker.rows[key]['recovered_count'], 2)
 
-    def test_registry_deadline_keeps_same_symbol_and_date_for_retry(self):
-        from integrations.guanheng.source_history_transport import SourcePending
+    def test_source_budget_keeps_same_symbol_and_date_for_retry(self):
         worker, key = self.maintenance(lambda deadline: dict(state='empty'))
         worker.clock = lambda: 100.
-        worker.producer.c['max_bytes'] = 4096
         worker.producer.base = SimpleNamespace(expected_minutes=lambda symbol, day: [202610220931])
-        worker.producer.call = lambda request: dict(status=dict(code='Ok'), data={'bars': [{'minute': 202610220931}]})
 
-        def deadline(*args, **kwargs):
-            raise SourcePending('source registry deadline')
+        def recover(query, grid):
+            raise SourcePreparationBudget('fixture source preparation capacity')
 
-        worker.producer.repository = SimpleNamespace(read_window=deadline)
+        worker.producer.recover_source_day = recover
         worker.step(source_ready=True)
-        self.assertEqual(worker.rows[key]['recovery_status'], 'source_registry_pending')
+        self.assertEqual(worker.rows[key]['recovery_status'], 'Backpressure')
         self.assertEqual(worker.retry_at, {key: 160.})
         self.assertFalse(worker.closed)
 
