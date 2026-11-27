@@ -189,6 +189,8 @@ history.source-query的from/to是允许选择的闭区间，limit表示其中实
 
 source-preparing的成功data另含observation，schema=qmt.source-selection-observation.v1：state为Archive/Observed/Partial；source_window为本次有界{from,to}或null；source_rows为实际源根条数；requested_limit和selected_rows精确回显；preparation_state为NotNeeded/CallReturned/Unknown/Pending/Unavailable/NotSupported/Budget；preparation_request_id保留原UUID或null；reason说明实际观测及待补范围。Observed只在源根实际条数达到min(limit,公开闭区间自然分钟容量)时使用，仅表示这段缓存事实已回读；窄窗边界相同仍须核实际数量，不足保持Partial。所有状态均coverage=Unknown。Ok表示已有值的合法选择，不声明请求范围/市场完整或下载成功；Partial/原HPRUnknown不能改写为已补齐。
 
+只读 `source-recovered` 查找窗口收据时达到读取字节上限，沿原选择规则返回本次已验证的原生归档分钟，标记 `Partial/Budget` 及 `coverage=Unknown`。此时尚未采用窗口收据，窗口和准备请求身份均为空，源根条数为零。原生归档无可选值时返回 `Unavailable`，已读原值冲突时返回 `Conflict`，原读取截止仍有效。收据损坏或身份不符继续报告原错误。
+
 ### 验收
 
 先用固定安装Appa17的原GET（from仍为原最早标签）重现已有尾部最近5根：原SDK、正常build_native_chart/HTTP路径得到五根原值，Host新增操作0，原lifespan/两个owner正常关闭。随后同一服务公开查询触发有限尾窗，实际安装Host/认证SHM/完整3.6.8正文替身回读新增行，经原Helper/Reader发布，原App同形选择按limit返回新尾部。跨原base/新尾根的最近N根保留精确provenance；重复零新增HPR，未知/失败保留原ID及明确Partial。全部资源回收与原根SHA保持。真实QMT、当天协议、市场覆盖、App生产激活/发布由根另验。

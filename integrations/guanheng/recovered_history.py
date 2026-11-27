@@ -9,7 +9,7 @@ import time
 from guanheng_qmt_shm_agent.protocol import canonical, decode
 from ..guanheng_market_client import API_VERSION, validate_request, validate_response
 from .market_generation import read_fixed
-from .source_history_repository import PreparedHistoryRepository, PreparedHistoryReader, recovery_preferences
+from .source_history_repository import PreparedHistoryBudget, PreparedHistoryRepository, PreparedHistoryReader, recovery_preferences
 from .source_history_selection import select_sources, SourceSelectionConflict
 from .source_history_transport import SourcePending, require
 
@@ -101,11 +101,24 @@ class RecoveredSourceMarket:
             if self.repository.root.exists():
                 marker = read_fixed(self.repository.root / 'configuration.json', maximum=c['max_bytes'])
                 require(marker == canonical(self.producer))
-            candidates, unused = self.repository.find(request['request'], None, deadline=deadline,
-                byte_budget=[c['max_bytes']], clock=self.clock, covering_window=self._covering_window)
-            prepared = self.reader.batches(candidates, request, deadline)
-            data = select_sources(chain(prepared, native_batches),
-                request['request'], preferred_ranges=recovery_preferences(candidates))
+            query = request['request']
+            try:
+                candidates, unused = self.repository.find(query, None, deadline=deadline,
+                    byte_budget=[c['max_bytes']], clock=self.clock, covering_window=self._covering_window)
+            except PreparedHistoryBudget:
+                # 尚未验证恢复窗口时，已读原生归档仍可供查询，覆盖完整性由调用方核对。
+                data = select_sources(native_batches, query)
+                if data is None:
+                    original = failure('Unavailable', '分钟恢复收据读取额度已用完，原生归档无可选分钟')
+                else:
+                    data['observation'] = dict(schema='qmt.source-selection-observation.v1', state='Partial',
+                        source_window=None, source_rows=0, requested_limit=query['limit'],
+                        selected_rows=len(data['bars']), preparation_state='Budget', preparation_request_id=None,
+                        reason='分钟恢复收据读取额度已用完，返回已核验的原生归档分钟')
+            else:
+                prepared = self.reader.batches(candidates, request, deadline)
+                data = select_sources(chain(prepared, native_batches), query,
+                    preferred_ranges=recovery_preferences(candidates))
             if self.clock() >= deadline:
                 raise SourcePending('native selection returned after deadline')
             if data is None:

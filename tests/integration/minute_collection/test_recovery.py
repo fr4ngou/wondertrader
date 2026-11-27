@@ -8,14 +8,17 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT), str(ROOT / 'integrations'), str(ROOT / 'connectors/qmt_shm/agent'),
                str(ROOT / 'connectors/qmt_shm/host'), str(ROOT / 'apps/wt_runtime')]
 
 from integrations.guanheng.source_history_selection import select_sources, SourceSelectionConflict
+from integrations.guanheng.recovered_history import RecoveredSourceMarket
+from integrations.guanheng.source_history_repository import PreparedHistoryBudget
 from integrations.guanheng.collection_coverage import CollectionCoverage
+from guanheng_market_client import API_VERSION
 from guanheng_market_client.exchange_calendar import official_calendar, CalendarFailure
 
 
@@ -58,6 +61,40 @@ class RecoverySelectionTests(unittest.TestCase):
         preferences = self.preferences + [dict(self.preferences[0], dataset_version='other-day')]
         with self.assertRaises(SourceSelectionConflict):
             select_sources([self.recovered], self.query, preferred_ranges=preferences)
+
+    def test_recovery_receipt_budget_preserves_only_verified_native_rows(self):
+        market = RecoveredSourceMarket.__new__(RecoveredSourceMarket)
+        market.owner = threading.get_ident()
+        market.closed = False
+        market.clock = lambda: 0
+        market.maximum = 65536
+        market.producer = {'preparation': {'timeout_seconds': 2, 'max_bytes': 1024}}
+        market.base = Mock()
+        market.reader = Mock()
+        market.repository = Mock()
+        market.repository.root.exists.return_value = False
+        market.repository.find.side_effect = PreparedHistoryBudget('source registry bytes')
+        request = dict(api_version=API_VERSION, action='history.source-query', request=self.query)
+        original = dict(api_version=API_VERSION, status=dict(code='Unavailable', reason='fixture'), data={})
+        market.base.source_batches.return_value = original, [self.raw]
+
+        response = market.call(request)
+        self.assertEqual(response['status']['code'], 'Ok')
+        selected = response['data']
+        self.assertEqual(selected['bars'], self.raw['bars'])
+        self.assertEqual(selected['metadata'], self.raw['metadata'])
+        self.assertEqual(selected['coverage'], 'Unknown')
+        self.assertEqual(selected['observation']['state'], 'Partial')
+        self.assertEqual(selected['observation']['preparation_state'], 'Budget')
+        self.assertEqual(selected['observation']['selected_rows'], 2)
+        market.reader.batches.assert_not_called()
+
+        market.base.source_batches.return_value = original, []
+        self.assertEqual(market.call(request)['status']['code'], 'Unavailable')
+        market.base.source_batches.return_value = original, [self.raw, self.recovered]
+        self.assertEqual(market.call(request)['status']['code'], 'Conflict')
+        market.repository.find.side_effect = ValueError('invalid receipt identity')
+        self.assertEqual(market.call(request)['status']['code'], 'Unavailable')
 
 
 class SharedCalendarTests(unittest.TestCase):
