@@ -115,7 +115,7 @@ Status check_profile(const QmtHttpProfile& profile)
 
 }
 std::vector<MarketSnapshot> map_ticks(const std::vector<std::string>& codes,const std::string& data_json,
-    const QmtHttpProfile& profile,const SourceSession& source,bool omit_unformed)
+    const QmtHttpProfile& profile,const SourceSession& source,bool omit_unformed,std::string* rejected_ohlc)
 {
     if(codes.empty()||codes.size()>200)throw SnapshotMappingError("batch_size");
     rapidjson::Document data;
@@ -152,7 +152,12 @@ std::vector<MarketSnapshot> map_ticks(const std::vector<std::string>& codes,cons
         if(tick.total_volume<0||!std::isfinite(tick.total_volume))throw SnapshotMappingError("volume",symbol);
         if(tick.total_turnover<0||!std::isfinite(tick.total_turnover))throw SnapshotMappingError("amount",symbol);
         field="ohlc";
-        validate_prices(tick.open,tick.high,tick.low,tick.price,tick.total_volume,tick.total_turnover);
+        try { validate_prices(tick.open,tick.high,tick.low,tick.price,tick.total_volume,tick.total_turnover); }
+        catch(const std::invalid_argument&) {
+            if(!rejected_ohlc)throw;
+            if(rejected_ohlc->empty())*rejected_ohlc=symbol;
+            continue;
+        }
         snapshots.push_back(std::move(snapshot));
         } catch(const SnapshotMappingError&) {throw;}
         catch(const std::invalid_argument&) {throw SnapshotMappingError(field,symbol);}

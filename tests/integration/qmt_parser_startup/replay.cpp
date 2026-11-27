@@ -101,6 +101,32 @@ auto cfg=config();require(parser.init(cfg),"init");cfg->release();parser.registe
     while(waiting_attempts<2&&std::chrono::steady_clock::now()<deadline)std::this_thread::sleep_for(std::chrono::milliseconds(1));
     require(waiting_attempts>=2,"prepare waiting must continue");require(waiting.stop(100).ok(),"stop must interrupt prepare interval");require(waiting_spi.quotes==0&&waiting_spi.connects==0&&waiting_spi.closes==1,"waiting stop events");
 }
+{
+    // 用线上已确认的失败字段构造单证券异常，保留同批其余真报价和后继全量。
+    auto mixed=qmt_mapping::parse(late);
+    mixed.MemberBegin()->value["open"].SetDouble(0.0);
+    auto fresh=qmt_mapping::parse(late);
+    for(auto row=fresh.MemberBegin();row!=fresh.MemberEnd();++row)
+        row->value["time"].SetUint64(qmt_mapping::epoch_of(row->value)+1000);
+    const auto encode=[](const auto& document){rapidjson::StringBuffer bytes;rapidjson::Writer<rapidjson::StringBuffer> writer(bytes);document.Accept(writer);return std::string(bytes.GetString());};
+    frames={encode(mixed),encode(mixed),encode(fresh)};reads=0;acks=0;
+    Spi observed;
+    QmtPollingParser polling([&](const QmtHttpConfig& c,const QmtHttpProfile& p,Status& status){
+        auto endpoint=std::make_shared<QmtHostEndpoint>(std::make_shared<QmtHostReadClient>(c),p,8,true);
+        status=endpoint->prepare(c.timeout_ms);return endpoint;
+    },true);
+    auto settings=config();require(polling.init(settings),"live OHLC init");settings->release();
+    polling.registerSpi(&observed);polling.subscribe(subscribed);require(polling.connect(),"live OHLC connect");
+    auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(1);
+    while(observed.quotes<15 && !observed.closes && std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(observed.quotes==15 && observed.closes==0 && observed.connects==1,
+            "one invalid price row must preserve sibling quotes and worker recovery");
+    require(polling.stop(1000).ok() && reads==acks,"bad quote batch keeps original ACK and bounded stop");
+    require(observed.wait_logs.size()==1 && observed.wait_logs.front().find("qmt_host_snapshot_invalid:ohlc:")!=std::string::npos,
+            "record identical rejected OHLC once without stopping");
+    frames.clear();reads=0;acks=0;
+}
 for(bool regressed:{false,true}) {
     const auto encode=[](const auto& document){rapidjson::StringBuffer bytes;rapidjson::Writer<rapidjson::StringBuffer> writer(bytes);document.Accept(writer);return std::string(bytes.GetString());};
     auto conflict=qmt_mapping::parse(late);auto& old=conflict.MemberBegin()->value;
@@ -125,7 +151,10 @@ for(bool regressed:{false,true}) {
 }
 {
     // ACK 返回后，单轮截止已过且原结果已消费。下一轮须沿同端点继续，不能终止流。
-    frames={late};reads=0;acks=0;ack_delay_ms=60;split_batches=true;
+    auto bad=qmt_mapping::parse(late);
+    bad[qmt_mapping::qmt_symbol(*subscribed.begin()).c_str()]["open"].SetDouble(0.0);
+    rapidjson::StringBuffer bytes;rapidjson::Writer<rapidjson::StringBuffer> writer(bytes);bad.Accept(writer);
+    frames={bytes.GetString(),late};reads=0;acks=0;ack_delay_ms=60;split_batches=true;
     Spi observed;std::atomic<int> endpoints{0};
     QmtPollingParser parser([&](const QmtHttpConfig& c,const QmtHttpProfile& p,Status& status){++endpoints;auto endpoint=std::make_shared<QmtHostEndpoint>(std::make_shared<QmtHostReadClient>(c),p,4,true);status=endpoint->prepare(c.timeout_ms);return endpoint;},true);
     auto settings=config();settings->get("qmt")->append("timeout_ms",int32_t(25));
@@ -137,6 +166,7 @@ for(bool regressed:{false,true}) {
     split_batches=false;
     require(requested_batches.size()>=3&&requested_batches[0]!=requested_batches[1]&&requested_batches[0]==requested_batches[2],"retry must visit later batches before returning to the first");
     require(observed.error_logs.size()==1&&observed.error_logs.front().find("qmt_host_pump_deadline")!=std::string::npos,"deadline log must identify the retry cause");
+    require(observed.snapshot_log==1,"consumed invalid row diagnostic must survive the poll deadline");
     require(observed.info_logs.size()==1&&observed.info_logs.front().find("action=resumed")!=std::string::npos,"deadline recovery must be observable");
 }
 {
@@ -165,5 +195,5 @@ for(bool regressed:{false,true}) {
     identity=original;
     require(reads==2&&acks==2&&observed.quotes==8&&observed.connects==1&&observed.closes==1,"changed source cannot read or deliver");
 }
-std::cout<<"PASS conflict_recoveries=2 conflict_evidence=2 poll_deadline_recovered=1 original_receipt_resumed=1 hard_failures=5 waiting_stop=1 preopen=0 later=8 startup_attempts="<<attempts<<"\n";return 0;
+std::cout<<"PASS isolated_ohlc=2 conflict_recoveries=2 conflict_evidence=2 poll_deadline_recovered=1 original_receipt_resumed=1 hard_failures=5 waiting_stop=1 preopen=0 later=8 startup_attempts="<<attempts<<"\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

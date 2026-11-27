@@ -36,11 +36,11 @@ public:
     const char* field; // 固定的本地校验字段。
     std::string symbol; // 请求中的规范化沪深代码，批次级错误为空。
 };
-// 一次解析并完整校验最多 200 证券；任何缺失/重复/额外证券或非法值均失败，
-// 返回前不交付部分结果，顺序与请求 codes 一致。
+// 一次解析并完整校验最多 200 证券；返回顺序与请求 codes 一致。
 // omit_unformed仅供持续轮询：开盘前未形成OHLC的完整零成交原值不投递。
+// rejected_ohlc非空时跳过关系无效的行情行，返回本批首个异常证券供诊断。
 std::vector<MarketSnapshot> map_ticks(const std::vector<std::string>& codes,const std::string& data_json,
-    const QmtHttpProfile& profile,const SourceSession& source,bool omit_unformed=false);
+    const QmtHttpProfile& profile,const SourceSession& source,bool omit_unformed=false,std::string* rejected_ohlc=nullptr);
 MarketSnapshot map_tick(const std::string& code,const std::string& data_json,
     const QmtHttpProfile& profile,const SourceSession& source);
 }

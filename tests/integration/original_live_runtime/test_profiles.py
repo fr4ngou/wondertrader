@@ -338,6 +338,11 @@ def test_retained_optional_allocation_own_positions_and_cycle():
     owner.allocation_observation=replace(owner.allocation.own,strategy=view,opening_cycles={'SSE.ETF.510300':cycle})
     assert owner._broker_rows(Broker(positions=(NS(symbol='FOREIGN'),)))=={'SSE.ETF.510300':(100,50)}
     assert owner._opening_cycle('510300.SH',None,None,datetime.now(timezone.utc),lambda:None)['baseline_at']=='2024-01-02T10:00:00+08:00'
+    executed=datetime(2026,11,27,2,43,2,tzinfo=timezone.utc)
+    held=replace(cycle,status='held',opened_at=executed.isoformat())
+    owner.allocation_observation=replace(owner.allocation_observation,opening_cycles={'SSE.ETF.510300':held})
+    assert owner._opening_cycle('510300.SH',None,None,executed-timedelta(seconds=6),lambda:None) is None
+    assert owner._opening_cycle('510300.SH',None,None,executed,lambda:None)['opened_at']==executed.isoformat()
     owner.allocation_observation=replace(owner.allocation_observation,opening_cycles={'SSE.ETF.510300':replace(cycle,status='unknown',opened_at=None)})
     assert owner._opening_cycle('510300.SH',None,None,datetime.now(timezone.utc),lambda:None) is None
 

@@ -3,6 +3,7 @@
 #include "../GuanhengCommon/QmtHostReadClient.h"
 #include <optional>
 #include <chrono>
+#include <utility>
 
 namespace guanheng
 {
@@ -24,6 +25,8 @@ public:
     Status stop() override;
     Status subscriptions(const wtp::CodeSet& codes) override;
     Status pump(std::size_t limit,std::uint32_t milliseconds) override;
+    // 同一worker取走已确认消费的异常；本轮后继失败不抹去首个诊断。
+    std::string take_snapshot_rejection() { return std::exchange(snapshot_rejection_, {}); }
 private:
     Status check() const;
     // retained快照由此worker独占：未知只核原ID，完整值/映射归本owner后确认消费。
@@ -35,6 +38,7 @@ private:
     std::vector<std::string> held_codes_; // 原请求证券，订阅变化不重写原请求。
     std::vector<MarketSnapshot> held_snapshots_; // 整批映射完成且ACK成功后才交SPI。
     Status held_status_; // 原终态或确定坏值的结果；ACK确认后才交付分类。
+    std::string snapshot_rejection_; // 本轮已完成消费的首个被跳过OHLC。
     Status original_error_; // 确定协议/认证/身份硬错误锁存；保留原收据但停止自动I/O续核。
     bool mapped_=false; // 已持有全部映射/失败分类，随后只重试原消费确认。
     std::shared_ptr<QmtHostReadClient> client_;

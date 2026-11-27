@@ -1504,11 +1504,13 @@ class AccountAllocation:
         _quantity(fact.quantity, positive=True); price = _price(fact.price_cny); amount = _money(fact.amount_cny)
         _day(fact.trading_day); _day(fact.settlement_day)
         _symbol(fact.symbol); _need(fact.side in ('buy', 'sell'), 'fill_invalid')
-        _need(fact.trading_day <= datetime.now(timezone(timedelta(hours=8))).date().isoformat(), 'fill_future_day')
         fee = None if fact.fee_cny is None else _fee_money(fact.fee_cny)
-        executed = None if fact.executed_at is None else _stamp(fact.executed_at).astimezone(timezone.utc).isoformat()
-        if executed is not None:
-            _need(_stamp(executed).astimezone(timezone(timedelta(hours=8))).date().isoformat() == fact.trading_day, 'fill_execution_day')
+        executed = None
+        if fact.executed_at is not None:
+            # 柜台已确认事实用原交易日核对；本机时钟漂移不影响已发生的成交入账。
+            source_time = _stamp(fact.executed_at, allow_future=True)
+            _need(source_time.astimezone(timezone(timedelta(hours=8))).date().isoformat() == fact.trading_day, 'fill_execution_day')
+            executed = source_time.astimezone(timezone.utc).isoformat()
         _need(amount == _gross(price, fact.quantity), 'fill_amount')
         economics = self._fill_economics(fact, price, amount)
         with self._transaction(deadline) as db:

@@ -29,11 +29,11 @@ def _money(value, *, optional=False):
     return format(amount, 'f')
 
 
-def _time(value):
+def _time(value, *, broker_fact=False):
     if value is None: return None
     _need(type(value) is str and len(value) <= 64)
     stamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
-    _need(stamp.utcoffset() is not None and stamp <= datetime.now(timezone.utc))
+    _need(stamp.utcoffset() is not None and (broker_fact or stamp <= datetime.now(timezone.utc)))
     return stamp.astimezone(timezone.utc).isoformat()
 
 
@@ -76,12 +76,12 @@ def project_allocation(identity, report):
             _need(type(fill) is dict and fill.get('symbol') in universe and fill.get('side') in ('buy', 'sell'))
             _need(type(fill.get('fill_id')) is str and 0 < len(fill['fill_id']) <= 256 and fill['fill_id'] not in identities)
             identities.add(fill['fill_id'])
-            execution = _time(fill.get('executed_at'))
+            # 已归属成交采用柜台源时钟，观衡和账本快照时钟不参与成交事实校验。
+            execution = _time(fill.get('executed_at'), broker_fact=True)
             day = fill['trading_day']; parsed = datetime.strptime(day, '%Y-%m-%d')
-            _need(parsed.date().isoformat() == day and day <= datetime.now(timezone(timedelta(hours=8))).date().isoformat())
+            _need(parsed.date().isoformat() == day)
             if execution is not None:
                 _need(datetime.fromisoformat(execution).astimezone(timezone(timedelta(hours=8))).date().isoformat() == day)
-                _need(stamp is None or execution <= stamp)
             price, amount, fee = _money(fill['price_cny']), _money(fill['amount_cny']), _money(fill.get('fee_cny'), optional=True)
             _need(Decimal(price) > 0 and Decimal(amount) >= 0 and (fee is None or Decimal(fee) >= 0))
             projected.append(dict(

@@ -45,6 +45,8 @@ NAP的原账户绑定在原ready/完整正文/Runtime前后根核验成功后通
 
 有 `allocation_observation` 的发布使用ASA原 `strategy_observation` 同一只读事务：自有份额、可卖、现金、原已提交目标、实际D分配和账本身份摘要。新增DTO字段均可缺，旧字段消费者保持兼容。实际D投影数量/金额/费用复用原持久allocations及原费用分配函数，内部转移不标实际柜台成交。手续费待确认提示沿自有账本笔数，报价缺失时继续展示；最近合格估值使用已核收益的原估值时间。发布只保留最近2000条且显式 `fills_truncated`，原账本不删。原成交时刻缺失时保持成交组partial，不能以App刷新时间生成买卖点；费用未知保持None。原owner读取时刻只表明当前归属账被观察，不表明任何价格估值。
 
+已归属成交时间取原柜台事实，校验时区和上海交易日。柜台原时间与观衡或归属快照的本机时间可以有偏差。
+
 App按账本摘要+策略ID/版本隔离展示历史，当前进程身份仍逐代核实。同ETF两个策略分别复制各自持仓与原D分配，`attribution=strategy-allocated`。缺ASA成交投影时该策略成交保持unavailable，不能按NAP的同代码补入。旧单策略NAP路径保持 `account-universe-only`，界面明确账户聚合、策略归属未确认。账户页及详情的账户组保留原范围，并单列来源说明；策略详情持仓优先ASA。
 
 ASA现金以独立cash_observed_at/cash_runtime_scope_id保留原归属观察时间及运行来源，NAV的observed_at仍只用于估值；ASA现金可独立显示；缺原策略估值/连续资金流时NAV、PnL、收益率和曲线保持未知，不能用账户现金、账户PnL或初始额度制造NAV。目标沿原已提交ASA意图或原WT分策略signals文件；缺意图不补零。原版九证券沿来源完整集合展示，读取器不施加旧八证券合同。

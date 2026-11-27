@@ -84,7 +84,7 @@ BUY首次prepared在该最终事务再次核资金与全部原预留，覆盖原
 
 ## ASA-5 实际成交、终态、费用与重启
 
-`apply_fill(FillFact)`仅接受已绑定原command的原成交标识/证券/方向/量/价格/金额/SHA。按派发前固定的child归属分配，实际份额、金额、费用各自守恒。原fill ID沿Native稳定金融身份，跨query-result/derived-facts的证明SHA可合法不同：同经济字段只追加source_proofs，保留首份source_sha256，不重复分配份额或本金。未知费用/执行时钟可沿后继真实证明补全；两个已知值冲突时拒绝。经济冲突持久留证后抛`fill_economic_conflict`，同冲突重放仍失败，不会被当作已完成。
+`apply_fill(FillFact)`仅接受已绑定原command的原成交标识/证券/方向/量/价格/金额/SHA。按派发前固定的child归属分配，实际份额、金额、费用各自守恒。原fill ID沿Native稳定金融身份，跨query-result/derived-facts的证明SHA可合法不同：同经济字段只追加source_proofs，保留首份source_sha256，不重复分配份额或本金。未知费用/执行时钟可沿后继真实证明补全；两个已知值冲突时拒绝。经济冲突持久留证后抛`fill_economic_conflict`，同冲突重放仍失败，不会被当作已完成。柜台已确认的成交使用原成交时刻及所属交易日。校验时区、源交易日及原委托身份，保留原成交时间与重复冲突证据。Windows 当前时间不参与已发生事实入账；交易日历和未成交委托的授权仍沿原入口核验。
 
 买入明确settlement_day；卖出只消费本策略可卖份额。成交事实晚于目标更改仍归原计划。unknown child仍可接收经原owner核同的真实D。CNY/份价及金额格式在本模块保持严格Decimal合同；Source double尾差的可证明规范化归接收适配器，原raw JSON及Source SHA保留在inbox，明显非档价格或亚分金额不能普通舍入。
 

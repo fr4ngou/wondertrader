@@ -691,7 +691,9 @@ class RetainedStrategy:
             check();cycle=self.allocation_observation.opening_cycles.get(self.mapping[symbol])
             if cycle is None or cycle.status=='unknown' or cycle.opened_at is None or cycle.cycle_id is None or cycle.source_sha256 is None:return None
             origin=datetime.fromisoformat(cycle.opened_at)
-            _need(origin.tzinfo is not None and origin<=cutoff,'retained_allocation_cycle')
+            _need(origin.tzinfo is not None,'retained_allocation_cycle')
+            # 柜台交易时间晚于当前计算边界时，保留实际持仓，沿原路径等下一轮计算。
+            if origin>cutoff:return None
             value=dict(cycle_id=cycle.cycle_id,source_sha256=cycle.source_sha256)
             if cycle.status=='initial_inventory':value.update(status='initial_inventory',baseline_at=origin.isoformat())
             else:_need(cycle.status=='held','retained_allocation_cycle');value['opened_at']=origin.isoformat()

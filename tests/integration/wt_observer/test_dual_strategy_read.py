@@ -154,6 +154,29 @@ def test_fill_missing_actual_clock_and_wrong_scope(tmp_path):
     with pytest.raises(ValueError): project_strategy(wrapper(rows), strategy_id=NEW)
 
 
+def test_owned_fill_uses_broker_timestamp_even_when_ahead_of_snapshot(tmp_path, monkeypatch):
+    import pytest
+    from guanheng_app import strategy_allocation_projection as projection
+    rows = reports(make_book(tmp_path/'asa'))
+    allocation = rows[NEW]['allocation_observation']
+    allocation['observed_at'] = '2026-11-27T02:42:55.763+00:00'
+    fill = allocation['fills'][0]
+    fill.update(executed_at='2026-11-27T02:43:02+00:00', trading_day='2026-11-27')
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(allocation['observed_at']).astimezone(tz)
+
+    monkeypatch.setattr(projection, 'datetime', Clock)
+    published = projection.project_allocation(NEW, rows[NEW])
+    assert datetime.fromisoformat(published['observed_at']) == datetime.fromisoformat(allocation['observed_at'])
+    assert published['fills'][0]['source_time'] == fill['executed_at']
+    fill['trading_day'] = '2026-11-26'
+    with pytest.raises(ValueError):
+        projection.project_allocation(NEW, rows[NEW])
+
+
 def test_published_version_must_match_allocation_version(tmp_path):
     import pytest
     rows = reports(make_book(tmp_path/'asa'))

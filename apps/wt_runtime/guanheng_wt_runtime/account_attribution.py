@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 import math
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP, localcontext
 import sys
 from threading import RLock, local
@@ -526,10 +526,6 @@ class AttributionCoordinator:
             executed = datetime.strptime(str(body['trading_date']), '%Y%m%d').replace(
                 hour=tick//10000000, minute=tick//100000 % 100, second=tick//1000 % 100,
                 microsecond=tick % 1000*1000, tzinfo=ZoneInfo('Asia/Shanghai')).astimezone(timezone.utc)
-            # 柜台成交字段可按整秒取整；保留原时钟，等本机到达该时点后再应用。
-            ahead = executed - datetime.now(timezone.utc)
-            if timedelta(0) < ahead <= timedelta(seconds=1):
-                raise AttributionError('fill_clock_pending')
             settlement = self._settlement(day) if body['side'] == 'buy' else day
             amount = self._source_decimal(body['amount_cny'], '.01')
             applied_new_fill = self.allocation.apply_fill(FillFact(body['trade_id'], command.command_id,
@@ -597,8 +593,7 @@ class AttributionCoordinator:
             reason, recorded = self._record_event_failure(event_id, error, event.deadline)
             # O先于D或插入结果缺归属时，保留原事实等待核查。
             if not recorded or reason not in (
-                    'terminal_missing_fills', 'attribution_command_unmapped', 'attribution_wt_identity_missing',
-                    'fill_clock_pending'):
+                    'terminal_missing_fills', 'attribution_command_unmapped', 'attribution_wt_identity_missing'):
                 raise
             self._reconcile_pending = True
             return 'pending'

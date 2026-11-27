@@ -168,8 +168,14 @@ Status QmtHostEndpoint::read_snapshots(const std::vector<std::string>& codes,
                 original_error_=fail(ErrorCode::StaleSession,"qmt_host_source_changed");return original_error_;
             }
             try{
-                auto mapped=qmt_mapping::map_ticks(held_codes_,held_->result.data_json,profile_,source_,true);
-                if(!replaced)held_snapshots_=std::move(mapped);
+                std::string rejected_ohlc;
+                auto mapped=qmt_mapping::map_ticks(held_codes_,held_->result.data_json,profile_,source_,true,
+                                                   replaced?nullptr:&rejected_ohlc);
+                if(!replaced) {
+                    held_snapshots_=std::move(mapped);
+                    if(!rejected_ohlc.empty())
+                        held_status_.reason=snapshot_failure(qmt_mapping::SnapshotMappingError("ohlc",rejected_ohlc)).reason;
+                }
             }catch(const qmt_mapping::SnapshotMappingError& error){held_status_=snapshot_failure(error);}
         }
         mapped_=true;
@@ -208,6 +214,7 @@ Status QmtHostEndpoint::pump(std::size_t limit,std::uint32_t milliseconds)
         if(!status.ok())return status;
         // 已退订的旧请求仍须确认消费；完成后按本代订阅准入，不交付旧证券。
         if(original_codes!=batch)continue;
+        if(snapshot_rejection_.empty())snapshot_rejection_=std::move(status.reason);
         // 已确认消费的整批先记轮转进度；投递阶段用完预算也要让后续证券获得下轮机会。
         cursor_=(cursor_+size)%codes.size();
         i+=size;

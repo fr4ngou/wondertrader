@@ -409,7 +409,8 @@ def test_terminal_before_fill_then_replay_and_cross_source_fill_idempotence(tmp_
     assert book.pending_events(deadline=end()) == ()
 
 
-def test_broker_fill_clock_pending_keeps_original_event_and_replays(tmp_path, monkeypatch):
+@pytest.mark.parametrize("local_clock_lag", [0.269, 6.24, 12*3600])
+def test_broker_fill_keeps_source_clock_and_replays_once(tmp_path, monkeypatch, local_clock_lag):
     from datetime import timedelta
     from zoneinfo import ZoneInfo
     from guanheng_wt_runtime import account_allocation, account_attribution
@@ -423,7 +424,7 @@ def test_broker_fill_clock_pending_keeps_original_event_and_replays(tmp_path, mo
         def now(cls, tz=None):
             return current[0].astimezone(tz)
 
-    current = [executed - timedelta(milliseconds=269)]
+    current = [executed - timedelta(seconds=local_clock_lag)]
     monkeypatch.setattr(account_attribution, 'datetime', Clock)
     monkeypatch.setattr(account_allocation, 'datetime', Clock)
     fill = dict(command, source_kind='derived-facts', source_sha256='d'*64,
@@ -431,9 +432,10 @@ def test_broker_fill_clock_pending_keeps_original_event_and_replays(tmp_path, mo
                 quantity=20, price_cny='10.01', amount_cny='200.20',
                 trade_time=93102000, fee_cny=None)
     assert send(bridge, 8, fill)[0] == 0, bridge.failure
-    assert book.pending_events(deadline=end())[0].reason == 'fill_clock_pending'
-    assert book.view('new', deadline=end()).positions == ()
-    current[0] = executed + timedelta(milliseconds=100)
+    assert book.pending_events(deadline=end()) == ()
+    assert book.view('new', deadline=end()).positions[0].quantity == 20
+    assert book.strategy_observation('new', deadline=end()).opening_cycles[CODE].opened_at == executed.astimezone(timezone.utc).isoformat()
+    assert send(bridge, 8, dict(fill, source_kind='query-result', source_sha256='e'*64))[0] == 0, bridge.failure
     coordinator.replay_pending(deadline=end())
     assert book.pending_events(deadline=end()) == ()
     assert book.view('new', deadline=end()).positions[0].quantity == 20

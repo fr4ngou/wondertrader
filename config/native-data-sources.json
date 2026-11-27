@@ -695,11 +695,11 @@
         },
         "src/GuanhengData/QmtHostEndpoint.cpp": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtHostEndpoint.cpp",
-          "sha256": "9a1ec72911e642c72a96579d29ffc71a5b07fd905d2496695ca7c2155bf2cf5a"
+          "sha256": "a041af94ee5c9ed37067cf385add146f0b1597e041d08035dc4a57628ce02f3e"
         },
         "src/GuanhengData/QmtHostEndpoint.h": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtHostEndpoint.h",
-          "sha256": "4d93324ac4f90bf0a19a69c8b0f6f39ec4e8c2282ba061419d5b131bb70b2ebb"
+          "sha256": "01f93152f28f96a470ed9d966b2950012100deddc13401df1917668eb252abf9"
         },
         "src/GuanhengData/QmtHttpClient.cpp": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtHttpClient.cpp",
@@ -719,7 +719,7 @@
         },
         "src/GuanhengData/QmtPollingParser.cpp": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtPollingParser.cpp",
-          "sha256": "b06ecc94ad1fc3faccb7795fe8c98634e49165ec7418002f83dc1314f8cdcae3"
+          "sha256": "e860dca52467522082b4ec7dbd4bcc5fe47a88ec985e577321e6e31513a3ff29"
         },
         "src/GuanhengData/QmtPollingParser.h": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtPollingParser.h",
@@ -727,11 +727,11 @@
         },
         "src/GuanhengData/QmtTickMapping.cpp": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtTickMapping.cpp",
-          "sha256": "d1567ec7b9d098561a66c01625964bf1a1debc31fa26d784e248275b741f9bd4"
+          "sha256": "c801247b06c6059b7a28f412cb9da0028947819df88b646e31c2e0bcd8be65e3"
         },
         "src/GuanhengData/QmtTickMapping.h": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtTickMapping.h",
-          "sha256": "a4e0dcc5f3a8033329cb991cd85f12cb97f41b07b11be9ffd4597dc4f3532d57"
+          "sha256": "b4965e7f9710648379f050e2ad5ae781a7bbb2b3a3177ea458a005d8ecddbd6f"
         },
         "src/GuanhengData/ReaderHttpClient.h": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/ReaderHttpClient.h",

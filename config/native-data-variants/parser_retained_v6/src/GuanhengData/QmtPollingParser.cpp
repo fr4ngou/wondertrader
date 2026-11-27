@@ -223,6 +223,7 @@ class PollingEndpoint final : public IMarketEndpoint
     bool transport_rebound_; // 跨已认证传输只承认更新的快照时间。
     std::function<void(wtp::WTSLogLevel,const Status&,const char*)> report_;
     std::string waiting_; // 同一轮询等待只在进入、原因变化和合格行情恢复时记录。
+    std::string invalid_snapshot_; // 相同异常连续出现时，仅记录一次。
 public:
     PollingEndpoint(std::shared_ptr<IMarketEndpoint> source, std::function<bool(const std::string&)> admit,
         std::map<std::string, MarketSnapshot>& accepted, std::string& recovering_symbol, std::size_t maximum,
@@ -287,6 +288,14 @@ public:
     Status pump(std::size_t count,std::uint32_t budget) override
     {
         auto status=source_->pump(count,budget);
+        if(retained_) {
+            if(auto* host=dynamic_cast<QmtHostEndpoint*>(source_.get())) {
+                auto rejected=host->take_snapshot_rejection();
+                if(rejected!=invalid_snapshot_ && !rejected.empty())
+                    report_(wtp::LL_WARN,{ErrorCode::InvalidInput,rejected},"skip_invalid_snapshot");
+                if(!rejected.empty() || status.ok())invalid_snapshot_=std::move(rejected);
+            }
+        }
         const bool original_pending=status.code==ErrorCode::Pending && (status.reason=="qmt_host_original_snapshot_pending"
             || status.reason=="qmt_host_original_consumption_pending");
         const bool next_poll=status.code==ErrorCode::Pending && (status.reason=="qmt_read_retention_held_responsibility"
