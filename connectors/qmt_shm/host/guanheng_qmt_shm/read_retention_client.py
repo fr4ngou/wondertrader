@@ -193,9 +193,9 @@ class RetainedReadClient:
                 raise RetainedReadPending('read_retention_capacity_unavailable')
             if value['retained'] < value['capacity']:
                 return
-            # MDP可在原准入D内等待正常在途/消费；未知责任始终立即交回原owner。
-            # 默认消费者保持原即刻Pending行为，不改变票据或SDK截止。
-            if value['held_unknown'] or (not self.wait_for_active_capacity and
+            # 持续批读可以等待已确认票据自然结束，混存的未知责任仍由原owner保留。
+            can_wait_for_release = self.wait_for_active_capacity and value.get('awaiting_ticket_end', 0) > 0
+            if (value['held_unknown'] and not can_wait_for_release) or (not self.wait_for_active_capacity and
                     (value['awaiting_consumer'] or value['queued_or_running'])):
                 raise RetainedReadPending('read_retention_held_responsibility')
             time.sleep(min(self.poll_seconds, max(0, deadline-time.monotonic())))

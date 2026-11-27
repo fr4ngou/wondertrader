@@ -40,6 +40,8 @@ ticket 恰有 `schema,epoch,expires_ms`；schema=`qmt.read-ticket.v1`，epoch �
 
 `RetainedReadClient(transport,*,clock=None,lifetime_ms=...,poll_seconds=...)` 使用既有 transport.exchange/plan/rpc_budget；`read(operation,arguments,slot,*,deadline)` 返回原 `request_id,requested_at,received_at,reply`，`prepare(...)` 为同一读取调用的别名。slot 在 POST 前落盘，原完整结果在 consumed 前落盘；每个 slot 只代表一个原请求，后续业务周期使用新 slot。显式已拒绝准入可返回同 ID 待重新提交；任何通信未知后只查询原 ID。
 
+独立日线批读沿原 `wait_for_active_capacity` 模式等待新槽。满额时，只要还有已确认消费且待票据结束的记录，允许在原调用截止内继续等该容量释放，即使同一队列也保存着未知结果。没有此类可回收记录时，满额且存在未知结果仍返回待定。原容量、票据期限、未知请求身份及默认读取策略继续沿原契约。
+
 公共纯函数 `guanheng_qmt_shm_agent.read_retention.result_confirmed(reply)` 为 Host 和消费者唯一分类：`ok=true`，或固定调用前拒绝码 `preparation_not_executed,queue_timeout,source_binding_changed,queue_full,invalid_arguments,capability_unavailable`。其他失败全部保持未知。Client 未确认/未知抛 `RetainedReadPending`，明确失败抛 `RetainedReadFailure`；完整终态仍先持久保存。AWP 与 HPR 将未知、Pending 及原 ID 查询的 404/410 映射原 SourcePending，保持原 capture/slot/ID。对于已明确未执行或拒绝的失败，原业务 owner 可结束本次观察并开始下一次独立观察；Client 自身不创建替代 ID，也不自动重派原请求。
 
 原 POST 若得到 Host 明确的受理前 400（固定码 `invalid_arguments` 或 `read_ticket_ended`），Client 在同一 slot 保存独立 `admission_rejection`：恰为 `schema,request_id,request_body_sha256,status,error_code,observed_at`，schema=`qmt.read-admission-rejection.v1`、status=400、observed_at 为外部实际收到该拒绝的 UTC 时间。该记录属于外部消费方，不伪造原生 result；原 result 保持 null，调用抛 RetainedReadFailure。以后重读同 slot 继续该失败，不再 POST。Host 对新票据原 epoch 结束或原期限结束细化返回 read_ticket_ended。网络未知、其他无法确认受理的响应、原 ID 的 404/410、未知终态仍保持 Pending；不能从无记录推未执行，不能反推补写旧失败 slot 的拒绝记录。业务 owner 决定下一次独立观察，Client 不创建替代 ID。

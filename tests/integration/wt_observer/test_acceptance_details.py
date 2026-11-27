@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / 'apps/guanheng'))
 from fastapi.testclient import TestClient
 from guanheng_app.app import create_app
 from guanheng_app.settings import ConsoleSettings
+from pytest import MonkeyPatch
 
 
 class DetailsAcceptance(unittest.TestCase):
@@ -93,7 +94,8 @@ class DetailsAcceptance(unittest.TestCase):
         self.assertNotIn('market-instance',json.dumps(value))
 
     def test_invalid_extra_catalog_keeps_primary_instance_readable(self):
-        with patch.dict('os.environ',{'GUANHENG_WT_INSTANCE_CATALOG':'relative.json'}):
+        with MonkeyPatch.context() as env:
+            env.setenv('GUANHENG_WT_INSTANCE_CATALOG', 'relative.json')
             with TestClient(create_app(ConsoleSettings())) as client:
                 response=client.get('/v1/ui/wt-instances')
                 self.assertEqual(response.status_code,200)

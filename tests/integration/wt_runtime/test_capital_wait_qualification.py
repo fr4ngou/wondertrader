@@ -13,6 +13,7 @@ from unittest.mock import patch
 from guanheng_wt_runtime.execution_configured import RetainedStrategy
 from guanheng_wt_runtime.execution_strategy import BrokerObservationValue
 from guanheng_wt_runtime import strategy_capital as capital
+from pytest import MonkeyPatch
 
 
 @dataclass(frozen=True)
@@ -148,9 +149,10 @@ class CapitalWaitQualification(unittest.TestCase):
             'metadata': {'qualification': 'NativeVerified'},
             'snapshots': [dict(symbol='SSE.510500', date=int(source.strftime('%Y%m%d')),
                 action_time=int(source.strftime('%H%M%S'))*1000, source_time_verified=True, price=1.25)]})
-        with patch.dict('os.environ', TEST_CAPITAL_QUOTES='test-read-token'), \
+        with MonkeyPatch.context() as env, \
                 patch('guanheng_market_client.MarketClient') as client, \
                 patch.object(strategy, '_retained_initial_valuation', side_effect=TimeoutError) as history:
+            env.setenv('TEST_CAPITAL_QUOTES', 'test-read-token')
             client.return_value.quotes_query.return_value = reply
             self.assertIs(strategy._read_initial_capital(context, broker), reply)
             history.assert_not_called()
@@ -175,9 +177,10 @@ class CapitalWaitQualification(unittest.TestCase):
             return proof
 
         with patch('guanheng_wt_runtime.execution_configured.time.monotonic', side_effect=lambda: clock[0]), \
-                patch.dict('os.environ', TEST_CAPITAL_QUOTES='test-read-token'), \
+                MonkeyPatch.context() as env, \
                 patch('guanheng_market_client.MarketClient') as client, \
                 patch.object(strategy, '_retained_initial_valuation', side_effect=retained) as history:
+            env.setenv('TEST_CAPITAL_QUOTES', 'test-read-token')
             def quotes(_symbols):
                 timeout(**client.call_args.kwargs)
             client.return_value.quotes_query.side_effect = quotes
