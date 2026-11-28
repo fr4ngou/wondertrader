@@ -1,5 +1,6 @@
 #include "QmtHostEndpoint.h"
 #include "QmtTickMapping.h"
+#include "../GuanhengCommon/BoundedSignedHttp.h"
 #include <algorithm>
 #include <chrono>
 #include <iterator>
@@ -26,6 +27,22 @@ bool retryable_snapshot(const Status& status){
         if(status.reason==prefix||status.reason.compare(0,prefix.size()+1,prefix+":")==0)return true;
     }
     return false;
+}
+Status confirmed_snapshot_status(const QmtBoundResult& original,Status status)
+{
+    if(!original.result.terminal||original.result.remote_ok
+        ||status.code!=ErrorCode::IoError||status.reason!="qmt_host_native_operation_failed")return status;
+    rapidjson::Document body;
+    // 此处已确认消费。只从已核验的原结果提取可公开错误码，未知结果保留原处置。
+    if(!parse_bounded_qmt_json(original.native_result_json,body,original.native_result_json.size())
+        ||!body.IsObject()||!body.HasMember("error_code")||!body["error_code"].IsString())return status;
+    const auto& code=body["error_code"];
+    const std::string reason(code.GetString(),code.GetStringLength());
+    if(reason=="queue_timeout"||reason=="queue_full"||reason=="source_binding_changed")
+        return {ErrorCode::Pending,"qmt_host_snapshot_terminal_retry:"+reason};
+    if(reason=="invalid_arguments"||reason=="capability_unavailable"||reason=="preparation_not_executed")
+        return {ErrorCode::IoError,"qmt_host_snapshot_terminal_failed:"+reason};
+    return status;
 }
 std::uint32_t remaining(std::chrono::steady_clock::time_point until)
 {
@@ -185,7 +202,7 @@ Status QmtHostEndpoint::read_snapshots(const std::vector<std::string>& codes,
         return fail(ErrorCode::Pending,"qmt_host_original_consumption_pending");
     }
     // ACK前完整原结果和全部映射均在此owner；ACK丢失只重确认，不再次SDK读取。
-    snapshots=std::move(held_snapshots_);status=std::move(held_status_);
+    snapshots=std::move(held_snapshots_);status=confirmed_snapshot_status(*held_,std::move(held_status_));
     if(status.code==ErrorCode::StaleSession && status.reason=="qmt_host_transport_replaced_after_result")
         transport_replacement_pending_=true;
     held_.reset();held_codes_.clear();mapped_=false;return status;

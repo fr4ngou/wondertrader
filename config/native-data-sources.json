@@ -695,7 +695,7 @@
         },
         "src/GuanhengData/QmtHostEndpoint.cpp": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtHostEndpoint.cpp",
-          "sha256": "e393a161f83265215d814134e7cf1db5ffc6fe251080219b1cdf96576f037ea0"
+          "sha256": "291b16b003f18efe32d28d1e108eae4e7eff47239d671f166127e98f0a07c4b6"
         },
         "src/GuanhengData/QmtHostEndpoint.h": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtHostEndpoint.h",
@@ -719,7 +719,7 @@
         },
         "src/GuanhengData/QmtPollingParser.cpp": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtPollingParser.cpp",
-          "sha256": "6598b664e0d1c5cd5c06fcf45e31c0ba1c781c75c1d455b33f45130bdd95dda3"
+          "sha256": "3e5a306257a42b70dc3f39d53af077fd7e492d5e807148267f4389a8e0ce1142"
         },
         "src/GuanhengData/QmtPollingParser.h": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtPollingParser.h",

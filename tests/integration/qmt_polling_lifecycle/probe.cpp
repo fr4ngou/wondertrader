@@ -60,6 +60,16 @@ SourceSession QmtHostReadClient::session()const{return client_ready?source():Sou
 Capability QmtHostReadClient::capability()const{return {client_ready,Qualification::DevelopmentVerified,"synthetic"};}
 QmtBoundResult QmtHostReadClient::read_full_tick(const std::string&,std::uint32_t){
  QmtBoundResult out;++reads;
+ if(mode>=19){
+  if(reads>2){out.result.status={ErrorCode::Pending,"qmt_read_retention_held_responsibility"};return out;}
+  ++sdk_reads;
+  if(reads==1){
+   out.receipt.request_body="original-request";out.result.status={ErrorCode::Timeout,"qmt_http_deadline"};return out;
+  }
+  require(confirms==2,"next read preceded confirmation of the original terminal result");
+  out.receipt.request_body="next-request";out.result.data_json=snapshot;
+  out.snapshot_consumption_ready=true;return out;
+ }
  if(mode==17){
   if(reads==2){out.result.status={ErrorCode::IoError,"qmt_http_remote_failure:410"};return out;}
   ++sdk_reads;out.receipt.request_body="original-request";out.result.data_json=snapshot;
@@ -110,10 +120,23 @@ QmtBoundResult QmtHostReadClient::resume(const QmtBoundReceipt& receipt,std::uin
  ++resumes;require(receipt.request_body=="original-request" && sdk_reads==1,"original request changed");
  QmtBoundResult out;out.receipt=receipt;
  if(mode==16){out.result.status={ErrorCode::Pending,"qmt_host_snapshot_ticket_ended"};return out;}
+ if(mode>=19){
+  out.result.status={ErrorCode::IoError,"qmt_host_native_operation_failed"};
+  out.result.terminal=true;
+  out.native_result_json=mode==19?R"({"error_code":"queue_timeout"})":R"({"error_code":"invalid_arguments"})";
+  out.snapshot_consumption_ready=true;return out;
+ }
  out.result.data_json=snapshot;out.snapshot_consumption_ready=true;return out;
 }
 Status QmtHostReadClient::confirm_full_tick(const QmtBoundResult& value,std::uint32_t){
  ++confirms;
+ if(mode>=19){
+  if(confirms<=2){
+   require(value.receipt.request_body=="original-request" && reads==1,"wrong original terminal confirmation");
+   if(confirms==1)return {ErrorCode::Timeout,"qmt_http_deadline"};
+  }else require(value.receipt.request_body=="next-request","wrong next quote confirmation");
+  return {};
+ }
  if(mode==16)require(value.receipt.request_body=="next-request","expired snapshot acknowledged");
  else if(mode>=14 && (confirms==2||confirms==3)){
   require(value.receipt.request_body=="old-terminal-result" && reads==2 && sdk_reads==2,
@@ -126,7 +149,7 @@ Status QmtHostReadClient::drain_callbacks(std::uint32_t)noexcept{return {};}
 }
 int main(){
  _putenv_s("LIFECYCLE_QA_KEY","synthetic");_putenv_s("LIFECYCLE_QA_SECRET","synthetic");
- try{ for(mode=0;mode<19;++mode){
+ try{ for(mode=0;mode<21;++mode){
   new_connection=false;reads=0;resumes=0;confirms=0;sdk_reads=0;client_draining=false;allow_client_close=false;Spi spi;std::atomic<unsigned> factories{0};
   QmtPollingParser parser([&](const QmtHttpConfig& c,const QmtHttpProfile& p,Status& status){
    ++factories;auto endpoint=std::make_shared<QmtHostEndpoint>(std::make_shared<QmtHostReadClient>(c),p,1,true);
@@ -136,7 +159,7 @@ int main(){
   auto cfg=configuration();require(parser.init(cfg),"init");cfg->release();parser.registerSpi(&spi);
   wtp::CodeSet symbols;symbols.insert("SZSE.000001");parser.subscribe(symbols);require(parser.connect(),"connect");
   const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(2);
-  if(mode>=17){
+  if(mode==17||mode==18){
    while(!client_draining && std::chrono::steady_clock::now()<until)
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
    const auto during_logout=spi.logouts.load(),during_close=spi.closes.load();
@@ -191,6 +214,17 @@ int main(){
     resumed|=log.find("action=resumed")!=std::string::npos;
    }
    require(expired && resumed,"expiry and recovery diagnostics missing");
+  }else if(mode>=19){
+   if(mode==19){
+    require(spi.quotes==1 && closed==0 && factories==1,"terminal queue timeout stopped the receiver");
+    require(sdk_reads==2 && resumes==1 && confirms==3,"terminal failure was not consumed before the next quote");
+   }else{
+    require(spi.quotes==0 && closed==1 && sdk_reads==1 && confirms==2,"invalid arguments bypassed the terminal boundary");
+   }
+   const auto code=mode==19?"queue_timeout":"invalid_arguments";
+   bool recorded=false;
+   for(const auto& log:spi.logs)recorded|=log.find(code)!=std::string::npos;
+   require(recorded,"terminal source code was hidden in the practical diagnostic");
   }else if(mode<=6){
    require(factories==1,"unnecessary endpoint rebuild");
    require(spi.quotes==1 && closed==0 && sdk_reads==1,"safe wait did not recover exactly once");
