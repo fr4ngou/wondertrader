@@ -29,6 +29,49 @@ _TYPES = (FileNotFoundError, PermissionError, FileExistsError, TimeoutError,
           BrokenPipeError, ConnectionError, OSError, ValueError, TypeError,
           KeyError, RuntimeError, AssertionError, OverflowError, MemoryError, Exception)
 _RUNTIME_PACKAGE = Path(__file__).resolve().parent
+_MINUTE_TIMING_PREFIX = b'GH_MINUTE_TIMING '
+_MINUTE_TIMING_BYTES = 1024
+_MINUTE_PHASES = frozenset(('reference', 'scan_archive', 'schedule', 'resume_requests',
+    'expected_minutes', 'local_cache', 'source_history', 'publish_status',
+    'read_qmt_pages', 'read_local_dat', 'archive_import', 'archive_verify'))
+_MINUTE_OUTCOMES = frozenset(('idle', 'failed', 'complete', 'pending', 'reference_unavailable',
+    'source_unready', 'retry_wait', 'no_session', 'session_unavailable', 'native_already_complete',
+    'retained_consumed', 'retained_pending',
+    'retained_ticket_ended', 'source_local_pending', 'source_local_complete', 'source_local_incomplete',
+    'source_query_pending', 'source_window_complete', 'source_window_incomplete', 'Backpressure', 'Unavailable'))
+
+
+def _minute_recovery_timing(wire):
+    match = re.fullmatch(r'GH_MINUTE_TIMING ([0-9]{1,16}) ([0-9]{1,12}) '
+        r'((?:SSE|SZSE|BSE)\.[0-9]{6}|-) ([0-9]{4}-[0-9]{2}-[0-9]{2}|-) '
+        r'([A-Za-z_]{1,32}) (-|deadline|reply_pending|source_pending|source_budget|operation_failed) '
+        r'([0-9]{1,9}) ([0-9]{1,9}) ([0-9]{1,12}) ([0-9]{1,12}) '
+        r'(-|[a-z0-9_:,]{1,900})', wire)
+    if not match or match[5] not in _MINUTE_OUTCOMES:
+        return None
+    stages = []
+    if match[11] != '-':
+        items = match[11].split(',')
+        if len(items) > 16:  # 单轮固定阶段与有限子阶段，事件仍须在既有日志行预算内。
+            return None
+        for item in items:
+            stage = re.fullmatch(r'([a-z_]+):([0-9]{1,12}):([0-9]{1,12})', item)
+            if not stage or stage[1] not in _MINUTE_PHASES:
+                return None
+            stages.append(dict(phase=stage[1],  # 本轮实际运行的步骤。
+                               offset_ms=int(stage[2]),  # 相对本轮单调时钟起点的毫秒。
+                               elapsed_ms=int(stage[3])))  # 此步骤单调耗时，毫秒。
+    return dict(started_utc_ms=int(match[1]),  # 子进程事件起点，UTC epoch 毫秒，用于对时。
+                elapsed_ms=int(match[2]),  # 整轮单调耗时，毫秒。
+                symbol=None if match[3] == '-' else match[3],  # 本轮派发的证券。
+                trading_day=None if match[4] == '-' else match[4],  # 北京时间交易日。
+                outcome=match[5],  # 完成、未完、等待或失败的固定类别。
+                reason=None if match[6] == '-' else match[6],  # 来源等待、预算或操作故障的诊断类别。
+                queued=int(match[7]),  # 轮末未派发的已知窗口数。
+                retries=int(match[8]),  # 轮末已登记续查的窗口数。
+                retry_ms=int(match[9]),  # 已安排的重试等待或离最近到期的时间，毫秒。
+                ready_delay_ms=int(match[10]),  # 所选重试到期至实际派发的耗时，毫秒。
+                stages=stages)  # 实际执行顺序，独立子阶段不可叠加到父阶段。
 
 
 def _integer(value):
@@ -203,7 +246,7 @@ class ProcessEventLog:
     DEFAULT_BACKUPS = 3
     _structured_stderr = {
         'trade-host-process': (b'GH_TRADE_REPLY_INTERRUPTED ', b'GH_ACCOUNT_READ_FINISH ', b'GH_ACCOUNT_READ_IO '),
-        'qmt-quote-collector-process': (b'GH_COLLECTION_PROJECTION ',),
+        'qmt-quote-collector-process': (b'GH_COLLECTION_PROJECTION ', b'GH_MINUTE_MAINTENANCE ', _MINUTE_TIMING_PREFIX),
     }
 
     def __init__(self, root, control_id, component, *, max_bytes=DEFAULT_MAX_BYTES, backups=DEFAULT_BACKUPS):
@@ -370,6 +413,14 @@ class ProcessEventLog:
         # 只解析标准异常类别和Windows错误码；秘密出现在正文、普通输出或自定义
         # 异常类名时均丢弃。完整输出仅形成摘要，不写入日志或公开状态。
         line = raw.decode('utf8', errors='replace').strip()
+        if (index == 1 and self.component == 'qmt-quote-collector-process'
+                and raw.startswith(_MINUTE_TIMING_PREFIX) and len(raw) <= _MINUTE_TIMING_BYTES
+                and raw.endswith(b'\n')):
+            timing = _minute_recovery_timing(raw.removesuffix(b'\n').removesuffix(b'\r').decode('utf8', errors='replace'))
+            if timing is not None:
+                self._append('minute_recovery_timing', timing)
+                self._structured_bytes += len(raw)
+                return
         if index == 1 and self.component == 'qmt-quote-collector-process' and len(raw) <= 160 and raw.endswith(b'\n'):
             wire = raw.removesuffix(b'\n').removesuffix(b'\r').decode('utf8', errors='replace')
             projection = re.fullmatch(r'GH_COLLECTION_PROJECTION (status|coverage|minute-maintenance)\.json '
@@ -380,6 +431,16 @@ class ProcessEventLog:
                     level='INFO' if recovered else 'ERROR', file=projection[1]+'.json',
                     exception_type=projection[3], winerror=int(projection[4]) if projection[4] not in (None, '-') else None,
                     errno=int(projection[5]) if projection[5] not in (None, '-') else None))
+                self._structured_bytes += len(raw)
+                return
+            maintenance = re.fullmatch(r'GH_MINUTE_MAINTENANCE (start|scan|step)_'
+                r'(recovered|failed ([a-zA-Z]{1,32}) (-|[0-9]{1,5}) (-|[0-9]{1,5}))', wire)
+            if maintenance and (maintenance[3] is None or maintenance[3] in self._exceptions):
+                recovered = maintenance[3] is None
+                self._append('minute_maintenance_recovered' if recovered else 'minute_maintenance_failed', dict(
+                    level='INFO' if recovered else 'ERROR', phase=maintenance[1],
+                    exception_type=maintenance[3], errno=int(maintenance[4]) if maintenance[4] not in (None, '-') else None,
+                    winerror=int(maintenance[5]) if maintenance[5] not in (None, '-') else None))
                 self._structured_bytes += len(raw)
                 return
         if index == 1 and self.component == 'trade-host-process' and len(raw) <= 160 and raw.endswith(b'\n'):
@@ -452,8 +513,9 @@ class ProcessEventLog:
                 return self._sizes[index]
             pending = self._pending[index]
             # 仅暂缓可能的固定诊断帧；无效整行或超长仍回到原输出预算。
-            provisional = len(pending) if len(pending) <= 160 and any(
-                prefix.startswith(pending) or pending.startswith(prefix) for prefix in prefixes) else 0
+            provisional = len(pending) if any(
+                len(pending) <= (_MINUTE_TIMING_BYTES if prefix == _MINUTE_TIMING_PREFIX else 160)
+                and (prefix.startswith(pending) or pending.startswith(prefix)) for prefix in prefixes) else 0
             return self._sizes[index] - self._structured_bytes - provisional
 
     def finish(self, index):

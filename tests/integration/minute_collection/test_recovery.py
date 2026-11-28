@@ -62,6 +62,29 @@ class RecoverySelectionTests(unittest.TestCase):
         with self.assertRaises(SourceSelectionConflict):
             select_sources([self.recovered], self.query, preferred_ranges=preferences)
 
+    def test_bad_published_day_leaves_other_days_and_original_rows_readable(self):
+        market = RecoveredSourceMarket.__new__(RecoveredSourceMarket)
+        market.owner, market.closed = threading.get_ident(), False
+        market.clock, market.maximum = lambda: 0, 65536
+        market.producer = {'preparation': {'timeout_seconds': 2, 'max_bytes': 1024}}
+        market.base, market.repository, market.reader = Mock(), Mock(), Mock()
+        market.repository.root.exists.return_value = False
+        other = data('other-recovery', [(202611040932, 5)])
+        bad = ('older', dict(query={'from': 202611030931, 'to': 202611031500},
+            published={'reconciled_day': self.preferences[0]}))
+        healthy = ('newer', dict(query={'from': 202611040931, 'to': 202611041500}, published={}))
+        market.repository.find.return_value = [bad, healthy], {}
+        market.reader.batches.side_effect = [FileNotFoundError('older archive disappeared'), [other]]
+        original = dict(api_version=API_VERSION, status=dict(code='Unavailable', reason='fixture'), data={})
+        market.base.source_batches.return_value = original, [self.raw]
+        request = dict(api_version=API_VERSION, action='history.source-query', request=self.query)
+        reply = market.call(request)
+        self.assertEqual(reply['status']['code'], 'Ok')
+        self.assertEqual([item['minute'] for item in reply['data']['bars']],
+                         [202611030932, 202611040931, 202611040932])
+        self.assertEqual(reply['data']['observation']['state'], 'Partial')
+        self.assertIn('20261103', reply['data']['observation']['reason'])
+
     def test_recovery_receipt_budget_preserves_only_verified_native_rows(self):
         market = RecoveredSourceMarket.__new__(RecoveredSourceMarket)
         market.owner = threading.get_ident()
@@ -94,7 +117,8 @@ class RecoverySelectionTests(unittest.TestCase):
         market.base.source_batches.return_value = original, [self.raw, self.recovered]
         self.assertEqual(market.call(request)['status']['code'], 'Conflict')
         market.repository.find.side_effect = ValueError('invalid receipt identity')
-        self.assertEqual(market.call(request)['status']['code'], 'Unavailable')
+        market.base.source_batches.return_value = original, [self.raw]
+        self.assertEqual(market.call(request)['data']['bars'], self.raw['bars'])
 
 
 class SharedCalendarTests(unittest.TestCase):

@@ -9,6 +9,8 @@ from itertools import chain
 import os
 from pathlib import Path
 import re
+import logging
+import shutil
 import threading
 import time
 from uuid import uuid4
@@ -20,7 +22,7 @@ from ..guanheng_market_client import API_VERSION,MarketUnavailable,validate_requ
 from .models import IntegrationUnavailable
 from .qmt_minute_import import import_dataset,_Native
 from .source_market import NativeSourceMarket,create_native_source_market
-from .quote_collection_service import _inspect,_read
+from .quote_collection_service import MinuteRecoveryTiming, _inspect, _read
 from .source_history_transport import BoundHistorySource,SourcePending,require
 from .source_history_reads import HistoryReadOperations, READ_TICKET_ENDED, retained_resume_state
 from .source_history_selection import select_sources,SourceSelectionConflict
@@ -28,6 +30,7 @@ from .source_history_repository import PreparedHistoryRepository,PreparedHistory
 from . import source_history_followup as followup
 
 SHANGHAI=timezone(timedelta(hours=8))
+_LOG = logging.getLogger(__name__)
 
 
 class SourcePreparationBudget(ValueError):
@@ -56,7 +59,10 @@ class SourcePreparingMarket:
     def __init__(self,configuration,*,environ=None,clock=time.monotonic,wall_clock=time.time,transport_port=None):
         self.owner=threading.get_ident();self.base=self.overlay=self.lock=self.published_reader=None
         self.overlay_key=None;self.closed=False;self.clock=clock;self.wall_clock=wall_clock
-        self._retained_resume_paths=None  # 可重建原窗口扫描游标；原请求责任仍由窗口及slot持有。
+        self._retained_resume_paths=None  # 启动时逐批扫描，原请求责任仍由窗口及slot持有。
+        self._retained_scan_complete=False  # 已读完旧注册目录，后续只复查具体窗口。
+        self._retained_revisit={}  # 原读取待接续窗口，按登记顺序推进。
+        self.on_pending_day=None  # 维护创建线程用同一启动扫描恢复尚未派发的缺口。
         try:
             require(type(configuration)is dict and set(configuration)=={'mode','base','preparation'}and configuration['mode']=='source-preparing')
             self.base_configuration=configuration['base'];c=configuration['preparation']
@@ -74,7 +80,7 @@ class SourcePreparingMarket:
                 else'qmt.source-history-preparation-receipt.v3'if c.get('retained_reads',False)
                 else'qmt.source-history-preparation-receipt.v2'if self.follow else'qmt.source-history-preparation-receipt.v1')
             for key,maximum in [('max_windows',1000000 if self.partitioned else 1024),('max_window_minutes',7200),('max_pages',128),
-                    ('max_rows',100000),('max_bytes',67108864),('overlay_cache_bars',1000000),('max_import_attempts',16)]:
+                    ('max_rows',100000),('max_bytes',67108864),('overlay_cache_bars',1000000)]:
                 require(type(c[key])is int and 1<=c[key]<=maximum)
             require(type(c['timeout_seconds'])in(int,float)and .1<=c['timeout_seconds']<=30)
             # 正式配置省略symbols，查询按来源支持的市场进入补齐。
@@ -102,7 +108,8 @@ class SourcePreparingMarket:
                 fcntl.flock(self.lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             self.repository=PreparedHistoryRepository(self.root,self.identity,self.receipt_schema,
                 c['max_windows'],partitioned=self.partitioned)
-            self.window_count=self.repository.count()  # 唯一写owner启动核实；新增窗口递增，避免逐次扫描全市场。
+            self.window_count=sum(1 for _ in self.repository.directories(on_unavailable=self._receipt_error))
+            # 唯一写owner启动核实；新增窗口递增，避免逐次扫描全市场。
             self.source=BoundHistorySource(c['host'],environ=environ,clock=clock,transport_port=transport_port)
             self.reads=HistoryReadOperations(self.source,self.root,retained=c.get('retained_reads',False))
             helper=Path(c['helper']['library'])
@@ -141,58 +148,107 @@ class SourcePreparingMarket:
                         require(record['request']['operation_id']=='market.history_1m')
                         yield record
 
+    @staticmethod
+    def _receipt_error(path, error):
+        _LOG.warning('minute receipt resume failed: window=%s error=%s errno=%s winerror=%s',
+                     path.name, type(error).__name__, getattr(error, 'errno', None), getattr(error, 'winerror', None))
+
     def resume_read_responsibility(self,deadline,*,maximum_windows=64):
         """跨滚动日期续核原已派发读取；至多一个原ID，不产生新Source请求。"""
         self._check()
         require(type(maximum_windows)is int and 1<=maximum_windows<=64)
         if not self.c.get('retained_reads',False):
             return retained_resume_state('idle')
-        if self._retained_resume_paths is None:
-            self._retained_resume_paths=iter(self.repository.directories())
-        scan_deadline=min(deadline,self.clock()+1)
-        scanned=0
-        while scanned<maximum_windows and self.clock()<scan_deadline:
-            directory=next(self._retained_resume_paths,None)
-            if directory is None:
-                self._retained_resume_paths=None
-                return retained_resume_state('idle',scanned_windows=scanned)
-            scanned+=1
-            path=directory/'receipt.json'
-            if not path.exists():continue
-            state=decode(_read(path,self.c['max_bytes']))
-            require(state['schema']==self.receipt_schema and state['configuration_sha256']==self.identity
-                    and self.repository.directory(state['query'])[1]==directory)
-            for record in self._retained_records(state):
-                if record.get('consumed')is True or record.get('retained_slot')is None:continue
-                arguments=record['request']['arguments'];query=state['query']
-                symbol=query['code']+('.SH'if query['exchange']=='SSE'else'.SZ')
-                require(arguments['symbol']==symbol and str(query['from'])+'00'<=arguments['start_time']
-                        <=arguments['end_time']<=str(query['to'])+'00')
-                rid=record['request'].get('request_id')
-                try:
-                    result=self.reads.resume_existing(record,lambda:self._save(directory,state),deadline)
-                except SourcePending:
-                    return retained_resume_state('pending',record['request'].get('request_id')or rid,scanned)
-                if result is not None:
-                    return dict(result,scanned_windows=scanned)
-        return retained_resume_state('scanning',scanned_windows=scanned)
+        if self._retained_resume_paths is None and not self._retained_scan_complete:
+            self._retained_resume_paths = iter(self.repository.directories(on_unavailable=self._receipt_error))
+        scan_deadline = min(deadline, self.clock() + 1)
+        scanned = 0
+        while scanned < maximum_windows and self.clock() < scan_deadline:
+            if not self._retained_scan_complete:
+                directory = next(self._retained_resume_paths, None)
+                if directory is None:
+                    self._retained_scan_complete = True
+                    continue
+            elif self._retained_revisit:
+                directory = next(iter(self._retained_revisit))
+                del self._retained_revisit[directory]
+            else:
+                return retained_resume_state('idle', scanned_windows=scanned)
+            scanned += 1
+            path = directory / 'receipt.json'
+            if not path.exists():
+                continue
+            try:
+                state = decode(_read(path, self.c['max_bytes']))
+                query = state['query']
+                require(state['schema'] == self.receipt_schema and state['configuration_sha256'] == self.identity
+                        and self.repository.directory(query)[1] == directory)
+                symbol = query['code'] + ('.SH' if query['exchange'] == 'SSE' else '.SZ')
+                if state.get('maintenance_open') and getattr(self, 'on_pending_day', None) is not None:
+                    self.on_pending_day(query['exchange'] + '.' + query['code'], stamp(query['from']).date().isoformat())
+                for record in self._retained_records(state):
+                    if record.get('consumed') is True or record.get('retained_slot') is None:
+                        continue
+                    arguments = record['request']['arguments']
+                    require(arguments['symbol'] == symbol and str(query['from']) + '00' <= arguments['start_time']
+                            <= arguments['end_time'] <= str(query['to']) + '00')
+                    rid = record['request'].get('request_id')
+                    try:
+                        result = self.reads.resume_existing(record, lambda: self._save(directory, state), deadline)
+                    except SourcePending:
+                        self._retained_revisit[directory] = None
+                        return retained_resume_state('pending', record['request'].get('request_id') or rid, scanned)
+                    if result is not None:
+                        self._retained_revisit[directory] = None
+                        return dict(result, scanned_windows=scanned)
+            except OSError as error:
+                self._receipt_error(directory, error)
+                self._retained_revisit[directory] = None
+                return retained_resume_state('unavailable', scanned_windows=scanned)
+            except (ValueError, KeyError, TypeError) as error:
+                # 保留坏回执，续查下一窗口，防止一个档案拖住全部窗口。
+                self._receipt_error(directory, error)
+        return retained_resume_state('scanning', scanned_windows=scanned)
+
+    def native_day_complete(self, query, grid):
+        """重启后优先确认原生文件是否已经自然补齐，使用实际可读分钟。"""
+        request = dict(api_version=API_VERSION, action='history.source-query', request=query)
+        _, batches = self.base.source_batches(request)
+        selected = select_sources(batches, query)
+        return selected is not None and [row['minute'] for row in selected['bars']] == grid
+
+    def track_maintenance_day(self, query, *, pending):
+        """待处理状态沿原准备窗口持久化，首次发现时不生成来源请求。"""
+        _, directory, state = self._state(query, maintenance_open=pending)
+        if bool(state.get('maintenance_open')) != pending:
+            state['maintenance_open'] = pending  # 该窗口仍待通过原生回读验收。
+            self._save(directory, state)
+        if not pending:
+            self._remember_unfinished_reads(directory, state)
+
+    def _remember_unfinished_reads(self, directory, state):
+        # 本地补齐可能早于QMT送回原结果。归档成功各自保留原已派发读取的交接责任。
+        if (self.c.get('retained_reads') and directory not in self._retained_revisit
+                and any(record.get('retained_slot') is not None and record.get('consumed') is not True
+                        for record in self._retained_records(state))):
+            self._retained_revisit[directory] = None
 
     def _save(self,directory,state):
         raw = canonical(state)
         file_limit = min(self.c['max_bytes'], 16777216)  # 私有写入接口支持的最大单文件字节数。
         if len(raw) > file_limit:
             raise SourcePreparationBudget('window receipt exceeds byte budget')
-        count=temporary_count=0
-        for path in directory.iterdir():
-            count+=1;require(count<=2*self.c['max_import_attempts']+1)
-            if re.fullmatch(r'receipt-[0-9a-f]{32}\.tmp',path.name):
-                temporary_count+=1
-        require(temporary_count<self.c['max_import_attempts'])
         temporary=directory/('receipt-'+uuid4().hex+'.tmp')
-        write_private_new(temporary, raw, maximum_bytes=file_limit)
-        os.replace(temporary, directory/'receipt.json')
+        try:
+            write_private_new(temporary, raw, maximum_bytes=file_limit)
+            os.replace(temporary, directory/'receipt.json')
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                _LOG.warning('minute receipt scratch cleanup failed: window=%s', directory.name)
 
-    def _state(self,query):
+    def _state(self,query,*,maintenance_open=False):
         selected={key:query[key]for key in ('exchange','code','from','to')}
         key,directory=self.repository.directory(selected)
         if not directory.exists():
@@ -207,13 +263,14 @@ class SourcePreparingMarket:
         else:
             # 首收据提交前没有任何源调用。原子replace保留旧receipt；缺少最终
             # receipt且仅有首写临时文件，才有资格重建尚未派发的窗口。
-            count=0
             for path in directory.iterdir():
-                count+=1;require(count<=self.c['max_import_attempts'])
                 require(re.fullmatch(r'receipt-[0-9a-f]{32}\.tmp',path.name)is not None);_inspect(path)
+                path.unlink(missing_ok=True)
             state=dict(schema=self.receipt_schema,configuration_sha256=self.identity,
                 query=selected,window_id=str(uuid4()),before=None,prepare=None,after=None,published=None,empty=False,imports=[])
             if self.follow:state['follow_up']=None
+            if maintenance_open:
+                state['maintenance_open'] = True
             self._save(directory,state)
         return key,directory,state
 
@@ -236,6 +293,11 @@ class SourcePreparingMarket:
         return dict(profile,**source,dataset_version=profile['dataset_version']+':'+version)
 
     def _reads(self,state,phase,directory,symbol,start,end,deadline,*,holder=None,expected_binding=None):
+        with MinuteRecoveryTiming.detail('read_qmt_pages'):
+            return self._read_pages(state, phase, directory, symbol, start, end, deadline,
+                                    holder=holder, expected_binding=expected_binding)
+
+    def _read_pages(self,state,phase,directory,symbol,start,end,deadline,*,holder=None,expected_binding=None):
         save=lambda:self._save(directory,state)
         holder=state if holder is None else holder
         verified = holder.get('verified', False)
@@ -300,7 +362,7 @@ class SourcePreparingMarket:
     def _closed_grid(self,query):
         if not self.closed_day_recovery:return[]
         first,last=stamp(query['from']),stamp(query['to'])
-        if first.date()!=last.date()or last.date()>=datetime.now(SHANGHAI).date():return[]
+        if first.date()!=last.date():return[]
         expected=self.base.expected_minutes(query['exchange']+'.'+query['code'],first.date().isoformat())
         return expected if expected and query['from']==expected[0]and query['to']==expected[-1]else[]
 
@@ -327,10 +389,106 @@ class SourcePreparingMarket:
         published = state['published']
         if published is None or published.get('reconciled_day') is None:
             return 0
-        # 已有回执仍沿同一原生读口确认，避免把已丢失的归档标为恢复。
-        self._select(state['window_id'], published, symbol)
+        return self._reuse_published_day(state, window, query, grid, deadline) or 0
+
+    def _reuse_published_day(self, state, window, query, grid, deadline):
+        _, directory = self.repository.directory(window)
+        valid = self._published_day_valid(state, query, grid, deadline)
+        if valid is None:
+            return 0
+        if not valid:
+            if not self._repair_day(state, directory, query, grid, deadline):
+                return None
+        elif state.get('maintenance_open'):
+            state['maintenance_open'] = False
+            self._save(directory, state)
+        self._remember_unfinished_reads(directory, state)
+        return len(grid)
+
+    def observe_published_day(self, query, grid, proof=None):
+        """上次实际回读仍指向同样文件时保持证明；文件变化才重新读目标版本。"""
+        symbol = query['code'] + ('.SH' if query['exchange'] == 'SSE' else '.SZ')
+        if proof is not None:
+            published, files = proof
+            try:
+                if self.published_reader.archive_files(published, symbol) == files:
+                    return proof
+            except FileNotFoundError:
+                pass
+        deadline = self.clock() + self.c['timeout_seconds']
+        state = self.repository.read_window(query, deadline=deadline,
+            byte_budget=[self.c['max_bytes']], clock=self.clock)
+        published = state['published'] if state else None
+        if published and published.get('reconciled_day'):
+            valid = self._published_day_valid(state, query, grid, deadline)
+            if valid is None:
+                raise SourcePending('published minute reader temporarily unavailable')
+            if valid:
+                return published, self.published_reader.overlay_files
+        return None
+
+    def _published_day_valid(self, state, query, grid, deadline):
+        symbol = query['code'] + ('.SH' if query['exchange'] == 'SSE' else '.SZ')
+        try:
+            self._select(state['window_id'], state['published'], symbol)
+            return self._matches_published_grid(query, grid, deadline)
+        except (FileNotFoundError, ValueError):
+            return False
+
+    def _matches_published_grid(self, query, grid, deadline):
         result = self._selected_query(dict(api_version=API_VERSION, action='history.source-query', request=query), deadline)
-        return len(grid) if result['status']['code'] == 'Ok' and [row['minute'] for row in result['data']['bars']] == grid else 0
+        if result['status']['code'] != 'Ok':
+            return None
+        return [row['minute'] for row in result['data']['bars']] == grid
+
+    def _repair_day(self, state, directory, query, grid, deadline):
+        # 已归档窗口的原输入独立保留，修复无需重新请求 QMT。
+        previous = Path(state['published']['root']).parent
+        require(previous.parent == directory and previous.name in state['imports'])
+        frozen = previous / 'input'
+        try:
+            csv_bytes = _read(frozen / 'bars.csv', self.c['max_bytes'])
+            manifest = _read(frozen / 'manifest.json', self.c['max_bytes'])
+            expected = decode(manifest)['securities'][0]['chunks'][0]['sha256']
+            require(hashlib.sha256(csv_bytes).hexdigest() == expected)
+        except (FileNotFoundError, ValueError, KeyError, IndexError, TypeError):
+            return False  # 冻结输入已确认失效，允许从现有真实来源取得原值。
+        symbol = query['code'] + ('.SH' if query['exchange'] == 'SSE' else '.SZ')
+        manifest_path, store = self._import_target(state, directory, csv_bytes, manifest, replace_attempt=previous)
+        if self.clock() >= deadline:
+            raise SourcePending('minute archive repair deadline')
+        if not store.exists():
+            import_dataset(manifest_path, store, self.c['helper']['library'], self.c['helper']['sha256'],
+                max_bars=self.c['max_rows'], max_input_bytes=self.c['max_bytes'], max_total_bars=self.c['max_rows'])
+        raw = _read(store / 'qmt-import.json', self.c['max_bytes'])
+        published = dict(state['published'], root=str(store), import_receipt_sha256=hashlib.sha256(raw).hexdigest())
+        self._verify_candidate(state, directory, published, symbol, query, grid, deadline)
+        state['published'] = published
+        if state.get('maintenance_open'):
+            state['maintenance_open'] = False
+        self._save(directory, state)
+        return True
+
+    def _verify_candidate(self, state, directory, published, symbol, query, grid, deadline):
+        try:
+            self._select(state['window_id'], published, symbol)
+            match = self._matches_published_grid(query, grid, deadline)
+        except (FileNotFoundError, ValueError):
+            match = False
+        if match is None:
+            raise SourcePending('candidate minute reader temporarily unavailable')
+        if not match:
+            # 该根尚未发布。留下原输入和错误证据，下次重新创建当次输出。
+            root = Path(published['root'])
+            require(root == directory / state['imports'][-1] / 'store'
+                    and (state.get('published') is None or root != Path(state['published']['root'])))
+            _LOG.warning('discarding invalid unpublished minute archive: window=%s attempt=%s',
+                         directory.name, root.parent.name)
+            self.published_reader.close()
+            if root.exists():
+                _inspect(root, True)
+                shutil.rmtree(root)
+            raise SourcePending('invalid minute candidate will be rebuilt')
 
     def recover_local_day(self, query, grid, cache_root):
         """原窗口写入者用一次本地读取完成整日恢复；完整原收据可直接续用。"""
@@ -341,8 +499,12 @@ class SourcePreparingMarket:
         existing = self.repository.read_window(query, deadline=deadline,
             byte_budget=[self.c['max_bytes']], clock=self.clock)
         published = existing['published'] if existing is not None else None
+        replace_attempt = None
         if published is not None and published.get('reconciled_day') is not None:
-            return published['count']
+            count = self._reuse_published_day(existing, query, query, grid, deadline)
+            if count is not None:
+                return count
+            replace_attempt = Path(published['root']).parent
         symbol = query['code'] + ('.SH' if query['exchange'] == 'SSE' else '.SZ')
 
         def check():
@@ -350,16 +512,19 @@ class SourcePreparingMarket:
                 raise SourcePending('local source deadline')
 
         try:
-            rows, digest = read_minute_grid(cache_root, symbol, grid, check=check)
+            with MinuteRecoveryTiming.detail('read_local_dat'):
+                rows, digest = read_minute_grid(cache_root, symbol, grid, check=check)
         except (OSError, CacheExportError):
             return 0
         if not rows:
             return 0
         _, directory, state = self._state(query)
-        self._publish(state, directory, symbol, rows, None, deadline, local_digest=digest)
+        self._publish(state, directory, symbol, rows, None, deadline, local_digest=digest,
+                      replace_attempt=replace_attempt)
+        self._remember_unfinished_reads(directory, state)
         return state['published']['count']
 
-    def _publish(self,state,directory,symbol,rows,binding,deadline,*,local_digest=None):
+    def _publish(self,state,directory,symbol,rows,binding,deadline,*,local_digest=None,replace_attempt=None):
         # 本地原件完整性由核过的整日标签证明，无须等自然日翻页。
         complete = self.closed_day_recovery and (local_digest is not None or self._complete_rows(state,rows))
         if self.follow and self.closed_day_recovery and not complete and state['follow_up']is None:
@@ -378,19 +543,20 @@ class SourcePreparingMarket:
                            price_unit='unknown', volume_unit='unknown', amount_unit='unknown',
                            minute_boundary='unknown')  # 本地原值证据独立于在线RPC会话及其单位。
         manifest=canonical(dict(schema_version=2,profile=profile,securities=[dict(symbol=symbol,chunks=[dict(path='bars.csv',sha256=hashlib.sha256(csv_bytes).hexdigest())])]))
-        manifest_path,store=self._import_target(state,directory,csv_bytes,manifest)
-        if self.clock()>=deadline:raise SourcePending('source deadline')
-        if not store.exists():
-            import_dataset(manifest_path,store,self.c['helper']['library'],self.c['helper']['sha256'],
-                max_bars=self.c['max_rows'],max_input_bytes=self.c['max_bytes'],max_total_bars=self.c['max_rows'])
-        receipt=store/'qmt-import.json';raw=_read(receipt,self.c['max_bytes'])
-        verified=decode(raw)
-        require(verified['schema_version']==2 and verified['status']=='passed'and verified['profile']==profile
-            and verified['manifest_sha256']==hashlib.sha256(manifest).hexdigest()
-            and verified['helper_sha256']==self.c['helper']['sha256']and len(verified['securities'])==1
-            and verified['securities'][0]['symbol']==symbol and verified['securities'][0]['count']==len(rows))
-        if self.clock()>=deadline:raise SourcePending('native import returned after deadline')
-        published=dict(root=str(store),import_receipt_sha256=hashlib.sha256(raw).hexdigest(),count=len(rows))
+        with MinuteRecoveryTiming.detail('archive_import'):
+            manifest_path,store=self._import_target(state,directory,csv_bytes,manifest,replace_attempt=replace_attempt)
+            if self.clock()>=deadline:raise SourcePending('source deadline')
+            if not store.exists():
+                import_dataset(manifest_path,store,self.c['helper']['library'],self.c['helper']['sha256'],
+                    max_bars=self.c['max_rows'],max_input_bytes=self.c['max_bytes'],max_total_bars=self.c['max_rows'])
+            receipt=store/'qmt-import.json';raw=_read(receipt,self.c['max_bytes'])
+            verified=decode(raw)
+            require(verified['schema_version']==2 and verified['status']=='passed'and verified['profile']==profile
+                and verified['manifest_sha256']==hashlib.sha256(manifest).hexdigest()
+                and verified['helper_sha256']==self.c['helper']['sha256']and len(verified['securities'])==1
+                and verified['securities'][0]['symbol']==symbol and verified['securities'][0]['count']==len(rows))
+            if self.clock()>=deadline:raise SourcePending('native import returned after deadline')
+            published=dict(root=str(store),import_receipt_sha256=hashlib.sha256(raw).hexdigest(),count=len(rows))
         if local_digest is not None:
             published['local_cache_slice_sha256'] = local_digest  # 文件头与本次原始DAT片段的摘要。
         if complete:
@@ -398,20 +564,30 @@ class SourcePreparingMarket:
                 **{'from':state['query']['from'],'to':state['query']['to']},  # 原WT session完整右端范围。
                 dataset_version=profile['dataset_version'])  # 固定完整来源版本；原采集和部分恢复根均保留。
         # 注册前原Reader再次验成功收据、同一metadata、DSB和实际行，不把Helper返回当发布。
-        self._select(state['window_id'],published,symbol)
-        if self.clock()>=deadline:raise SourcePending('native readback returned after deadline')
-        state['published']=published;state['empty']=False;self._save(directory,state)
-        if self.clock()>=deadline:raise SourcePending('source publication returned after deadline')
+        with MinuteRecoveryTiming.detail('archive_verify'):
+            grid = [label(datetime.fromtimestamp(row[0] / 1000, SHANGHAI)) for row in rows]
+            query = dict(state['query'], limit=len(grid))
+            self._verify_candidate(state, directory, published, symbol, query, grid, deadline)
+            state['published'] = published
+            state['empty'] = False
+            if complete and state.get('maintenance_open'):
+                state['maintenance_open'] = False
+            self._save(directory, state)
 
-    def _import_target(self,state,directory,csv_bytes,manifest):
+    def _import_target(self,state,directory,csv_bytes,manifest,*,replace_attempt=None):
         """本地失败根保留；仅重做原冻结输入的Importer，不重派任何来源命令。"""
         attempts=state['imports']
-        require(type(attempts)is list and len(attempts)<=self.c['max_import_attempts']
-            and attempts==['import-%04d'%n for n in range(1,len(attempts)+1)])
+        require(type(attempts)is list and attempts==['import-%04d'%n for n in range(1,len(attempts)+1)])
+        previous = state.get('published')
+        previous_attempt = Path(previous['root']).parent if previous else None
         while True:
             if not attempts:
                 attempts.append('import-0001');self._save(directory,state)
             attempt=directory/attempts[-1]
+            if attempt == replace_attempt:
+                attempts.append('import-%04d' % (len(attempts)+1))
+                self._save(directory,state)
+                continue
             if not attempt.exists():create_private_directory(attempt)
             _inspect(attempt,True)
             input_root=attempt/'input';store=attempt/'store'
@@ -429,7 +605,11 @@ class SourcePreparingMarket:
                 if matches:matches=_read(csv_path,self.c['max_bytes'])==csv_bytes and _read(manifest_path,self.c['max_bytes'])==manifest
                 incomplete=incomplete or not matches
             if incomplete:
-                budget(len(attempts)<self.c['max_import_attempts'])
+                if attempt != previous_attempt and not (store/'qmt-import.json').exists():
+                    # 尾部未发布半成品由本窗口独占。复用此尝试编号，避免累计失败目录。
+                    _LOG.warning('discarding unfinished minute import: window=%s attempt=%s', directory.name, attempt.name)
+                    shutil.rmtree(attempt)
+                    continue
                 attempts.append('import-%04d'%(len(attempts)+1));self._save(directory,state);continue
             if not csv_exists:
                 write_private_new(csv_path,csv_bytes);write_private_new(manifest_path,manifest)

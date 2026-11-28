@@ -22,7 +22,7 @@ def running_collector(tmp_path, monkeypatch):
         'latest_source_time_ms', 'observed_wall_time', 'recent_disconnects'))
     collection = Mock(closed_complete=True)
     collection.status.return_value = collection_status
-    maintenance = Mock()
+    maintenance = Mock(completion=None, last_error_type=None, c=dict(retry_seconds=60))
     native = json.dumps({'basefiles': {'contract': str(tmp_path / 'contracts.json')}}).encode()
     monkeypatch.setattr(service, '_configuration', lambda *args: (
         dict(archive_session=None, maintenance={'path': str(tmp_path / 'maintenance.json'), 'sha256': '0' * 64},
@@ -74,6 +74,27 @@ def test_projection_write_failure_preserves_collection_and_retries(tmp_path, mon
     log = capsys.readouterr().err
     assert log.count(f'GH_COLLECTION_PROJECTION {failed_projection} failed PermissionError - -') == 1
     assert log.count(f'GH_COLLECTION_PROJECTION {failed_projection} recovered') == 1
+
+
+@pytest.mark.parametrize('phase', ('startup', 'reader'))
+def test_maintenance_failure_keeps_realtime_collection_running(tmp_path, monkeypatch, capsys, phase, running_collector):
+    service = running_collector.service
+    collection = running_collector.collection
+    maintenance = running_collector.maintenance
+    maintenance.snapshot.return_value = {}
+    running_collector.stop.side_effect = [None, None, None, 100]
+    if phase == 'startup':
+        monkeypatch.setattr(collection_maintenance, 'MinuteCollectionMaintenance',
+                            Mock(side_effect=[ValueError('missing optional setup'), maintenance]))
+    else:
+        maintenance.step.side_effect = [RuntimeError('collection standard reader initialization failed'), True, True]
+    assert service.serve(tmp_path, '0' * 64, running_collector.control, running_collector.control_id) == 0
+    assert collection.check_health.call_count == 3
+    collection.close.assert_called_once_with(100)
+    stage = 'start' if phase == 'startup' else 'step'
+    stderr = capsys.readouterr().err
+    assert f'GH_MINUTE_MAINTENANCE {stage}_failed' in stderr
+    assert f'GH_MINUTE_MAINTENANCE {stage}_recovered' in stderr
 
 
 def test_maintenance_publishes_changed_content_and_recovers_missing_file(tmp_path, monkeypatch, running_collector):
@@ -132,3 +153,39 @@ def test_projection_recovery_logs_do_not_stop_the_managed_collector(tmp_path):
     assert (errors[0]['file'], errors[0]['exception_type'], errors[0]['winerror'], errors[0]['errno']) == (
         'coverage.json', 'PermissionError', 5, 13)
     assert sum(entry['event'] == 'collection_projection_recovered' for entry in events) == 16
+
+
+def test_minute_timing_survives_split_pipe_reads_and_output_budget(tmp_path, capsys):
+    owner = QuoteCollectionProcess(QuoteCollectionProcessConfig(
+        pythonw=str(tmp_path / 'pythonw.exe'), pythonw_sha256='0' * 64,
+        entry=str(tmp_path / 'collector.py'), entry_sha256='0' * 64,
+        configuration=str(tmp_path / 'configuration.json'), configuration_sha256='0' * 64,
+        control_root=str(tmp_path), startup_seconds=10, stop_seconds=10, max_output_bytes=1024))
+    now = [10.]
+    timing = quote_collection_service.MinuteRecoveryTiming(lambda: now[0], lambda: 1795708859.)
+    timing.symbol, timing.day = 'SSE.510300', '2026-11-26'
+    timing.outcome, timing.retry_ms, timing.ready_delay_ms = 'source_query_pending', 60000, 49000
+    for stage in ('reference', 'scan_archive', 'schedule', 'resume_requests', 'expected_minutes', 'read_local_dat'):
+        with timing.phase(stage):
+            now[0] += 18.
+    timing.emit(queued=10, retries=2, always=True)
+    raw = capsys.readouterr().err.encode()
+    assert len(raw) > 160
+    assert owner._diagnostic.feed(1, raw[:170]) == 0
+    malformed = raw.replace(b'scan_archive', b'secret_value')
+    warnings = (b'GH_MINUTE_MAINTENANCE scan_failed PermissionError 13 32\n'
+                b'GH_MINUTE_MAINTENANCE scan_recovered\n')
+    owner._reader(1, BytesIO(raw[170:] + raw * 8 + malformed + warnings))
+    assert owner.status()['error_code'] is None
+    assert owner._diagnostic.drain(5)
+    events = [json.loads(line) for line in (tmp_path / 'process-events.jsonl').read_text(encoding='utf8').splitlines()]
+    timings = [event for event in events if event['event'] == 'minute_recovery_timing']
+    assert len(timings) == 9
+    assert timings[0]['symbol'] == 'SSE.510300'
+    assert timings[0]['trading_day'] == '2026-11-26'
+    assert timings[0]['elapsed_ms'] == 108000
+    assert timings[0]['ready_delay_ms'] == 49000
+    assert timings[0]['stages'][-1] == dict(phase='read_local_dat', offset_ms=90000, elapsed_ms=18000)
+    failures = [event for event in events if event['event'] == 'minute_maintenance_failed']
+    assert [(event['phase'], event['errno'], event['winerror']) for event in failures] == [('scan', 13, 32)]
+    assert any(event['event'] == 'minute_maintenance_recovered' for event in events)

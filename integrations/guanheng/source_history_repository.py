@@ -32,7 +32,7 @@ class PreparedHistoryRepository:
         parent = self.root / (query['exchange'] + '.' + query['code']) if self.partitioned else self.root
         return key, parent / key
 
-    def directories(self, query=None):
+    def directories(self, query=None, *, on_unavailable=None):
         if not self.root.exists():
             return
         _inspect(self.root, True)
@@ -43,34 +43,61 @@ class PreparedHistoryRepository:
             _inspect(parent, True)
             parents = (parent,)
         elif self.partitioned:
-            parents = self._child_directories(self.root, r'(SSE|SZSE)\.[0-9]{6}')
+            parents = self._child_directories(self.root, r'(SSE|SZSE)\.[0-9]{6}', on_unavailable)
         else:
             parents = (self.root,)
         count = 0
         for parent in parents:
-            for path in self._child_directories(parent, r'[0-9a-f]{64}'):
+            for path in self._child_directories(parent, r'[0-9a-f]{64}', on_unavailable):
                 count += 1
                 require(count <= self.maximum)
                 yield path
 
-    def _child_directories(self, parent, pattern):
+    def _child_directories(self, parent, pattern, on_unavailable):
         # scandir复用父目录枚举提供的文件属性，避免为每个窗口重复检查已核的同一祖先链。
         with os.scandir(parent) as entries:
             for entry in entries:
                 if parent == self.root and entry.name in ('configuration.json', 'owner.lock'):
                     continue
-                info = entry.stat(follow_symlinks=False)
-                require(re.fullmatch(pattern, entry.name) is not None
-                        and stat.S_ISDIR(info.st_mode) and not getattr(info, 'st_file_attributes', 0) & 0x400)
-                yield Path(entry.path)
+                path = Path(entry.path)
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    require(re.fullmatch(pattern, entry.name) is not None
+                            and stat.S_ISDIR(info.st_mode) and not getattr(info, 'st_file_attributes', 0) & 0x400)
+                except (OSError, ValueError) as error:
+                    if on_unavailable is None:
+                        raise
+                    on_unavailable(path, error)
+                    continue
+                yield path
 
     def count(self):
         return sum(1 for unused in self.directories())
 
-    def find(self, query, preferred, *, deadline, byte_budget, clock=time.monotonic, covering_window=None):
+    def find(self, query, preferred, *, deadline, byte_budget, clock=time.monotonic, covering_window=None,
+             on_unavailable=None):
         """同次读取实际完整收据；只扫描本证券，不把窗口正文复制成第二份价格索引。"""
+        initial_bytes = byte_budget[0]
+
+        def read(path):
+            try:
+                return self._read_receipt(path, query, deadline, byte_budget, clock)
+            except PreparedHistoryBudget as error:
+                # 单条从来装不下的收据不能吃掉其余可读窗口的额度。
+                if on_unavailable is None or (path / 'receipt.json').stat().st_size <= initial_bytes:
+                    raise
+                on_unavailable(path, error)
+                return None
+            except SourcePending:
+                raise
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                if on_unavailable is None:
+                    raise
+                on_unavailable(path, error)
+                return None
+
         exact_key, exact_path = self.directory(query)
-        exact = self._read_receipt(exact_path, query, deadline, byte_budget, clock)
+        exact = read(exact_path)
         if exact is not None and exact['published'] is not None and exact['published'].get('reconciled_day') is not None:
             # 同一完整日只有一个窗口身份。已发布整日时，往日回执不参与本次选择。
             return [(exact_key, exact)], {exact_key: exact} if exact_key == preferred else {}
@@ -80,13 +107,19 @@ class PreparedHistoryRepository:
             if covering is not None:
                 key, path = self.directory(covering)
                 if path != exact_path:
-                    state = self._read_receipt(path, query, deadline, byte_budget, clock)
+                    state = read(path)
                     if state is not None and state['published'] and state['published'].get('reconciled_day') is not None:
                         return [(key, state)], {key: state} if key == preferred else {}
                     checked[path] = state
         candidates, states = [], {}
-        for path in self.directories(query):
-            state = checked[path] if path in checked else self._read_receipt(path, query, deadline, byte_budget, clock)
+        for path in self.directories(query, on_unavailable=on_unavailable):
+            try:
+                state = checked[path] if path in checked else read(path)
+            except (PreparedHistoryBudget, SourcePending) as error:
+                if on_unavailable is None:
+                    raise
+                on_unavailable(path, error)
+                break  # 保留已经核到的健康窗口。
             if state is None:
                 continue
             selected = state['query']
@@ -124,6 +157,10 @@ class PreparedHistoryRepository:
                               request=dict(selected, limit=query['limit'])))
         key, expected = self.directory(selected)
         require(path == expected and key == path.name)
+        published = state['published']
+        require(published is None or (type(published) is dict
+            and type(published.get('root')) is str and type(published.get('import_receipt_sha256')) is str
+            and type(published.get('count')) is int and published['count'] > 0))
         return state
 
 
@@ -149,15 +186,27 @@ class PreparedHistoryReader:
         self.clock = clock  # 调用方同一个绝对截止所用时钟。
         self.overlay = None  # 原NativeSourceMarket拥有文件Reader和缓存。
         self.overlay_key = None  # 已打开窗口及其原成功导入身份。
+        self.overlay_files = None  # 读缓存对应的成功收据、分钟文件和元数据指纹。
+
+    @staticmethod
+    def archive_files(published, symbol):
+        root = Path(published['root'])
+        code, suffix = symbol.split('.')
+        exchange = 'SSE' if suffix == 'SH' else 'SZSE'
+        bar = root / 'his' / 'min1' / exchange / (code + '.dsb')
+        return tuple((info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino)
+                     for path in (root / 'qmt-import.json', bar, bar.with_suffix('.dsb.metadata.json'))
+                     for info in (path.stat(),))
 
     def select(self, key, published, symbol):
         from .source_market import NativeSourceMarket
         identity = (key, published['root'], published['import_receipt_sha256'])
-        if identity == self.overlay_key:
+        security = ('SSE.' if symbol.endswith('.SH') else 'SZSE.') + symbol[:6]
+        files = self.archive_files(published, symbol)
+        if identity == self.overlay_key and files == self.overlay_files:
             return
         self.close()
         require(published['count'] <= self.preparation['overlay_cache_bars'])
-        security = ('SSE.' if symbol.endswith('.SH') else 'SZSE.') + symbol[:6]
         config = dict(mode='source-store', store_root=published['root'],
                       import_receipt_sha256=published['import_receipt_sha256'],
                       native_reader=self.base_configuration['native_reader'],
@@ -165,6 +214,7 @@ class PreparedHistoryReader:
                       max_cache_bars=self.preparation['overlay_cache_bars'], preload_symbols=[security])
         self.overlay = NativeSourceMarket(config)
         self.overlay_key = identity
+        self.overlay_files = files
 
     def query(self, request, deadline):
         if self.clock() >= deadline:
@@ -188,3 +238,4 @@ class PreparedHistoryReader:
             self.overlay.close()
             self.overlay = None
             self.overlay_key = None
+            self.overlay_files = None

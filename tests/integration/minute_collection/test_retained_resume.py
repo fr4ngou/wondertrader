@@ -2,25 +2,33 @@
 from pathlib import Path
 from contextlib import nullcontext
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
+from fastapi.testclient import TestClient
 
 from guanheng_qmt_shm_agent.protocol import canonical,decode
 from guanheng_qmt_shm_agent.results import finalize_result
 from guanheng_qmt_shm_agent.control_messages import host_binding
+from guanheng_qmt_shm_agent.history_preparation import OPERATION as PREPARATION, MARKET_LIMITS_SCHEMA
 from guanheng_qmt_shm_agent.read_capabilities import build_read_profile,HISTORY
-from guanheng_qmt_shm.read_retention_journal import RetainedReadJournal
+from guanheng_qmt_shm.read_retention_journal import RetainedPreparationJournal
 from guanheng_qmt_shm import bound
 from types import SimpleNamespace
-from integrations.guanheng.source_history_reads import HistoryReadOperations
+from integrations.guanheng.source_history_reads import HistoryCompletion, HistoryReadOperations
 from integrations.guanheng.source_history_preparation import SourcePreparingMarket,SourcePending,SourcePreparationBudget
 from integrations.guanheng.source_history_repository import PreparedHistoryRepository
 from tests.integration.qmt_shm_trading.test_trade_capabilities import CONTROL,read_entries
 from guanheng_qmt_shm.read_retention_client import RetainedReadClient,RetainedReadPending
+from guanheng_qmt_shm.read_service import ReconnectingReadService
+from guanheng_qmt_shm.app import create_app
+from guanheng_qmt_shm.auth import sign_request
+from guanheng_qmt_shm.read_retention_runtime import RetainedReadRuntime
 from integrations.guanheng.source_history_transport import BoundHistorySource
 from integrations.guanheng import collection_maintenance
 from integrations.guanheng.collection_maintenance import MinuteCollectionMaintenance
@@ -45,7 +53,11 @@ class RetainedResumeTests(unittest.TestCase):
         temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup)
         parent=Path(temporary.name);self.root=parent/'recovery';self.root.mkdir()
         clock=SimpleNamespace(seconds=lambda:1000.)
-        profile=build_read_profile([HISTORY],1000,CONTROL,read_entries([HISTORY]),max_result_bytes=16384,
+        entries = read_entries([HISTORY])
+        entries[PREPARATION] = dict(policy_id='qmt.history-preparation.v1', policy_version='1.0',
+            execution_timeout_ms=1000, limits=dict(schema_version=MARKET_LIMITS_SCHEMA, periods=['1m'],
+                max_calendar_days={'1m': 5, '1d': 5}, max_tasks=2, max_queued=2, total_timeout_ms=3000))
+        profile=build_read_profile([HISTORY, PREPARATION],1000,CONTROL,entries,max_result_bytes=16384,
             read_retention=dict(schema='qmt.read-retention.v1',max_lifetime_ms=5000))
         route=dict(route_id='minute-resume',executor_id='synthetic',route_epoch=1)
         binding=host_binding(route=route,generation='c'*32,host_instance_id='a'*32,journal_generation=None,
@@ -54,7 +66,7 @@ class RetainedResumeTests(unittest.TestCase):
             read_profile_body_b64=bound.b64(canonical(profile)),read_profile_body_sha256=bound.digest(canonical(profile)),
             profile=profile,limits=dict(max_request_bytes=4096,max_result_bytes=16384,
             max_http_request_bytes=65536,max_http_response_bytes=65536),order_ready=False)
-        journal=RetainedReadJournal(parent/'retained.sqlite',route,max_records=8,max_result_bytes=16384,
+        journal=RetainedPreparationJournal(parent/'retained.sqlite',route,max_records=8,max_result_bytes=16384,
             max_request_bytes=4096,max_journal_bytes=8*(4096+16384+16384),read_profile=profile,clock=clock)
         self.addCleanup(journal.close)
         fixture=SimpleNamespace(args=dict(symbol='000001.SZ',start_time='20261022093100',end_time='20261022100000',max_rows=100),
@@ -101,6 +113,8 @@ class RetainedResumeTests(unittest.TestCase):
         owner.c=dict(retained_reads=True,max_bytes=16777216,max_import_attempts=8)
         owner.identity=self.repository.identity;owner.receipt_schema=self.repository.schema
         owner.repository=self.repository;owner._retained_resume_paths=None;owner.reads=reads
+        owner._retained_scan_complete, owner._retained_revisit = False, {}
+        owner.on_pending_day = None
         self.owner=owner
         original_exchange=fixture.transport.exchange
         def exchange(method,path,body,deadline):
@@ -201,12 +215,16 @@ class RetainedResumeTests(unittest.TestCase):
     def test_slot_identity_mismatch_fails_before_exchange(self):
         value=decode(self.slot.read_bytes());value['request_body_sha256']='f'*64
         self.slot.write_bytes(canonical(value))
-        with self.assertRaises(ValueError):self.owner.resume_read_responsibility(time.monotonic()+2)
+        with self.assertLogs('integrations.guanheng.source_history_preparation', level='WARNING') as logged:
+            self.owner.resume_read_responsibility(time.monotonic() + 2)
+        self.assertIn('minute receipt resume failed', logged.output[0])
         self.assertEqual(self.fixture.calls,[])
 
     def test_wrong_window_does_not_consume_another_security(self):
         self.state['before']['pages'][0]['request']['arguments']['symbol']='000002.SZ';self.save()
-        with self.assertRaises(ValueError):self.owner.resume_read_responsibility(time.monotonic()+2)
+        with self.assertLogs('integrations.guanheng.source_history_preparation', level='WARNING') as logged:
+            self.owner.resume_read_responsibility(time.monotonic() + 2)
+        self.assertIn('minute receipt resume failed', logged.output[0])
         self.assertEqual(self.fixture.calls,[])
 
     def test_legacy_inline_proof_survives_a_missing_slot(self):
@@ -275,9 +293,52 @@ class RetainedResumeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.repository.count()
 
+    def test_recovery_reuses_unpublished_attempt_after_many_interruptions(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[3]) as temporary:
+            directory = Path(temporary)
+            owner = SourcePreparingMarket.__new__(SourcePreparingMarket)
+            owner.c = dict(max_import_attempts=16, max_bytes=4096)
+            owner._save = lambda *args: None
+            attempts = ['import-%04d' % number for number in range(1, 17)]
+            state = {'imports': attempts}
+            for name in attempts:
+                (directory / name / 'store').mkdir(parents=True)
+            manifest, store = owner._import_target(state, directory, b'known bars', b'known manifest')
+            self.assertEqual(manifest.read_bytes(), b'known manifest')
+            self.assertFalse(store.exists())
+            self.assertEqual(store.parent.name, attempts[-1])
+            self.assertEqual(len(state['imports']), 16)
+
+    def test_restores_persisted_gap_without_a_qmt_request(self):
+        owner = self.owner
+        self.state['maintenance_open'] = True
+        self.state['before'] = None
+        owner._save(self.directory, self.state)
+        restored = []
+        owner.on_pending_day = lambda *key: restored.append(key)
+        owner.resume_read_responsibility(time.monotonic() + 2)
+        owner.resume_read_responsibility(time.monotonic() + 2)
+        self.assertEqual(restored, [('SZSE.000001', '2026-10-22')])
+        self.assertFalse(self.fixture.calls)
+
+    def test_local_completion_retains_a_later_original_qmt_result(self):
+        self.owner._retained_scan_complete = True
+        self.owner._retained_revisit = {}
+        self.owner._remember_unfinished_reads(self.directory, self.state)
+        self.complete()
+        result = self.owner.resume_read_responsibility(time.monotonic() + 2)
+        self.assertEqual(result['state'], 'consumed')
+        self.assertEqual(result['request_id'], self.rid)
+        self.assertEqual(self.fixture.executions, 1)
+
     def maintenance(self,resume):
         worker=MinuteCollectionMaintenance.__new__(MinuteCollectionMaintenance)
         worker.owner=threading.get_ident();worker.closed=False;worker.clock=time.monotonic
+        worker.completion = None
+        worker.recovery_proofs = {}
+        worker.restored_days = set()
+        worker.reader_retry_at, worker.reader_error = 0., None
+        worker.notified_key = None
         worker.wall_clock=time.time;worker.next_step=0;worker.cursor=0;worker.symbols=[]
         worker._refresh_metadata=lambda:True;worker._days=lambda now:('2026-10-22',)
         worker.dates=('2026-10-22',);worker.c=dict(interval_seconds=1,batch_size=64,retry_seconds=60)
@@ -285,7 +346,9 @@ class RetainedResumeTests(unittest.TestCase):
         worker.priority_jobs = deque()
         worker.priority_symbols = frozenset()
         worker.retry_at={};worker.prefer_retry=True;worker.prefer_retained_resume=True;worker.rows={key:dict(state='missing')}
-        worker.producer=SimpleNamespace(c=dict(timeout_seconds=30),resume_read_responsibility=resume)
+        worker.producer=SimpleNamespace(c=dict(timeout_seconds=30),resume_read_responsibility=resume,
+            track_maintenance_day=lambda *args, **kwargs: None,
+            observe_published_day=lambda *args: None, base=SimpleNamespace(expected_minutes=lambda *args: []))
         return worker,key
 
     def test_management_loop_hands_back_before_new_source_work(self):
@@ -293,6 +356,55 @@ class RetainedResumeTests(unittest.TestCase):
         worker.step(source_ready=True)
         self.assertEqual(list(worker.jobs),[key]);self.assertEqual(worker.queued,{key})
         self.assertEqual(worker.retained_read_resume['request_id'],self.rid)
+
+    def test_timing_separates_scan_resume_busy_retry_and_source_wait(self):
+        now = [100.]
+
+        def resume(deadline):
+            now[0] += 21.
+            return dict(state='pending')
+
+        worker, key = self.maintenance(resume)
+        worker.clock = lambda: now[0]
+        worker.wall_clock = lambda: 1795708859.
+        worker.symbols = [key[0]]
+        worker.codes = {key[0]: key[0]}
+        worker.reader = None
+        worker.profile = {}
+        worker.cycle = 0
+        worker.retry_at[key] = 0.
+        worker.jobs.clear()
+        worker.queued.clear()
+        worker.producer.base = SimpleNamespace(expected_minutes=lambda symbol, day: [202610220931])
+
+        def read_day(*args):
+            now[0] += 18.
+            return dict(expected_minutes=[202610220931], missing_minutes=[202610220931],
+                        unexpected_minutes=[], bars=[])
+
+        def recover(query, grid):
+            with collection_maintenance.MinuteRecoveryTiming.detail('read_qmt_pages'):
+                now[0] += 28.
+                raise collection_maintenance.SourcePending('retained original history observation pending')
+
+        worker.producer.recover_source_day = recover
+        with patch.object(collection_maintenance, 'CollectionMinuteReader') as reader, \
+             patch.object(collection_maintenance.MinuteRecoveryTiming, 'emit', autospec=True) as log:
+            reader.return_value.read_day.side_effect = read_day
+            worker.step()
+            now[0] += 1.
+            worker.step()
+        first, second = [call.args[0] for call in log.call_args_list]
+        self.assertIn('scan_archive:0:18000', first.stages)
+        self.assertIn('resume_requests:18000:21000', first.stages)
+        self.assertEqual(first.outcome, 'retained_pending')
+        self.assertIn('source_history:18000:28000', second.stages)
+        self.assertIn('read_qmt_pages:18000:28000', second.stages)
+        self.assertEqual((second.symbol, second.day), key)
+        self.assertEqual(second.outcome, 'source_query_pending')
+        self.assertEqual(second.reason, 'reply_pending')
+        self.assertEqual((second.retry_ms, second.ready_delay_ms), (60000, 158000))
+        self.assertEqual(worker.retry_at[key], now[0] + 60.)
 
     def test_source_unavailable_keeps_work_and_does_not_resume(self):
         worker,key=self.maintenance(lambda deadline:self.fail('disconnected source must not exchange'))
@@ -302,9 +414,75 @@ class RetainedResumeTests(unittest.TestCase):
     def test_bad_original_is_visible_and_new_work_remains_queued(self):
         def broken(deadline):raise ValueError('synthetic original identity mismatch')
         worker,key=self.maintenance(broken)
-        with self.assertRaises(ValueError):worker.step(source_ready=True)
+        worker.producer.base.expected_minutes = lambda *args: [202610220931]
+        worker.producer.recover_source_day = lambda *args: 1
+        worker.step(source_ready=True)
         self.assertEqual(worker.retained_read_resume['state'],'unavailable')
-        self.assertEqual(list(worker.jobs),[key])
+        self.assertEqual(worker.rows[key]['state'], 'recovered')
+
+    def test_known_window_recovers_while_host_and_windows_date_are_unavailable(self):
+        worker, key = self.maintenance(lambda deadline: self.fail('QMT must not be contacted'))
+        worker.wall_clock = lambda: datetime(2027, 10, 22, 16, tzinfo=collection_maintenance.ZONE).timestamp()
+        worker._days = MinuteCollectionMaintenance._days.__get__(worker)
+        worker.calendar = dict(coverage_start='2026-10-01', coverage_end='2026-10-31')
+        worker.open_dates = ('2026-10-21', '2026-10-22')
+        worker.c.update(lookback_trading_days=1, local_qmt_dat_root='fixture')
+        worker.producer.base.expected_minutes = lambda symbol, day: [202610220931]
+        worker.producer.recover_local_day = lambda *args: 1
+        worker.step(source_ready=False)
+        self.assertEqual(worker.discovery_error, 'calendar_unavailable')
+        self.assertEqual(worker.rows[key]['state'], 'recovered')
+
+    def test_window_still_runs_with_eighty_history_replies_pending(self):
+        worker, key = self.maintenance(lambda deadline: self.fail('local data must run first'))
+        worker.wall_clock = lambda: datetime(2026, 10, 22, 16, tzinfo=collection_maintenance.ZONE).timestamp()
+        worker.clock = lambda: 30
+        worker.c['local_qmt_dat_root'] = 'fixture'
+        worker.priority_jobs = worker.jobs
+        worker.jobs = deque()
+        worker.retry_at.update({('SZSE.%06d' % n, '2026-10-21'): 31 for n in range(80)})
+        worker.rows.update({item: dict(state='recovery_pending') for item in worker.retry_at})
+        worker.producer.base.expected_minutes = lambda symbol, day: [202610220931]
+        worker.producer.recover_local_day = lambda *args: 1
+        worker.step()
+        self.assertEqual(worker.rows[key]['state'], 'recovered')
+        self.assertEqual(len(worker.retry_at), 80)
+
+    def test_completed_qmt_reply_is_not_blocked_by_unready_local_retries(self):
+        worker, key = self.maintenance(lambda deadline: self.fail('notification already identifies the window'))
+        now = datetime(2026, 10, 23, 16, tzinfo=collection_maintenance.ZONE)
+        worker.wall_clock = lambda: now.timestamp()
+        worker.clock = lambda: 30
+        worker.jobs.clear()
+        worker.queued.clear()
+        worker.c['local_qmt_dat_root'] = 'fixture'
+        worker.retry_at = {key: 90}
+        worker.completion = SimpleNamespace(completed_key=lambda: key, future=None, key=key)
+        for n in range(81):
+            local = ('SSE.%06d' % n, '2026-10-23')
+            worker.retry_at[local] = 2
+            worker.rows[local] = dict(state='recovery_pending', recovery_status='source_local_incomplete')
+        worker.producer.base.expected_minutes = lambda *args: [202610220931]
+        worker.producer.recover_local_day = lambda *args: 0
+        worker.producer.recover_source_day = lambda *args: 1
+        worker.step()
+        self.assertEqual(worker.rows[key]['state'], 'recovered')
+        self.assertEqual(len(worker.retry_at), 81)
+
+    def test_restart_closes_naturally_filled_window_without_qmt_request(self):
+        worker, key = self.maintenance(lambda deadline: dict(state='idle'))
+        worker.rows[key] = dict(state='observed_complete')
+        worker.codes = {key[0]: key[0]}
+        worker.jobs.clear()
+        worker.queued.clear()
+        worker._restore_pending_day(*key)
+        worker.producer.base.expected_minutes = lambda *args: [202610220931]
+        closed = []
+        worker.producer.track_maintenance_day = lambda query, *, pending: closed.append(pending)
+        worker.step()
+        self.assertEqual(closed, [False])
+        self.assertEqual(worker.rows[key]['state'], 'observed_complete')
+        self.assertFalse(worker.queued)
 
     def test_continuous_old_responsibility_preserves_retry_and_new_window_turns(self):
         # 历史连续四步都可续核时，仍应让旧窗口重试和新窗口各实际推进一次。
@@ -443,6 +621,128 @@ class RetainedResumeTests(unittest.TestCase):
         self.assertEqual(requests[0], requests[1])
         self.assertEqual(pending_row['recovery_status'], 'source_query_pending')
         self.assertEqual(worker.rows[key]['state'], 'recovered')
+
+    def test_qmt_completion_wakes_original_window_after_other_local_etf(self):
+        worker, key = self.maintenance(lambda deadline: dict(state='idle'))
+        now = [100.]
+        worker.clock = lambda: now[0]
+        worker.wall_clock = lambda: datetime(2026, 10, 23, 16, tzinfo=collection_maintenance.ZONE).timestamp()
+        worker.c['local_qmt_dat_root'] = 'fixture'
+        worker.producer.base = SimpleNamespace(expected_minutes=lambda symbol, day: [202610220931])
+        entered = threading.Event()
+        waited = []
+        secret = b'fixture-authentication-only-12345'
+        host = RetainedReadRuntime.__new__(RetainedReadRuntime)
+        host._shutdown_state = {}
+        host.max_frame, host.max_http_inflight = 65536, 4
+        host.budget = SimpleNamespace(io_seconds=3)
+        host.journal = self.fixture.journal
+        host.host_instance_id = self.fixture.old['binding']['host_instance_id']
+        host.require_http_credentials = lambda credentials: None
+        app = TestClient(create_app(host, http_keys={'fixture': secret}))
+
+        def wait_exchange(method, path, body, deadline):
+            self.assertTrue(path.endswith('/' + self.rid + '/wait'))
+            waited.append(path)
+            stamp, nonce, digest = str(time.time()), str(uuid4()), bound.digest(body)
+            headers = {'X-QMT-Key-Id': 'fixture', 'X-QMT-Timestamp': stamp, 'X-QMT-Nonce': nonce,
+                       'X-QMT-Content-SHA256': digest, 'X-QMT-Signature':
+                           sign_request(secret, method, path, stamp, nonce, digest)}
+            entered.set()
+            reply = app.post(path, content=body, headers=headers)
+            return reply.status_code, reply.json()
+
+        worker.completion = HistoryCompletion(SimpleNamespace(exchange=wait_exchange,
+                                                               clock=time.monotonic, timeout=4))
+        self.fixture.client.completion = worker.completion
+        other = ('SSE.510300', key[1])
+        worker.producer.recover_local_day = lambda query, grid, root: int(query['code'] == other[0].split('.')[1])
+        worker.producer.recover_source_day = lambda query, grid: (
+            self.reads.observe(self.record, self.save, time.monotonic() + 2) is not None)
+        try:
+            worker.jobs.append(other)
+            worker.queued.add(other)
+            worker.rows[other] = dict(state='missing')
+            worker.step()
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(worker.retry_at[key], 160.)
+            now[0] += .05
+            worker.step()
+            self.assertEqual(worker.rows[other]['state'], 'recovered')
+            self.assertEqual(worker.rows[key]['state'], 'recovery_pending')
+            self.complete()
+            self.assertTrue(worker.completion.event.wait(2))
+            worker.step()  # 通知绕过未到期的60秒，也无需等待下一个维护节拍。
+            self.assertEqual(worker.rows[key]['state'], 'recovered')
+            self.assertTrue(decode(self.slot.read_bytes())['consumed'])
+            self.assertEqual(len(waited), 1)
+            self.assertEqual([path.rsplit('/', 1)[-1] for _, path in self.fixture.calls], ['lookup', 'consumed'])
+        finally:
+            self.fixture.journal.wake_closed()
+            app.close()
+
+    def test_local_priority_cache_rechecks_before_history_retry_delay(self):
+        worker, key = self.maintenance(lambda deadline: dict(state='idle'))
+        now = [100.]
+        worker.clock = lambda: now[0]
+        worker.wall_clock = lambda: datetime(2026, 10, 22, 16, tzinfo=collection_maintenance.ZONE).timestamp()
+        worker.c['local_qmt_dat_root'] = 'fixture'
+        worker.priority_symbols = {key[0]}
+        worker.producer.base = SimpleNamespace(expected_minutes=lambda symbol, day: [202610220931])
+        worker.producer.recover_local_day = lambda *args: int(now[0] >= 101)
+        worker.step()
+        self.assertEqual(worker.retry_at[key], 101.)
+        now[0] = 101.
+        worker.step()
+        self.assertEqual(worker.rows[key]['state'], 'recovered')
+
+    def test_lost_completion_reply_is_recovered_on_first_original_retry(self):
+        def interrupted(*args):
+            raise SourcePending('notification connection ended')
+
+        completion = HistoryCompletion(SimpleNamespace(exchange=interrupted, clock=time.monotonic, timeout=1))
+        self.fixture.client.completion = completion
+        with self.assertRaises(SourcePending):
+            self.reads.observe(self.record, self.save, time.monotonic() + 2)
+        self.assertTrue(completion.event.wait(2))
+        self.assertEqual(completion.completed_key(), ('SZSE.000001', '2026-10-22'))
+        completion.event.set()
+        self.assertIsNone(completion.completed_key())
+        self.complete()
+        reply = self.reads.observe(self.record, self.save, time.monotonic() + 2)
+        self.assertTrue(reply['ok'])
+        self.assertEqual([path.rsplit('/', 1)[-1] for _, path in self.fixture.calls],
+                         ['lookup', 'lookup', 'consumed'])
+
+    def test_proxy_retirement_cancels_pending_notification_before_waiting_for_calls(self):
+        entered, cancelled = threading.Event(), threading.Event()
+
+        def request(message):
+            entered.set()
+            self.assertTrue(cancelled.wait(2))
+            return message
+
+        runtime = SimpleNamespace(connection_ended=False, request=request,
+            cancel_read_waits=cancelled.set, request_close=lambda: None, close=lambda deadline: None,
+            closed_complete=True, io_resources_closed=True)
+        service = ReconnectingReadService.__new__(ReconnectingReadService)
+        service._condition = threading.Condition()
+        service._configuration = b'{}'
+        service._close_deadline = None
+        service._shutdown_state = {}
+        service._failure = None
+        service._active = 0
+        service.poll_seconds = .05
+        service._admitting = True
+        service._runtime = runtime
+        service._wake = threading.Event()
+        service.connected = threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            result = executor.submit(service.request, 'original')
+            self.assertTrue(entered.wait(2))
+            self.assertTrue(service._retire(runtime, time.monotonic() + 1))
+            self.assertEqual(result.result(1), 'original')
+        self.assertIsNone(service._runtime)
 
     def test_incomplete_window_is_retried_until_published(self):
         worker, key = self.maintenance(lambda deadline: dict(state='idle'))

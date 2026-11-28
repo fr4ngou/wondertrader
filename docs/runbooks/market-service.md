@@ -262,7 +262,7 @@ python -B -m integrations.guanheng.source_market --catalog 'E:/managed/history/c
 
 Host凭据通过环境注入；配置不存secret。Helper/Reader按制品SHA与原ABI校验。workspace须为已有普通E盘父目录下的新私有目录，单写者OS锁固定配置字节；以后使用同一配置与工作目录恢复。外部Host可使用loopback HTTP，终端内正文仍仅内存SHM。新配置生效前保留旧实例和旧根，独立候选验收后再按部署授权切换。
 
-所有预算显式提供。timeout_seconds为单次服务调用的总秒数，范围0.1..30；Host每次交换消费其剩余量。max_windows(1..1024)限制精确证券/起止窗口收据数，limit不改变窗口身份；max_window_minutes(1..7200)限制一次尾窗的自然分钟容量，不限制公开from/to选择跨度。max_pages(1..128)限制完整读取的页数，max_import_attempts(1..16)限制每窗口的原Importer独占尝试根及残留收据临时文件数；半成品保留，重启沿原冻结缓存结果使用新根，原HPR不重派。max_rows(1..100000)限制全窗口实际条数，overlay_cache_bars(1..1000000)独立限制活动窗口Reader。max_bytes(1..64MiB)限制收据/CSV读取与聚合输入，原私有文件创建还保留每文件2MiB上限，按两者较小值部署；Host响应也受原声明及4MiB上限。收据含前后两轮全部页及原终态，选窗前须按实际结果大小和原Host Journal公式核容量，满额保留原身份，已有可读值返回Partial/Budget，无法返回值时明确Backpressure/Pending。示例预算只供小窗接线，不授整库吞吐资格。
+所有预算显式提供。timeout_seconds为单次服务调用的总秒数，范围0.1..30；Host每次交换消费其剩余量。max_windows(1..1024)限制精确证券/起止窗口收据数，limit不改变窗口身份；max_window_minutes(1..7200)限制一次尾窗的自然分钟容量，不限制公开from/to选择跨度。max_pages(1..128)限制完整读取的页数，max_import_attempts为旧配置身份保留字段。未发布且确认无用的半成品回收后续试；重启沿原冻结输入及原HPR继续。max_rows(1..100000)限制全窗口实际条数，overlay_cache_bars(1..1000000)独立限制活动窗口Reader。max_bytes(1..64MiB)限制收据/CSV读取与聚合输入，原私有文件创建还保留每文件2MiB上限，按两者较小值部署；Host响应也受原声明及4MiB上限。收据含前后两轮全部页及原终态，选窗前须按实际结果大小和原Host Journal公式核容量，满额保留原身份，已有可读值返回Partial/Budget，无法返回值时明确Backpressure/Pending。示例预算只供小窗接线，不授整库吞吐资格。
 
 公开调用仍为`MarketClient.source_history_query({exchange, code, from, to, limit})`。from/to界定选择范围，limit取其中最近最多N根；服务先读base和已发布根，已有N根且尾标签等于to时零Host操作。其他情况最多推进一个有限尾窗；缓存实际条数不足min(limit,尾窗自然容量)时允许原HPR一次，再读完整窗口，经原Importer/Helper/Reader验证才发布。已有可读值在预算/来源失败时继续返回Ok及明确Partial观测。跨谱系返回SourceSelection集合与连续provenance原metadata，原UUID及准备状态保留在observation。稀疏数据也只表示本次缓存事实，coverage=Unknown；空窗口返回Pending并保留该观测，后继仍为空，不造空DSB。原v6继续严格OHLC准入；含异常原值的缓存需后续版本协议，离线原值Importer能力保持独立。
 
@@ -287,6 +287,6 @@ max_attempts=1..16计算每次公开调用实际推进的次数，包括恢复�
 
 Host Journal需要的最坏记录为max_windows*(1+(2+max_attempts)*max_pages)，字节下界为记录数*(bound声明max_request_bytes+max_result_bytes+16384)。journal_records与journal_bytes是该workspace的静态容量声明，准备层在首次HPR之前和后续绑定时核足够；Host实际配置、保留期限及共享使用仍由部署核验，来源服务不会自动扩容或清Journal。满额沿原背压保存原身份。
 
-原收据v2保留before/prepare/after和有限后续capture，每项仍是原bound协议UUID和终态；后续只读使用market.history_1m，原HPR CallReturned/Unknown均保持。响应Unknown时不再下载；每次来源再观测独立绑定其真实来源，旧空事实保留。成功非空结果先由原Helper/Reader完整验证再注册根；如果本地导入中断，从同一已冻结非空结果恢复，零来源交换。失败根继续沿原max_import_attempts保留。
+原收据v2保留before/prepare/after和有限后续capture，每项仍是原bound协议UUID和终态；后续只读使用market.history_1m，原HPR CallReturned/Unknown均保持。响应Unknown时不再下载；每次来源再观测独立绑定其真实来源，旧空事实保留。成功非空结果先由原Helper/Reader完整验证再注册根；如果本地导入中断，从同一已冻结非空结果恢复，零来源交换。确认损坏的已发布根继续保留，重建通过回读后切换至新版本。
 
 SDK的observation给出原preparation_request_id及状态，reason说明等待或跟踪耗尽。次数/总时限耗尽后，有档案返回Partial及预算原因；无原值返回Backpressure。原下载Unknown继续Unknown。原SDK和App正常查询会在后续刷新看到实际发布的新值，当前App图表DTO仍只投影原值及集合身份，完整准备/分段证据取同一SDK响应。历史覆盖、单位和边界继续unknown/Unknown。

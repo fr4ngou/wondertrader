@@ -138,6 +138,7 @@ class RetainedReadClient:
         self.transport, self.clock = transport, WindowsBulkUptimeClock() if clock is None else clock
         self.lifetime_ms, self.poll_seconds = lifetime_ms, poll_seconds
         self.wait_for_active_capacity = wait_for_active_capacity
+        self.completion = None  # 可选历史维护的原请求完成通知，不涉及账户或委托。
 
     def _binding(self, deadline, *, require_retention=True):
         code, value = self.transport.exchange('GET', '/internal/v1/read-binding', b'', deadline)
@@ -217,6 +218,8 @@ class RetainedReadClient:
                 if slot.exists():
                     record = json.loads(slot.read_bytes())
                 else:
+                    if self.completion is not None:
+                        self.completion.take(None)
                     # 只有尚未准入的新观察才受余量限制；没有生成ID、票据或slot时可正常暂停。
                     observation_deadline=deadline if new_request_observation_deadline is None else new_request_observation_deadline
                     if minimum_new_request_seconds and observation_deadline-time.monotonic() < minimum_new_request_seconds:
@@ -252,7 +255,11 @@ class RetainedReadClient:
                         raise ValueError('retained_read_admission_rejection_identity')
                     raise RetainedReadFailure('read_admission_rejected')
                 if record['result'] is None:
-                    if not record['attempted']:
+                    notified = self.completion.take(rid) if self.completion is not None else None
+                    lookup = None
+                    if notified is not None:
+                        code, value = notified
+                    elif not record['attempted']:
                         record['attempted'] = True
                         _save(slot, record)
                         body = canonical(dict(schema_version=ENVELOPE,
@@ -274,10 +281,10 @@ class RetainedReadClient:
                             raise RetainedReadPending('read_retention_capacity_rejected')
                     else:
                         lookup = canonical(dict(schema=LOOKUP, ticket=record['ticket'],
-                            request_body_b64=bound.b64(raw), request_body_sha256=bound.digest(raw)))
+                            request_body_b64=bound.b64(raw), request_body_sha256=record['request_body_sha256']))
                         code, value = self.transport.exchange('POST', '/internal/v1/read-results/'+rid+'/lookup', lookup, deadline)
-                        if code == 410 and value.get('error_code') == 'read_ticket_ended_unretained':
-                            raise RetainedReadTicketEnded(value['error_code'])
+                    if code == 410 and value.get('error_code') == 'read_ticket_ended_unretained':
+                        raise RetainedReadTicketEnded(value['error_code'])
                     while True:
                         if code not in (200, 202):
                             raise RetainedReadPending('read_original_request_unresolved')
@@ -287,6 +294,12 @@ class RetainedReadClient:
                             # FULL 原结果先落盘；此行失败时绝不发送 consumed。
                             _save(slot, record)
                             break
+                        if self.completion is not None:
+                            if lookup is None:
+                                lookup = canonical(dict(schema=LOOKUP, ticket=record['ticket'],
+                                    request_body_b64=bound.b64(raw), request_body_sha256=record['request_body_sha256']))
+                            self.completion.watch(record, lookup)
+                            raise RetainedReadPending('history completion pending')
                         if time.monotonic()+self.poll_seconds >= deadline:
                             raise RetainedReadPending('read_original_request_pending')
                         time.sleep(self.poll_seconds)

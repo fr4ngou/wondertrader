@@ -250,14 +250,14 @@ def read_minute_grid(cache_root, symbol, grid, *, check):
     _ordinary(directory, True)
     source = directory / (code + '.DAT')
     before = _ordinary(source)
-    _need(8 <= before.st_size <= MAX_FILE_BYTES and (before.st_size - 8) % RECORD_BYTES == 0, 'layout')
     _need(bool(grid))
-    count = (before.st_size - 8) // RECORD_BYTES
     check()
     with source.open('rb') as stream:
         opened = os.fstat(stream.fileno())
-        _need(_same_file(before, opened), 'source_changed')
-        _need(stream.read(8) == MAGIC, 'layout')
+        identity = (opened.st_dev, opened.st_ino)
+        _need((before.st_dev, before.st_ino) == identity, 'source_changed')
+        _need(8 <= opened.st_size <= MAX_FILE_BYTES and stream.read(8) == MAGIC, 'layout')
+        count = (opened.st_size - 8) // RECORD_BYTES
 
         def seconds(index):
             stream.seek(8 + index * RECORD_BYTES)
@@ -286,12 +286,17 @@ def read_minute_grid(cache_root, symbol, grid, *, check):
                 return [], None
             prices, volume, amount = _record_values(raw, offset)
             rows.append((stamp * 1000, *(value / 1000.0 for value in prices), volume, amount))
-        # 写入端可能尚未提交新mtime；再核本次只读片段，仍只读取目标日。
+        # QMT 可继续追加其他日期。重读目标片段和边界，只拒绝与本次数据有关的变化。
+        stream.seek(0)
+        _need(stream.read(8) == MAGIC, 'source_changed')
         stream.seek(8 + first * RECORD_BYTES)
         _need(stream.read(len(raw)) == raw, 'source_changed')
-        after, current = os.fstat(stream.fileno()), _ordinary(source)
-        _need(_stamp(after) == _stamp(opened) and _stamp(current) == _stamp(before)
-              and _same_file(current, after), 'source_changed')
+        current = _ordinary(source)
+        _need((current.st_dev, current.st_ino) == identity, 'source_changed')
+        end = first + len(expected)
+        if ((first and seconds(first - 1) >= expected[0])
+                or (8 + end * RECORD_BYTES + 4 <= current.st_size and seconds(end) <= expected[-1])):
+            raise CacheExportError('source_changed')
     check()
     return rows, hashlib.sha256(MAGIC + raw).hexdigest()
 

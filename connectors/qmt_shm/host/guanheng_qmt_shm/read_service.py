@@ -318,6 +318,9 @@ class ReconnectingReadService:
         self.connected.clear()
         stage = 'active_calls'
         try:
+            cancel_read_waits = getattr(runtime, 'cancel_read_waits', None)
+            if cancel_read_waits is not None:
+                cancel_read_waits()  # 先释放旧代等待HTTP的引用，再收束原读写owner。
             with self._condition:
                 while self._active:
                     remaining = self._deadline(deadline) - time.monotonic()

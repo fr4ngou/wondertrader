@@ -22,6 +22,8 @@ import re
 import stat
 import threading
 import time
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from functools import partial
 from traceback import extract_tb
 from uuid import UUID
@@ -33,6 +35,90 @@ from integrations.guanheng.collection_projection import publish_projection
 # 正常控制停止只使用父进程发来的原绝对D，不使用此回退预算。
 _FAILED_SERVICE_CLOSE_SECONDS = 5.0
 _ACTIVE_SERVICE = None
+_MINUTE_TIMING = ContextVar('minute_recovery_timing', default=None)
+
+
+class MinuteRecoveryTiming:
+    """在线程内收集一次补数的阶段，完成后合成一条受管日志。"""
+    def __init__(self, clock=time.monotonic, wall_clock=time.time):
+        self.clock = clock  # 单调时钟用于相对时间，不因校时改变业务。
+        self.start = clock()  # 本轮单调起点，秒。
+        self.utc_ms = round(wall_clock() * 1000)  # 本轮 UTC epoch 毫秒，用于与来源流水对时。
+        self.stages = []  # 本轮固定数量的阶段及相对毫秒，不保留历史。
+        self.symbol = '-'  # 已派发证券，未派发为 -。
+        self.day = '-'  # 已派发证券的北京时间交易日，未派发为 -。
+        self.outcome = 'idle'  # 处理结果或等待原因。
+        self.reason = '-'  # 失败的固定原因，无异常时为 -。
+        self.retry_ms = 0  # 再次允许补数前的毫秒数，0 表示没有登记等待。
+        self.ready_delay_ms = 0  # 重试到期到真正派发的毫秒数，新任务为 0。
+
+    @contextmanager
+    def phase(self, name):
+        start = self.clock()
+        index = len(self.stages)
+        self.stages.append(None)
+        try:
+            yield
+        except Exception as error:
+            if self.reason == '-':
+                kind = type(error).__name__
+                if kind == 'SourcePending':
+                    message = str(error)
+                    if message.endswith(' deadline') or 'after deadline' in message:
+                        self.reason = 'deadline'
+                    elif message in ('retained original history observation pending', 'original source request pending'):
+                        self.reason = 'reply_pending'
+                    else:
+                        self.reason = 'source_pending'
+                elif kind == 'SourcePreparationBudget':
+                    self.reason = 'source_budget'
+                else:
+                    self.reason = 'operation_failed'
+            raise
+        finally:
+            offset = round((start - self.start) * 1000)
+            elapsed = round((self.clock() - start) * 1000)
+            self.stages[index] = f'{name}:{offset}:{elapsed}'
+
+    @contextmanager
+    def active(self):
+        token = _MINUTE_TIMING.set(self)
+        try:
+            yield
+        finally:
+            _MINUTE_TIMING.reset(token)
+
+    @staticmethod
+    def detail(phase):
+        timing = _MINUTE_TIMING.get()
+        return timing.phase(phase) if timing is not None else nullcontext()
+
+    def emit(self, *, queued=0, retries=0, always=False, slow_seconds=0.):
+        elapsed = round((self.clock() - self.start) * 1000)
+        if not always and elapsed < slow_seconds * 1000:
+            return
+        # 父进程解析固定字段并有界落盘，子进程不直接写诊断文件。
+        try:
+            print(f'GH_MINUTE_TIMING {self.utc_ms} {elapsed} {self.symbol} {self.day} {self.outcome} {self.reason} '
+                  f'{queued} {retries} {self.retry_ms} {self.ready_delay_ms} '
+                  f'{",".join(self.stages) or "-"}', file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass  # 诊断管道故障不改变补齐或实时采集。
+
+    @classmethod
+    @contextmanager
+    def operation(cls, phase, *, symbol='-', day='-', slow_seconds=0.):
+        timing = cls()
+        timing.symbol, timing.day = symbol, day
+        timing.outcome = 'complete'
+        try:
+            with timing.phase(phase):
+                yield
+        except BaseException as error:
+            timing.outcome = 'pending' if type(error).__name__ == 'SourcePending' else 'failed'
+            raise
+        finally:
+            timing.emit(always=timing.outcome != 'complete', slow_seconds=slow_seconds)
 
 
 class _ServiceResources:
@@ -187,6 +273,18 @@ def _stop(path, control_id):
     return float(deadline)
 
 
+def _maintenance_diagnostic(stage, error=None):
+    try:
+        reason = ''
+        if error is not None:
+            codes = (getattr(error, 'errno', None), getattr(error, 'winerror', None))
+            errno, winerror = (str(code) if type(code) is int and 0 <= code <= 99999 else '-' for code in codes)
+            reason = f' {type(error).__name__} {errno} {winerror}'
+        print(f'GH_MINUTE_MAINTENANCE {stage}{reason}', file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 def serve(configuration, configuration_sha256, control_directory, control_id):
     """管理线程独占collection；没有默认业务寿命，停止由原父控制D驱动。"""
     global _ACTIVE_SERVICE
@@ -283,14 +381,8 @@ def serve(configuration, configuration_sha256, control_directory, control_id):
         collection = QuoteCollection(settings, config_path, native_directory, value['archive_session'], coverage=coverage)
         resources.collection = collection
         collection.start()
-        if 'maintenance' in value:
-            stage = 'maintenance_start'
-            startup_phase(stage)
-            from integrations.guanheng.collection_maintenance import MinuteCollectionMaintenance
-            descriptor = value['maintenance']
-            maintenance = MinuteCollectionMaintenance(_json(_read(_path(descriptor['path']), 16777216,
-                descriptor['sha256'])), coverage)
-            resources.maintenance = maintenance
+        descriptor = value.get('maintenance')
+        maintenance_error = None
         stage = 'ready_publish'
         startup_phase(stage)
         publish('ready.json', dict(schema='qmt.quote-collector-ready.v1', control_id=control_id,
@@ -309,36 +401,61 @@ def serve(configuration, configuration_sha256, control_directory, control_id):
                 raise RuntimeError('collection stopped on source consumer failure')
             now = time.monotonic()
             if now >= next_status:
+                if descriptor is not None and maintenance is None:
+                    from integrations.guanheng.collection_maintenance import MinuteCollectionMaintenance
+                    try:
+                        maintenance = MinuteCollectionMaintenance(_json(_read(_path(descriptor['path']), 16777216,
+                            descriptor['sha256'])), coverage)
+                        resources.maintenance = maintenance
+                    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exception:
+                        kind = type(exception).__name__
+                        if maintenance_error != kind:
+                            _maintenance_diagnostic('start_failed', exception)
+                        maintenance_error = kind
+                    else:
+                        if maintenance_error is not None:
+                            _maintenance_diagnostic('start_recovered')
+                        maintenance_error = None
                 stage = 'status_publish'
-                if value.get('publish_current_day',False):
-                    from integrations.guanheng.current_day import publish_current_day_observation
-                    publish_current_day_observation(collection,data_root,control_directory,
-                        control_id=control_id,configuration_sha256=configuration_sha256)
-                publish_observation('status.json', lambda: dict(schema='qmt.quote-collector-status.v1', control_id=control_id,
-                        pid=os.getpid(), configuration_sha256=configuration_sha256,
-                        observed_wall_time=time.time(), collection=snapshot))
-                # 独立有界投影不改变原status/ready合同；源、接收和发布时刻分别保留。
-                publish_observation('coverage.json', lambda: dict(
-                    schema='qmt.quote-collector-coverage.v1',  # 本代旁路只读投影，原状态格式保持。
-                    control_id=control_id, pid=os.getpid(),  # 原采集子代身份，不是额外owner。
-                    configuration_sha256=configuration_sha256,  # 固定本次原配置。
-                    coverage=coverage.snapshot(time.time())))  # 每证券纯时间/计数，总8MiB。
-                if maintenance is not None:
-                    publish_observation('minute-maintenance.json', maintenance.snapshot)
+                with MinuteRecoveryTiming.operation('publish_status',
+                                                    slow_seconds=value['status_interval_seconds']):
+                    if value.get('publish_current_day',False):
+                        from integrations.guanheng.current_day import publish_current_day_observation
+                        publish_current_day_observation(collection,data_root,control_directory,
+                            control_id=control_id,configuration_sha256=configuration_sha256)
+                    publish_observation('status.json', lambda: dict(schema='qmt.quote-collector-status.v1', control_id=control_id,
+                            pid=os.getpid(), configuration_sha256=configuration_sha256,
+                            observed_wall_time=time.time(), collection=snapshot))
+                    # 独立有界投影不改变原status/ready合同；源、接收和发布时刻分别保留。
+                    publish_observation('coverage.json', lambda: dict(
+                        schema='qmt.quote-collector-coverage.v1',  # 本代旁路只读投影，原状态格式保持。
+                        control_id=control_id, pid=os.getpid(),  # 原采集子代身份，不是额外owner。
+                        configuration_sha256=configuration_sha256,  # 固定本次原配置。
+                        coverage=coverage.snapshot(time.time())))  # 每证券纯时间/计数，总8MiB。
+                    if maintenance is not None:
+                        publish_observation('minute-maintenance.json', maintenance.snapshot)
                 stage = 'collection'
                 next_status = now + value['status_interval_seconds']
             if maintenance is not None:
                 stage = 'minute_maintenance'
                 try:
                     # 历史请求已有独立认证与重试；实时行情断线期间仍可补其缺口。
-                    maintenance.step()
-                    maintenance.last_error_type = None
-                except (OSError, ValueError, KeyError, TypeError) as exception:
-                    # 来源/资料可用性只影响本轮维护；原Writer继续接收并发布实际状态。
-                    maintenance.last_error_type = type(exception).__name__
+                    progressed = maintenance.step(source_time_ms=snapshot['latest_source_time_ms'])
+                    if progressed and maintenance.last_error_type:
+                        _maintenance_diagnostic('step_recovered')
+                        maintenance.last_error_type = None
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exception:
+                    # 维护Reader失效仅影响维护；原Writer有独立的生命期检查。
+                    kind = type(exception).__name__
+                    if maintenance.last_error_type != kind:
+                        _maintenance_diagnostic('step_failed', exception)
+                    maintenance.last_error_type = kind
                     maintenance.next_step = time.monotonic() + maintenance.c['retry_seconds']
                 stage = 'collection'
-            time.sleep(.05)
+            if maintenance is not None and maintenance.completion is not None:
+                maintenance.completion.event.wait(.05)
+            else:
+                time.sleep(.05)
     except BaseException as exception:
         remember_failure(stage, exception)
         if collection is not None and failure_snapshot is None:
