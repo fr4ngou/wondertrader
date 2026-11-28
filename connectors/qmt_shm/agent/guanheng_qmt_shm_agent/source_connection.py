@@ -126,7 +126,7 @@ class SourceConnection(object):
         credit.used(raw)
         return self.session.incoming(raw)
 
-    def send(self, packet, credit):
+    def send(self, packet, credit, *, drain_previous=False):
         self._check()
         credit.require()
         if self.pending is None:
@@ -134,6 +134,8 @@ class SourceConnection(object):
             self.send_deadline = time.monotonic() + self.budget.io_seconds
         elif self.pending[0] != canonical(packet):
             raise ProtocolError('pending original source frame differs')
+        if drain_previous:
+            self.session.framer.try_drain_sent(self.send_deadline)
         self.session.framer.try_send(self.pending[1], self.send_deadline)
         credit.used(self.pending[1])
         self.session._sent += 1

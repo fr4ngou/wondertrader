@@ -234,7 +234,7 @@ class TickQuoteAgent(QuoteStreamAgent):
                     validate_warmup_marker(actual, WARMUP_READY_SCHEMA, self._tick_packet.symbols)
                     self._tick_packet = None
                     continue
-                self._tick_io.send(self._tick_packet, credit)
+                self._tick_io.send(self._tick_packet, credit, drain_previous=self._pace_warmup())
                 self._sent_packet(self._tick_packet)
                 self._tick_packet = None
         except PendingIO:

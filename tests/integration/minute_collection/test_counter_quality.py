@@ -132,7 +132,7 @@ class CounterQualityTests(unittest.TestCase):
 
         profile = dict(schema_version=WARMUP_PROFILE_SCHEMA)
         settings = dict(route='test', secret='test-only', max_frame=1024, profile=profile,
-                        transport={}, connect_seconds=1, io_seconds=1)
+                        transport={}, connect_seconds=1, io_seconds=1, symbols=['000003.SH'])
         collection = QuoteCollection(dict(symbols=['000003.SH']), 'unused', 'unused')
         statuses = []
         lost = OSError('builtin SHM peer is closing')

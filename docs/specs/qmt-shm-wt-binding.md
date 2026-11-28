@@ -197,7 +197,7 @@ Host配置必填`max_http_inflight`，精确整数1..128、拒绝bool，独立�
 
 ### 显式运输与配对物料
 
-新配置仅接受kind=`builtin-shm`、schema_version=`qmt.builtin-shm.v1`，精确字段为schema_version/kind/name/max_mapped_bytes/poll_seconds/windows_session_id。旧kind=`shm`保持原九字段；两类配置均无默认转换，install-008旧无版本builtin配置只作迁入来源，不能直接冒充本仓新配对。
+新配置仅接受kind=`builtin-shm`、schema_version=`qmt.builtin-shm.v1`，精确字段为schema_version/kind/name/max_mapped_bytes/poll_seconds/windows_session_id。旧kind=`shm`保持原九字段。显式报价多槽配对另见 [QST10](qmt-quote-stream.md#qst10-报价共享内存多帧在途)，原账户和历史继续使用原单槽布局。各类配置均无默认转换，install-008旧无版本builtin配置只作迁入来源，不能直接冒充本仓新配对。
 
 新内存配对manifest版本为`qmt.shm-pair.v2`，原Host/Agent/政策/制品身份及qualified_in_qmt=false/order_ready=false保持，新增memory_runtime及CPYTHON-LICENSE.txt。生成器接收构建阶段从实际目标CPython3.6.8取得的`qmt.memory-sdk.v1`元数据（解释器/DLL摘要、完整内建模块列表和Lib来源）及固定许可；生成器不自行启动解释器、Host或终端。版本、字段和实际二进制/源码/许可不符时拒绝。CLI新增显式`--memory-sdk-manifest`及`--stdlib-license`，旧磁盘配对不接受这些材料。
 

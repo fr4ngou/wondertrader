@@ -123,7 +123,7 @@ Agent的`trading_configuration.validate_trade_configuration`与Host的`trade_boo
 
 ## 无文件策略与运输边界
 
-`transport_profile.py`统一准入旧shm及显式qmt.builtin-shm.v1。`builtin_shm.py`仅使用内建mmap与内存依赖，Host-only的`builtin_shm_native.py`负责对象创建/私有ACL及资源owner；旧Win32协议与新布局分别认证。运输类型不扩大读取或交易权限。
+`transport_profile.py`统一准入旧shm、显式qmt.builtin-shm.v1及[报价专用多槽布局](../specs/qmt-quote-stream.md#qst10-报价共享内存多帧在途)。`builtin_shm.py`仅使用内建mmap与内存依赖，Host-only的`builtin_shm_native.py`负责对象创建/私有ACL及资源owner；旧Win32协议与新布局分别认证。运输类型不扩大读取或交易权限。
 
 终端外`memory_runtime.py`冻结实际Agent、CPython3.6.8标准库、内建模块清单和许可，`pair.py`生成v2完整正文并在verify重建。私有加载器在模块执行前核源摘要；warnings可变状态独立，加载线程采用CPython借用线程记录，owned工作线程保持正常join。原始源码、生成器、发射正文与安装材料身份分别保存。目标环境的文件限制、实际制品发布顺序和真实运行资格沿[QSW-R12](../specs/qmt-shm-wt-binding.md#qsw-r12-受限终端无文件启动)及[证据](../evidence/2026-10-23-qmt-memory-entry.md)核实。
 
