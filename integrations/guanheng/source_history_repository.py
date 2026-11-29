@@ -1,5 +1,6 @@
 """原准备窗口的只读路由；按证券分目录，价格与成功证明仍在原Importer根。"""
 import hashlib
+from itertools import chain
 import os
 import stat
 from pathlib import Path
@@ -112,7 +113,10 @@ class PreparedHistoryRepository:
                         return [(key, state)], {key: state} if key == preferred else {}
                     checked[path] = state
         candidates, states = [], {}
-        for path in self.directories(query, on_unavailable=on_unavailable):
+        other_paths = (path for path in self.directories(query, on_unavailable=on_unavailable)
+                       if path not in checked)
+        # 已核验的本次窗口先交付。旧回执消耗剩余额度时，已取得的分钟仍可读。
+        for path in chain(checked, other_paths):
             try:
                 state = checked[path] if path in checked else read(path)
             except (PreparedHistoryBudget, SourcePending) as error:

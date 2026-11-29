@@ -16,7 +16,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / 'integrations'), str(ROOT / 'connectors/qm
 
 from integrations.guanheng.source_history_selection import select_sources, SourceSelectionConflict
 from integrations.guanheng.recovered_history import RecoveredSourceMarket
-from integrations.guanheng.source_history_repository import PreparedHistoryBudget
+from integrations.guanheng.source_history_repository import PreparedHistoryBudget, PreparedHistoryRepository
 from integrations.guanheng.collection_coverage import CollectionCoverage
 from guanheng_market_client import API_VERSION
 from guanheng_market_client.exchange_calendar import official_calendar, CalendarFailure
@@ -67,6 +67,31 @@ class RecoverySelectionTests(unittest.TestCase):
         preferences = self.preferences + [dict(self.preferences[0], dataset_version='other-day')]
         with self.assertRaises(SourceSelectionConflict):
             select_sources([self.recovered], self.query, preferred_ranges=preferences)
+
+    def test_known_sparse_window_survives_older_receipt_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = PreparedHistoryRepository(directory, 'fixture', 'fixture', 20, partitioned=True)
+            day = dict(self.query, **{'from': 202611030931, 'to': 202611031500})
+            old = dict(day, **{'from': 202611020931, 'to': 202611021500})
+            key, current = repository.directory(day)
+            _, older = repository.directory(old)
+            for path in (older, current):
+                path.mkdir(parents=True)
+                (path / 'receipt.json').write_bytes(b'1234')
+            state = dict(query=day, published=None, local_partials=[{'count': 239}])
+            for request in (day, dict(day, **{'from': 202611031458})):
+                def read(path, unused_query, deadline, budget, clock):
+                    if path == older:
+                        raise PreparedHistoryBudget('unrelated older receipt')
+                    return state if path == current else None
+
+                with patch.object(repository, 'directories', return_value=iter((older, current))), \
+                        patch.object(repository, '_read_receipt', side_effect=read):
+                    exhausted = Mock()
+                    candidates, unused = repository.find(request, None, deadline=1, byte_budget=[8],
+                        clock=lambda: 0, covering_window=lambda query: day, on_unavailable=exhausted)
+                    self.assertEqual(candidates, [(key, state)])
+                    exhausted.assert_called_once()
 
     def test_bad_published_day_leaves_other_days_and_original_rows_readable(self):
         market = RecoveredSourceMarket.__new__(RecoveredSourceMarket)
