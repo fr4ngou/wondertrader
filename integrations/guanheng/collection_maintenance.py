@@ -310,20 +310,22 @@ class MinuteCollectionMaintenance:
                         recovery_status = 'source_local_pending'
                         with timing.phase('local_cache'):
                             count = self.producer.recover_local_day(query, grid, local_cache)
-                        if count or day == today:
-                            timing.outcome = 'source_local_complete' if count else 'source_local_incomplete'
+                        complete = count == len(grid)
+                        row = self.rows[key] = dict(row, local_source_count=count)
+                        if complete or day == today:
+                            timing.outcome = 'source_local_complete' if complete else 'source_local_incomplete'
                             retry_seconds = (self.c['interval_seconds'] if symbol in self.priority_symbols
                                              else self.c['retry_seconds'])
-                            if not count:
+                            if not complete:
                                 timing.retry_ms = round(retry_seconds * 1000)
-                            self.rows[key] = dict(row, state='recovered' if count else 'recovery_pending',
-                                       recovered_count=count or None,
-                                       recovery_status='source_local_complete' if count else 'source_local_incomplete',
+                            self.rows[key] = dict(row, state='recovered' if complete else 'recovery_pending',
+                                       recovered_count=count if complete else None,
+                                       recovery_status='source_local_complete' if complete else 'source_local_incomplete',
                                        recovery_observed_at=self.wall_clock())
-                            if not count:
+                            if not complete:
                                 self.retry_at[key] = self.clock() + retry_seconds
                             # 本地有实际进展时继续消费已发现的窗口；空查和外部失败沿原退避。
-                            more_ready = (count and self.queued) or self.notified_key is not None
+                            more_ready = (complete and self.queued) or self.notified_key is not None
                             self.next_step = self.clock() + (0 if more_ready else self.c['interval_seconds'])
                             return
                     recovery_status = 'source_query_pending'
@@ -417,7 +419,8 @@ class MinuteCollectionMaintenance:
                         last_missing=result['missing_minutes'][-1] if result['missing_minutes'] else None,
                         unexpected_count=len(result['unexpected_minutes']),
                         observed_at=self.wall_clock(),  # 原Reader查询完成的本机epoch秒。
-                        recovered_count=old.get('recovered_count') if restored else None)
+                        recovered_count=old.get('recovered_count') if restored else None,
+                        local_source_count=old.get('local_source_count') if old else None)  # 本地实际有效数，独立于整日恢复。
                     if state in ('missing', 'invalid_counters') and key not in self.queued and key not in self.retry_at:
                         if symbol in self.priority_symbols:
                             queue = current_recovery if local_cache is not None and day == today else self.priority_jobs

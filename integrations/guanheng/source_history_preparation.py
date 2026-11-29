@@ -26,7 +26,7 @@ from .quote_collection_service import MinuteRecoveryTiming, _inspect, _read
 from .source_history_transport import BoundHistorySource,SourcePending,require
 from .source_history_reads import HistoryReadOperations, READ_TICKET_ENDED, retained_resume_state
 from .source_history_selection import select_sources,SourceSelectionConflict
-from .source_history_repository import PreparedHistoryRepository,PreparedHistoryReader,PreparedHistoryBudget,recovery_preferences
+from .source_history_repository import PreparedHistoryRepository,PreparedHistoryReader,PreparedHistoryBudget,local_history_candidates,recovery_preferences
 from . import source_history_followup as followup
 
 SHANGHAI=timezone(timedelta(hours=8))
@@ -491,7 +491,7 @@ class SourcePreparingMarket:
             raise SourcePending('invalid minute candidate will be rebuilt')
 
     def recover_local_day(self, query, grid, cache_root):
-        """原窗口写入者用一次本地读取完成整日恢复；完整原收据可直接续用。"""
+        """归档本地实际分钟；返回本次本地有效条数，整日资格仍以完整窗口判定。"""
         from .qmt_local_dat import CacheExportError, read_minute_grid
         self._check()
         require(self.closed_day_recovery and grid and query['from'] == grid[0] and query['to'] == grid[-1])
@@ -518,16 +518,30 @@ class SourcePreparingMarket:
             return 0
         if not rows:
             return 0
-        _, directory, state = self._state(query)
+        if existing is None:
+            _, directory, state = self._state(query)
+        else:
+            _, directory = self.repository.directory(query)
+            state = existing
+        local_partial = len(rows) < len(grid)
+        if local_partial:
+            archived = {minute for item in state.get('local_partials', ())
+                        for minute in item['minutes']}
+            additions = [row for row in rows
+                         if label(datetime.fromtimestamp(row[0] / 1000, SHANGHAI)) not in archived]
+            if additions:
+                self._publish(state, directory, symbol, additions, None, deadline, local_digest=digest,
+                              local_partial=True)
+            return len(rows)
         self._publish(state, directory, symbol, rows, None, deadline, local_digest=digest,
                       replace_attempt=replace_attempt)
         self._remember_unfinished_reads(directory, state)
-        return state['published']['count']
+        return len(rows)
 
-    def _publish(self,state,directory,symbol,rows,binding,deadline,*,local_digest=None,replace_attempt=None):
+    def _publish(self,state,directory,symbol,rows,binding,deadline,*,local_digest=None,local_partial=False,replace_attempt=None):
         # 本地原件完整性由核过的整日标签证明，无须等自然日翻页。
-        complete = self.closed_day_recovery and (local_digest is not None or self._complete_rows(state,rows))
-        if self.follow and self.closed_day_recovery and not complete and state['follow_up']is None:
+        complete = self.closed_day_recovery and not local_partial and self._complete_rows(state, rows)
+        if self.follow and self.closed_day_recovery and not local_partial and not complete and state['follow_up']is None:
             state['follow_up']=followup.initial(self.follow,self.source.uptime.seconds(),self.wall_clock())
             self._save(directory,state)
         if not rows:
@@ -568,10 +582,16 @@ class SourcePreparingMarket:
             grid = [label(datetime.fromtimestamp(row[0] / 1000, SHANGHAI)) for row in rows]
             query = dict(state['query'], limit=len(grid))
             self._verify_candidate(state, directory, published, symbol, query, grid, deadline)
-            state['published'] = published
-            state['empty'] = False
-            if complete and state.get('maintenance_open'):
-                state['maintenance_open'] = False
+            if local_partial:
+                published['minutes'] = grid  # 实际归档的标签，后续本地回读只写新的标签。
+                state.setdefault('local_partials', []).append(published)
+            else:
+                state['published'] = published
+                state['empty'] = False
+                if complete:
+                    state.pop('local_partials', None)
+                    if state.get('maintenance_open'):
+                        state['maintenance_open'] = False
             self._save(directory, state)
 
     def _import_target(self,state,directory,csv_bytes,manifest,*,replace_attempt=None):
@@ -792,7 +812,7 @@ class SourcePreparingMarket:
         except PreparedHistoryBudget as error:
             raise SourcePreparationBudget(str(error)) from error
         others = [(key, value) for key, value in candidates if key != preferred]
-        if state is not None and state['published'] is not None:
+        if state is not None and (state['published'] is not None or state.get('local_partials')):
             others.insert(0, (preferred, state))
         return others, state
 
@@ -801,7 +821,8 @@ class SourcePreparingMarket:
         preferences=recovery_preferences(candidates)if self.closed_day_recovery else[]
         known=self.published_reader.batches(candidates,request,deadline)
         batches=chain(known,[original['data']]if original['status']['code']=='Ok'else[])
-        return select_sources(batches,request['request'],preferred_ranges=preferences)
+        local=self.published_reader.batches(local_history_candidates(candidates),request,deadline)
+        return select_sources(batches,request['request'],preferred_ranges=preferences,fallback=local)
 
     def _observation(self,query,window,state,data,phase,reason,deadline):
         preparation='NotNeeded';rid=None;source_rows=0

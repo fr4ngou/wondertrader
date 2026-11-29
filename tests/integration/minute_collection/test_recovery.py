@@ -45,6 +45,12 @@ class RecoverySelectionTests(unittest.TestCase):
         with self.assertRaises(SourceSelectionConflict):
             select_sources([self.recovered, self.raw], self.query)
 
+    def test_sparse_local_source_only_fills_missing_minutes(self):
+        value = select_sources([self.raw], self.query, fallback=[self.recovered])
+        self.assertEqual([row['volume'] for row in value['bars']], [10., 30., 4.])
+        self.assertEqual([part['metadata']['dataset_version'] for part in value['provenance']],
+                         ['source-day', 'writer'])
+
     def test_complete_day_selection_removes_accumulated_boundary_without_double_count(self):
         value = select_sources([self.recovered, self.raw], self.query, preferred_ranges=self.preferences)
         self.assertEqual([r['volume'] for r in value['bars']], [10., 20., 4.])

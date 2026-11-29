@@ -10,7 +10,7 @@ import time
 from guanheng_qmt_shm_agent.protocol import canonical, decode
 from ..guanheng_market_client import API_VERSION, validate_request, validate_response
 from .market_generation import read_fixed
-from .source_history_repository import PreparedHistoryBudget, PreparedHistoryRepository, PreparedHistoryReader, recovery_preferences
+from .source_history_repository import PreparedHistoryBudget, PreparedHistoryRepository, PreparedHistoryReader, local_history_candidates, recovery_preferences
 from .source_history_selection import select_sources, SourceSelectionConflict
 from .source_history_transport import SourcePending, require
 
@@ -137,14 +137,16 @@ class RecoveredSourceMarket:
             def prepared_batches(candidates):
                 for item in candidates:
                     key, state = item
+                    if state['published'] is None:
+                        continue
                     try:
                         claim = recovery_preferences([item])
-                        # 单窗口验证完成后才参与正式选择，坏窗不遮住原归档。
+                        # 单片验证完成后才参与正式选择，坏片不遮住其他原归档。
                         data = next(iter(self.reader.batches([item], request, deadline)))
                     except (OSError, ValueError, KeyError, TypeError, RuntimeError, SourcePending, StopIteration) as error:
                         unavailable.add(state['query']['from'] // 10000)
                         _LOG.warning('minute recovery window unavailable: window=%s error=%s', key, type(error).__name__)
-                        if (len(candidates) == 1 and candidates is first_candidates
+                        if (candidates is first_candidates and len(candidates) == 1
                                 and state['query']['from'] > query['from']):
                             try:
                                 fallback, unused = self.repository.find(query, None, deadline=deadline,
@@ -157,9 +159,10 @@ class RecoveredSourceMarket:
                     yield data
 
             # 有完整日证明的窗口先出，部分窗口和原生分钟再沿原规则选值。
-            candidates.sort(key=lambda item: not item[1]['published'].get('reconciled_day'))
+            candidates.sort(key=lambda item: not (item[1]['published'] or {}).get('reconciled_day'))
             first_candidates = candidates
-            data = select_sources(chain(prepared_batches(candidates), native_batches), query, preferred_ranges=preferred)
+            data = select_sources(chain(prepared_batches(candidates), native_batches), query,
+                                  preferred_ranges=preferred, fallback=prepared_batches(local_history_candidates(candidates)))
             if data is None:
                 if unavailable:
                     return failure('Pending' if preparation_state == 'Pending' else 'Unavailable', '分钟恢复版本暂不可用')

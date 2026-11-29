@@ -129,7 +129,7 @@ class PreparedHistoryRepository:
             if (selected['exchange'] != query['exchange'] or selected['code'] != query['code']
                     or selected['to'] < query['from'] or selected['from'] > query['to']):
                 continue
-            if state['published'] is not None:
+            if state['published'] is not None or state.get('local_partials'):
                 candidates.append((key, state))
         return sorted(candidates, key=lambda pair: (pair[0] != preferred, pair[0])), states
 
@@ -168,13 +168,19 @@ def recovery_preferences(candidates):
     """完整日选择仅来自原成功发布证明；默认差异冲突规则继续由原选择器处理。"""
     preferences = []
     for unused, state in candidates:
-        value = state['published'].get('reconciled_day')
+        value = (state['published'] or {}).get('reconciled_day')
         if value is not None:
             require(type(value) is dict and set(value) == {'from', 'to', 'dataset_version'}
                     and value['from'] == state['query']['from'] and value['to'] == state['query']['to']
                     and type(value['dataset_version']) is str and value['dataset_version'])
             preferences.append(value)
     return preferences
+
+
+def local_history_candidates(candidates):
+    """把本地已验片段交给同一个窗口Reader，逐片保持原来源收据。"""
+    return [(key, dict(state, published=archive)) for key, state in candidates
+            for archive in state.get('local_partials', ())]
 
 
 class PreparedHistoryReader:
@@ -228,6 +234,8 @@ class PreparedHistoryReader:
         query = request['request']
         symbol = query['code'] + ('.SH' if query['exchange'] == 'SSE' else '.SZ')
         for unused, state in candidates:
+            if state['published'] is None:
+                continue
             self.select(state['window_id'], state['published'], symbol)
             result = self.query(request, deadline)
             require(result['status']['code'] == 'Ok')

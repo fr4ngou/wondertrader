@@ -242,7 +242,7 @@ def read_cache_dates(cache_root,symbol,days,*,period,check):
 
 
 def read_minute_grid(cache_root, symbol, grid, *, check):
-    """按WT完整交易日标签读一个连续DAT区间；摘要只绑定本次固定片段。"""
+    """读交易时段内实际有效的DAT分钟；摘要绑定本次读到的原始片段。"""
     root = _root(cache_root)
     code, market = _symbol(symbol).split('.')
     directory = root / market / _period('1m')[0]
@@ -265,27 +265,35 @@ def read_minute_grid(cache_root, symbol, grid, *, check):
             _need(len(raw) == 4, 'source_changed')
             return struct.unpack('<I', raw)[0]
 
-        if not count or int(datetime.fromtimestamp(seconds(count - 1), SHANGHAI).strftime('%Y%m%d%H%M')) < grid[-1]:
-            return [], None
         expected = [int(datetime.strptime(str(label), '%Y%m%d%H%M').replace(tzinfo=SHANGHAI).timestamp())
                     for label in grid]
         first = bisect_left(range(count), expected[0], key=seconds)
+        end = bisect_left(range(first, count), expected[-1] + 1, key=seconds) + first
+        if first == end:
+            return [], None
         check()
-        if first + len(expected) > count:
-            return [], None
         stream.seek(8 + first * RECORD_BYTES)
-        raw = stream.read(len(expected) * RECORD_BYTES)
-        _need(len(raw) == len(expected) * RECORD_BYTES, 'source_changed')
-        if (first and seconds(first - 1) >= expected[0]
-                or first + len(expected) < count and seconds(first + len(expected)) <= expected[-1]):
-            return [], None
-        rows = []
-        for index, stamp in enumerate(expected):
-            offset = index * RECORD_BYTES
-            if struct.unpack_from('<I', raw, offset)[0] != stamp:
-                return [], None
-            prices, volume, amount = _record_values(raw, offset)
-            rows.append((stamp * 1000, *(value / 1000.0 for value in prices), volume, amount))
+        raw = stream.read((end - first) * RECORD_BYTES)
+        _need(len(raw) == (end - first) * RECORD_BYTES, 'source_changed')
+        expected_set = set(expected)
+        selected = {}
+        previous = -1
+        for offset in range(0, len(raw), RECORD_BYTES):
+            stamp = struct.unpack_from('<I', raw, offset)[0]
+            _need(stamp >= previous, 'order')
+            duplicate = stamp == previous
+            previous = stamp
+            if stamp not in expected_set:
+                continue
+            if duplicate:
+                selected.pop(stamp, None)  # 同标签重复时留缺口，继续读取其他分钟。
+                continue
+            try:
+                prices, volume, amount = _record_values(raw, offset)
+            except CacheExportError:
+                continue  # 数量或价格坏值只影响当前分钟。
+            selected[stamp] = (stamp * 1000, *(value / 1000.0 for value in prices), volume, amount)
+        rows = list(selected.values())
         # QMT 可继续追加其他日期。重读目标片段和边界，只拒绝与本次数据有关的变化。
         stream.seek(0)
         _need(stream.read(8) == MAGIC, 'source_changed')
@@ -293,7 +301,6 @@ def read_minute_grid(cache_root, symbol, grid, *, check):
         _need(stream.read(len(raw)) == raw, 'source_changed')
         current = _ordinary(source)
         _need((current.st_dev, current.st_ino) == identity, 'source_changed')
-        end = first + len(expected)
         if ((first and seconds(first - 1) >= expected[0])
                 or (8 + end * RECORD_BYTES + 4 <= current.st_size and seconds(end) <= expected[-1])):
             raise CacheExportError('source_changed')

@@ -25,6 +25,26 @@ from guanheng_market_client import API_VERSION
 
 
 class LocalMinuteFragmentTests(unittest.TestCase):
+    def test_local_fragment_keeps_valid_minutes_around_an_invalid_row_and_a_gap(self):
+        from integrations.guanheng import qmt_local_dat as dat
+
+        grid = [202611260931, 202611260932, 202611260933, 202611260934]
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory)
+            path = cache / 'SH' / '60' / '510300.DAT'
+            path.parent.mkdir(parents=True)
+            with path.open('wb') as stream:
+                stream.write(dat.MAGIC)
+                for minute, volume in ((grid[0], 42), (grid[1], -1), (grid[3], 45)):
+                    record = bytearray(dat.RECORD_BYTES)
+                    struct.pack_into('<I4I', record, 0, int(preparation.stamp(minute).timestamp()), 4000, 4010, 3980, 3990)
+                    struct.pack_into('<i4xq', record, 24, volume, 167)
+                    stream.write(record)
+            rows, digest = dat.read_minute_grid(cache, '510300.SH', grid, check=lambda: None)
+            self.assertEqual([row[0] for row in rows],
+                             [int(preparation.stamp(minute).timestamp()) * 1000 for minute in (grid[0], grid[3])])
+            self.assertEqual(digest, hashlib.sha256(path.read_bytes()).hexdigest())
+
     def test_appending_a_later_trading_day_keeps_selected_bytes_valid(self):
         from integrations.guanheng import qmt_local_dat as dat
 
@@ -291,11 +311,38 @@ class NativePartialRecoveryTests(unittest.TestCase):
                     struct.pack_into('<i4xq', raw, 24, 42, 167)
                     return bytes(raw)
 
-                # 同日但仍缺最后一分钟时，保持等待且不建立空补齐窗口。
+                # 缺一根也先发布已收到的分钟，并继续保留当天缺口。
                 captured = MAGIC + bar(202611260930) + b''.join(bar(m) for m in grid[:-1])
                 path.write_bytes(captured)
-                self.assertEqual(market.recover_local_day(query, grid, str(cache)), 0)
-                self.assertEqual(market.repository.count(), 0)
+                self.assertEqual(market.recover_local_day(query, grid, str(cache)), 239)
+                _, where, partial = market._state(query)
+                self.assertIsNone(partial['published'])
+                digest = hashlib.sha256(declaration.read_bytes()).hexdigest()
+                partial_reader = RecoveredSourceMarket(dict(mode='source-recovered', base=configuration['base'],
+                    producer=dict(path=str(declaration), sha256=digest)))
+                try:
+                    reply = partial_reader.call(request)
+                    self.assertEqual(reply['status']['code'], 'Ok')
+                    self.assertEqual([row['minute'] for row in reply['data']['bars']], grid[:-1])
+                finally:
+                    partial_reader.close()
+                fingerprint = (where / 'receipt.json').read_bytes()
+                self.assertEqual(market.recover_local_day(query, grid, str(cache)), 239)
+                self.assertEqual((where / 'receipt.json').read_bytes(), fingerprint)
+                # 新片段只增加上次未归档的标签，已收到的分钟仍然可读。
+                path.write_bytes(MAGIC + b''.join(bar(m) for m in grid[1:]))
+                self.assertEqual(market.recover_local_day(query, grid, str(cache)), 239)
+                _, _, partial = market._state(query)
+                self.assertIsNone(partial['published'])
+                self.assertEqual([item['count'] for item in partial['local_partials']], [239, 1])
+                partial_reader = RecoveredSourceMarket(dict(mode='source-recovered', base=configuration['base'],
+                    producer=dict(path=str(declaration), sha256=digest)))
+                try:
+                    reply = partial_reader.call(request)
+                    self.assertEqual(reply['status']['code'], 'Ok')
+                    self.assertEqual([row['minute'] for row in reply['data']['bars']], grid)
+                finally:
+                    partial_reader.close()
                 # QMT已有完整整日原件时，不调用历史RPC，仍由原生读回证明发布。
                 path.write_bytes(captured + bar(grid[-1]))
                 original_save = market._save
@@ -365,7 +412,7 @@ class NativePartialRecoveryTests(unittest.TestCase):
                     thumbprint = (where / 'receipt.json').read_bytes()
                     self.assertEqual(market.recover_local_day(query, grid, str(cache)), 240)
                     self.assertEqual((where / 'receipt.json').read_bytes(), thumbprint)
-                    self.assertEqual(len(prior['imports']), 2)
+                    self.assertEqual(len(prior['imports']), 4)
                     # 连原冻结材料也不存在时，仍能用可验证的本地DAT生成新版本。
                     prior_root = Path(prior['published']['root'])
                     (prior_root.parent / 'input' / 'bars.csv').unlink()
