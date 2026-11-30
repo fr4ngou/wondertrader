@@ -131,6 +131,10 @@ class OriginalLiveStrategy:
 
     def _view(self,context,deadline):
         reason=self.allocation.observe_context(context,deadline=deadline,max_age_seconds=self.max_age)
+        if reason is None:
+            self.allocation.refresh_internal(lambda symbols: common_prices(
+                context,self.mapping,self.ticks,self.participants,now=datetime.now(timezone.utc),
+                max_age=self.parameters['quote_max_age_seconds'],symbols=symbols), deadline=deadline)
         broker=context.broker_observation();now=datetime.now(timezone.utc)
         if reason is None:
             if not broker.positions_known or broker.position_received_ms is None:

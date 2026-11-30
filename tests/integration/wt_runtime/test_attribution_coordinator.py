@@ -489,21 +489,58 @@ def test_replay_prioritizes_original_events_with_order_binding(tmp_path):
     assert len(book.pending_events(deadline=end())) == 5
 
 
-def test_opposite_targets_never_transfer_without_broker_fill(tmp_path):
+@pytest.mark.parametrize(('old_target','price_at_commit','residual'), ((9000, True, 0), (8500, False, 500)))
+def test_native_net_targets_settle_opposite_strategy_ownership(tmp_path, old_target, price_at_commit, residual):
     from guanheng_wt_runtime.account_allocation import CommonPrice
+    from guanheng_wt_runtime.execution_strategy import BrokerObservationValue, BrokerPositionValue
+
     book, coordinator, bridge = setup(tmp_path)
-    quote = CommonPrice(CODE, D('2'), STAMP, SHA, ('old', 'new'), True)
-    for sid, quantity, epoch in [('old', 9000, 1), ('new', 1000, 2)]:
+    t = int(datetime.fromisoformat(STAMP).timestamp()*1000)
+    position = BrokerPositionValue(CODE, True, 10000, 10000)
+    facts = BrokerObservationValue(True, True, 1, t, 1, t, t, 2000000., 2000000., (position,))
+    context = SimpleNamespace(broker_observation=lambda: facts)
+    assert coordinator.observe_context(context, deadline=end(), max_age_seconds=60) is None
+    quote = CommonPrice(CODE, D('1'), STAMP, SHA, ('old', 'new'), True)
+    for sid, quantity, epoch in [('old', old_target, 1), ('new', 1000, 2)]:
         coordinator.prepare_intent(sid, epoch, source_sha256=SHA, known_at=STAMP,
-            buy_price_caps={}, common_prices=(quote,), deadline=end())
+            buy_price_caps={}, common_prices=(quote,) if price_at_commit else (), deadline=end())
         assert send(bridge, 1, dict(strategy_id=sid, targets=[dict(symbol=CODE, quantity=quantity)]),
                     epoch=epoch)[0] == 0
-    assert send(bridge, 2, dict(targets=[dict(symbol=CODE, quantity=10000)]))[0] == 0
-    for side in ('buy', 'sell'):
-        order = dict(instance_id='qmt', symbol=CODE, side=side, requested_quantity=1000, limit_price_cny='2')
-        assert send(bridge, 4, order)[1].authorized_quantity == 0
-    assert book.view('old', deadline=end()).positions[0].quantity == 10000
-    assert book.view('new', deadline=end()).positions == ()
+    commit=dict(targets=[dict(symbol=CODE, quantity=old_target+1000)])
+    assert send(bridge, 2, commit)[0] == 0, bridge.failure
+    if not price_at_commit:
+        # 缺共同价时账户真实卖出净差仍可推进，下一轮自然调度复查这只证券。
+        assert book.view('old', deadline=end()).positions[0].quantity == 10000
+        assert coordinator._internal_waiting == {CODE: 'common_price_unqualified'}
+        coordinator.refresh_internal(lambda symbols: (quote,) if CODE in symbols else (), deadline=end())
+    assert book.view('old', deadline=end()).positions[0].quantity == 9000
+    assert book.view('new', deadline=end()).positions[0].quantity == 1000
+    assert book.view('old', deadline=end()).ledger_cash_cny == D('11000')
+    assert book.view('new', deadline=end()).ledger_cash_cny == D('50')
+    assert send(bridge, 2, commit)[0] == 0, bridge.failure
+    coordinator.refresh_internal(lambda symbols: (quote,), deadline=end())
+    assert book.view('new', deadline=end()).ledger_cash_cny == D('50')
+    reopened = AccountAllocation(tmp_path, book.identity, owner_check=lambda: None)
+    recovered = reopened.plan(str(uuid4()), (quote,), execution_targets={CODE:old_target+1000}, deadline=end())
+    assert not recovered.internal_transfers
+    assert reopened.view('new', deadline=end()).ledger_cash_cny == D('50')
+    assert reopened.view('old', deadline=end()).positions[0].quantity == 9000
+    for side, expected in (('buy',0),('sell',residual)):
+        assert reopened.preview_group(recovered.plan_id, CODE, side, 1000, D('2'), D('5'), deadline=end()).quantity == expected
+
+
+def test_internal_quote_uses_same_trading_day_applied_tick_with_clock_skew():
+    from fractions import Fraction
+    from guanheng_wt_runtime.execution_strategy import QuoteValue
+    from guanheng_wt_runtime.profile_facts import common_prices
+
+    other = 'SSE.ETF.510300'
+    quotes = {CODE:QuoteValue(20261106, 145959500, 2.94), other:QuoteValue(20261105, 145959500, 3.2)}
+    context = SimpleNamespace(event=SimpleNamespace(tdate=20261106), quote=quotes.get)
+    prices = common_prices(context, {'one':CODE,'two':other},
+        dict.fromkeys(quotes, Fraction('.001')), dict.fromkeys(quotes, ('old','new')),
+        now=datetime.fromisoformat('2026-11-06T06:59:54+00:00'), max_age=60)
+    assert [(p.symbol,p.price_cny) for p in prices] == [(CODE,D('2.94'))]
 
 
 def test_source_binary_tail_is_normalized_but_material_precision_is_preserved_for_review():

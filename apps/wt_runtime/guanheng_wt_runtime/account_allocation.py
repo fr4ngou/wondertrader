@@ -1153,10 +1153,10 @@ class AccountAllocation:
         return demands
 
     def plan(self, plan_id, prices: tuple[CommonPrice, ...], *, deadline, execution_targets=None):
-        """实装双策略沿WT执行目标分配净差。无执行目标的独立归属演练沿原内部转移合同。"""
+        """同批结转对向策略的归属，柜台需求仍沿WT有效执行目标分配。"""
         _uuid(plan_id); _need(type(prices) is tuple, 'price_invalid')
         if execution_targets is not None:
-            _need(type(execution_targets) is dict and not prices, 'execution_targets_invalid')
+            _need(type(execution_targets) is dict, 'execution_targets_invalid')
             execution_targets = dict(execution_targets)
             for symbol, quantity in execution_targets.items():
                 _symbol(symbol); _quantity(quantity)
@@ -1176,31 +1176,38 @@ class AccountAllocation:
                 return self._plan_view(state['plans'][plan_id])
             _need(plan_id not in state['plans'], 'storage_invalid')
             blocked = {g['symbol']: 'pending_group' for _, g in state['groups'].items(active_only=True)}
-            if execution_targets is not None:
-                demands = self._native_demands(state, execution_targets, blocked)
-                plan = {'plan_id': plan_id, 'demands': demands, 'transfers': [], 'blocked_reasons': blocked,
-                        'intents': {sid: s['intent'] for sid, s in state['strategies'].items()}}
-                state['plans'][plan_id] = plan; state['active_plan'] = plan_id
-                self._save(db, rev, state)
-                return self._plan_view(plan)
+            internal_waits = {}
             deltas = {}
+            account_targets = {}
             for sid in self._priority(state):
                 strategy = state['strategies'][sid]
                 wanted = strategy['intent']['targets'] if strategy['intent'] is not None else {
                     symbol: p['quantity'] for symbol, p in strategy['positions'].items()}
                 for symbol, quantity in wanted.items():
-                    delta = quantity-self._pos(strategy, symbol)['quantity']
+                    if execution_targets is not None:
+                        account_targets[symbol] = account_targets.get(symbol, 0) + quantity
+                    # 独立归属调用继续返回已观察的零持仓；WT净额规划只读本次差额。
+                    position = (self._pos(strategy, symbol) if execution_targets is None
+                                else strategy['positions'].get(symbol, {}))
+                    delta = quantity-position.get('quantity', 0)
                     if delta:
                         deltas.setdefault(symbol, []).append({'strategy': sid, 'quantity': delta})
             transfers, demands = [], {}
             cash_reserves, _ = self._reserves(state)
             for symbol, entries in sorted(deltas.items()):
-                if symbol in blocked:
+                buys = [dict(e) for e in entries if e['quantity'] > 0]
+                sells = [dict(e) for e in entries if e['quantity'] < 0]
+                if execution_targets is not None:
+                    unallocated = state['unallocated_positions'].get(symbol, {}).get('quantity', 0)
+                    if not (buys and sells) or execution_targets.get(symbol) != account_targets[symbol] + unallocated:
+                        continue
+                    if symbol in blocked:
+                        internal_waits[symbol] = 'internal_pending_group'
+                        continue
+                elif symbol in blocked:
                     continue
                 # 一个证券的全部配对原子生效；其等待不回滚其他独立证券。
                 trial = deepcopy(state['strategies']); paired = []
-                buys = [dict(e) for e in entries if e['quantity'] > 0]
-                sells = [dict(e) for e in entries if e['quantity'] < 0]
                 try:
                     while buys and sells:
                         buyer, seller = buys[0], sells[0]; price = quotes.get(symbol)
@@ -1234,7 +1241,7 @@ class AccountAllocation:
                     if error.reason not in ('common_price_unqualified', 'common_price_clock', 'clock_invalid',
                             'internal_sellable_insufficient', 'internal_price_cap', 'strategy_cash_insufficient'):
                         raise
-                    blocked[symbol] = error.reason
+                    (blocked if execution_targets is None else internal_waits)[symbol] = error.reason
                     continue
                 state['strategies'] = trial; transfers.extend(paired)
                 left = buys or sells
@@ -1242,6 +1249,10 @@ class AccountAllocation:
                     demands[symbol] = {'side': 'buy' if buys else 'sell', 'remaining': [
                         {'strategy': e['strategy'], 'quantity': abs(e['quantity'])} for e in left]}
                 self._check(deadline)
+            if execution_targets is not None:
+                # 配对暂未完成时，账户的真实净差仍可以交给柜台。
+                demands = self._native_demands(state, execution_targets, blocked)
+                blocked.update(internal_waits)
             plan = {'plan_id': plan_id, 'demands': demands, 'transfers': transfers, 'blocked_reasons': blocked,
                     'intents': {sid: s['intent'] for sid, s in state['strategies'].items()}}
             state['plans'][plan_id] = plan; state['active_plan'] = plan_id

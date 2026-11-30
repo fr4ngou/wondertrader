@@ -48,6 +48,7 @@ class Context:
 class Bridge:
     def __init__(self,store):self.store=store
     def observe_context(self,*_a,**_kw):return None
+    def refresh_internal(self, *args, **kwargs): pass
     def strategy_state(self,sid,*,deadline):return self.store.strategy_state(sid,deadline=deadline)
     def load_strategy_state(self,sid,key,*,deadline):return self.store.load_strategy_state(sid,key,deadline=deadline)
     def commit_strategy_state(self,sid,update,*,deadline):return self.store.commit_strategy_state(sid,update,deadline=deadline)

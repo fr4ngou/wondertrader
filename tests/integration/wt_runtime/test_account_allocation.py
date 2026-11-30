@@ -867,7 +867,7 @@ def test_four_strategies_wt_risk_sell_never_consumes_unallocated_shares(tmp_path
     complete_target(store, 'alpha', other, 100, 0)
     complete_target(store, 'beta', other, 100, 0)
     complete_target(store, 'gamma', other, 0, 0)
-    # 相反目标净差为零，原生执行路径禁用内部转移。
+    # 缺共同价时保留双方原归属，原生账户净差为零。
     flat = store.plan(uid(), (), execution_targets={CODE: 250}, deadline=deadline())
     assert flat.orders == () and flat.internal_transfers == ()
     assert pos(store, 'old').quantity == 100 and view(store, 'alpha').positions == ()
@@ -925,6 +925,40 @@ def test_four_strategies_restart_retains_unknown_order_and_late_fill_owner(tmp_p
     assert view(reopened, 'gamma').ledger_cash_cny == D('1000')
     assert pos(reopened, 'old').quantity == 100
 
+
+def test_opposite_native_targets_wait_for_original_sell_before_replanning(tmp_path):
+    store, identity = book(tmp_path, old=191800, sellable=191800, old_cash='121.78', new_cash='200000')
+    target(store, 'old', 161800)
+    target(store, 'new', 0)
+    initial, group = uid(), uid()
+    store.plan(initial, (), execution_targets={CODE:161800}, deadline=deadline())
+    store.bind_group(initial, GroupBinding(group, CODE, 'sell', 6500, D('2.94'), D('0')), deadline=deadline())
+    command = PreparedCommand(group, uid(), uid(), SHA, 6500, D('2.94'))
+    bind(store, command, deadline=deadline())
+    target(store, 'old', 138300, revision=2)
+    target(store, 'new', 53500, revision=2)
+    quote = CommonPrice(CODE, D('2.94'), STAMP, SHA, ('old','new'), True)
+    reopened = AccountAllocation(tmp_path, identity, owner_check=lambda: None)
+    plan = reopened.plan(uid(), (quote,), execution_targets={CODE:191800}, deadline=deadline())
+    assert plan.orders == () and plan.internal_transfers == ()
+    assert plan.blocked_reasons == {CODE:'internal_pending_group'}
+    assert reopened.lookup_prepared(command.wt_order_id, deadline=deadline()).command_id == command.command_id
+
+    live_fill = replace(fill(command, 6500, price='2.94', fee='0'), side='sell')
+    reopened.apply_fill(live_fill, deadline=deadline())
+    close(reopened, group, command, 'filled')
+    plan = reopened.plan(uid(), (quote,), execution_targets={CODE:191800}, deadline=deadline())
+    assert plan.internal_transfers[0]['quantity'] == 47000
+    assert plan.orders[0].side == 'buy' and plan.orders[0].quantity == 6500
+    assert pos(reopened, 'old').quantity == 138300
+    assert pos(reopened, 'new').quantity == 47000
+    assert view(reopened, 'old').ledger_cash_cny == D('157411.78')
+    assert view(reopened, 'new').ledger_cash_cny == D('61820')
+    again = AccountAllocation(tmp_path, identity, owner_check=lambda: None)
+    again.apply_fill(live_fill, deadline=deadline())
+    duplicate = again.plan(uid(), (quote,), execution_targets={CODE:191800}, deadline=deadline())
+    assert not duplicate.internal_transfers
+    assert view(again, 'new').ledger_cash_cny == D('61820')
 
 def test_explicit_seed_cycle_internal_transfer_and_real_flat_clear(tmp_path):
     seed=OpeningCycle(CODE,'legacy-original-cycle','2026-10-30T07:00:00Z','b'*64,'initial_inventory')

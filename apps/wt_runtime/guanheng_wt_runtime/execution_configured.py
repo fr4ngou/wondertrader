@@ -384,6 +384,11 @@ class RetainedStrategy:
         """只在原Native借用内更新源账户事实，随后读取独立策略归属。"""
         if self.allocation is None:return None
         reason = self.allocation.observe_context(context,deadline=deadline,max_age_seconds=self.max_age)
+        if reason is None:
+            from .profile_facts import common_prices
+            self.allocation.refresh_internal(lambda symbols: common_prices(
+                context,self.mapping,self.native_price_ticks,self.participants,now=datetime.now(timezone.utc),
+                max_age=self.max_age,symbols=symbols), deadline=deadline)
         self.allocation_observation = self.allocation.strategy_state(self.id,deadline=deadline)
         _need(self.allocation_observation.strategy.strategy_id==self.id,'retained_allocation_scope')
         from .owned_valuation import owned_valuation
