@@ -133,14 +133,19 @@ class Fetcher:
             raise SourceFailure('source_public_form_invalid')
         return self._read('POST', url, form=form, referer=referer, session_handoff=session_handoff)
 
-    def post_private_query(self, url, payload, *, observation_date=None):
+    def post_private_query(self, url, payload, *, observation_date=None, ant_api_key=None):
         """只读供应商 JSON 查询，认证正文只交给当前 HTTPS 请求，不进入原件记录。"""
         if urlsplit(url).scheme != 'https':
             raise SourceFailure('source_private_query_requires_https')
-        return self._read('POST', url, private_payload=payload, observation_date=observation_date)
+        if ant_api_key is not None:
+            from .ant_bse_pb import URL
+            if url != URL or not 1 <= len(ant_api_key) <= 256 or not all(33 <= ord(c) <= 126 for c in ant_api_key):
+                raise SourceFailure('ant_pb_credentials_invalid')
+        return self._read('POST', url, private_payload=payload, observation_date=observation_date,
+                          ant_api_key=ant_api_key)
 
     def _read(self, method, url, *, params=None, form=None, referer=None, session_handoff=False, public_headers=None,
-              private_payload=None, observation_date=None):
+              private_payload=None, observation_date=None, ant_api_key=None):
         import httpx
         if public_headers is not None and (type(public_headers) is not dict
                 or set(public_headers)!={'X-CSRF-Token'}
@@ -149,6 +154,8 @@ class Fetcher:
                 or any(not 33<=ord(c)<=126 for c in public_headers['X-CSRF-Token'])):
             raise SourceFailure('source_public_headers_invalid')
         headers=dict(public_headers or {})
+        if ant_api_key is not None:
+            headers.update({'X-API-Key': ant_api_key, 'X-API-Version': '1.7.0'})
         if referer:headers['Referer']=referer
         if type(session_handoff) is not bool:raise SourceFailure('source_public_session_invalid')
         parts = urlsplit(url)
@@ -183,7 +190,7 @@ class Fetcher:
                     compression=response.headers.get('content-encoding')
                     if private_payload is not None:
                         body=decode_body(raw,compression,self.budget,request_remaining)
-                        token=private_payload.get('token')
+                        token=ant_api_key or private_payload.get('token')
                         if token and token.encode('utf-8') in body:
                             raise SourceFailure('source_private_response_rejected')
                     wire_sha = self.objects.put(raw)

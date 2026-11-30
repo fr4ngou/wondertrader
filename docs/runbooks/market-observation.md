@@ -175,3 +175,21 @@ $ObservationDeploymentSha = (Get-FileHash -LiteralPath $ObservationDeployment -A
 原公开HTML已经含当期三项数字，只用原Fetcher客户端读取；无需额外API认证或新依赖。公开页面指标卡日期决定观察日，ratio为其百分数÷100，市值/GDP的万亿展示值各自保存。页面舍入导致三数不能精确反算时保留原发布值。未取得的历史、首次可知时间和新快照同日指数保持缺项。既有归档及新的实际观察点形成离散快照，不从原单点重建连续曲线。
 
 查看来源回执及原件SHA。legu_gdp_page_schema/identity表示缺项、重复、标签/单位或日期/百分数不一致；legu_gdp_market_scope表示全A市场范围说明改变；legu_gdp_denominator_definition表示页面GDP解释改变；legu_gdp_page_capacity为字节/嵌套/节点文本超限；legu_gdp_page_values为非有限或非法数值。HTTP失败沿原错误码处理，来源失败保留旧current和事实，不以其他市值范围、宏观分母或历史插值替代。
+### 北交所历史 PB 备用源
+
+观察更新配置的 `allowed_hosts` 加入 `dfdatamcpnexus-prod.antgroup-inc.cn`，在 `sources` 登记下列来源即可启用。缺省省略整个来源。更新进程继承 `FINANCIAL_DATA_API_KEY`，配置文件只保存查询地址和范围。
+
+```json
+{
+  "id": "ant.bse.pb",
+  "kind": "ant_bse_pb",
+  "url": "https://dfdatamcpnexus-prod.antgroup-inc.cn/api/v1/common_query",
+  "tables": ["source.bse_pb_backup"],
+  "symbols": ["920185.BJ", "920047.BJ", "920799.BJ"],
+  "history_from": "2026-11-24",
+  "overlap_days": 7,
+  "date_policy": "cn-closed-day"
+}
+```
+
+使用原官方交易日历和已有批次预算。首次从指定日期向后取数，以后按示例值回查 7 个自然日以补供应商迟到值，最长区间由原 `max_days_per_batch` 控制。回看更早的缺口可用原 `refresh --sources ant.bse.pb --start <日期> --as-of <日期>`，起始日不得早于配置的 `history_from`。首轮配置最多 10 只证券用于小范围验证，每交易日只请求缺值的证券。结果在“更新与数据缺口”查看，原件和逐股 PB 存于观察数据目录。使用支持本来源状态的观衡读取版本，再加载更新配置。回退旧读取版本前先从更新配置移除此来源并确认调度心跳已换代。

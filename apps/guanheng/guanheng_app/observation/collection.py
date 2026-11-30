@@ -35,7 +35,7 @@ from .nfra_source import history as nfra_history
 from . import legulegu_gdp
 from . import institution_reports, bond_mtm, shareholder_source
 from . import market_structure, market_structure_source
-from . import etf_flow, wt_margin_summary, wt_shenwan_source, wt_shsz_pb
+from . import ant_bse_pb, etf_flow, wt_margin_summary, wt_shenwan_source, wt_shsz_pb
 from .collection_config import WT_DERIVED
 from .data_repair import WT_SOURCES
 from .gov10y_source import TABLE as GOV10Y_TABLE, WT_KIND as WT_GOV10Y
@@ -49,23 +49,25 @@ PARSERS = dict(ADAPTERS,gov10y=gov10y,repo_fixing=repo_fixing,northbound=northbo
 
 
 def refresh(reader,config,*,as_of,deadline,source_ids=None,window_key=None,now=None,cancelled=None,
-            fetcher_factory=Fetcher,market_client_factory=None,structure_history_start=None,repair_history_start=None,
+            fetcher_factory=Fetcher,market_client_factory=None,history_start=None,repair_history_start=None,
             repair_history_end=None):
     """采集lease持有整个批次；CAS、窗口及成功回执由原目录一次提交。
 
     调用者提供原绝对D与已准入配置。外部SDK在独立受管进程内运行；
     本函数不创建另一线程/队列，不操作策略、账户或真实下撤单。
     """
-    if structure_history_start is not None:
-        allowed={source['id'] for source in config['sources']
-                 if source['kind'] in (market_structure_source.CSI_KIND,market_structure_source.STOCK_KIND)}
-        if (window_key or not source_ids or set(source_ids)-allowed
-                or not market_structure_source.FIRST_DAY<=structure_history_start<=as_of
-                or date.fromisoformat(structure_history_start).isoformat()!=structure_history_start):
-            raise ObservationError('invalid_structure_backfill','市场结构补历史需要显式来源与有效起始日',422)
+    if history_start is not None:
+        allowed={source['id']:source['history_from']
+                 if source['kind']==ant_bse_pb.KIND else market_structure_source.FIRST_DAY
+                 for source in config['sources'] if source['kind'] in (
+                     market_structure_source.CSI_KIND,market_structure_source.STOCK_KIND,ant_bse_pb.KIND)}
+        if (window_key or not source_ids or set(source_ids)-set(allowed)
+                or not max(allowed[source] for source in source_ids)<=history_start<=as_of
+                or date.fromisoformat(history_start).isoformat()!=history_start):
+            raise ObservationError('invalid_structure_backfill','补历史需要显式来源与有效起始日',422)
     if repair_history_start is not None:
         eligible={source['id'] for source in config['sources'] if source['kind'] in WT_SOURCES}
-        if (window_key or not source_ids or set(source_ids)-eligible or structure_history_start is not None
+        if (window_key or not source_ids or set(source_ids)-eligible or history_start is not None
                 or repair_history_start>as_of or date.fromisoformat(repair_history_start).isoformat()!=repair_history_start):
             raise ObservationError('invalid_data_repair_range','补齐历史需要已登记的 WT 来源和有效日期',422)
     if repair_history_end is not None and (repair_history_start is None
@@ -93,12 +95,12 @@ def refresh(reader,config,*,as_of,deadline,source_ids=None,window_key=None,now=N
         return _refresh(reader,config,as_of=as_of,deadline=deadline,source_ids=source_ids,
             window_key=window_key,attempt=attempt,cancelled=cancelled,now=now,
             fetcher_factory=fetcher_factory,market_client_factory=market_client_factory,
-            structure_history_start=structure_history_start,repair_history_start=repair_history_start,
+            history_start=history_start,repair_history_start=repair_history_start,
             repair_history_end=repair_history_end)
 
 
 def _refresh(reader,config,*,as_of,deadline,source_ids,window_key,attempt,cancelled,fetcher_factory,market_client_factory,
-             now=None,structure_history_start=None,repair_history_start=None,repair_history_end=None):
+             now=None,history_start=None,repair_history_start=None,repair_history_end=None):
     from .schedule_policy import source_as_of,local_now
     # 计划补跑使用原窗口时点；手动历史刷新保留显式日期，当日刷新使用真实时钟。
     observed_now=local_now(now if now is not None else datetime.now(timezone.utc))
@@ -167,6 +169,12 @@ def _refresh(reader,config,*,as_of,deadline,source_ids,window_key,attempt,cancel
                 latest=(date.fromisoformat(effective)-timedelta(days=source['overlap_days'])).isoformat()
                 start=max(repair_history_start or latest,source['history_from'],calendar['coverage_start'])
                 end=min(effective,(date.fromisoformat(start)+timedelta(days=config['max_days_per_batch']-1)).isoformat())
+            if source['kind']==ant_bse_pb.KIND:
+                calendar=config['models']['calendars']['cn']
+                effective=min(effective,as_of,closed_day_cutoff(policy_clock))
+                start=max(history_start or (start if existing else source['history_from']),
+                          source['history_from'],calendar['coverage_start'])
+                end=min(effective,(date.fromisoformat(start)+timedelta(days=config['max_days_per_batch']-1)).isoformat())
             if source['kind']=='wondertrader':
                 # 完整重取原表覆盖范围；所有量窗口改用同一A来源，不混用旧供应商量。
                 start=min(existing+[start]) if repair_history_start is not None else min(existing) if existing else start
@@ -174,9 +182,9 @@ def _refresh(reader,config,*,as_of,deadline,source_ids,window_key,attempt,cancel
             if source['kind'] in (market_structure_source.CSI_KIND,market_structure_source.STOCK_KIND,
                                   market_structure_source.WT_STOCK_KIND):
                 calendar=config['models']['calendars']['cn']
-                start=structure_history_start or max(repair_history_start or (start if existing else source['history_from']),
+                start=history_start or max(repair_history_start or (start if existing else source['history_from']),
                     calendar['coverage_start'],source['history_from'])
-                if structure_history_start is not None:
+                if history_start is not None:
                     effective=min(effective,as_of)
                 end=min(effective,(date.fromisoformat(start)+timedelta(days=config['max_days_per_batch']-1)).isoformat())
             if source['kind']==market_structure_source.WT_INDEX_KIND:
@@ -265,6 +273,11 @@ def _refresh(reader,config,*,as_of,deadline,source_ids,window_key,attempt,cancel
             elif source['kind']=='financial_annual':
                 key='source.financial_'+source.get('scope','shsz')+'_universe'
                 updates=annual_reports(fetch,source,start,end,admitted_rows=tables.get(key,()))
+            elif source['kind']==ant_bse_pb.KIND:
+                sessions,_=official_calendar(calendar,check=budget.remaining)
+                days=[row['date'] for row in sessions if row['is_open'] and start<=row['date']<=end]
+                rows,backup_missing=ant_bse_pb.collect(fetch,source,days,tables.get(ant_bse_pb.TABLE,()))
+                updates={ant_bse_pb.TABLE:rows} if rows else {}
             else:updates=PARSERS[source['kind']](fetch,source,start,end)
             allowed=set(source.get('tables',[]))|set(source.get('datasets',[]))
             if breaknet.METRIC in source.get('derived_metrics', []):allowed.add(breaknet.METRIC)
@@ -344,6 +357,8 @@ def _refresh(reader,config,*,as_of,deadline,source_ids,window_key,attempt,cancel
                     default=None if source['kind']==market_structure_source.STOCK_KIND else last))
             if incomplete:receipt['error_code']='market_structure_stock_partial'
             if etf_incomplete:receipt['error_code']='wt_history_incomplete'
+            if source['kind']==ant_bse_pb.KIND and backup_missing:
+                receipt.update(status='partial',error_code='ant_pb_history_incomplete')
             if source['kind'] in WT_DERIVED:
                 derived=WT_DERIVED[source['kind']]
                 rows=updates.get(derived.METRIC,())

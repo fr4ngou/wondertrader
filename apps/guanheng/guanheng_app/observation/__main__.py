@@ -71,7 +71,7 @@ def main():
             from .runtime import market_client_factory
             result = refresh(reader,configuration,as_of=args.as_of,deadline=deadline,
                 source_ids=args.sources.split(',') if args.sources else None,market_client_factory=market_client_factory(),
-                structure_history_start=args.start)
+                history_start=args.start)
             result = {key:result[key] for key in ('status','as_of','previous_snapshot','current_snapshot','candidate_snapshot','error_code') if key in result}
         elif args.command == 'verify':
             version, manifest = reader.snapshot(args.snapshot)

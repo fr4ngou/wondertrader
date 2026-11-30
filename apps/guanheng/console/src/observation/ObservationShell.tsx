@@ -30,10 +30,12 @@ function Message({ children, retry }: { children: ReactNode; retry?: () => void 
 }
 
 type UpdateStatus = {
-  scheduler: { enabled: boolean; state?: string; last_heartbeat?: string | null }
+  scheduler: { enabled: boolean; state?: string; last_heartbeat?: string | null; ant_bse_pb_enabled?: boolean }
   process?: { state: string; label: string; error?: string | null }
   schedule?: { timezone: string; times: string[] } | null
-  runs?: { status: string; completed_at: string; execution_mode?: string }[]
+  runs?: { status: string; completed_at: string; execution_mode?: string; operation?: string; date?: string;
+    error_code?: string; sources?: { source_id: string; status: string; latest_period?: string;
+      loaded_period?: string; error_code?: string }[] }[]
   data_repair?: DataRepair | null
   data_repair_available?: boolean
 }
@@ -410,11 +412,20 @@ function Reference({ definition, version, range }: { definition: Definition; ver
     <div className="observation-inline"><button className={original?'active':''} onClick={()=>{setOriginal(true);setZoom(undefined)}}>原图时间段</button><button className={!original?'active':''} onClick={()=>{setOriginal(false);setZoom(undefined)}}>当前筛选时间段</button><ObservationDownload params={{metric_id:definition.id,snapshot_id:version,...selected,format:'json'}} filename={`${definition.label}-${selected.start}-${selected.end}.json`}>导出本次对照JSON</ObservationDownload></div><p className="observation-note">对照日期 {selected.start} — {selected.end}</p><div className="observation-reference"><div><h3>原图 · 有效图区局部</h3>{query.data?.image ? <>{crop && size ? <svg role="img" aria-label="原图有效图区局部" viewBox={`${crop[0]} ${crop[1]} ${crop[2]-crop[0]} ${crop[3]-crop[1]}`}><image href={query.data.image} width={size[0]} height={size[1]} /></svg> : <img src={query.data.image} alt="用户提供的原始图表" />}<details><summary>展开完整原附件</summary><img src={query.data.image} alt="完整原图附件" /></details></> : <p>{query.isPending ? '正在读取原图…' : query.isError ? '原图暂时无法读取。' : '当前指标尚无原图。'}</p>}</div><div><h3>真实数据对照 · {current.label}</h3>{rows.length ? <ObservationChart definition={current} rows={rows} history={history.data} range={selected} hidden={current.lines.filter(line=>line.shown===false).map(line=>line.key)} focus="both" mode="fixed_base" activity="all" onRange={setZoom} /> : <p>{series.isPending ? '正在读取对照数据…' : series.data ? '所选日期暂无观察数据；保留原始覆盖范围。' : '对照数据暂时无法读取。'}</p>}</div></div></>
 }
 function Quality({ catalog, schedule }: { catalog: Catalog; schedule?:{timezone:string;times:string[]}|null }) {
-  const query = useQuery({ retry: false, queryKey: ['observation', 'updates'], queryFn: ({ signal }) => read<{ runs: { completed_at: string; status: string; execution_mode?:string; operation?:string; date?:string; error_code?:string; sources?: { source_id: string; status: string; latest_period?: string; loaded_period?:string; error_code?: string }[] }[] }>('updates', {}, signal), refetchInterval: 60000 })
-  const visibleRuns=query.data?.runs.filter(run=>run.execution_mode!=='source_capture'||run.operation==='ashare_capture'&&run.status!=='attempted')
+  const query = useQuery({ retry: false, queryKey: ['observation', 'updates'], queryFn: ({ signal }) => read<UpdateStatus>('updates', {}, signal), refetchInterval: 60000 })
+  const visibleRuns=query.data?.runs?.filter(run=>run.execution_mode!=='source_capture'||run.operation==='ashare_capture'&&run.status!=='attempted')
+  const backup = query.data?.scheduler?.ant_bse_pb_enabled
+  const latestBackupRun = visibleRuns?.find(run => run.sources?.some(source => source.source_id === 'ant.bse.pb'))
+  const latestBackup = latestBackupRun?.sources?.find(source => source.source_id === 'ant.bse.pb')
+  const backupSaved = latestBackupRun?.status === 'success' || latestBackupRun?.status === 'partial'
   return <section className="observation-panel"><h2>更新与数据缺口</h2><p>{schedule ? `每日更新时刻 ${schedule.times.join(' / ')} · ${schedule.timezone==='Asia/Shanghai'?'北京时间':schedule.timezone}` : '更新时刻配置暂不可用'}；实际启用状态见页首。检查时间、源返回的观察末期和已加载末期分别记录。</p>
     <ReadNotice label="更新回执" query={query} />
-    {query.isPending ? <Message>正在读取更新回执…</Message> : query.data && !query.data.runs.length && <Message>尚无自动任务回执，当前展示已接纳的历史版本。</Message>}
+    {backup !== undefined && <p>蚂蚁金融数据 · 北交所历史 PB 备用源 · {backup ? '已启用' : '未启用'}
+      {backup && query.data?.scheduler?.state !== 'running' && ' · 调度未在运行'}
+      {backup && (latestBackup ? ` · 最近取数：${statusLabel(latestBackup.status)}${backupSaved
+        ? latestBackup.loaded_period ? `，归档至 ${latestBackup.loaded_period}` : ''
+        : '，目录未确认采用'}` : ' · 等待首次取数')}</p>}
+    {query.isPending ? <Message>正在读取更新回执…</Message> : query.data && !query.data.runs?.length && <Message>尚无自动任务回执，当前展示已接纳的历史版本。</Message>}
     {visibleRuns?.filter((run,index,all)=>all.findIndex(item=>item.completed_at===run.completed_at)===index).slice(0,8).map((run,i)=><details key={i} open={i===0}><summary>{new Date(run.completed_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})} · {run.execution_mode==='source_capture'?'日终原件归档':run.execution_mode==='manual'?'手动来源核验':run.execution_mode==='scheduled'?'自动到期窗口':'历史回执'} · {run.execution_mode==='source_capture'?(run.status==='success'?'原件已保存，等待计划发布':'原件待补，继续提供原版本'):statusLabel(run.status)}</summary>{run.execution_mode==='source_capture'?<p>观察日 {run.date}。{run.status==='success'?'本次保存来源原件；页面数据沿每日更新窗口发布。':failureLabel(run.error_code)}</p>:<div className="observation-table-scroll" tabIndex={0}><table><thead><tr><th>来源</th><th>本次结果</th><th>本次取得末期</th><th>已加载末期</th><th>原因与处理</th></tr></thead><tbody>{run.sources?.map(source=><tr key={source.source_id}><td>{sourceLabel(source.source_id)}</td><td>{statusLabel(source.status)}</td><td>{source.status==='checked_disclosure'?'本次仅检查目录':source.latest_period || '本次未取得观察'}</td><td>{source.loaded_period || '见下方口径覆盖'}</td><td>{failureLabel(source.error_code)}</td></tr>)}</tbody></table></div>}</details>)}
     <h3>全部来源覆盖</h3><div className="observation-table-scroll" tabIndex={0}><table><thead><tr><th>口径</th><th>真实频率</th><th>已加载末期</th><th>观察条数</th></tr></thead><tbody>{catalog.datasets.map(d=><tr key={d.id}><td>{d.label}</td><td>{frequencyLabel(d.frequency)}</td><td>{d.coverage.end}</td><td>{d.coverage.observations}</td></tr>)}</tbody></table></div></section>
 }

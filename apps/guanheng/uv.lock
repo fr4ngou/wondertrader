@@ -98,7 +98,7 @@ wheels = [
 
 [[package]]
 name = "guanheng-app"
-version = "0.1.0a154"
+version = "0.1.0a155"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
