@@ -22,9 +22,9 @@ def _rows(strategy):
         and expires is not None and datetime.fromisoformat(expires) > now)
     rows = {}
     for row in strategy['positions']:
-        if not row['broker_quantity'] or current and 'market_value_cny' in row:
+        if not row['broker_quantity'] or current and 'market_value_cny' in row and 'position_cost' not in row:
             continue
-        if 'market_value_cny' in row:
+        if 'market_value_cny' in row and not current:
             row['market_value_basis'] = 'last-quote'
         code, exchange = row['symbol'].split('.')
         rows[{'SH': 'SSE', 'SZ': 'SZSE'}[exchange] + '.' + code] = row
@@ -40,12 +40,18 @@ def _stamp(quote):
 def _apply_one(row, quote, observed):
     stamp = _stamp(quote)
     previous = row.get('market_value_observed_at')
-    if stamp > observed or previous is not None and stamp < datetime.fromisoformat(previous):
+    cost = row.get('position_cost')
+    # 共用报价用于新成本投影，策略自己的估值时钟不决定另一个策略的浮盈。
+    if stamp > observed or (previous is not None and (cost is None or row.get('market_value_basis') == 'last-quote')
+                            and stamp < datetime.fromisoformat(previous)):
         return False
     with localcontext() as context:
         context.prec = 48
-        value = (Decimal(str(quote['price'])) * row['broker_quantity']).quantize(
-            Decimal('0.01'), rounding=ROUND_HALF_UP)
+        gross = Decimal(str(quote['price'])) * row['broker_quantity']
+        value = gross.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        if cost is not None and cost['remaining_cost_cny'] is not None:
+            pnl = (gross-Decimal(cost['remaining_cost_cny'])).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            row['unrealized_pnl_cny'] = format(pnl, 'f')
     row.update(market_value_cny=format(value, 'f'),
         market_value_observed_at=stamp.isoformat(), market_value_basis='last-quote')
     return True

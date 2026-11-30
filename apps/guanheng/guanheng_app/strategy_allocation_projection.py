@@ -61,6 +61,22 @@ def project_allocation(identity, report):
         seen.add(row['symbol']); q, sell = _quantity(row['quantity']), _quantity(row['sellable'])
         _need(sell <= q)
         rows[universe[row['symbol']]].update(quantity=q, sellable=sell)
+    costs = original.get('position_costs')
+    if type(costs) is dict:
+        for native, value in costs.items():
+            if native not in universe or type(value) is not dict:
+                continue
+            try:
+                remaining = _money(value['remaining_cost_cny'], optional=True)
+                average = _money(value['average_cost_cny'], optional=True)
+                realized = _money(value['realized_pnl_cny'], optional=True)
+                _need((remaining is None or Decimal(remaining) >= 0) and (average is None or Decimal(average) >= 0))
+                rows[universe[native]]['position_cost'] = dict(
+                    remaining_cost_cny=remaining,  # 原自有剩余成本（元），缺证明为None。
+                    average_cost_cny=average,  # 含已知费用的移动平均成本（元/份），空仓为None。
+                    realized_pnl_cny=realized)  # 原累计已实现净盈亏（元），缺历史为None。
+            except (ValueError, TypeError, KeyError):
+                continue  # 可选成本失效不遮住这只证券的已核持仓。
     stamp = _time(original.get('observed_at'))
     targets = original.get('targets')
     if targets is not None:

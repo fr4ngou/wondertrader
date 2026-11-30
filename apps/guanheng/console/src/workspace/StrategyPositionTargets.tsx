@@ -45,13 +45,17 @@ export function StrategyPositionTargets({ details, positionGroup, positionRefres
   const accountRows = positionGroup?.status === 'complete' ? positionGroup.rows : undefined
   const actual = allocated ? positions.map(row => ({ symbol: row.symbol, held: row.broker_quantity,
     sellable: row.broker_sellable, marketValue: row.market_value_cny ?? null, quoteAt: row.market_value_observed_at,
-    lastQuote: row.market_value_basis === 'last-quote', profit: null }))
+    lastQuote: row.market_value_basis === 'last-quote', profit: row.unrealized_pnl_cny ?? null,
+    cost: row.position_cost }))
     : (accountRows ?? []).map(row => ({ symbol: accountSymbol(row), held: quantityValue(row.fields.quantity),
       sellable: quantityValue(row.fields.sellable), marketValue: monetaryValue(row.fields.market_value),
-      quoteAt: undefined, lastQuote: false, profit: monetaryValue(row.fields.float_profit) }))
+      quoteAt: undefined, lastQuote: false, profit: monetaryValue(row.fields.float_profit), cost: undefined }))
       .filter(row => accountWide || strategySymbols.has(row.symbol))
-  const rows = actual.filter((row): row is typeof row & { held: number } => row.held !== null && row.held !== 0)
-  const showsProfit = rows.some(row => row.profit !== null)
+  const rows = actual.filter((row): row is typeof row & { held: number } => row.held !== null
+    && (row.held !== 0 || (row.cost?.realized_pnl_cny != null && Number(row.cost.realized_pnl_cny) !== 0)))
+  const showsCosts = rows.some(row => row.cost !== undefined)
+  const showsProfit = showsCosts || rows.some(row => row.profit !== null)
+  const feeStatus = details.calculation?.cost_fee_status
   const basis = allocated ? '策略自有持仓' : accountWide ? '账户聚合持仓' : '策略范围内的账户持仓'
   const positionMessage = allocated ? !positionTime ? '策略自有持仓尚未取得。' : null
     : !accountRows ? positionGroup?.reason ?? '当前持仓尚未取得。'
@@ -65,6 +69,8 @@ export function StrategyPositionTargets({ details, positionGroup, positionRefres
     </div> : null}</div>
     <p className="strategy-catalog-note"><span>{basis}</span>{positionTime ? <> · 持仓观察时间 <time dateTime={positionTime}>{absoluteChinaTime(positionTime)}</time></> : null}</p>
     <p className="strategy-catalog-note">{allocated || accountWide ? details.assignment.reason : '按当前策略标的筛选，持仓归属未确认。'}</p>
+    {showsCosts && feeStatus === 'provisional' ? <p className="strategy-catalog-note">手续费按 QMT 当前回报暂记，结算变化后按原成交更正。</p> : null}
+    {showsCosts && feeStatus === 'pending' ? <p className="strategy-catalog-note">部分手续费待确认，成本和盈亏已计入当前已知费用。</p> : null}
     {details.account_reason ? <p role="alert">{details.account_reason}</p> : null}
     {!allocated && accountRows && !positionRefreshed ? <p role="status">本轮持仓未更新，当前保留上次成功持仓及原查询时间。</p> : null}
     {positionMessage ? <p role="status">{positionMessage}</p> : null}
@@ -75,9 +81,11 @@ export function StrategyPositionTargets({ details, positionGroup, positionRefres
     {query.data?.source?.incomplete_tail ? <p role="status">原生记录末行仍在写入，汇总显示已完整写入的变化。</p> : null}
     {rows.length ? <div className="account-table-scroll" role="region" aria-label="持仓与目标仓位表" tabIndex={0}>
       <table aria-label="持仓与目标仓位"><thead><tr><th scope="col">证券</th><th scope="col">实际持仓（份）</th>
-        <th scope="col">市值（元）</th>{showsProfit ? <th scope="col">浮动盈亏（元）</th> : null}<th scope="col">可卖（份）</th>
+        <th scope="col">市值（元）</th>
+        {showsCosts ? <><th scope="col">成本价（元/份）</th><th scope="col">剩余成本（元）</th><th scope="col">已实现盈亏（元）</th></> : null}
+        {showsProfit ? <th scope="col">浮动盈亏（元）</th> : null}<th scope="col">可卖（份）</th>
         <th scope="col">目标仓位（份）</th><th scope="col">上次目标变化（份）</th><th scope="col">目标记录时间</th></tr></thead>
-        <tbody>{rows.map(({ symbol, held, sellable, marketValue, quoteAt, lastQuote, profit }, index) => {
+        <tbody>{rows.map(({ symbol, held, sellable, marketValue, quoteAt, lastQuote, profit, cost }, index) => {
           const target = latest.get(symbol)
           return <tr key={`${symbol}-${index}`}>
             <th scope="row"><StrategySecurityLabel symbol={symbol} names={details.security_names} /></th>
@@ -88,6 +96,11 @@ export function StrategyPositionTargets({ details, positionGroup, positionRefres
                 最近报价 <time dateTime={quoteAt}>{absoluteChinaTime(quoteAt)}</time>
               </div> : null}
             </td>
+            {showsCosts ? <>
+              <td>{cost?.average_cost_cny ?? (held ? '成本待核' : '—')}</td>
+              <td>{cost?.remaining_cost_cny != null ? <FinancialValue value={cost.remaining_cost_cny} /> : '成本待核'}</td>
+              <td>{cost?.realized_pnl_cny != null ? <FinancialValue value={cost.realized_pnl_cny} /> : '历史待核'}</td>
+            </> : null}
             {showsProfit ? <td className={profit === null ? undefined : Number(profit) > 0 ? 'financial-gain' : Number(profit) < 0 ? 'financial-loss' : undefined}>
               {profit === null ? '—' : <FinancialValue value={profit} />}
             </td> : null}

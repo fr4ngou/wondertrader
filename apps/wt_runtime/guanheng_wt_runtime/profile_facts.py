@@ -121,9 +121,11 @@ def allocation_projection(observation, *, include_read_projection=False):
         if isinstance(value,list):return [encode(v) for v in value]
         return value
     value=encode(asdict(observation))
+    if value.get('position_costs') is None:
+        value.pop('position_costs', None)
     if not include_read_projection:
         # 原金融指纹仅含原五字段；展示clock/D窗口不会触发策略重新决策。
-        for key in ('book_scope_sha256','observed_at','targets','fills','fills_truncated'):value.pop(key,None)
+        for key in ('book_scope_sha256','observed_at','targets','fills','fills_truncated','position_costs'):value.pop(key,None)
     return value
 
 

@@ -173,3 +173,28 @@ def test_extreme_finite_price_keeps_core_http_and_other_security_value(monkeypat
             assert rows[0]==original['positions'][0] and rows[1]['market_value_cny']=='148.80'
         assert len([r for r in caplog.records if 'position_quote_projection_unavailable' in r.message])==1
     assert app.state.shutdown_complete
+
+def test_shared_quote_marks_owned_costs_independently_for_overlapping_etf():
+    def factory(url, token, *, timeout):
+        class Client:
+            def quotes_query(self, symbols):
+                return reply(symbols)
+        return Client()
+    owner = PositionQuoteOwner(settings(), factory)
+    owner.start()
+    first = strategy(quantity=1000)
+    second = strategy(quantity=2000)
+    first['positions'][0]['position_cost'] = {'remaining_cost_cny': '600.001'}
+    second['positions'][0].update(position_cost={'remaining_cost_cny': '1500'},
+        market_value_cny='1600', market_value_observed_at='2026-11-14T12:00:00+08:00')
+    second['owned_valuation'] = dict(state='actual', price_valid_until=(datetime.now(timezone.utc)+timedelta(seconds=30)).isoformat())
+    try:
+        owner.project(first)
+        owner.future.result(2)
+        owner.project(first)
+        owner.project(second)
+        a, b = first['positions'][0], second['positions'][0]
+        assert a['market_value_observed_at'] == b['market_value_observed_at'] == '2026-11-13T16:30:00+08:00'
+        assert a['unrealized_pnl_cny'] == '144.00' and b['unrealized_pnl_cny'] == '-12.00'
+    finally:
+        assert owner.close(2)

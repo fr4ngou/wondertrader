@@ -19,6 +19,7 @@ from threading import Event, RLock, local
 from time import monotonic
 from uuid import UUID
 
+from .allocation_cost import PositionCostView, PositionCosts
 from .allocation_money import decimal_value, encode_fraction, restore_money
 from .allocation_records import (KINDS, Records, broker_receipt_key, decode, digest,
                                  finite_fee_value,
@@ -288,6 +289,7 @@ class StrategyObservation:
     targets: dict[str, int] | None = None  # 原已提交完整目标份额；None表示尚无意图，区别全零。
     fills: tuple[OwnedFillObservation, ...] | None = None  # 仅原实际D已记账分配；旧DTO未知为None，完整空为()。
     fills_truncated: bool = False  # 仅发布最近2000条展示投影；原账本全部原件保留。
+    position_costs: dict[str, PositionCostView] | None = field(default=None, compare=False)  # 同一账本版本逐证券成本，可选展示，不改变策略比较。
 
 
 
@@ -630,7 +632,8 @@ class AccountAllocation:
         snapshot = self._committed.get(strategy_id)
         _need(snapshot is not None, 'strategy_state_unavailable')
         return replace(snapshot, opening_cycles=dict(snapshot.opening_cycles),
-                       targets=None if snapshot.targets is None else dict(snapshot.targets))
+                       targets=None if snapshot.targets is None else dict(snapshot.targets),
+                       position_costs=None if snapshot.position_costs is None else dict(snapshot.position_costs))
 
     def _migrate_records(self, db, deadline):
         row = db.execute('SELECT revision,value,sha256 FROM asa_book WHERE id=1').fetchone()
@@ -918,6 +921,11 @@ class AccountAllocation:
             _need(db.execute('SELECT id FROM asa_book').fetchone() is None, 'already_initialized')
             raw = _wire({key: value for key, value in state.items() if key not in KINDS})
             db.execute('INSERT INTO asa_book VALUES (1,1,?,?)', (raw, hashlib.sha256(raw.encode('ascii')).hexdigest()))
+            costs = PositionCosts(db, _wire)
+            for sid, strategy in strategies.items():
+                for symbol in strategy['universe']:
+                    costs.seed(sid, symbol, strategy['positions'].get(symbol, {}).get('quantity', 0))
+            costs.save()
 
     @staticmethod
     def _priority(state):
@@ -1193,6 +1201,7 @@ class AccountAllocation:
                     if delta:
                         deltas.setdefault(symbol, []).append({'strategy': sid, 'quantity': delta})
             transfers, demands = [], {}
+            costs = PositionCosts(db, _wire)
             cash_reserves, _ = self._reserves(state)
             for symbol, entries in sorted(deltas.items()):
                 buys = [dict(e) for e in entries if e['quantity'] > 0]
@@ -1207,7 +1216,7 @@ class AccountAllocation:
                 elif symbol in blocked:
                     continue
                 # 一个证券的全部配对原子生效；其等待不回滚其他独立证券。
-                trial = deepcopy(state['strategies']); paired = []
+                trial = deepcopy(state['strategies']); paired = []; cost_movements = []
                 try:
                     while buys and sells:
                         buyer, seller = buys[0], sells[0]; price = quotes.get(symbol)
@@ -1228,6 +1237,8 @@ class AccountAllocation:
                             self._open_cycle(new, buyer['strategy'], symbol,
                                 ['internal-transfer', plan_id, seller['strategy'], buyer['strategy']],
                                 at.astimezone(timezone.utc).isoformat(), price['source_sha256'])
+                        cost_movements.extend(((seller['strategy'], symbol, op['quantity'], -qty, amount),
+                                               (buyer['strategy'], symbol, np['quantity'], qty, amount)))
                         old['cash'] += amount; new['cash'] -= amount
                         op['quantity'] -= qty; op['sellable'] -= qty; np['quantity'] += qty; np['sellable'] += qty
                         if not op['quantity']: old['cycles'].pop(symbol, None)
@@ -1243,6 +1254,8 @@ class AccountAllocation:
                         raise
                     (blocked if execution_targets is None else internal_waits)[symbol] = error.reason
                     continue
+                for movement in cost_movements:
+                    costs.move(*movement, transfer_id=plan_id)
                 state['strategies'] = trial; transfers.extend(paired)
                 left = buys or sells
                 if left:
@@ -1256,6 +1269,7 @@ class AccountAllocation:
             plan = {'plan_id': plan_id, 'demands': demands, 'transfers': transfers, 'blocked_reasons': blocked,
                     'intents': {sid: s['intent'] for sid, s in state['strategies'].items()}}
             state['plans'][plan_id] = plan; state['active_plan'] = plan_id
+            costs.save()
             self._save(db, rev, state)
             return self._plan_view(plan)
 
@@ -1485,7 +1499,7 @@ class AccountAllocation:
             return (None if child is None else WTChildDisposition(child['group'], wt_order_id,
                     child['command'], child['not_called'], None if command is None else command['terminal']))
 
-    def _fee(self, db, state, fill, fee, source_event):
+    def _fee(self, db, state, fill_id, fill, fee, source_event):
         group = state['groups'][fill['group']]
         previous = fill['fee'] or 0
         delta = fee-previous
@@ -1495,9 +1509,12 @@ class AccountAllocation:
             self._event(db, 'fee_reservation_exceeded:' + source_event,
                         dict(group_id=fill['group'], reserved_cents=group['fee_bound'], paid_cents=paid))
         parts = [(a['strategy'], a['quantity']) for a in fill['allocations']]
+        costs = PositionCosts(db, _wire)
         for (sid, _), before, after in zip(parts, _split(previous, parts), _split(fee, parts)):
             # 真实已发生费用完整归原策略；有符号亏欠不转嫁其他策略，不拒收原成交。
             state['strategies'][sid]['cash'] -= after-before
+            costs.fee_delta(sid, group['symbol'], group['side'], fill_id, after-before)
+        costs.save()
         group['fee_paid'] = paid; fill['fee'] = fee
         state['account']['adjustment'] -= delta
 
@@ -1547,7 +1564,7 @@ class AccountAllocation:
                             if cycle.get('origin_fill_id') == fact.fill_id and cycle['opened_at'] is None:
                                 cycle.update(opened_at=executed, source_sha256=fact.source_sha256, status='held')
                 if fee is not None and existing['fee'] is None:
-                    self._fee(db, state, existing, fee, 'fill:'+fact.fill_id); changed = True
+                    self._fee(db, state, fact.fill_id, existing, fee, 'fill:'+fact.fill_id); changed = True
                 if changed: self._save(db, rev, state)
                 return False
             _need(self._event(db, 'fill:'+fact.fill_id, asdict(fact)), 'storage_invalid')
@@ -1574,8 +1591,11 @@ class AccountAllocation:
                 parts.append((allocation['strategy'], quantity))
         _need(left == 0, 'allocation_quantity')
         allocations = []
+        costs = PositionCosts(db, _wire)
         for (sid, quantity), gross in zip(parts, _split(amount, parts)):
             strategy = state['strategies'][sid]; p = self._pos(strategy, group['symbol'])
+            signed = quantity if group['side'] == 'buy' else -quantity
+            costs.move(sid, group['symbol'], p['quantity'], signed, gross, fill_id=fact.fill_id)
             if group['side'] == 'buy':
                 # BUY资格在派发前成立；后到的实际费用不能使已发生D丢失。
                 if not p['quantity']:
@@ -1594,8 +1614,9 @@ class AccountAllocation:
                 'fee': None, 'allocations': allocations, 'source_sha256': fact.source_sha256,
                 'economics': economics, 'executed_at': executed}
         state['fills'][fact.fill_id] = fill; group['fills'].append(fact.fill_id)
+        costs.save()
         if fee is not None:
-            self._fee(db, state, fill, fee, 'fill:'+fact.fill_id)
+            self._fee(db, state, fact.fill_id, fill, fee, 'fill:'+fact.fill_id)
 
     def apply_fee(self, fact: FeeFact, *, deadline):
         """按原收件顺序记费用差额；返回金额或费用资格是否改变，供账户观察屏障使用。"""
@@ -1634,7 +1655,7 @@ class AccountAllocation:
                 return False
             was_provisional = prior is not None
             changed = fill['fee'] != fee or was_provisional != (sequence is not None)
-            self._fee(db, state, fill, fee, 'fee:'+fact.event_id)
+            self._fee(db, state, fact.fill_id, fill, fee, 'fee:'+fact.event_id)
             fill['fee_observation'] = None if sequence is None else {
                 'sequence': sequence,  # 原持久收件顺序，旧事实重放不能获得新顺序。
                 'event_id': fact.source_event_id,  # 费用来源原收件 UUID。
@@ -1725,9 +1746,12 @@ class AccountAllocation:
                 cycle = strategy['cycles'].get(symbol)
                 cycles[symbol] = OpeningCycle(symbol, None, None, None, 'unknown') if cycle is None else OpeningCycle(**{k:cycle[k]for k in fields})
         intent = strategy['intent']
+        costs = PositionCosts(state['fills'].db, _wire)
+        positions = {row.symbol: row.quantity for row in view.positions}
         return StrategyObservation(view, state['account']['revision'], state['account']['source_sha256'],
             state['account']['day'], cycles, self._book_scope, datetime.now(timezone.utc).isoformat(),
-            None if intent is None else dict(intent['targets']))
+            None if intent is None else dict(intent['targets']),
+            position_costs={symbol: costs.view(strategy_id, symbol, positions.get(symbol, 0)) for symbol in cycles})
 
     @contextmanager
     def _observation_transaction(self, deadline):
