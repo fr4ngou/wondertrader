@@ -27,8 +27,7 @@ OWN_DIRS = (
 )
 OWN_FILES = (
     "scripts/native.py", "tests/integration/http/test_qmt_http.py",
-    "docs/specs/native-readonly-package.md", "docs/specs/native-qmt-readonly-bootstrap.md",
-    "docs/specs/native-qmt-http-bootstrap.md", "docs/specs/qmt-shared-read-transport.md",
+    "docs/specs/execution-fault-recovery.md",
     "config/native-dependencies.json",
     ".github/workflows/native.yml",
     "scripts/client_sdk.py", "config/python-build-dependencies.json",

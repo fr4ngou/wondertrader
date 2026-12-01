@@ -2909,12 +2909,15 @@ int StandardQmtTrader::orderInsert(wtp::WTSEntrust* value)
 int StandardQmtTrader::orderAction(wtp::WTSEntrustAction* value)
 {
  auto& x=*impl_;Impl::Ingress ingress(x);if(!ingress.entered||!value||!x.logged_in||!x.permits(Impl::Kind::Cancel)||!x.expected.writes_enabled)return StandardQmtUnavailable;
+ // Zero-allocation pre-enqueue checks reject malformed caller actions without faulting the healthy broker channel.
+ const char* raw_entrust=value->getEntrustID();
+ const char* raw_broker=value->getOrderID();
+ if(value->getActionFlag()!=wtp::WAF_CANCEL||value->getBusinessType()!=wtp::BT_CASH
+  ||!raw_entrust||!*raw_entrust||!raw_broker||!*raw_broker)return StandardQmtInvalid;
  try {
-  require(value->getActionFlag()==wtp::WAF_CANCEL&&value->getBusinessType()==wtp::BT_CASH,"qmt_standard_action_unsupported");
   Impl::Task task;task.kind=Impl::Kind::Cancel;task.deadline=x.deadline();
-  auto& order=task.order;order.insert.entrust_id=copied(value->getEntrustID());
-  order.insert.exchange=copied(value->getExchg());order.insert.code=copied(value->getCode());order.broker=copied(value->getOrderID());
-  require(!order.insert.entrust_id.empty()&&!order.broker.empty(),"qmt_standard_cancel_identity_missing");
+  auto& order=task.order;order.insert.entrust_id=copied(raw_entrust);
+  order.insert.exchange=copied(value->getExchg());order.insert.code=copied(value->getCode());order.broker=copied(raw_broker);
   {std::lock_guard<std::mutex> lock(x.mutex);auto found=x.identities.find(order.insert.entrust_id);
    require(found!=x.identities.end()&&found->second.code==order.insert.code&&found->second.exchange==order.insert.exchange
     &&(found->second.broker.empty()||found->second.broker==order.broker),"qmt_standard_cancel_identity_unknown");

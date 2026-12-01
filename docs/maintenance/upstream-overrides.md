@@ -8,9 +8,7 @@
 
 每项记录：上游文件/符号、需要保留的行为、现有接口不足、最小修改、下游提交、回归入口、关联规格/ADR、上游提案或已修复版本、退出条件与维护者。
 
-2026-10-21 后续批准：用户明确批准仅保留 CORE-004 构造初始化 `_check_time(false)` 一行；普通配置行为保持。批准依据及验收见[本项决策](../migration/current-approval.md)。其余项仍冻结，首轮统一冻结描述由此处作该单项例外更新。
-
-当前逐项技术调查见[框架差异审阅](../migration/core-change-review.md)。调查已列出公开接口替代限制、待补原样上游复现和回归/回滚要求，申请范围与用户批准状态继续分别登记。
+2026-10-21 后续批准：用户明确批准仅保留 CORE-004 构造初始化 `_check_time(false)` 一行；普通配置行为保持（审批记录归 Git 历史与 `config/native-reader-sources.json`）。其余项仍冻结，首轮统一冻结描述由此处作该单项例外更新。
 
 已有上游自身的功能属于上游基线；文档、规则和维护工具的下游差异另通过 Git 识别。核心兼容修改登记如下，实际发行关联其已验提交。
 
@@ -27,32 +25,28 @@
 
 ## CORE-007：受管 CTA 生命周期
 
-用户条件授权经固定上游和独立复查满足后实施，最终要求见[NCS](../specs/native-cta-shutdown.md)。Runner三文件、CTA/ticker四文件、base两文件、parser两文件、DtMgr两文件与CtaStrategyMgr.h共14文件。复用现有stop/join及pool语义，新增配置默认false；仅受管CTA空交易取得本轮验收资格。类布局变化要求全体消费者重编，插件虚接口/导出ABI保持。回归见tests/integration/runner_shutdown/，原负例保留在runner_host。上游提供等价完整关闭链后复验并退出该覆盖。已完成[开发隔离验收](../evidence/2026-10-21-native-cta-shutdown.md)，生产未发布。
+用户条件授权经固定上游和独立复查满足后实施，最终要求见[原生策略受管退出](../specs/native-cta-shutdown.md)。Runner三文件、CTA/ticker四文件、base两文件、parser两文件、DtMgr两文件与CtaStrategyMgr.h共14文件。复用现有stop/join及pool语义，新增配置默认false；仅受管CTA空交易取得本轮验收资格。类布局变化要求全体消费者重编，插件虚接口/导出ABI保持。回归见 `tests/integration/runner_shutdown/`。上游提供等价完整关闭链后复验并退出该覆盖，生产未发布。
 
 ## CORE-008：随机Reader空历史输出计数
 
-用户明确批准[NRC单项修正](../specs/native-reader-empty-count.md)并要求中文注释。仅`WtRdmDtReader.cpp::indexBarFromCacheByCount`空分支设置count=0、原因注释和括号；不改变正常索引、类布局、线程/锁或文件格式。原样51通过/21失败，修正72通过；正式CTest与原生回测通过，428条真实回读保持。证据见[空计数修正](../evidence/2026-10-21-native-reader-empty-count.md)。未发布、未提交上游；上游获得等价修正且空/混合/正常回归通过后退出此覆盖。维护者：数据接入。
+用户明确批准空历史输出计数单项修正并要求中文注释。仅 `WtRdmDtReader.cpp::indexBarFromCacheByCount` 空分支设置 `count=0`、原因注释和括号；不改变正常索引、类布局、线程/锁或文件格式。未发布、未提交上游；上游获得等价修正且空/混合/正常回归通过后退出此覆盖。维护者：数据接入。
 
 ## CORE-009：券商订单完整查询同步
 
-用户2026-10-27明确批准[订单同步两文件方案](../migration/native-order-query-sync-proposal.md)。仅TraderAdapter.h/.cpp增加order_context=query_first路径，要求既有已批准position_by_query；缺省/native保持。完整查询发布原订单表/余量和订单统计，迟到成交不再扣查询余量，自有独立订单投影退出。原cancel/doCancel正文、频率缓存及ITraderApi虚接口保持。类布局变化要求同批重编所有消费者；候选组成仅含固定上游及明确批准的差异，其他冻结代码保持。主路径证据见[订单同步验收](../evidence/2026-10-27-qmt-native-order-query-sync.md)，完整恢复与发布仍待完成。上游提供等价可选查询权威模式并通过全部相关链路回归后退出此覆盖。维护者：执行接入。
+用户明确批准订单同步两文件覆盖。仅 `TraderAdapter.h/.cpp` 增加 `order_context=query_first` 路径，要求既有已批准 `position_by_query`；缺省/native保持。完整查询发布原订单表/余量和订单统计，迟到成交不再扣查询余量，自有独立订单投影退出。原 `cancel`/`doCancel` 正文、频率缓存及 `ITraderApi` 虚接口保持。上游提供等价可选查询权威模式并通过全部相关链路回归后退出此覆盖。维护者：执行接入。
 
 ## CORE-010：显式Writer生命周期与映射同步
 
-用户2026-10-28明确回复“你改吧”，批准[WLC规格](../specs/native-writer-lifecycle.md)及[两核心文件方案](../migration/native-writer-lifecycle-proposal.md)的L＋M开发和隔离验收。仅WtDataWriter.h/.cpp相对固定原版形成自有受控覆盖，旧CORE005工作树差异保持冻结。默认WtDataStorage原DLL保留，显式WtDataStorageLifecycle选择适配；原聚合与文件格式沿用。统一覆盖入口为`integrations/wondertrader_lifecycle/writer-lifecycle.patch`。固定候选已通过6982证券主链、原600秒过期、八种短模式及独立审查，具体输入和范围见[隔离证据](../evidence/2026-10-28-writer-lifecycle-afternoon.md)；非allday、其他映射和生产资格分别核实，尚未生产切换。上游提供等价生命周期/映射同步且对应主路径和并发回归通过后退出覆盖。维护者：行情存储接入。
+用户明确批准显式 Writer 生命周期覆盖的开发与隔离验收。仅 `WtDataWriter.h/.cpp` 相对固定原版形成自有受控覆盖，旧CORE005工作树差异保持冻结。默认 `WtDataStorage` 原DLL保留，显式 `WtDataStorageLifecycle` 选择适配；原聚合与文件格式沿用。统一覆盖入口为 `integrations/wondertrader_lifecycle/writer-lifecycle.patch`。上游提供等价生命周期/映射同步且对应主路径和并发回归通过后退出覆盖。维护者：行情存储接入。
 
 ## CORE-011：显式股票执行单元借用引用配对
 
-用户2026-10-30明确回复“批准这3个框架文件，按配置选择修正版”，原始回复及限定授权见APPROVAL-001（外部历史/待归仓路径：`../../build/ms-stock-reference-fix-001/APPROVAL-001.json`）。唯一方案为[SCMR](../migration/native-stock-metadata-ownership-proposal.md)：仅WtStockMinImpactExeUnit.h/.cpp、WtExeFact.cpp新增同类构造模式和工厂名WtStockMinImpactBorrowedExeUnit；集中覆盖为[stock-reference.patch](../../integrations/wondertrader_stock_reference/stock-reference.patch)，已在三文件原字节的LF副本上实际应用并逐内容核对；原名和缺省构造保持原行为。适配路径对get_minOrderQty临时借用的基础资料不再release，原init/destructor长期引用仍按原逻辑配对；执行量价、策略账本、订单和调度算法保持。
-
-类布局改变，同批重编两个直接头消费者及全部工厂单元，自有Host/运行体重新链接；真实应用还需按SCMR-06核完整安装和消费者。自有Host在交易API初始化前核实际工厂能力，唯一1.1.2桥只接受精确的原名或适配名。回归入口为tests/integration/qmt_cta_product的正式受管策略、stock_factory_admission及diagnostics/stock_commodity_modes；当前开发和隔离验证正在进行，真实下撤单和生产切换未授权。原完整制品及配置保留回退，原路径的已知退出故障单列。上游提供等价借用引用配对并经相同生命周期及业务回归后退出本覆盖。维护者：模块B执行接入。
+用户明确批准这3个框架文件，仅 `WtStockMinImpactExeUnit.h/.cpp`、`WtExeFact.cpp` 新增同类构造模式和工厂名 `WtStockMinImpactBorrowedExeUnit`；集中覆盖为 [stock-reference.patch](../../integrations/wondertrader_stock_reference/stock-reference.patch)，已在三文件原字节的LF副本上实际应用并逐内容核对；原名和缺省构造保持原行为。适配路径对 `get_minOrderQty` 临时借用的基础资料不再 release，原 `init`/析构长期引用仍按原逻辑配对。上游提供等价借用引用配对并经相同生命周期及业务回归后退出本覆盖。维护者：执行接入。
 
 ## CORE-012：已达持仓时接纳新的绝对执行目标
 
-用户2026-11-06明确批准[最终方案](../migration/native-stock-target-replacement-proposal.md)。仅修改现有runtime overlay的WtStockMinImpactExeUnit.h/.cpp；每条股票执行policy新增严格bool `replace_equal_position_target`，缺省false保持原提前返回，显式true时即使新目标等于当前可卖持仓也更新原_target_pos，再由原do_calc核总量、活动单、T+1、资金和数量。既有Borrowed工厂及引用配对保持。当前覆盖与CORE-011合成保存在[stock-reference.patch](../../integrations/wondertrader_stock_reference/stock-reference.patch)，构建清单分别登记两项批准行为和合成SHA；固定上游及原源码路径保持。
-
-该类增加私有bool成员，必须同批重编两个直接头消费者和完整WtExeFact工厂；自有Host严格验证配置类型与适用算法。Python和Native仅归一化同账发行比较中的该键，真实配置和SHA保持，原恢复R33保留原账、周期和未知责任。公开工厂回归入口为tests/integration/stock_target_replacement/run.py；缺省/false、true、非法值、在途委托及总量/可卖分离分别验收，实际部署仍需同一完整制品与首目标/真实P验证。上游提供等价目标替换语义并通过同组回归后退出本覆盖。维护者：模块B执行接入。
+用户明确批准仅修改现有 runtime overlay 的 `WtStockMinImpactExeUnit.h/.cpp`；每条股票执行 policy 新增严格 bool `replace_equal_position_target`，缺省 false 保持原提前返回，显式 true 时即使新目标等于当前可卖持仓也更新原 `_target_pos`，再由原 `do_calc` 核总量、活动单、T+1、资金和数量。当前覆盖与 CORE-011 合成保存在 [stock-reference.patch](../../integrations/wondertrader_stock_reference/stock-reference.patch)。上游提供等价目标替换语义并通过同组回归后退出本覆盖。维护者：执行接入。
 
 ## CORE-013：受管 CTA 原生状态按变化保存
 
-用户 2026-11-15 批准。原生组合、策略及用户变量 JSON 在 WT 内部保存，公开策略回调无法控制这三处写入。仅在 `CtaStraBaseCtx.cpp::save_userdata/save_data` 和 `WtEngine.cpp::save_datas` 接入自有保存器。受管宿主缺省及显式 `native` 保留原行为，`on_change` 按原 JSON 字节和文件身份跳过重复写入，改动随正常重启生效。ABI、文件路径和格式沿原实现。见[规格](../specs/wt-private-persistence.md)和[迁移及回退](../migration/wt-private-persistence-migration.md)。维护者：执行接入。上游提供等价保存接口并通过原写入边界、失败重试及配置回归后退出该覆盖。
+用户 2026-11-15 批准。仅在 `CtaStraBaseCtx.cpp::save_userdata/save_data` 和 `WtEngine.cpp::save_datas` 接入自有保存器。受管宿主缺省及显式 `native` 保留原行为，`on_change` 按原 JSON 字节和文件身份跳过重复写入，改动随正常重启生效。ABI、文件路径和格式沿原实现。见[私有持久化规格](../specs/wt-private-persistence.md)。维护者：执行接入。上游提供等价保存接口并通过原写入边界、失败重试及配置回归后退出该覆盖。

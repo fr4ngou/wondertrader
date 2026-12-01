@@ -136,13 +136,16 @@ class MarketWindowFile:
                 received_at=updated.current_view.received_at.isoformat(), units=value['units'])
             if updated.current_auxiliary is not None:
                 publication['current_auxiliary_sha256'] = updated.current_auxiliary.sha256
-        _need(updated.current_view.received_at <= request.decision_cutoff
-              and updated.analysis.known_at <= updated.current_view.received_at, 'market_window_future')
+        _need(updated.analysis.known_at <= updated.current_view.received_at, 'market_window_future')
         check_market_input_deadline(deadline)
+        publication = dict(publication, units=dict(publication['units']))
+        # 回调先取 decision_cutoff 后读取窗口文件时，新发布窗口可能略晚于 cutoff；
+        # 保持拒用前视输入，本轮转为等待下次可用窗口而非击穿策略回调。
+        if updated.current_view.received_at > request.decision_cutoff:
+            return MarketWindowRead(None, publication, 'market_window_future')
         if raw is not None:
             object.__setattr__(self, '_cached', (identity, updated.history, updated.analysis,
-                updated.current_view, updated.current_auxiliary, publication))
-        publication = dict(publication, units=dict(publication['units']))
+                updated.current_view, updated.current_auxiliary, dict(publication, units=dict(publication['units']))))
         if request.decision_cutoff >= updated.current_view.received_at+timedelta(seconds=self.max_age_seconds):
             return MarketWindowRead(None, publication, 'market_window_stale')
         return MarketWindowRead(updated, publication, None)

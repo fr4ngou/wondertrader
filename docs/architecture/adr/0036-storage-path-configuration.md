@@ -18,4 +18,4 @@
 
 ## 验证与生效
 
-字段、接线、迁移与验收以[存储配置规格](../../specs/storage-path-configuration.md)为唯一正文。目录精确现址及清理动作沿[整理方案](../../migration/data-storage-consolidation-plan.md)。用户已批准按该决定实施；源码、实际配置采用、数据迁移与金融冷启动分别登记，决策接受不代替运行验收。
+字段、接线、迁移与验收以[存储配置规格](../../specs/storage-path-configuration.md)和[存储恢复手册](../../runbooks/storage-lifecycle.md)为唯一正文。用户已批准按该决定实施；源码、实际配置采用、数据迁移与金融冷启动分别登记，决策接受不代替运行验收。

@@ -695,7 +695,7 @@
         },
         "src/GuanhengData/QmtHostEndpoint.cpp": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtHostEndpoint.cpp",
-          "sha256": "291b16b003f18efe32d28d1e108eae4e7eff47239d671f166127e98f0a07c4b6"
+          "sha256": "6972fe2b1c33fb70b2152eb0c48f452f86fdf30cb6e806de370d7cef70f6f725"
         },
         "src/GuanhengData/QmtHostEndpoint.h": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtHostEndpoint.h",

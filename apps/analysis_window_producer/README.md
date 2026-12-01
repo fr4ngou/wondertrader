@@ -1,6 +1,6 @@
 # WT 持续分析窗口生产者
 
-类型：模块入口。状态：开发验收中。唯一要求为 [AWP](../../docs/specs/qmt-analysis-window-producer.md) 和 [provider 合同](../../docs/specs/qmt-analysis-window-provider.md)。
+类型：模块入口。状态：开发验收中。唯一要求以 [行情与历史数据模块](../../docs/modules/market-data.md) 与 [存储路径配置规格](../../docs/specs/storage-path-configuration.md) 为准。
 
 `guanheng_analysis_window_producer.runtime.AnalysisWindowProducer` 由 WT 持有。它使用显式只读 v7 来源，持续获取当前唯一策略的八证券日线、原因子和基准参考，沿原日线 Import、原 WT Reader 和原 QNA 发布完整 v1 文件。观衡和 R24 只读消费。每轮先获取来源，Native DLL 在隐藏 Job 内运行，源或原生失败保持最后成功文件。
 
@@ -14,10 +14,10 @@
 
 显式 `history_preparation` 连接原 HPR v6，在同 capture 内先准备近期日线缓存，再由原 v7 读回真实日期和内容。首次只补当前闭合日，后继按最后准备尾日推进并按间隔合并同日请求；暖机仍读取已有历史。原请求/结果保持，未知沿原 GET；返回只表示 call_returned/coverage unknown。省略该配置保持原读取路径。当前发行固定 core a3+currentaux.1，原a2分析算法字节保持；新增 replay 接口由其独立证据负责。
 
-辅助启用项为`producer.auxiliary_directory`和可选只读`auxiliary_seed_directory`。来源取得、修订归档、逐日重试、字段覆盖和显式研究接口见[辅助事实持续更新](../../docs/modules/analysis-window-producer.md#辅助事实持续更新)。默认省略保持原价格路径，辅助采集由WT持有，观衡只读。新配置使用新工作根及发布位置，保留原根和请求责任供回退；实时模式保留真实实收时刻，研究模式必须显式选择并由消费者拒绝流入实时。
+辅助启用项为`producer.auxiliary_directory`和可选只读`auxiliary_seed_directory`。来源取得、修订归档、逐日重试、字段覆盖和显式研究接口见 [行情与历史数据模块](../../docs/modules/market-data.md) 与 `integrations/guanheng/auxiliary_history_sources.md`。默认省略保持原价格路径，辅助采集由WT持有，观衡只读。新配置使用新工作根及发布位置，保留原根和请求责任供回退；实时模式保留真实实收时刻，研究模式必须显式选择并由消费者拒绝流入实时。
 
-历史补齐以可选`producer.auxiliary_history_snapshot={path,sha256}`接入核定官方快照；严格协议、容量、实际时钟及完整事实键优先规则见[固定官方历史快照接缝](../../docs/modules/analysis-window-producer.md#固定官方历史快照接缝)。快照引用进入原Owner配置身份，仅填当前缺口，持续来源错误保留，研究快照拒绝。历史快照原接缝复用当前精确四包组合，V1数学公式保持原位。
+历史补齐以可选`producer.auxiliary_history_snapshot={path,sha256}`接入核定官方快照；严格协议、容量、实际时钟及完整事实键优先规则见 [行情与历史数据模块](../../docs/modules/market-data.md) 与 `guanheng_analysis_window_producer/official_auxiliary.py`。快照引用进入原Owner配置身份，仅填当前缺口，持续来源错误保留，研究快照拒绝。历史快照原接缝复用当前精确四包组合，V1数学公式保持原位。
 
-源码在本目录；[模块说明](../../docs/modules/analysis-window-producer.md)、[最终规格](../../docs/specs/qmt-analysis-window-producer.md)、[验证入口](../../tests/integration/analysis_window_producer/README.md)。真实 QMT、共享装配和生产资格沿根集成证据单列。
+源码在本目录；总览见 [行情与历史数据模块](../../docs/modules/market-data.md)，集成测试目录为 `tests/integration/analysis_window_producer/`。真实 QMT、共享装配和生产资格沿根集成证据单列。
 
 辅助启用时原窗口新增独立current_auxiliary：历史行沿原逐bar因果，当前事实交给V1当前决策投影，不写入旧日线。AWP auxiliary.4.current.1固定依赖V1 a13；与Runtime currentaux.1组合采用，运行切换由统一owner处理。当前视图数据sha不含轮询时间，原历史/来源时间和资金根保持。

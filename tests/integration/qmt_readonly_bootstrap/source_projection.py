@@ -1,10 +1,12 @@
 """Run a fixed public encoder on synthetic native-shaped objects, without QMT startup."""
 from pathlib import Path
-import argparse, hashlib, json, subprocess, sys, types
-QMT=Path('D:/workspace/qmt')
+import argparse, hashlib, json, os, subprocess, sys, types
+QMT = Path(os.environ['QMT_REPO_ROOT']) if 'QMT_REPO_ROOT' in os.environ else None
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('--output',type=Path,required=True);args=p.parse_args()
+    if QMT is None or not QMT.is_dir():
+        raise SystemExit('QMT_REPO_ROOT must point to a local QMT repository checkout')
     head=subprocess.check_output(['git','-C',str(QMT),'rev-parse','HEAD']).decode().strip()
     paths=['qmt_agent/broker/errors.py','qmt_agent/broker/encoding.py']
     # Import only these two audited, standard-library-only source blobs. No package init/service.

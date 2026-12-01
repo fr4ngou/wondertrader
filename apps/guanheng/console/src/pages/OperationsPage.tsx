@@ -228,7 +228,7 @@ export function OperationsPage({ bootstrap }: { bootstrap: ConsoleBootstrap }) {
                 <span><b>原因参数</b>{Object.keys(issue.reason_parameters).length ? JSON.stringify(issue.reason_parameters) : '无附加参数'}</span>
                 <span><b>权威证据引用</b>{issue.evidence_refs.join('、') || '暂无引用'}</span>
                 <span><b>建议下一步</b>{issue.recommended_next_step ?? '按故障码核对权威来源，修复根因后等待权威健康观察。'}</span>
-                <span><b>只读运行手册</b>{issue.runbook_path ?? 'docs/runbooks/automation-runtime-faults.md'}{issue.registry_version ? ` · registry ${issue.registry_version}` : ''}</span>
+                <span><b>只读运行手册</b>{issue.runbook_path ?? 'docs/runbooks/incidents.md'}{issue.registry_version ? ` · registry ${issue.registry_version}` : ''}</span>
               </div>
             </details>
           </section>

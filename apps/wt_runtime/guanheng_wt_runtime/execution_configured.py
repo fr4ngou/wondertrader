@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ from .thread_owner import ThreadOwner
 from .strategy_state import SharedStrategyState, StrategyStateRecord
 from .profile_facts import allocation_projection
 from .execution_market_window import MarketInputDeadline, check_market_input_deadline, native_history_matches
+from .execution_recovery import STRATEGIES_PROJECTION_MAX_BYTES
 
 RETAINED_STATE = StrategyStateRecord('guanheng.retained-quantity-state.v1', frozenset({'sequence'}))
 
@@ -67,6 +69,10 @@ class EvaluationRoundTimeout(CtaBridgeError):
 
 class ProjectionPublicationTimeout(CtaBridgeError):
     """本轮可重建观察投影的发布预算耗尽；原金融事实保持各自owner。"""
+
+
+class ProjectionCapacityError(CtaBridgeError):
+    """观察投影合并后超过容量上限；目标/策略状态已提交时不击穿主回调。"""
 
 
 def _check_publication_deadline(deadline):
@@ -115,7 +121,7 @@ def _state_fields(cls, value):
 
 
 def _restore_quantity_state(value):
-    """只重建NSQ原公开值，让其构造器复核冻结阶段；本接缝不计算数量。"""
+    """只重建数量执行器原公开值，让其构造器复核冻结阶段；本接缝不计算数量。"""
     if value is None:
         return None
     from guanheng_strategy_native import Basis, EconomicTarget, Price, Quantity, QuantityPolicy, StageState, Weight
@@ -142,7 +148,7 @@ def _restore_quantity_state(value):
 class RetainedRuntimeInput:
     """固定当前决策输入；本金显式，实际周期来源由接入owner核实。"""
     request: object  # 原策略核RetainedInput值对象；由冻结输入解析，持有规则/行情/周期及时点，必填且不持有资源。
-    policy: object  # 原NSQ QuantityPolicy；由显式配置解析，资本为CNY、现金ETF数量为股/份，必填。
+    policy: object  # 数量执行器 QuantityPolicy；由显式配置解析，资本为CNY、现金ETF数量为股/份，必填。
     fee_reserve_cny: str | None  # 显式买入组预留，CNY十进制字符串；None由执行owner沿已核WT模板装配，0须有来源。
     fee_source: str | None  # 显式预留来源；None表示输入未提供，派生basis另标原WT费用文件SHA，不把未知当零。
     market_manifest_source: str  # 冻结行情清单的非空来源标识；不代替各批行情的实际来源时间或摘要。
@@ -178,9 +184,9 @@ class RetainedRuntimeInput:
 
 
 def _retained_seed_identity(inputs, recovery, *, budget):
-    """恢复时只核配置身份；旧seed周期保持原捕获/失效时间，当前决策由真实P/D重新装配。
+    """恢复时只核配置身份；旧seed周期保持原捕获/失效时间，当前决策由真实持仓与成交重新装配。
 
-    资金基准和初始周期属于耐久事实。恢复初始化只需配置/算法身份来校验原NSQ，
+    资金基准和初始周期属于耐久事实。恢复初始化只需配置/算法身份来校验原数量执行器，
     不执行旧周期与新市场批次的混合决策。后续原回调先读取当前券商P/D、恢复周期，
     再使用实际捕获时间完整调用evaluate_retained；持仓、现金和委托准入继续原流程。
     """
@@ -247,7 +253,7 @@ class RetainedStrategy:
         _need(self.input_sha == parameters['input_sha256'], 'strategy_input_identity')
         self.inputs = RetainedRuntimeInput.from_dict(_json(raw))
         self.capital_reader, self.capital_observation = None, None
-        self._initial_capital_basis = None  # 原初始化估值的不可变私有值；首帧NAP晚到时只由账户线程读取。
+        self._initial_capital_basis = None  # 原初始化估值的不可变私有值；首帧账户约束晚到时只由账户线程读取。
         self.capital_market = parameters.get('capital_market')
         if self.inputs.capital_baseline is not None and self.allocation is None:
             from .strategy_capital import AccountCashReader
@@ -291,7 +297,7 @@ class RetainedStrategy:
         # 部署源码沿原transition核验；记录兼容身份只绑定业务模型及算法契约。
         self.recovery_state = SharedStrategyState(RETAINED_STATE, allocation, self.id) if allocation is not None else None
         self.recovery_native = native  # 原已准入恢复链；仅用于核验前代合法原报价及原时点。
-        self.retained_market_source = None  # 保留报价时的原控制/文件SHA，独立于当前现金与NAP。
+        self.retained_market_source = None  # 保留报价时的原控制/文件SHA，独立于当前现金与账户约束。
         self.initial_market_window = None  # 初始化只读验证的出版物元数据，不产生目标或新行情事件。
         if self.recovery == 'resume_reconciled':
             from .execution_recovery import load_transition
@@ -426,7 +432,7 @@ class RetainedStrategy:
     def _initialize(self, context):
         reason = self._allocation_refresh(context,self.start_deadline)
         broker = context.broker_observation()
-        # ASA拥有可恢复的实际归属；当前P/A等待不影响恢复，原调度核同后才推进目标。
+        # 份额归属账本拥有可恢复的实际归属；当前持仓/资金等待不影响恢复，原调度核同后才推进目标。
         if self.allocation is None:_need(broker.positions_known, 'broker_unknown')
         rows = self._broker_rows(broker)
         if self.recovery in ('resume_clean','resume_reconciled'):
@@ -488,11 +494,10 @@ class RetainedStrategy:
             self._publish(dict(status='waiting_market_input' if reason is None else 'waiting_allocation',
                 reason='awaiting_first_strategy_calculation' if reason is None else reason,sequence=self.sequence,
                 allocation_observation=allocation_projection(self.allocation_observation,include_read_projection=True)),
-                deadline=self.start_deadline)  # 只发布ASA初始估值；不重复KV/目标或金融调用。
+                deadline=self.start_deadline)  # 只发布份额归属初始估值；不重复KV/目标或金融调用。
         if self.allocation is None and self.inputs.capital_baseline is not None and self.capital_market is not None:
             self._publish_initial_capital(context, broker)
         print('CTA retained strategy initialized',flush=True)
-        print('CTA retained strategy initialized',file=sys.stderr,flush=True)
 
     def _native_cash(self, funds, market_value, account=None):
         """由固定原点和券商现金差得到实际策略余额；CTA统计只保留审计。"""
@@ -597,7 +602,7 @@ class RetainedStrategy:
                 if not (type(basis) is dict and type(basis.get('prices')) is list
                         and type(window) is dict and type(window.get('publication_sha256')) is str
                         and type(price_time) is str):continue
-                # 原报价只核价格来源；NAP刷新可独立更新现金，恢复沿同一原点重读当前账户。
+                # 原报价只核价格来源；账户约束刷新可独立更新现金，恢复沿同一原点重读当前账户。
                 prices = {}
                 expected_source = 'original-CTA:applied-tick;window:'+window['publication_sha256']
                 for row in basis['prices']:
@@ -680,8 +685,8 @@ class RetainedStrategy:
                                          broker.position_revision,broker.position_received_ms))}
 
     def _track_flat_source(self,symbol,broker,trades,previous_cycle):
-        # NSQ原冻结目标已交setter后，P尚为空不能把已提交开仓移到锚点之前。
-        # 没有这一责任时，每次新flat P都成为新的来源下界，旧往返成交随之退出。
+        # 数量执行器原冻结目标已交目标提交后，持仓尚为空不能把已提交开仓移到锚点之前。
+        # 没有这一责任时，每次新空仓持仓都成为新的来源下界，旧往返成交随之退出。
         opening_target=self.state is not None and any(q.symbol==symbol and q.shares>0 for q in self.state.targets)
         if previous_cycle is not None or not opening_target:
             self.flat_sources[symbol]=self._flat_source(symbol,broker,trades)
@@ -792,7 +797,7 @@ class RetainedStrategy:
                     max_age_seconds=self.max_age,
                     position_observed_at=datetime.fromtimestamp(broker.position_received_ms/1000,timezone.utc).isoformat(),
                     price_observed_at=price_observed_at)
-            # 原NSQ字段承载本次实际盈亏；缺账户时仅构造未核准basis，保持资金等待。
+            # 原数量执行器字段承载本次实际盈亏；缺账户时仅构造未核准basis，保持资金等待。
             nav=Fraction(self.inputs.capital_baseline['total_cny']) if self.capital_observation is None else Fraction(self.capital_observation['nav_cny'])
             basis_pnl=nav-Fraction(self.inputs.capital_baseline['total_cny'])
             spendable = None if self.capital_observation is None else self.capital_observation['spendable_cash_cny']
@@ -806,9 +811,9 @@ class RetainedStrategy:
         return facts,raw,basis,observed
 
     def _buy_fee_basis(self, target, basis, observation):
-        """为本次原NSQ实际消费的目标装配新增买入组费用预留；不修改目标或现金。
+        """为本次数量执行器实际消费的目标装配新增买入组费用预留；不修改目标或现金。
 
-        显式预留作为最低值，并覆盖已核WT开仓费率、同次原价和原NSQ份数；
+        显式预留作为最低值，并覆盖已核WT开仓费率、同次原价和数量执行器份数；
         共用回放的费用事实装配，实际费用继续归WT。
         此值是本策略预算的配置模型预留，不声明券商佣金或独立子账户现金。
         """
@@ -818,6 +823,7 @@ class RetainedStrategy:
 
     def _current_quotes(self, context, cutoff):
         """读取原WT已应用tick副本；日线读缓存不承担当前报价及事件时点。"""
+        from .profile_facts import MAX_QUOTE_CLOCK_LEAD
         read=getattr(context,'quote',None)
         if read is None:return None
         prices,stamps={},[]
@@ -827,7 +833,13 @@ class RetainedStrategy:
             _need(type(quote.price_cny)in(int,float)and math.isfinite(quote.price_cny)and quote.price_cny>0,'native_quote')
             stamp=datetime.strptime(str(quote.action_date)+f"{quote.action_time//1000:06d}",'%Y%m%d%H%M%S')
             stamp=stamp.replace(tzinfo=ZoneInfo('Asia/Shanghai'),microsecond=quote.action_time%1000*1000)
-            if not stamp<=cutoff<stamp+timedelta(seconds=self.capital_market['max_age_seconds']):return None
+            max_age = timedelta(seconds=self.capital_market['max_age_seconds'])
+            same_day = quote.action_date == getattr(getattr(context, 'event', None), 'tdate', None)
+            if same_day:
+                if not (stamp <= cutoff + MAX_QUOTE_CLOCK_LEAD and cutoff < stamp + max_age):
+                    return None
+            elif not stamp <= cutoff < stamp + max_age:
+                return None
             prices[symbol]=quote.price_cny;stamps.append(stamp)
         return prices,min(stamps).isoformat()
 
@@ -1015,7 +1027,7 @@ class RetainedStrategy:
                 candidate.update(status=status,reason=reason)
             else:prices,price_stamp=current
         if status is not None and self.capital_observation is not None:
-            # 行情/持仓等待不改变账户事实资格；沿原NAP身份和本轮D续核，保留原估值时点。
+            # 行情/持仓等待不改变账户事实资格；沿原账户约束身份和本轮截止续核，保留原估值时点。
             from .strategy_capital import refresh_account_constraint
             self.capital_observation = refresh_account_constraint(self.capital_observation,self.capital_reader,deadline)
             candidate['capital'] = self.capital_observation
@@ -1045,7 +1057,7 @@ class RetainedStrategy:
                 if outcome.submit_targets:
                     exits = self._exit_values(result['next_exits'])
             elif self.inputs.capital_baseline is not None and not basis.native_nav_verified:
-                # 当前现金约束缺失属于来源等待。原NSQ只接受已核basis；保留
+                # 当前现金约束缺失属于来源等待。数量执行器只接受已核basis；保留
                 # 上一阶段与未决责任，下一轮取得新来源后再交原核推进。
                 from guanheng_strategy_native import Outcome
                 outcome, previous_status = Outcome('waiting_basis','account_cash_unavailable',state), None
@@ -1067,13 +1079,15 @@ class RetainedStrategy:
                              execution_observation=asdict(execution),execution_position_qualified=True,
                              native_clock=asdict(facts),previous_status=previous_status)
             if vector:candidate['target_readback'] = dict(vector)
-        # 编码和投影预检共用本轮D，随后才进入原setter/KV副作用。
+        # 编码和投影预检共用本轮截止，随后才进入原目标提交/KV副作用。
         text = self._state_payload(state,self.sequence,metadata,exits)
         staged = None if self.recovery_state is None else self.recovery_state.stage(json.loads(text))
         try:
             self._publish(candidate,preview=True,deadline=deadline)
         except ProjectionPublicationTimeout as error:
             raise EvaluationRoundTimeout('projection_deadline') from error
+        except ProjectionCapacityError as error:
+            raise EvaluationRoundTimeout('projection_capacity') from error
         check()
         mark('submission')
         if vector:
@@ -1103,6 +1117,247 @@ class RetainedStrategy:
             self._publish(candidate,deadline=deadline)
         except ProjectionPublicationTimeout as error:
             raise EvaluationRoundTimeout('committed_projection_deadline') from error
+        except ProjectionCapacityError as error:
+            raise EvaluationRoundTimeout('committed_projection_capacity') from error
+
+
+
+class _ProjectionPublisher:
+    """Serialize strategies.json disk replacement without blocking preview checks."""
+
+    def __init__(self, control_dir, control_id, config_sha256, pid, status_reader):
+        self.control_dir = control_dir
+        self.control_id = control_id
+        self.config_sha256 = config_sha256
+        self.pid = pid
+        self.status_reader = status_reader
+        self.reports = {}
+        self.history_revisions = {}
+        self.state_lock = RLock()
+        self.io_lock = RLock()
+
+    def snapshot_report(self, strategy_id, deadline):
+        if not self.state_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            return None, False
+        try:
+            return self.reports.get(strategy_id), True
+        finally:
+            self.state_lock.release()
+
+    @staticmethod
+    def _prepare_value(value, previous, setters, *, refresh):
+        value = dict(value, native_setter_count=setters)  # 原ManagedStrategy累计setter调用数；原子只读，不推导交易事实。
+        if not refresh and previous:
+            prior = previous.get('allocation_observation')
+            current = value.get('allocation_observation')
+            if (prior and current and prior.get('book_scope_sha256') == current.get('book_scope_sha256')
+                    and prior['strategy']['revision'] == current['strategy']['revision']):
+                value['allocation_observation'] = dict(current, fills=prior.get('fills'),
+                    fills_truncated=prior.get('fills_truncated', False))
+        if (not refresh and previous and 'capital_return' in previous
+                and value.get('capital') == previous.get('capital')
+                and (value.get('owned_valuation') == previous.get('owned_valuation')
+                     or (previous['capital_return']['state'] == 'available'
+                         and value.get('capital_history_anchor_sha256') is not None
+                         and value['capital_history_anchor_sha256'] == previous.get('capital_history_anchor_sha256')))):
+            value['capital_return'] = previous['capital_return']
+        return value
+
+    def _encode_candidate(self, candidate):
+        raw = _encode({'schema': 'guanheng.configured-cta-observation.v2',
+                       'control_id': self.control_id, 'config_sha256': self.config_sha256,
+                       'pid': self.pid, 'strategies': candidate})
+        if len(raw) > STRATEGIES_PROJECTION_MAX_BYTES:
+            raise ProjectionCapacityError('projection_capacity')
+        return raw
+
+    def publish(self, strategy_id, value, *, preview=False, refresh=False,
+                expected_report=None, history_revision=None, deadline):
+        if preview:
+            _check_publication_deadline(deadline)
+            setters = self.status_reader()['setters']
+            if not self.state_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+                raise ProjectionPublicationTimeout('projection_lock_deadline')
+            try:
+                previous = self.reports.get(strategy_id)
+                prepared = self._prepare_value(value, previous, setters, refresh=False)
+                if prepared == previous:
+                    return
+                candidate = dict(self.reports)
+                candidate[strategy_id] = prepared
+            finally:
+                self.state_lock.release()
+            _check_publication_deadline(deadline)
+            self._encode_candidate(candidate)
+            _check_publication_deadline(deadline)
+            return
+        if not self.io_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise ProjectionPublicationTimeout('projection_lock_deadline')
+        try:
+            _check_publication_deadline(deadline)
+            setters = self.status_reader()['setters']
+            with self.state_lock:
+                previous = self.reports.get(strategy_id)
+                if refresh and previous is not expected_report:
+                    return
+                prepared = self._prepare_value(value, previous, setters, refresh=refresh)
+                if prepared == previous:
+                    if history_revision is not None:
+                        self.history_revisions[strategy_id] = history_revision
+                    return
+                candidate = dict(self.reports)
+                candidate[strategy_id] = prepared
+            _check_publication_deadline(deadline)
+            raw = self._encode_candidate(candidate)
+            _check_publication_deadline(deadline)
+            temporary = self.control_dir / 'strategies.pending'
+            _write_projection(temporary, self.control_dir / 'strategies.json', raw, deadline)
+            # 原子替换已经提交，内存发布状态随即推进；截止不能撤回已提交投影。
+            with self.state_lock:
+                self.reports[strategy_id] = prepared
+                if history_revision is not None:
+                    self.history_revisions[strategy_id] = history_revision
+        finally:
+            self.io_lock.release()
+
+
+def _record_refresh_failure(control_dir, strategy_id, error):
+    logging.getLogger(__name__).warning(
+        'capital_refresh_strategy_failed strategy_id=%s error_type=%s',
+        strategy_id, type(error).__name__,
+    )
+    try:
+        with (control_dir / 'capital-refresh-failure.json').open('x', encoding='ascii') as stream:
+            json.dump(dict(strategy_id=strategy_id, exception_type=type(error).__name__), stream)
+    except (FileExistsError, OSError):
+        pass
+
+
+def _refresh_accounts_once(control_dir, publisher, *, capital_strategies, readers, return_valuations,
+                           allocation, refresh_capital_report, owned_return_basis, seed_shared_return,
+                           stop_event=None):
+    strategy_ids = sorted(set(capital_strategies) | (set(allocation.strategy_ids) if allocation else set()))
+    for strategy_id in strategy_ids:
+        if stop_event is not None and stop_event.is_set():
+            break
+        deadline = time.monotonic() + 2
+        report, acquired = publisher.snapshot_report(strategy_id, deadline)
+        if not acquired or report is None:
+            continue
+        try:
+            strategy = capital_strategies.get(strategy_id)
+            reader = readers.get(strategy_id)
+            owner = return_valuations.get(strategy_id)
+            if owner is None:
+                updated = dict(report)
+                result = None
+            elif reader is not None:
+                updated = dict(refresh_capital_report(report, reader, deadline,
+                    initial_basis=strategy._initial_capital_basis,
+                    origin=strategy.inputs.capital_baseline, anchor=strategy.inputs.cash_anchor))
+                basis = updated.get('capital')
+                result = owner.observe(basis, deadline=deadline) if basis is not None and basis.get('cash_anchor') else None
+            else:
+                updated = dict(report)
+                basis = owned_return_basis(report.get('owned_valuation'), owner.origin, owner.anchor)
+                result = owner.refresh(basis, deadline=min(deadline - .5, time.monotonic() + .35))
+                if owner.settled is None:
+                    seed_shared_return(strategy_id, owner, min(deadline - .25, time.monotonic() + .75))
+                    if owner.settled is not None:
+                        result = owner.refresh(basis, deadline=deadline - .1)
+            if owner is not None:
+                updated.pop('capital_return', None)
+                if result is not None:
+                    updated['capital_return'] = result
+            history_revision = None
+            observation = updated.get('allocation_observation')
+            if allocation is not None and observation:
+                revision = observation['strategy']['revision']
+                if publisher.history_revisions.get(strategy_id) != revision:
+                    try:
+                        history = allocation.strategy_history(strategy_id, deadline=deadline)
+                    except (OSError, ValueError, TimeoutError):
+                        history = None
+                    if history is not None and history.strategy.revision == revision:
+                        projection = allocation_projection(history, include_read_projection=True)
+                        updated['allocation_observation'] = dict(observation, fills=projection['fills'],
+                            fills_truncated=projection['fills_truncated'])
+                        history_revision = revision
+            publisher.publish(strategy_id, updated, refresh=True, expected_report=report,
+                              history_revision=history_revision, deadline=deadline)
+        except ProjectionPublicationTimeout:
+            continue
+        except Exception as error:
+            # 单策略局部故障保留原资金与时点；原过期规则撤销可用资格，不影响其余策略。
+            _record_refresh_failure(control_dir, strategy_id, error)
+            continue
+
+
+def _shutdown_runtime_resources(control_dir, *, refresh_stop, workers, refresher, allocation,
+                                last_error=None, attribution=None, close_timeout=3.0):
+    logger = logging.getLogger(__name__)
+    refresh_stop.set()
+    if last_error is not None:
+        # 私有有限诊断只记类型/调用位置；账户、变量内容和异常正文保持在原owner内。
+        value = _callback_failure_details(last_error)
+        if attribution is not None and attribution.failure is last_error:
+            value['attribution'] = attribution.failure_diagnostic
+        try:
+            with (control_dir / 'callback-failure.json').open('xb') as stream:
+                stream.write(_encode(value))
+        except OSError as diagnostic_error:
+            print('CTA callback diagnostic failed: ' + type(diagnostic_error).__name__, file=sys.stderr, flush=True)
+    for worker in workers:
+        try:
+            worker.request_close()
+        except Exception as error:
+            logger.warning('signal_worker_request_close_failed error_type=%s', type(error).__name__)
+    worker_deadline = time.monotonic() + close_timeout
+    workers_joined = True
+    for worker in workers:
+        try:
+            if not worker.close(worker_deadline):
+                workers_joined = False
+        except Exception as error:
+            workers_joined = False
+            logger.warning('signal_worker_close_failed error_type=%s', type(error).__name__)
+    if workers:
+        try:
+            with (control_dir / 'signal-workers-closed.json').open('x', encoding='ascii') as stream:
+                json.dump(dict(joined=workers_joined, pending=any(getattr(w, 'pending', False) for w in workers)), stream)
+        except OSError as error:
+            logger.warning('signal_workers_receipt_failed error_type=%s', type(error).__name__)
+    refresher_joined = True
+    if refresher is not None:
+        try:
+            refresher_joined = bool(refresher.join_until(time.monotonic() + close_timeout))
+        except Exception as error:
+            refresher_joined = False
+            logger.warning('capital_refresh_join_failed error_type=%s', type(error).__name__)
+        try:
+            with (control_dir / 'capital-refresh-closed.json').open('x', encoding='ascii') as stream:
+                json.dump(dict(joined=refresher_joined, pending=getattr(refresher, 'pending', False)), stream)
+        except OSError as error:
+            logger.warning('capital_refresh_receipt_failed error_type=%s', type(error).__name__)
+    allocation_closed = True
+    if allocation is not None:
+        if refresher_joined:
+            try:
+                allocation_closed = bool(allocation.close(time.monotonic() + close_timeout))
+            except Exception as error:
+                allocation_closed = False
+                logger.warning('allocation_close_failed error_type=%s', type(error).__name__)
+        else:
+            allocation_closed = False
+            logger.warning('allocation_close_skipped_refresher_active')
+        try:
+            with (control_dir / 'allocation-checkpoint-closed.json').open('x', encoding='ascii') as stream:
+                json.dump(dict(closed=allocation_closed), stream)
+        except OSError as error:
+            logger.warning('allocation_receipt_failed error_type=%s', type(error).__name__)
+    _need(refresher_joined, 'capital_refresh_close_unconfirmed')
+    _need(workers_joined, 'signal_worker_close_unconfirmed')
+    _need(allocation_closed, 'allocation_checkpoint_close_unconfirmed')
 
 
 def _verify_python(args):
@@ -1173,50 +1428,11 @@ def main():
     except Exception as error:
         _startup_diagnostic(args, stage, error)
         raise
-    reports, publication_lock = {}, RLock()
     from .strategy_capital_flow import FILE_NAME, ReturnValuations, SharedReturnValuations, owned_return_basis
     flow_path = Path(native['output_directory']) / FILE_NAME
-
-    def publish(strategy_id, value, *, preview=False, deadline):
-        if not publication_lock.acquire(timeout=max(0,deadline-time.monotonic())):
-            raise ProjectionPublicationTimeout('projection_lock_deadline')
-        try:
-            return publish_locked(strategy_id,value,preview=preview,deadline=deadline)
-        finally:
-            publication_lock.release()
-
-    def publish_locked(strategy_id, value, *, preview=False, refresh=False, deadline):
-        _check_publication_deadline(deadline)
-        value=dict(value,native_setter_count=runtime.status()['setters'])  # 原ManagedStrategy累计setter调用数；原子只读，不推导交易事实。
-        previous = reports.get(strategy_id)
-        if not refresh and previous:
-            prior = previous.get('allocation_observation')
-            current = value.get('allocation_observation')
-            if (prior and current and prior.get('book_scope_sha256') == current.get('book_scope_sha256')
-                    and prior['strategy']['revision'] == current['strategy']['revision']):
-                value['allocation_observation'] = dict(current, fills=prior.get('fills'),
-                    fills_truncated=prior.get('fills_truncated', False))
-        if (not refresh and previous and 'capital_return' in previous
-                and value.get('capital') == previous.get('capital')
-                and (value.get('owned_valuation') == previous.get('owned_valuation')
-                     or (previous['capital_return']['state'] == 'available'
-                         and value.get('capital_history_anchor_sha256') is not None
-                         and value['capital_history_anchor_sha256'] == previous.get('capital_history_anchor_sha256')))):
-            value['capital_return'] = previous['capital_return']
-        if value == previous:
-            return
-        candidate = dict(reports);candidate[strategy_id] = value
-        raw = _encode({'schema': 'guanheng.configured-cta-observation.v2',
-                       'control_id': args.control_id, 'config_sha256': args.config_sha256,
-                       'pid': os.getpid(), 'strategies': candidate})
-        _need(len(raw) <= 4 * 1024 * 1024, 'projection_capacity')
-        _check_publication_deadline(deadline)
-        if preview:
-            return
-        temporary = args.control / 'strategies.pending'
-        _write_projection(temporary, args.control / 'strategies.json', raw, deadline)
-        # 原子替换已经提交，内存发布状态随即推进；截止不能撤回已提交投影。
-        reports[strategy_id] = value
+    publisher = _ProjectionPublisher(args.control, args.control_id, args.config_sha256,
+                                     os.getpid(), lambda: runtime.status())
+    publish = publisher.publish
 
     code_identity = _digest(identities)
     from .strategy_profiles import shared_profiles, build_strategies
@@ -1248,14 +1464,14 @@ def main():
         except OSError:
             pass  # 诊断写入异常时保留原装配失败。
         raise
-    # -S准入后，关键纯核与NSQ实际导入路径仍逐项属于同一次绑定源码。
+    # -S准入后，关键纯核与数量执行器实际导入路径仍逐项属于同一次绑定源码。
     for name, module in tuple(sys.modules.items()):
         if name.split('.')[0] in _python_packages(native):
             path = Path(module.__file__).absolute()
             _need(str(path) in identities and hashlib.sha256(_python_bytes(path, deadline=args.deadline)).hexdigest()
                   == identities[str(path)], 'imported_module_identity')
     runtime = CtaRuntime(config, tuple(s.binding() for s in strategies), deadline=args.deadline, attribution=attribution)
-    # 同一原执行进程持有账户约束线程；线程只读NAP及发布值，从不借用Native上下文。
+    # 同一原执行进程持有账户约束线程；线程只读账户约束及发布值，从不借用Native上下文。
     # K线回调和账户更新共享唯一原子发布者，估值时间与策略sequence保持原值。
     refresh_stop = Event()
     from .strategy_capital import AccountCashReader, refresh_capital_report
@@ -1269,7 +1485,6 @@ def main():
         for strategy_id, strategy in capital_strategies.items()
     }
     seeded = set()
-    history_revisions = {}  # 后台已发布的成交历史账本版本，策略回调仅携带当前归属。
 
     def seed_shared_return(strategy_id, owner, deadline):
         """首次分账回查已绑定前代，即使新报价尚未到齐也可接续旧收益截止。"""
@@ -1291,73 +1506,15 @@ def main():
             pass
 
     def refresh_accounts():
-        try:
-            while not refresh_stop.wait(10):
-                for strategy_id in set(capital_strategies) | (set(allocation.strategy_ids) if allocation else set()):
-                    strategy = capital_strategies.get(strategy_id)
-                    deadline = time.monotonic()+2
-                    if not publication_lock.acquire(timeout=max(0,deadline-time.monotonic())):
-                        continue
-                    try:
-                        report = reports.get(strategy_id)
-                    finally:
-                        publication_lock.release()
-                    if report is None:
-                        continue
-                    try:
-                        reader = readers.get(strategy_id)
-                        owner = return_valuations.get(strategy_id)
-                        if owner is None:
-                            updated = dict(report)
-                            result = None
-                        elif reader is not None:
-                            updated = dict(refresh_capital_report(report, reader, deadline,
-                                initial_basis=strategy._initial_capital_basis,
-                                origin=strategy.inputs.capital_baseline, anchor=strategy.inputs.cash_anchor))
-                            basis = updated.get('capital')
-                            result = owner.observe(basis, deadline=deadline) if basis is not None and basis.get('cash_anchor') else None
-                        else:
-                            updated = dict(report)
-                            basis = owned_return_basis(report.get('owned_valuation'), owner.origin, owner.anchor)
-                            result = owner.refresh(basis, deadline=min(deadline - .5, time.monotonic() + .35))
-                            if owner.settled is None:
-                                seed_shared_return(strategy_id, owner, min(deadline - .25, time.monotonic() + .75))
-                                if owner.settled is not None:
-                                    result = owner.refresh(basis, deadline=deadline - .1)
-                        if owner is not None:
-                            updated.pop('capital_return', None)
-                            if result is not None:
-                                updated['capital_return'] = result
-                        history_revision = None
-                        observation = updated.get('allocation_observation')
-                        if allocation is not None and observation:
-                            revision = observation['strategy']['revision']
-                            if history_revisions.get(strategy_id) != revision:
-                                try:
-                                    history = allocation.strategy_history(strategy_id, deadline=deadline)
-                                except (OSError, ValueError, TimeoutError):
-                                    history = None
-                                if history is not None and history.strategy.revision == revision:
-                                    projection = allocation_projection(history, include_read_projection=True)
-                                    updated['allocation_observation'] = dict(observation, fills=projection['fills'],
-                                        fills_truncated=projection['fills_truncated'])
-                                    history_revision = revision
-                        if not publication_lock.acquire(timeout=max(0,deadline-time.monotonic())):
-                            continue
-                        try:
-                            # 期间策略提交了新估值时，本轮计算丢弃；下一轮读取新原值。
-                            if reports.get(strategy_id) is report:
-                                publish_locked(strategy_id,updated,refresh=True,deadline=deadline)
-                                if history_revision is not None:
-                                    history_revisions[strategy_id] = history_revision
-                        finally:
-                            publication_lock.release()
-                    except ProjectionPublicationTimeout:
-                        continue
-        except Exception as error:
-            # 账户约束更新局部故障保留原资金/时点；原过期规则会撤销可用资格。
-            with (args.control/'capital-refresh-failure.json').open('x',encoding='ascii') as stream:
-                json.dump(dict(exception_type=type(error).__name__),stream)
+        while not refresh_stop.wait(10):
+            _refresh_accounts_once(
+                args.control, publisher, capital_strategies=capital_strategies,
+                readers=readers, return_valuations=return_valuations,
+                allocation=allocation, refresh_capital_report=refresh_capital_report,
+                owned_return_basis=owned_return_basis, seed_shared_return=seed_shared_return,
+                stop_event=refresh_stop,
+            )
+
     refresher = ThreadOwner(target=refresh_accounts,name='capital-account-constraint') if capital_strategies or allocation is not None else None
     workers=tuple(s.signals for s in strategies if hasattr(s,'signals'))
     try:
@@ -1366,38 +1523,10 @@ def main():
             refresher.start()
         result = runtime.run(args.control, args.control_id)
     finally:
-        refresh_stop.set()
-        if runtime._last_error is not None:
-            # 私有有限诊断只记类型/调用位置；账户、变量内容和异常正文保持在原owner内。
-            error = runtime._last_error
-            value = _callback_failure_details(error)
-            if runtime._attribution is not None and runtime._attribution.failure is error:
-                value['attribution'] = runtime._attribution.failure_diagnostic
-            try:
-                with (args.control / 'callback-failure.json').open('xb') as stream:
-                    stream.write(_encode(value))
-            except OSError as diagnostic_error:
-                # 首错诊断落盘异常不能跳过后续资源收尾。
-                print('CTA callback diagnostic failed: ' + type(diagnostic_error).__name__, file=sys.stderr, flush=True)
-        for worker in workers:worker.request_close()
-        worker_deadline=time.monotonic()+3
-        workers_joined=all([worker.close(worker_deadline) for worker in workers])
-        if workers:
-            with (args.control/'signal-workers-closed.json').open('x',encoding='ascii') as stream:
-                json.dump(dict(joined=workers_joined,pending=any(w.pending for w in workers)),stream)
-        if refresher is not None:
-            joined = refresher.join_until(time.monotonic()+3)
-            with (args.control/'capital-refresh-closed.json').open('x',encoding='ascii') as stream:
-                json.dump(dict(
-                    joined=joined,  # 原ThreadOwner已取得标准线程退出/join证明；False表示关闭未确认。
-                    pending=refresher.pending),stream)  # 账户读取线程仍有生命周期责任；布尔值，由原owner提供。
-        allocation_closed = allocation is None or allocation.close(time.monotonic()+3)
-        if allocation is not None:
-            with (args.control/'allocation-checkpoint-closed.json').open('x', encoding='ascii') as stream:
-                json.dump(dict(closed=allocation_closed), stream)
-        _need(refresher is None or joined,'capital_refresh_close_unconfirmed')
-        _need(workers_joined,'signal_worker_close_unconfirmed')
-        _need(allocation_closed,'allocation_checkpoint_close_unconfirmed')
+        _shutdown_runtime_resources(
+            args.control, refresh_stop=refresh_stop, workers=workers, refresher=refresher,
+            allocation=allocation, last_error=runtime._last_error, attribution=runtime._attribution,
+        )
     return result
 
 

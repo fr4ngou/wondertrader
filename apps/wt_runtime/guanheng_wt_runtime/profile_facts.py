@@ -58,6 +58,9 @@ def configured_native_facts(configuration,native,mapping,*,deadline):
     return identities,frozen,native_price_ticks(mapping,frozen)
 
 
+MAX_QUOTE_CLOCK_LEAD = timedelta(seconds=10)
+
+
 def _quote_time(quote):
     clock=quote.action_time
     return datetime.strptime(str(quote.action_date), '%Y%m%d').replace(
@@ -69,7 +72,13 @@ def quote_value(context,symbol,tick,*,now,max_age):
     quote=context.quote(symbol)
     if quote is None:return None
     stamp=_quote_time(quote)
-    if not stamp<=now<stamp+timedelta(seconds=max_age):return None
+    same_day = quote.action_date == getattr(getattr(context, 'event', None), 'tdate', None)
+    if same_day:
+        # 同交易日已应用 tick 允许小幅源时钟领先，但拒绝明显未来错时且按 max_age 过期。
+        if not (stamp <= now + MAX_QUOTE_CLOCK_LEAD and now < stamp + timedelta(seconds=max_age)):
+            return None
+    elif not stamp <= now < stamp + timedelta(seconds=max_age):
+        return None
     return canonical_raw_price(quote.price_cny,tick),quote
 
 
@@ -83,9 +92,11 @@ def common_prices(context,mapping,ticks,participants,*,now,max_age,symbols=None)
         if len(accepted)<2:continue
         quote=context.quote(symbol)
         if quote is None or quote.action_date!=context.event.tdate:continue
-        # 已应用tick确已可知。源时钟略领先本机时仍可使用同交易日的实际观察。
+        # 已应用tick确已可知，源时钟允许有限领先并保留过期保护。
         try:
-            if now>=_quote_time(quote)+timedelta(seconds=max_age):continue
+            stamp = _quote_time(quote)
+            if not (stamp <= now + MAX_QUOTE_CLOCK_LEAD and now < stamp + timedelta(seconds=max_age)):
+                continue
             price=canonical_raw_price(quote.price_cny,ticks[symbol])
         except ValueError:
             continue
@@ -113,7 +124,7 @@ def announce_shared_hold(context,strategy_id,symbols,observation,allocation,*,so
 
 
 def allocation_projection(observation, *, include_read_projection=False):
-    """ASA Decimal以CNY文本投影；缺省保留原金融五字段，报告端显式附加只读观察。"""
+    """份额归属 Decimal 以 CNY 文本投影；缺省保留原金融五字段，报告端显式附加只读观察。"""
     def encode(value):
         if isinstance(value,Decimal):return format(value,'f')
         if isinstance(value,dict):return {k:encode(v) for k,v in value.items()}

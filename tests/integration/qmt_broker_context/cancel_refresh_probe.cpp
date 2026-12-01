@@ -89,6 +89,23 @@ int wmain(int argc,wchar_t** argv){
      &&b.account_known&&std::abs(b.account[3]-expected_cash)<0.000001
      &&host->undone(code)==0&&(missing||recovered.unresolved_children==0);});
    const auto observed=host->broker_observation();check(host->status().phase==guanheng::ExecutionHostPhase::Ready&&host->status().plugin.error==0,"cancel_e2e_channel_survives");
+   if(!missing){
+    auto* trader_api=functions.find(trader->getString("instance_id").c_str());
+    check(trader_api!=nullptr,"cancel_e2e_trader_api_found");
+    auto* bad_action=wtp::WTSEntrustAction::create("000001","SZSE");
+    bad_action->setEntrustID("e-valid");
+    bad_action->setOrderID("b-valid");
+    bad_action->setActionFlag(static_cast<wtp::WTSActionFlag>(0));
+    bad_action->setBusinessType(wtp::BT_CASH);
+    check(trader_api->orderAction(bad_action)==guanheng::StandardQmtInvalid,"stateless_invalid_cancel_action_rejected");
+    bad_action->release();
+    auto* empty_ids=wtp::WTSEntrustAction::create("000001","SZSE");
+    empty_ids->setActionFlag(wtp::WAF_CANCEL);
+    empty_ids->setBusinessType(wtp::BT_CASH);
+    check(trader_api->orderAction(empty_ids)==guanheng::StandardQmtInvalid,"stateless_missing_cancel_ids_rejected");
+    empty_ids->release();
+    check(host->status().phase==guanheng::ExecutionHostPhase::Ready&&host->status().plugin.error==0&&!host->status().plugin.writes_blocked,"stateless_invalid_cancel_did_not_fault_channel");
+   }
    check(host->position(code)==(partial?300:100),"cancel_e2e_broker_position");
    std::unique_ptr<wtp::OrderMap,HostOrderRelease> orders(host->orders(code));check(orders&&orders->size()==0,"cancel_e2e_original_order_table");
    if(missing){check(recovered.unresolved_children>0&&host->status().plugin.inserts==1,"cancel_e2e_missing_not_fake_terminal");}

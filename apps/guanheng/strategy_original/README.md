@@ -51,4 +51,4 @@ WT回测继续通过固定原版算法冻结BUY/SELL信号和 `reference_report`
 
 数据检查只比较可由快照重建的字段：量比/量概率、完整60行窗口位置、无近期折算的份额概率、存量组件综合分数、recalc口径方向分数。原始seed与recalc使用不同方向口径，检查结果保持分项，回放始终使用输入已存行。真实首次发布时间、原始复权因子、缺失前部历史、折算附近处理和原作者收益复现需要相应原件。
 
-规格和验收标准沿[ORR](../../../docs/specs/original-resonance-reference.md)，研究正文和具体证据沿[研究指引](../../../docs/research/resonance-research-guide.md)。构建使用普通Flit包，无须修改现有发行闭包；安装和生产切换分别验收。
+规格和目录规则见 [策略目录规格](../../../docs/specs/strategy-catalog.md) 与 [策略运行模块](../../../docs/modules/strategy-runtime.md)。构建使用普通Flit包，无须修改现有发行闭包；安装和生产切换分别验收。

@@ -19,7 +19,7 @@ TEMPLATE = 'scripts/runtime_templates/observer-install.py'
 WEB_TEMPLATE = 'scripts/runtime_templates/observer-web.py'
 SUPPORT = ('scripts/observer_source.py', 'scripts/native_support/observer_source.py',
            'scripts/native_support/role_artifact_composition.py', TEMPLATE, WEB_TEMPLATE,
-           'config/python-build-dependencies.json', 'docs/runbooks/observer-runtime.md',
+           'config/python-build-dependencies.json', 'docs/runbooks/runtime-operations.md',
            'tests/integration/qmt_shm_account/scan/runtime_identity.py',
            'tests/integration/qmt_shm_account/scan/fixture_control.py', *files.TOOL_FILES)
 
@@ -171,7 +171,7 @@ def build(root: Path, work: Path, *, python: Path, backend: Path, wheelhouse: Pa
         shutil.copyfile(root / name, target)
     shutil.copyfile(root / TEMPLATE, package / 'observer-install.py')
     shutil.copyfile(root / WEB_TEMPLATE, package / 'observer-web.py')
-    shutil.copyfile(root / 'docs/runbooks/observer-runtime.md', package / 'README.md')
+    shutil.copyfile(root / 'docs/runbooks/runtime-operations.md', package / 'README.md')
     manifest = dict(schema='guanheng.observer-runtime.v1', development=True,
         role_manifest_sha256=composed['manifest_sha256'],
         spa_files={name: record['sha256'] for name, record in assets.items()}, files=files._files(package))

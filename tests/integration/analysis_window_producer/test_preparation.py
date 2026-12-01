@@ -18,7 +18,7 @@ from guanheng_analysis_window_producer.source import SourcePending
 from integrations.guanheng.source_history_transport import SourcePending as TransportPending
 from integrations.guanheng.qmt_native_adjustment import SYMBOLS
 
-ROOT=Path('E:/workspace/wondertrader')
+ROOT = Path(__file__).resolve().parents[3]
 
 
 class Transport:

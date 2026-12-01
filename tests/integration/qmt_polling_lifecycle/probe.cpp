@@ -60,7 +60,7 @@ SourceSession QmtHostReadClient::session()const{return client_ready?source():Sou
 Capability QmtHostReadClient::capability()const{return {client_ready,Qualification::DevelopmentVerified,"synthetic"};}
 QmtBoundResult QmtHostReadClient::read_full_tick(const std::string&,std::uint32_t){
  QmtBoundResult out;++reads;
- if(mode>=19){
+ if(mode==19||mode==20){
   if(reads>2){out.result.status={ErrorCode::Pending,"qmt_read_retention_held_responsibility"};return out;}
   ++sdk_reads;
   if(reads==1){
@@ -84,7 +84,7 @@ QmtBoundResult QmtHostReadClient::read_full_tick(const std::string&,std::uint32_
   out.receipt.request_body="next-request";out.result.data_json=snapshot;
   out.snapshot_consumption_ready=true;return out;
  }
- if(mode>=12){
+ if(mode>=12&&mode<=15){
   if(reads==2){
    new_connection=true;
    if(mode>=14){
@@ -102,6 +102,9 @@ QmtBoundResult QmtHostReadClient::read_full_tick(const std::string&,std::uint32_
   out.snapshot_consumption_ready=true;return out;
  }
  if(sdk_reads){out.result.status={ErrorCode::Pending,"qmt_read_retention_held_responsibility"};return out;}
+ if(reads==1 && mode==21){
+  out.result.status={ErrorCode::Timeout,"qmt_http_remote_timeout"};return out;
+ }
  if(reads==1 && mode>=2 && mode<=9){
   static const Status causes[]={{ErrorCode::Pending,"qmt_read_retention_held_responsibility"},
    {ErrorCode::Timeout,"qmt_http_deadline"},{ErrorCode::IoError,"qmt_http_exchange_failed"},
@@ -120,7 +123,7 @@ QmtBoundResult QmtHostReadClient::resume(const QmtBoundReceipt& receipt,std::uin
  ++resumes;require(receipt.request_body=="original-request" && sdk_reads==1,"original request changed");
  QmtBoundResult out;out.receipt=receipt;
  if(mode==16){out.result.status={ErrorCode::Pending,"qmt_host_snapshot_ticket_ended"};return out;}
- if(mode>=19){
+ if(mode==19||mode==20){
   out.result.status={ErrorCode::IoError,"qmt_host_native_operation_failed"};
   out.result.terminal=true;
   out.native_result_json=mode==19?R"({"error_code":"queue_timeout"})":R"({"error_code":"invalid_arguments"})";
@@ -130,7 +133,7 @@ QmtBoundResult QmtHostReadClient::resume(const QmtBoundReceipt& receipt,std::uin
 }
 Status QmtHostReadClient::confirm_full_tick(const QmtBoundResult& value,std::uint32_t){
  ++confirms;
- if(mode>=19){
+ if(mode==19||mode==20){
   if(confirms<=2){
    require(value.receipt.request_body=="original-request" && reads==1,"wrong original terminal confirmation");
    if(confirms==1)return {ErrorCode::Timeout,"qmt_http_deadline"};
@@ -138,7 +141,7 @@ Status QmtHostReadClient::confirm_full_tick(const QmtBoundResult& value,std::uin
   return {};
  }
  if(mode==16)require(value.receipt.request_body=="next-request","expired snapshot acknowledged");
- else if(mode>=14 && (confirms==2||confirms==3)){
+ else if(mode>=14 && mode<=15 && (confirms==2||confirms==3)){
   require(value.receipt.request_body=="old-terminal-result" && reads==2 && sdk_reads==2,
    "an old result was replaced before acknowledgement");
   if(mode==14 && confirms==2)return {ErrorCode::Timeout,"qmt_http_deadline"};
@@ -149,7 +152,7 @@ Status QmtHostReadClient::drain_callbacks(std::uint32_t)noexcept{return {};}
 }
 int main(){
  _putenv_s("LIFECYCLE_QA_KEY","synthetic");_putenv_s("LIFECYCLE_QA_SECRET","synthetic");
- try{ for(mode=0;mode<21;++mode){
+ try{ for(mode=0;mode<22;++mode){
   new_connection=false;reads=0;resumes=0;confirms=0;sdk_reads=0;client_draining=false;allow_client_close=false;Spi spi;std::atomic<unsigned> factories{0};
   QmtPollingParser parser([&](const QmtHttpConfig& c,const QmtHttpProfile& p,Status& status){
    ++factories;auto endpoint=std::make_shared<QmtHostEndpoint>(std::make_shared<QmtHostReadClient>(c),p,1,true);
@@ -214,6 +217,18 @@ int main(){
     resumed|=log.find("action=resumed")!=std::string::npos;
    }
    require(expired && resumed,"expiry and recovery diagnostics missing");
+  }else if(mode==21){
+   require(factories==1,"unnecessary endpoint rebuild");
+   require(spi.quotes==1 && closed==0 && sdk_reads==1,"pre-submit remote timeout did not recover cleanly");
+   require(resumes==0 && confirms==1,"original result/ACK responsibility changed");
+   bool waiting=false,recovered=false;
+   for(const auto& log:spi.logs){
+    require(log.find("unclassified")==std::string::npos,"lost fixed wait cause");
+    waiting|=log.find("qmt_host_snapshot_before_submit:qmt_http_remote_timeout")!=std::string::npos
+        && log.find("retry_next_poll")!=std::string::npos;
+    recovered|=log.find("action=resumed")!=std::string::npos;
+   }
+   require(waiting && recovered,"pre-submit remote timeout recovery log missing");
   }else if(mode>=19){
    if(mode==19){
     require(spi.quotes==1 && closed==0 && factories==1,"terminal queue timeout stopped the receiver");

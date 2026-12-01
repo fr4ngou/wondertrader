@@ -14,6 +14,8 @@ import time
 
 from .managed_local_process import _inspect, _json, _path, _read, _require, _sha
 
+STRATEGIES_PROJECTION_MAX_BYTES = 4 * 1024 * 1024  # 与 execution_configured 写入端共享同一策略投影上限。
+
 
 def canonical(value):
     """与原绑定和用户状态相同的规范 ASCII 编码。"""
@@ -668,7 +670,7 @@ def _compatible_python(previous, current, *, strategy_upgrade=False, strategy_ex
                 or strategy_upgrade and (
                     key.startswith('site/guanheng_strategy_v1/')
                     or key.startswith('site/guanheng_strategy_v1-') and key.endswith('.dist-info/METADATA'))
-                # 已核完整同业务transition才接纳数量实现升级；原冻结状态仍由NSQ构造器重验。
+                # 已核完整同业务transition才接纳数量实现升级；原冻结状态仍由数量执行器构造器重验。
                 or strategy_upgrade and (
                     key.startswith('site/guanheng_strategy_native/')
                     or key.startswith('site/guanheng_strategy_native-') and key.endswith('.dist-info/METADATA'))
@@ -780,7 +782,7 @@ def prior_strategy_observations(native, strategy_id, *, deadline):
         prior = _json(raw)
         _require(compatible_business_configuration(current,prior,deadline=deadline))
         ready = _json(_read(previous / 'ready.json', 4096, deadline=deadline,clock=time.monotonic))
-        body = _read(previous / 'strategies.json', 1024 * 1024, deadline=deadline,clock=time.monotonic)
+        body = _read(previous / 'strategies.json', STRATEGIES_PROJECTION_MAX_BYTES, deadline=deadline,clock=time.monotonic)
         report = _json(body)
         _require(report['control_id'] == ready['control_id'] and report['pid'] == ready['pid']
             and report['config_sha256'] == ready['config_sha256'] == hashlib.sha256(raw).hexdigest())

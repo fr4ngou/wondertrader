@@ -14,5 +14,5 @@
 文件内统一LF，关闭Git自动换行转换，严格检查覆盖范围及最终摘要。
 旧build目录仅为历史核对依据，构建器不会读取旧源码、对象或库。
 
-永久入口及实际资格见`docs/runbooks/standard-execution-build.md`。构建完成、安装后
+永久入口见 [构建手册](../../docs/runbooks/build.md) 与 [本地持续集成规格](../../docs/specs/local-continuous-integration.md)。构建完成、安装后
 业务验证和生产切换分别登记。

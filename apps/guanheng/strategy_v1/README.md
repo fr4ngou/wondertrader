@@ -6,7 +6,7 @@
 
 ## SDO业务诊断候选
 
-类型：模块接口及专属交付说明。状态：candidate，现场采用由Root统一处理。合同沿[SDO](../../../docs/specs/strategy-data-and-observability.md)。包后继为0.1.0a12，策略算法身份继续为1.2.2；Shared Core、信号阈值、目标、持仓和资金规则保持。
+类型：模块接口及专属交付说明。状态：candidate，现场采用由Root统一处理。规格见 [策略目录规格](../../../docs/specs/strategy-catalog.md)。包后继为0.1.0a12，策略算法身份继续为1.2.2；Shared Core、信号阈值、目标、持仓和资金规则保持。
 
 完整实时和历史纯核都向 `validate_observations` 显式传入本版角色 `SYMBOLS`。588030的准入由角色所有者提供，Core默认/测试集合保持原用途。当前版本仍拒绝其他物理证券作为该角色，旧报告的证券从其原捕获与配置读取。
 

@@ -9,4 +9,4 @@
 
 安装 `app/GuanhengRealtimeReader.dll` 保留原配置；`app/WtDataStorage.dll` 是原版，`app/nrc/WtDataStorage.dll` 是明确选择 NRC 的读取变体；可选 `app/WtDataStorageLifecycle.dll` 是既有 WLC。调用者选择并记录实际加载文件。此次入口不替换 B 的交易或 CTA 执行发行。
 
-规格：[原生 Reader 离线构建](../../../docs/specs/native-reader-offline-build.md)。
+构建说明见 [构建手册](../../../docs/runbooks/build.md)。

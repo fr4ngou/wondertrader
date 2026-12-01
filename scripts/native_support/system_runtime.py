@@ -223,7 +223,7 @@ def create(inputs: Path, inputs_sha256: str, output: Path, archive: Path) -> dic
         target = output/'tools'/relative
         target.parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(repository/relative,target)
-    for source,target in ((repository/'docs/runbooks/system-installation.md',output/'安装说明.md'),
+    for source,target in ((repository/'docs/runbooks/runtime-operations.md',output/'安装说明.md'),
                           (repository/'LICENSE',output/'licenses/REPOSITORY-LICENSE')):
         target.parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(source,target)

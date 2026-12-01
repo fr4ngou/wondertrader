@@ -23,22 +23,30 @@ from native_support.artifact import normal_path
 
 _TOOLCHAIN_ENV = {'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP',
     'INCLUDE', 'LIB', 'LIBPATH', 'VCTOOLSINSTALLDIR', 'VCINSTALLDIR', 'VSINSTALLDIR',
-    'WINDOWSSDKDIR', 'WINDOWSSDKVERSION', 'UNIVERSALCRTSDKDIR', 'UCRTVERSION', 'VSLANG'}
+    'WINDOWSSDKDIR', 'WINDOWSSDKVERSION', 'UNIVERSALCRTSDKDIR', 'UCRTVERSION', 'VSLANG',
+    'WT_BUILD_ROOT'}
 _LINK_TARGETS = {'GuanhengCtaHost', 'GuanhengCtaRuntime', 'GuanhengStandardTrader',
                  'GuanhengOriginalExecutionFactory', 'GuanhengManagedStrategy'}
-_EXTERNAL_BUILD_ROOT = Path('D:/wt-build')  # 显式D盘干净构建根；仅接收直属新叶，默认E盘ROOT/build保留。
+_DEFAULT_EXTERNAL_BUILD_ROOT = Path('D:/wt-build')
+
+
+def external_build_root() -> Path:
+    """Return configured external build root (WT_BUILD_ROOT) or default isolated root."""
+    configured = os.environ.get('WT_BUILD_ROOT', '').strip()
+    return Path(configured) if configured else _DEFAULT_EXTERNAL_BUILD_ROOT
 
 
 def validate_workspace(work, *, prepared=False):
-    """核本次工作根及所有现存父目录；拒C盘、上跳、重解析与重复新建。
+    """核本次工作根及所有现存父目录；拒上跳、重解析与重复新建。
 
     prepared仅供原Job内阶段重读已准备根，不授任意已有目录构建资格；
     阶段还需核PREPARED及源码快照身份。返回原绝对路径，不跟随链接改写根。
     """
+    ext_root = external_build_root()
     if (not work.is_absolute() or '..' in work.parts
-            or not ((work.drive.upper() == 'E:' and work.is_relative_to(ROOT / 'build'))
-                    or (work.drive.upper() == 'D:' and work.parent == _EXTERNAL_BUILD_ROOT))):
-        raise ValueError('execution workspace must be under ROOT/build on E or a direct D:/wt-build leaf')
+            or not ((work.drive.upper() == ROOT.drive.upper() and work.is_relative_to(ROOT / 'build'))
+                    or (work.drive.upper() == ext_root.drive.upper() and work.parent == ext_root))):
+        raise ValueError(f'execution workspace must be under {ROOT / "build"} or a direct {ext_root} leaf')
     if not prepared:
         try:
             work.lstat()

@@ -10,4 +10,4 @@
 
 持续部署复用原SMP及WT SourceMarketProcess，通过显式daily_update描述符在同一受管进程组合单个生产线程和原HTTP读取线程。两者分别拥有客户端/SQLite与Reader，发布通过同一CURRENT连接；父Job拥有最终资源关闭截止。该选择将进程故障域绑定，已成功快照、原请求槽及数据历史留在外部持久根，重启沿原身份恢复。未选择该配置时保持原读取角色。启动时校验生产者与读取者指向同一发布根，防止配置形成分离入口。
 
-见[统一日线规格](../../specs/qmt-source-daily-history.md)及[独立部署决策](0016-independent-wt-runtime-and-observer.md)。
+见[行情与日线模块](../../modules/market-data.md)及[独立部署决策](0016-independent-wt-runtime-and-observer.md)。

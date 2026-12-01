@@ -153,7 +153,8 @@ Status QmtHostEndpoint::read_snapshots(const std::vector<std::string>& codes,
             }
             // 其他暂时失败在下一轮重新验证原绑定。
             const bool timed_out=cause.code==ErrorCode::Timeout && (cause.reason=="qmt_host_deadline"
-                || cause.reason=="qmt_http_deadline" || cause.reason=="qmt_http_exchange_failed");
+                || cause.reason=="qmt_http_deadline" || cause.reason=="qmt_http_remote_timeout"
+                || cause.reason=="qmt_http_exchange_failed");
             const bool transport=(cause.code==ErrorCode::IoError || cause.code==ErrorCode::Backpressure) && retryable_snapshot(cause);
             if(timed_out || transport)
                 return {ErrorCode::Pending,"qmt_host_snapshot_before_submit:"+cause.reason};

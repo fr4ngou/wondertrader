@@ -10,7 +10,7 @@
 映射方式加入公开重导出并重算 RECORD。构建不读取历史 wheel 或 `build/source001`。
 
 使用 `python -B scripts/source_packages.py build --work <新目录>` 构建三个来源包。
-完整说明见 [源码构建手册](../../docs/runbooks/source-packages.md)。
+完整说明见 [构建手册](../../docs/runbooks/build.md) 与 [行情与历史数据模块](../../docs/modules/market-data.md)。
 
 当前辅助组合使用a3+currentaux.1，仅调整发行依赖为V1 a13；固定QNA算法、Source HTTP运输和公开replay导出保持原字节。与AWP auxiliary.4.current.1和Runtime currentaux.1精确组合安装，不能把新V1混入旧a2精确依赖环境。
 

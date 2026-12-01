@@ -1,4 +1,4 @@
-"""ASA归属事实：借用原金融租约，记录原意图/命令/实际成交，绝不提交金融命令。"""
+"""同账户策略份额归属：借用原金融租约，记录原意图/命令/实际成交，绝不提交金融命令。"""
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
@@ -21,10 +21,12 @@ from uuid import UUID
 
 from .allocation_cost import PositionCostView, PositionCosts
 from .allocation_money import decimal_value, encode_fraction, restore_money
-from .allocation_records import (KINDS, Records, broker_receipt_key, decode, digest,
+from .allocation_records import (FILL_STRATEGY_TRIGGERS, KINDS, PENDING_FEE_GROUP_TRIGGERS,
+                                 Records, broker_receipt_key, decode, digest,
                                  finite_fee_value,
                                  ensure_broker_receipt_index, ensure_fill_strategy_index,
-                                 create_pending_fee_groups, pending_fee_group_counts, save_proof, schema)
+                                 create_pending_fee_groups, pending_fee_group_counts,
+                                 save_proof, schema, verify_triggers)
 from .thread_owner import ThreadOwner
 from .strategy_state import StrategyStateConflict, StrategyStateWrite
 
@@ -284,7 +286,7 @@ class StrategyObservation:
     account_source_sha256: str  # 原账户观察依据，用于来源核同。
     trading_day: str  # 原账户上海交易日。
     opening_cycles: dict[str, OpeningCycle | None]  # 按标准证券区分原实际开仓周期/未知/空仓。
-    book_scope_sha256: str | None = None  # 原ASA账本身份摘要；旧DTO缺失时按运行代隔离展示历史。
+    book_scope_sha256: str | None = None  # 策略份额归属账本身份摘要；旧DTO缺失时按运行代隔离展示历史。
     observed_at: str | None = field(default=None, compare=False)  # 原owner读取UTC时刻；不参与经济事实相等性，不授估值clock。
     targets: dict[str, int] | None = None  # 原已提交完整目标份额；None表示尚无意图，区别全零。
     fills: tuple[OwnedFillObservation, ...] | None = None  # 仅原实际D已记账分配；旧DTO未知为None，完整空为()。
@@ -431,7 +433,7 @@ class AccountAllocation:
         self._checkpoint_stop = Event()
         self._checkpoint_owner = None  # 原执行进程退出前收回WAL维护线程。
         self._closed = False  # 停止后禁止重新打开旧账本。
-        self._fee_groups_verified = False  # 首次接账须核原事实与派生计数，成功提交后标记。
+        self._verified_schema_version = None  # 缓存同实例最近已核并提交的 SQLite schema_version，结构变更即重核全量表/触发器/费用组计数。
         self._projection = local()  # 查询回报借用同线程原账事务，禁止跨线程共享连接。
 
     def _check(self, deadline):
@@ -478,54 +480,52 @@ class AccountAllocation:
             db.execute('PRAGMA busy_timeout='+str(max(0, int((deadline-self.clock())*1000))))
             changes_before = db.total_changes
             db.execute('BEGIN IMMEDIATE')
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
-            has_fill_strategy_index = 'asa_fill_strategy' in tables
-            has_pending_fee_groups = 'asa_pending_fee_group' in tables
-            tables.discard('asa_fill_strategy')
-            tables.discard('asa_pending_fee_group')
-            original_tables = {'asa_identity', 'asa_book', 'asa_events', 'asa_inbox', 'asa_conflicts'}
-            current_tables = original_tables | {'asa_record', 'asa_source_proof'}
-            _need(tables in (original_tables, current_tables) or (not tables and not self._require_existing),
-                  'storage_invalid')
-            db.execute('CREATE TABLE IF NOT EXISTS asa_identity (id INTEGER PRIMARY KEY, value TEXT NOT NULL)')
-            db.execute('CREATE TABLE IF NOT EXISTS asa_book (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, value TEXT NOT NULL, sha256 TEXT NOT NULL)')
-            db.execute('CREATE TABLE IF NOT EXISTS asa_events (identity TEXT PRIMARY KEY, payload TEXT NOT NULL)')
-            db.execute('CREATE TABLE IF NOT EXISTS asa_inbox (sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, raw_json BLOB NOT NULL, payload_sha256 TEXT NOT NULL, source_sha256 TEXT, applied INTEGER NOT NULL CHECK(applied IN(0,1)), reason TEXT)')
-            db.execute('CREATE TABLE IF NOT EXISTS asa_conflicts (identity TEXT PRIMARY KEY, kind TEXT NOT NULL, fact_id TEXT NOT NULL, payload TEXT NOT NULL, source_sha256 TEXT NOT NULL)')
-            row = db.execute('SELECT value FROM asa_identity WHERE id=1').fetchone()
+            schema_version = db.execute('PRAGMA schema_version').fetchone()[0]
             identity = _wire({'schema': 'asa-book.v4', **asdict(self.identity)})
-            if tables != current_tables:
-                schema(db)
-            if row is None:
-                _need(not tables, 'storage_invalid')
-                db.execute('INSERT INTO asa_identity VALUES (1,?)', (identity,))
-            elif row[0] != identity:
-                if tables == original_tables and row[0] == _wire({'schema': 'asa-book.v2', **asdict(self.identity)}):
-                    self._migrate_records(db, deadline)
+            if self._verified_schema_version == schema_version and db is self._connection:
+                row = db.execute('SELECT value FROM asa_identity WHERE id=1').fetchone()
+                _need(row is not None and row[0] == identity, 'book_identity_conflict')
+            else:
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+                has_fill_strategy_index = 'asa_fill_strategy' in tables
+                has_pending_fee_groups = 'asa_pending_fee_group' in tables
+                tables.discard('asa_fill_strategy')
+                tables.discard('asa_pending_fee_group')
+                original_tables = {'asa_identity', 'asa_book', 'asa_events', 'asa_inbox', 'asa_conflicts'}
+                current_tables = original_tables | {'asa_record', 'asa_source_proof'}
+                _need(tables in (original_tables, current_tables) or (not tables and not self._require_existing),
+                      'storage_invalid')
+                db.execute('CREATE TABLE IF NOT EXISTS asa_identity (id INTEGER PRIMARY KEY, value TEXT NOT NULL)')
+                db.execute('CREATE TABLE IF NOT EXISTS asa_book (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, value TEXT NOT NULL, sha256 TEXT NOT NULL)')
+                db.execute('CREATE TABLE IF NOT EXISTS asa_events (identity TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+                db.execute('CREATE TABLE IF NOT EXISTS asa_inbox (sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, raw_json BLOB NOT NULL, payload_sha256 TEXT NOT NULL, source_sha256 TEXT, applied INTEGER NOT NULL CHECK(applied IN(0,1)), reason TEXT)')
+                db.execute('CREATE TABLE IF NOT EXISTS asa_conflicts (identity TEXT PRIMARY KEY, kind TEXT NOT NULL, fact_id TEXT NOT NULL, payload TEXT NOT NULL, source_sha256 TEXT NOT NULL)')
+                row = db.execute('SELECT value FROM asa_identity WHERE id=1').fetchone()
+                if tables != current_tables:
+                    schema(db)
+                if row is None:
+                    _need(not tables, 'storage_invalid')
+                    db.execute('INSERT INTO asa_identity VALUES (1,?)', (identity,))
+                elif row[0] != identity:
+                    if tables == original_tables and row[0] == _wire({'schema': 'asa-book.v2', **asdict(self.identity)}):
+                        self._migrate_records(db, deadline)
+                    else:
+                        _need(tables == current_tables and row[0] == _wire({'schema': 'asa-book.v3', **asdict(self.identity)}),
+                              'book_identity_conflict')
+                    db.execute('UPDATE asa_identity SET value=? WHERE id=1', (identity,))
                 else:
-                    _need(tables == current_tables and row[0] == _wire({'schema': 'asa-book.v3', **asdict(self.identity)}),
-                          'book_identity_conflict')
-                db.execute('UPDATE asa_identity SET value=? WHERE id=1', (identity,))
-            else:
-                _need(tables == current_tables, 'storage_invalid')
-            ensure_broker_receipt_index(db)
-            db.execute("""CREATE INDEX IF NOT EXISTS asa_inbox_fee_latest ON asa_inbox(
-                json_extract(CAST(raw_json AS TEXT), '$.trading_date'),
-                json_extract(CAST(raw_json AS TEXT), '$.trade_id'), sequence DESC)
-                WHERE kind='8' AND json_extract(CAST(raw_json AS TEXT), '$.fee_cny') IS NOT NULL""")
-            if not has_fill_strategy_index:
-                ensure_fill_strategy_index(db)
-            else:
-                _need(db.execute("SELECT count(*) FROM sqlite_master WHERE type='trigger' "
-                                 "AND name IN ('asa_fill_strategy_insert','asa_fill_strategy_fee') "
-                                 "AND tbl_name='asa_record'").fetchone()[0] == 2,
-                      'storage_invalid')
-            if has_pending_fee_groups:
-                _need(db.execute("SELECT count(*) FROM sqlite_master WHERE type='trigger' "
-                                 "AND name IN ('asa_pending_fee_group_insert','asa_pending_fee_group_update') "
-                                 "AND tbl_name='asa_record'").fetchone()[0] == 2,
-                      'storage_invalid')
-            if not self._fee_groups_verified or not has_pending_fee_groups:
+                    _need(tables == current_tables, 'storage_invalid')
+                ensure_broker_receipt_index(db)
+                db.execute("""CREATE INDEX IF NOT EXISTS asa_inbox_fee_latest ON asa_inbox(
+                    json_extract(CAST(raw_json AS TEXT), '$.trading_date'),
+                    json_extract(CAST(raw_json AS TEXT), '$.trade_id'), sequence DESC)
+                    WHERE kind='8' AND json_extract(CAST(raw_json AS TEXT), '$.fee_cny') IS NOT NULL""")
+                if not has_fill_strategy_index:
+                    ensure_fill_strategy_index(db)
+                else:
+                    _need(verify_triggers(db, FILL_STRATEGY_TRIGGERS), 'storage_invalid')
+                if has_pending_fee_groups:
+                    _need(verify_triggers(db, PENDING_FEE_GROUP_TRIGGERS), 'storage_invalid')
                 check_deadline = lambda: self._check(deadline)
                 try:
                     counts = pending_fee_group_counts(db, _wire, check_deadline)
@@ -544,8 +544,10 @@ class AccountAllocation:
             self._check(deadline)
             snapshot = self._snapshot_after_changes(db, changes_before)
             self._check(deadline)
+            committed_schema_version = db.execute('PRAGMA schema_version').fetchone()[0]
             db.execute('COMMIT')
-            self._fee_groups_verified = True
+            if db is self._connection:
+                self._verified_schema_version = committed_schema_version
             if snapshot is not None:
                 self._committed = snapshot
             # 提交后到达原D时保留已提交事实；调用方按原ID重读，不能当未执行。
@@ -609,6 +611,7 @@ class AccountAllocation:
             return False
         try:
             self._closed = True
+            self._verified_schema_version = None
             if self._connection is not None:
                 self._connection.close()
                 self._connection = None

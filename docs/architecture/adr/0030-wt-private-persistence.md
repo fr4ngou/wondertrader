@@ -1,6 +1,6 @@
 # ADR-0030 WT 私有持久化
 
-状态为 proposed。所有者为 WT 执行、策略运行及数据维护者。补充 [ADR-0003](0003-native-runtime-and-business-state.md) 与 [ADR-0009](0009-trade-command-communication-owner.md)。
+状态为 proposed。所有者为 WT 执行、策略运行及数据维护者，配合 [系统架构总览](../overview.md)。
 
 ## 背景
 
@@ -12,4 +12,4 @@
 
 ## 后果
 
-变更须提供原始事实、持久提交、读视图发布和重启之间的验证证据。现有 WT 文件和交易库各自沿原 owner 接续，通过停机快照和独立迁移证明验证新位置。实现与验收见[统一规格](../../specs/wt-private-persistence.md)和[迁移方案](../../migration/wt-private-persistence-migration.md)。
+变更须提供原始事实、持久提交、读视图发布和重启之间的验证证据。现有 WT 文件和交易库各自沿原写入者接续，通过停机快照和独立迁移证明验证新位置。实现与验收见[私有持久化规格](../../specs/wt-private-persistence.md)。
