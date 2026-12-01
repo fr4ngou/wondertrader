@@ -282,6 +282,38 @@ class _Clock:
                 pending.extend(getattr(item, field.name) for field in fields(item))
 
 
+class LiveInputDigest:
+    """策略实例私用。只复用同一不可变行情对象归一化后的规范字节。"""
+
+    def __init__(self):
+        self._cached = None
+
+    def calculate(self, request, normalized, clock):
+        cached = self._cached
+        if cached is None or cached[0] is not request.history or cached[1] is not request.analysis:
+            cached = (request.history, request.analysis,
+                      {'history': clock.encode(normalized.history), 'analysis': clock.encode(normalized.analysis)})
+            self._cached = cached
+        _, _, market = cached
+        digest, size = sha256(b'{'), 2  # 包含首尾花括号。
+        separator = b''
+        for field in sorted(fields(normalized), key=lambda field: field.name):
+            clock()
+            value = getattr(normalized, field.name)
+            if field.metadata.get('omit_none') and value is None:
+                continue
+            encoded = market[field.name] if field.name in market else clock.encode(value)
+            prefix = separator + clock.encode(field.name) + b':'
+            size += len(prefix) + len(encoded)
+            _require(size <= clock.budget.max_output_bytes, 'capacity_exceeded', '策略内容超过有界编码容量')
+            digest.update(prefix)
+            digest.update(encoded)
+            separator = b','
+        digest.update(b'}')
+        clock()
+        return digest.hexdigest()
+
+
 def _observation(value):
     row = _copy(value, DailyObservation)
     _require(type(row.symbol) is str and row.symbol in SYMBOLS and type(row.trade_date) is date,
@@ -310,7 +342,8 @@ def _observation(value):
         auxiliary_available_at=utc_timestamp(row.auxiliary_available_at) if row.auxiliary_available_at is not None else None)
 
 
-def _evaluate_current_view(request: RetainedInput, *, budget, historical_model=None) -> RetainedResult:
+def _evaluate_current_view(request: RetainedInput, *, budget, historical_model=None,
+                           input_digest=None, phase=None) -> RetainedResult:
     """重建1.1.2市场模型和实际周期，返回完整目标及供B持久化的退出状态。
 
     全程纯计算；拒绝未知周期、未来数据、错复权配对和缺少实际开仓历史。
@@ -551,7 +584,12 @@ def _evaluate_current_view(request: RetainedInput, *, budget, historical_model=N
         allocation_dates.append(days[-1])
     source_date = max(allocation_dates) if allocation_dates else None
     identity = normalized if historical_model is None else dict(request=normalized, historical_model=historical)
-    input_sha = sha256(clock.encode(identity)).hexdigest()
+    if phase is not None:
+        phase('input_digest')
+    input_sha = (sha256(clock.encode(identity)).hexdigest() if input_digest is None
+                 else input_digest.calculate(request, normalized, clock))
+    if phase is not None:
+        phase('decision_result')
     value = dict(schema='guanheng.retained-resonance-result.v1' if historical_model is None
             else 'guanheng.retained-resonance-historical-result.v1', strategy_id=STRATEGY_ID,
         strategy_version=STRATEGY_VERSION, input_sha256=input_sha, decision_cutoff=request.decision_cutoff,
@@ -590,10 +628,11 @@ def _evaluate_current_view(request: RetainedInput, *, budget, historical_model=N
     return result
 
 
-def evaluate_current_view(request: RetainedInput, *, budget=EvaluationBudget()) -> RetainedResult:
+def evaluate_current_view(request: RetainedInput, *, budget=EvaluationBudget(), input_digest=None,
+                          phase=None) -> RetainedResult:
     """消费当前可见完整输入，统一返回完整八目标或固定领域错误；零IO。"""
     try:
-        return _evaluate_current_view(request, budget=budget)
+        return _evaluate_current_view(request, budget=budget, input_digest=input_digest, phase=phase)
     except RetainedValidationError:
         raise
     except KernelValidationError as error:

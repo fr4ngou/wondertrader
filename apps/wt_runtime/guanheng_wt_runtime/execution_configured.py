@@ -61,6 +61,10 @@ def _quantity(value):
     return int(value)
 
 
+class EvaluationRoundTimeout(CtaBridgeError):
+    """新目标提交前结束本轮，原策略状态和回报处理继续。"""
+
+
 class ProjectionPublicationTimeout(CtaBridgeError):
     """本轮可重建观察投影的发布预算耗尽；原金融事实保持各自owner。"""
 
@@ -202,8 +206,9 @@ class RetainedStrategy:
     新周期仅消费原管理成交的源时间；缺少完整事实时保持等待。
     """
     def __init__(self, item, publish, configuration, native, *, deadline, code_identity, allocation=None,
-                 market_input_timeout):
+                 market_input_timeout, round_diagnostic=None):
         self.market_input_timeout = market_input_timeout
+        self.round_diagnostic = round_diagnostic
         self.start_deadline = deadline  # 原监督者启动绝对截止；资金观察失败不重开启动预算。
         from guanheng_strategy_v1 import SYMBOLS
         from guanheng_strategy_core.contracts import EvaluationBudget
@@ -257,7 +262,9 @@ class RetainedStrategy:
                           and self.capital_reader.binding['environment'] == native['trader']['environment'],
                           'broker_deal_history_account_scope')
         from .execution_market_window import MarketWindowFile
+        from guanheng_strategy_v1.latest import LiveInputDigest
         self.market_window = MarketWindowFile.from_dict(parameters['market_window']) if 'market_window' in parameters else None
+        self.input_digest = LiveInputDigest() if self.market_window is not None else None
         self.recovery = configuration.recovery_mode
         _need(self.recovery in ('record_clean','resume_clean','resume_reconciled'), 'retained_recovery_required')
         now = datetime.now(timezone.utc)
@@ -850,11 +857,43 @@ class RetainedStrategy:
         if context.event.kind == 1:
             self._initialize(context);return
         _need(self.initialized, 'strategy_not_initialized')
+        started = phase_started = time.monotonic()
+        deadline = started + self.seconds
+        elapsed = {}
+        phase, reason = 'allocation', None
+        commit_started = False
+
+        def mark(name):
+            nonlocal phase, phase_started, commit_started
+            now = time.monotonic()
+            elapsed[phase] = round((now-phase_started)*1000, 3)
+            phase, phase_started = name, now
+            if name == 'submission':
+                commit_started = True
+
+        try:
+            self._scheduled_cycle(context, deadline, mark)
+        except EvaluationRoundTimeout as error:
+            reason = str(error)
+        finally:
+            failed_phase = phase
+            mark('finished')
+            total_ms = (time.monotonic()-started)*1000
+            diagnostic = getattr(self, 'round_diagnostic', None)
+            if diagnostic is not None and (reason is not None or total_ms >= self.seconds*500):
+                diagnostic(self.id, context.event.epoch, self.sequence, self.seconds,
+                           phase=failed_phase, elapsed_ms=elapsed, total_ms=round(total_ms, 3),
+                           reason=reason, commit_started=commit_started)
+
+    def _scheduled_cycle(self, context, deadline, mark):
         from guanheng_strategy_core.contracts import EvaluationBudget
-        from guanheng_strategy_v1 import PositionCycle
+        from guanheng_strategy_v1 import PositionCycle, RetainedValidationError
         from .retained_evaluation import evaluate_retained, advance_retained
-        deadline = time.monotonic()+self.seconds
-        def check():_need(time.monotonic() < deadline, 'evaluation_deadline')
+
+        def check():
+            if time.monotonic() >= deadline:
+                raise EvaluationRoundTimeout('evaluation_deadline')
+
         allocation_reason=self._allocation_refresh(context,deadline);check()
         cutoff = datetime.now(timezone.utc);broker = context.broker_observation();trades=context.broker_trades() if self.allocation is None else None;check()
         self.sequence += 1
@@ -906,6 +945,7 @@ class RetainedStrategy:
                         cycles.append(PositionCycle(symbol,'initial_inventory' if initial else 'held',quantity,
                             _digest((source,old['source_sha256'])),old['cycle_id'],
                             None if initial else origin,origin if initial else None))
+        mark('market_window')
         candidate = dict(status=status,reason=reason,sequence=self.sequence,broker_observation=asdict(broker),
                          broker_position_qualified=False,recovery_mode=self.recovery,
                          restored_state_id=self.restored_state_id,restored_sequence=self.restored_sequence)
@@ -926,6 +966,7 @@ class RetainedStrategy:
             if self.market_window is not None:
                 try:
                     window = self.market_window.read(request, deadline=deadline)
+                    mark('native_history')
                     if window.request is not None:
                         history_matches = native_history_matches(window.request, self.mapping, context,
                             lambda: check_market_input_deadline(deadline))
@@ -944,9 +985,16 @@ class RetainedStrategy:
                 else:
                     request = window.request
         if status is None:
+            mark('decision')
             check()
-            decision = evaluate_retained(request,self.inputs.policy,previous_target=state.target if state else None,
-                budget=EvaluationBudget(max_seconds=max(.001,deadline-time.monotonic())))
+            try:
+                decision = evaluate_retained(request,self.inputs.policy,previous_target=state.target if state else None,
+                    budget=EvaluationBudget(max_seconds=max(.001,deadline-time.monotonic())),
+                    input_digest=self.input_digest, phase=mark)
+            except RetainedValidationError as error:
+                if error.code != 'calculation_timeout':
+                    raise
+                raise EvaluationRoundTimeout(error.code) from error
             result = decision.result.to_dict();check()
             if self.market_window is None:
                 for symbol,code in self.mapping.items():
@@ -958,6 +1006,7 @@ class RetainedStrategy:
                               == (int(bar.trade_date.strftime('%Y%m%d')),bar.open,bar.high,bar.low,bar.close,bar.volume,bar.amount),
                               'native_history')
             candidate['core_result'] = result  # 已完成的纯核计算独立于后续行情和下单资格。
+        mark('target_preparation')
         price_stamp=None
         if status is None and self.market_window is not None:
             current=self._current_quotes(context,cutoff)
@@ -1021,7 +1070,12 @@ class RetainedStrategy:
         # 编码和投影预检共用本轮D，随后才进入原setter/KV副作用。
         text = self._state_payload(state,self.sequence,metadata,exits)
         staged = None if self.recovery_state is None else self.recovery_state.stage(json.loads(text))
-        self._publish(candidate,preview=True,deadline=deadline);check()
+        try:
+            self._publish(candidate,preview=True,deadline=deadline)
+        except ProjectionPublicationTimeout as error:
+            raise EvaluationRoundTimeout('projection_deadline') from error
+        check()
+        mark('submission')
         if vector:
             if self.allocation is not None:
                 from .profile_facts import common_prices
@@ -1036,14 +1090,19 @@ class RetainedStrategy:
                 candidate.update(status='waiting_market_input', reason='target_quote_unavailable', outcome=None)
                 self._publish(candidate, deadline=deadline)
                 return
-            check()
+            _need(time.monotonic() < deadline, 'evaluation_deadline')
         if staged is None:
             self._store_state(context,text)
         else:
             self.recovery_state.accept(context, staged, target_committed=bool(vector), deadline=deadline)
-        check()
         self.state,self.cycles,self.exits = state,metadata,exits
-        self._publish(candidate,deadline=deadline);check()
+        # 原目标与状态均已确认。报告超时时只等下轮重新生成投影。
+        mark('post_commit_projection')
+        check()
+        try:
+            self._publish(candidate,deadline=deadline)
+        except ProjectionPublicationTimeout as error:
+            raise EvaluationRoundTimeout('committed_projection_deadline') from error
 
 
 def _verify_python(args):
@@ -1170,7 +1229,8 @@ def main():
         allocation, attribution = create_runtime_attribution(native,config,args.control,args.control_id,deadline=args.deadline)
     try:
         strategies = build_strategies(native,publish,config,deadline=args.deadline,code_identity=code_identity,
-                                     retained_factory=partial(RetainedStrategy, market_input_timeout=input_log.market_input_timeout),
+                                     retained_factory=partial(RetainedStrategy, market_input_timeout=input_log.market_input_timeout,
+                                                              round_diagnostic=input_log.strategy_round),
                                      allocation=allocation)
     except Exception as error:
         import traceback

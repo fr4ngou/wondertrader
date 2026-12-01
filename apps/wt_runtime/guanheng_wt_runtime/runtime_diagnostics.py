@@ -409,6 +409,15 @@ class ProcessEventLog:
             self._append('strategy_market_input_timeout', dict(strategy_id=strategy_id, epoch=epoch,
                 sequence=sequence, budget_seconds=seconds, action='retry_next_schedule'))
 
+    def strategy_round(self, strategy_id, epoch, sequence, seconds, *, phase, elapsed_ms,
+                       total_ms, reason, commit_started):
+        """慢轮次复用后台日志；阶段字段只记录耗时和提交边界。"""
+        with self._lock:
+            self._append('strategy_round_timing', dict(strategy_id=strategy_id, epoch=epoch,
+                sequence=sequence, budget_seconds=seconds, phase=phase, elapsed_ms=elapsed_ms,
+                total_ms=total_ms, reason=reason, commit_started=commit_started,
+                action='retry_next_schedule' if reason is not None else None))
+
     def _line(self, index, raw):
         # 只解析标准异常类别和Windows错误码；秘密出现在正文、普通输出或自定义
         # 异常类名时均丢弃。完整输出仅形成摘要，不写入日志或公开状态。

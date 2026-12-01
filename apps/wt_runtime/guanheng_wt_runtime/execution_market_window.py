@@ -1,7 +1,7 @@
 """读取A发布的原分析窗口；事实仍归QNA/原Reader，不维护行情或金融账本。"""
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import timedelta
 import hashlib
 import json
@@ -55,7 +55,7 @@ def bind_market_window(wire, publication):
     return request
 
 
-def _snapshot(path, deadline):
+def _snapshot(path, deadline, cached_identity):
     """发布者原子换名时读取已打开的一代；同一文件原地写入属于协议错误。"""
     maximum = 32*1024*1024
     before = _inspect(path)
@@ -68,11 +68,12 @@ def _snapshot(path, deadline):
         # 查验与打开之间换代时，本轮等待下一次读取，不混用两代字节。
         if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
             return None
-        raw = stream.read(maximum+1)
-        _need(_identity(os.fstat(stream.fileno())) == _identity(opened)
-              and len(raw) == opened.st_size, 'market_window_file')
+        identity = _identity(opened)
+        raw = None if identity == cached_identity else stream.read(maximum+1)
+        _need(_identity(os.fstat(stream.fileno())) == identity
+              and (raw is None or len(raw) == opened.st_size), 'market_window_file')
     check_market_input_deadline(deadline)
-    return raw
+    return identity, raw
 
 
 @dataclass(frozen=True)
@@ -84,9 +85,10 @@ class MarketWindowRead:
 
 @dataclass(frozen=True)
 class MarketWindowFile:
-    """部署选定的源位置；每次read沿调用者原D读取一份完整快照。"""
+    """部署选定的源位置；只缓存最近一次解析成功的原子发布。"""
     path: Path
     max_age_seconds: float
+    _cached: tuple | None = field(default=None, init=False, repr=False, compare=False)  # 当前文件身份、不可变市场输入及发布摘要。
 
     @classmethod
     def from_dict(cls, value):
@@ -105,28 +107,42 @@ class MarketWindowFile:
         """保留C唯一wire解码；源文件只替换三项市场事实，周期等由原调用者提供。"""
         from guanheng_strategy_core.contracts import canonical_bytes
         from guanheng_strategy_v1 import RetainedInput
+        cached = self._cached
         try:
-            raw = _snapshot(self.path, deadline)
+            snapshot = _snapshot(self.path, deadline, None if cached is None else cached[0])
         except OSError:
             return MarketWindowRead(None, None, 'market_window_unavailable')
-        if raw is None:
+        if snapshot is None:
             return MarketWindowRead(None, None, 'market_window_unavailable')
-        value = _json(raw)
-        # 只编码少量非行情字段；完整市场数组已经来自本次原JSON，不另复制旧窗口。
-        small = {field.name: getattr(request, field.name) for field in fields(RetainedInput)
-                 if field.name not in ('history', 'analysis', 'current_view')}
-        wire = json.loads(canonical_bytes(small, max_bytes=65536))
-        updated = bind_market_window(wire, value)
-        publication = dict(schema='guanheng.retained-market-window-observation.v1',
-            publication_sha256=hashlib.sha256(raw).hexdigest(),
-            source_revision=updated.history.source_revision, factor_revision=updated.history.factor_revision,
-            basis_date=updated.analysis.basis_date.isoformat(), known_at=updated.analysis.known_at.isoformat(),
-            received_at=updated.current_view.received_at.isoformat(), units=value['units'])
-        if updated.current_auxiliary is not None:
-            publication['current_auxiliary_sha256'] = updated.current_auxiliary.sha256
+        identity, raw = snapshot
+        if raw is None:
+            _, history, analysis, current_view, auxiliary, publication = cached
+            updated = replace(request, history=history, analysis=analysis, current_view=current_view,
+                              current_auxiliary=auxiliary)
+        else:
+            value = _json(raw)
+            # 只有原发布提供行情；调用者的周期和截止时间每轮独立绑定。
+            small = {field.name: getattr(request, field.name) for field in fields(RetainedInput)
+                     if field.name not in ('history', 'analysis', 'current_view', 'current_auxiliary')}
+            wire = json.loads(canonical_bytes(small, max_bytes=65536))
+            updated = bind_market_window(wire, value)
+            # 新旧发布使用相同的调用者对象，避免缓存命中改变非行情字段。
+            updated = replace(request, history=updated.history, analysis=updated.analysis,
+                              current_view=updated.current_view, current_auxiliary=updated.current_auxiliary)
+            publication = dict(schema='guanheng.retained-market-window-observation.v1',
+                publication_sha256=hashlib.sha256(raw).hexdigest(),
+                source_revision=updated.history.source_revision, factor_revision=updated.history.factor_revision,
+                basis_date=updated.analysis.basis_date.isoformat(), known_at=updated.analysis.known_at.isoformat(),
+                received_at=updated.current_view.received_at.isoformat(), units=value['units'])
+            if updated.current_auxiliary is not None:
+                publication['current_auxiliary_sha256'] = updated.current_auxiliary.sha256
         _need(updated.current_view.received_at <= request.decision_cutoff
               and updated.analysis.known_at <= updated.current_view.received_at, 'market_window_future')
         check_market_input_deadline(deadline)
+        if raw is not None:
+            object.__setattr__(self, '_cached', (identity, updated.history, updated.analysis,
+                updated.current_view, updated.current_auxiliary, publication))
+        publication = dict(publication, units=dict(publication['units']))
         if request.decision_cutoff >= updated.current_view.received_at+timedelta(seconds=self.max_age_seconds):
             return MarketWindowRead(None, publication, 'market_window_stale')
         return MarketWindowRead(updated, publication, None)
