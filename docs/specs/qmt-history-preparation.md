@@ -61,6 +61,8 @@ Host消费经原ControlPeer验签、顺序和全文校验的`agent.read`失败�
 
 产品配置无合成容量默认：max_records、max_result_bytes、请求/控制额度、历史max_rows及窗口由部署显式声明。产品Journal按max_records×(实际准入max_request_bytes+max_result_bytes+16384B元数据)完整预留，确保声明任务数不会先被较小的隐式字节额度耗尽；容量不足时返回503/journal_capacity_exhausted拒绝新任务，原结果继续可查。控制、排队、执行及I/O各自预算明确绑定；不把SDK调用耗时等同于完整往返耗时。
 
+HPR 与实时快照共用账本时，按原控制配置的在途请求额度为报价保留条数及整份请求、回执的字节额度，并为历史任务保留至少一份容量。两类请求均在等待时交替领取，类内按原顺序。正在执行的来源调用结束后才领取下一项。原始历史结果仍按原请求归属确认消费。WT 报价首发收到完整、明确的额度拒绝时，下一轮发起新读取。交付结果未知时继续按原票据核查。
+
 离线create先严格准入配置、原policy快照、两端安装源身份、目标3.6.8 SDK/CPython许可及全部预算，再独占创建私有目录；manifest最后封存。manifest及其固定文件集合、声明字段、配置/凭证角色、完整Host启动正文、完整组合策略、内存依赖闭包/许可、Host/Agent安装源清单均由verify从已核输入重建并逐字节比较。重新计算manifest自报SHA不能授权正文修改。create/verify不构造服务、不打开Journal、不执行生成入口或SDK；验证返回只含安全身份。所有读取有上限，并拒绝链接/重解析点/硬链接、额外文件、缺失、类型、版本、重复键及身份漂移。
 
 专用运行入口从同一次verify的私有快照构造正式HPR常驻Host，不执行host.py或重读可变policy。复用原Server/paired-control的唯一监控及关闭实现，采用独立HPR ready/stop/closed schema；ready绑定控制UUID、实际PID、配对manifest/config摘要及监听地址，仅表示HTTP监听就绪。来源可以无限晚到；Host不按60秒总窗口退出，重新认证沿原有限单代连接预算。关闭共用父传入原绝对D，确认Server、runtime、monitor及资源均关闭才发stopped；未知owner保持并返回固定去敏失败。

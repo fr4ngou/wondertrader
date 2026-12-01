@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import time
 from uuid import uuid4
+from guanheng_qmt_shm_agent.read_capabilities import FULL_TICK
 from guanheng_qmt_shm_agent.protocol import canonical, decode
 from guanheng_qmt_shm_agent.read_capabilities import validate_read_profile, validate_read_request
 from guanheng_qmt_shm_agent.read_retention import (retention, content_id, validate_identity,
@@ -176,12 +177,12 @@ class RetainedReadClient:
                 raise ValueError('retained_read_http_protocol') from None
             raise RetainedReadPending('read_transport_unresolved') from None
 
-    def wait_capacity(self, deadline):
+    def wait_capacity(self, deadline, *, operation=None):
         """新准入及明确503后的容量等待；只查询元数据，不生成或重交请求。"""
         with self._rpc_budget(deadline):
-            self._wait_capacity(deadline)
+            self._wait_capacity(deadline, operation)
 
-    def _wait_capacity(self, deadline):
+    def _wait_capacity(self, deadline, operation):
         while time.monotonic() < deadline:
             code, value = self.transport.exchange('GET', '/internal/v1/read-retention-status', b'', deadline)
             if code != 200:
@@ -192,6 +193,12 @@ class RetainedReadClient:
                     time.sleep(min(self.poll_seconds, max(0, deadline-time.monotonic())))
                     continue
                 raise RetainedReadPending('read_retention_capacity_unavailable')
+            lanes = value.get('lanes')
+            if operation is not None and value['retained'] < value['capacity'] and isinstance(lanes, dict):
+                lane = lanes.get('quote' if operation == FULL_TICK else 'history')
+                if isinstance(lane, dict) and all(type(lane.get(key)) is int for key in
+                        ('retained', 'capacity', 'held_unknown', 'awaiting_consumer', 'queued_or_running', 'awaiting_ticket_end')):
+                    value = lane
             if value['retained'] < value['capacity']:
                 return
             # 持续批读可以等待已确认票据自然结束，混存的未知责任仍由原owner保留。
@@ -224,7 +231,7 @@ class RetainedReadClient:
                     observation_deadline=deadline if new_request_observation_deadline is None else new_request_observation_deadline
                     if minimum_new_request_seconds and observation_deadline-time.monotonic() < minimum_new_request_seconds:
                         raise RetainedReadPending('read_new_request_budget_exhausted')
-                    self._wait_capacity(deadline)
+                    self._wait_capacity(deadline, operation)
                     # 新slot是一项新观察，必须准入当前认证；父目录BINDING归业务owner，
                     # 保留其原值用于整次capture一致性，不能拿它替代当前Host身份。
                     metadata = self._binding(deadline)

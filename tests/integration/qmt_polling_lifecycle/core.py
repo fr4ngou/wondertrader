@@ -45,8 +45,8 @@ def main():
        b['capability_sha256']=sha(raw)
      return dict(schema_version='qmt.bound-read.v1',binding=b,binding_sha256=sha(canon(b)),read_profile_body_b64=base64.b64encode(raw).decode(),read_profile_body_sha256=sha(raw),limits=dict(max_request_bytes=8192,max_result_bytes=8192,max_http_request_bytes=16384,max_http_response_bytes=4*((8192+2)//3)+16384),order_ready=False)
     results=[]
-    for change in [None,'transport','route','capability','after-result','after-result-ack-lost','ticket-ended','unexpected-gone']:
-     transcript=[];gets=[0];original=[];acked=[]
+    for change in [None,'transport','route','capability','after-result','after-result-ack-lost','ticket-ended','unexpected-gone','capacity-rejected']:
+     transcript=[];gets=[0];original=[];acked=[];capacity_attempts=[]
      expiring=change in ('ticket-ended','unexpected-gone');clock_shift=[0]
      journal=RetainedReadJournal(work/f'{change}.sqlite',binding['route'],max_records=8,max_result_bytes=8192,
        max_request_bytes=8192,max_journal_bytes=8*32768,read_profile=profile,
@@ -63,8 +63,17 @@ def main():
         if gets[0]==3:code=503;reply={}
         else:
          changed_binding='host' if change=='after-result-ack-lost' else 'transport'
-         reply=envelope(None) if expiring else envelope(changed_binding if original else None) if journal else envelope(change if gets[0]>3 else None)
+         reply=envelope(None) if expiring or change=='capacity-rejected' else envelope(changed_binding if original else None) if journal else envelope(change if gets[0]>3 else None)
        elif self.path=='/internal/v1/read-retention-status':reply=dict(schema='qmt.read-retention-status.v1',capacity=8,retained=0,held_unknown=0,awaiting_consumer=0,queued_or_running=0,awaiting_ticket_end=0)
+       elif change=='capacity-rejected' and self.path.endswith('/bound-operations/market.full_tick'):
+        submitted=json.loads(body)
+        original_body=base64.b64decode(submitted['request_body_b64'])
+        assert sha(original_body)==submitted['request_body_sha256']
+        capacity_attempts.append(json.loads(original_body)['request_id'])
+        if len(capacity_attempts)==1:
+         code=503;reply={'error_code':'read_retention_capacity_exhausted','error_message':'synthetic'}
+        else:
+         code=503;reply={'error_code':'source_unavailable'}
        elif expiring and self.path.endswith('/bound-operations/market.full_tick'):
         submitted=json.loads(body)
         original_body=base64.b64decode(submitted['request_body_b64'])
@@ -123,6 +132,11 @@ def main():
        assert acknowledgements[0]['body_sha256']==acknowledgements[1]['body_sha256']
       else:assert len(acknowledgements)==1 and value['old_result_retried']==0
       assert value['second_reason']=='qmt_host_transport_replaced_after_result' and value['old_result_consumed']==1
+     elif change=='capacity-rejected':
+      assert len(posts)==2 and len(set(capacity_attempts))==2
+      assert value['second_reason']=='qmt_read_retention_capacity_exhausted' and value['second_receipt']==0
+      assert value['restored']==1 and value['same_origin']==1 and value['after_rebind_receipt']==1
+      assert not any(x['path'].endswith('/lookup') for x in transcript)
      elif change in ('route','capability'):
       assert not posts and value['second_receipt']==0 and value['restored']==0 and value['second_reason']=='qmt_host_binding_changed'
      elif change=='transport':

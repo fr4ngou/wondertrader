@@ -29,7 +29,7 @@ class GapParallelTests(unittest.TestCase):
         class Client:
             def __init__(self,transport,**kwargs):
                 self.transport=transport;self.clock=SimpleNamespace(seconds=lambda:1000.);self.poll_seconds=.001
-            def wait_capacity(self,deadline):pass
+            def wait_capacity(self,deadline,*,operation=None):pass
             def prepare(self,operation,args,slot,**kwargs):
                 if slot.exists():record=json.loads(slot.read_bytes())
                 else:

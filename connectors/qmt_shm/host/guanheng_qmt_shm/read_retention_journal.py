@@ -5,6 +5,7 @@ import time
 from guanheng_qmt_shm_agent.protocol import canonical, decode
 from guanheng_qmt_shm_agent.read_retention import (retention, validate_identity,
     require_live, ended, CONSUMED, LOOKUP, result_confirmed)
+from guanheng_qmt_shm_agent.read_capabilities import FULL_TICK
 from .bound import digest, unb64, sha256_text
 from .bound_journal import BoundReadJournal
 from .history_preparation_journal import HistoryPreparationJournal
@@ -190,9 +191,16 @@ class _RetainedJournal:
             self._reap(db, epoch)
             counts = dict(queued_or_running=0, held_unknown=0, awaiting_consumer=0, awaiting_ticket_end=0)
             counts.update(self._retention_extra_counts())
+            capacities = self._bound_lane_capacities()
+            lanes = {name: dict(capacity=limit, retained=0, **counts)
+                     for name, (limit, _) in capacities.items()}
             legacy = 0
-            for rid, state, raw, consumed, ticket_id in db.execute('''SELECT o.request_id,o.state,o.result,r.consumed,r.request_id FROM read_operations o
-                    LEFT JOIN read_retention r USING(request_id)'''):
+            for rid, operation, state, raw, consumed, ticket_id in db.execute('''
+                    SELECT o.request_id,o.operation_id,o.state,o.result,r.consumed,r.request_id
+                    FROM read_operations o LEFT JOIN read_retention r USING(request_id)'''):
+                lane = lanes['quote' if operation == FULL_TICK else 'history'] if lanes else None
+                if lane is not None:
+                    lane['retained'] += 1
                 if ticket_id is None:
                     legacy += 1
                     continue
@@ -201,9 +209,14 @@ class _RetainedJournal:
                     'held_financial_proof' if self._read_held_by_financial_proof(db, rid) else
                     'awaiting_consumer' if not consumed else 'awaiting_ticket_end')
                 counts[key] += 1
-            return dict(schema='qmt.read-retention-status.v1', capacity=self.max_records,
+                if lane is not None:
+                    lane[key] += 1
+            status = dict(schema='qmt.read-retention-status.v1', capacity=self.max_records,
                 retained=sum(counts.values())+legacy, logical_bytes=self._used(db),
                 **dict(counts, **({'legacy_records': legacy} if self._allow_legacy_initialization else {})))
+            if lanes:
+                status['lanes'] = lanes
+            return status
 
 
 class RetainedReadJournal(_RetainedJournal, BoundReadJournal):
