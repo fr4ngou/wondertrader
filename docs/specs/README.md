@@ -1,3 +1,5 @@
+- [按职责配置数据存储位置](storage-path-configuration.md)：accepted，唯一环境配置、子目录职责、既有字段接入及原状态采用；统一入口已采用，逐项迁移执行中。
+
 - [观衡因子素材库与研究全链路方案](factor-research-lifecycle.md)：FRS，素材、定义版本、冻结数据、搜索与诊断、WT 正式回测和结果追溯。
 
 - [AI 原生项目知识与持续演进方案](agent-project-knowledge.md)：AKN，入口路由、任务续接与经验收敛；按采用切片和阶段分别登记。

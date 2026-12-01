@@ -8,6 +8,7 @@
 
 | 主题 | 最近记录及适用范围 | 依据 |
 |---|---|---|
+| 数据目录治理 | 2026-12-01本机3096项处置与位置验收完成；正式行情以E盘现址为主，D盘账本/正式报告保持。统一路径配置和每日04:00清理已采用，2836个权限受限旧文件按用户决定暂留并列清。行情、18份正式报告、研究输入与查看器读回通过；金融冷启动未演练，源码与文档已合入本地 master。 | [实施结果](../migration/data-storage-consolidation-plan.md#最终实施结果)、[存储配置](../specs/storage-path-configuration.md)、[维护手册](../runbooks/storage-lifecycle.md) |
 | 市场观察历史与原图对齐 | 154正式18143已验收破净合图、板块直接切换/多选、PB两按钮及市值/GDP合图；破净与沪深PB近三年726日完整读回。原观察根和38路采集接续154，新增破净派生；换手展示撤下，历史保留。全A日频PB及2026-10-16以前全A市值历史待补，下一自然窗口待验。此前科创承接、小盘弹性及IPO供给回购三图保持撤下、停止推导，原数据保留。 | [154发布](../releases/2026-11-25-observer154-market-observation.md)、[IPO撤图](../releases/2026-11-22-observer148-remove-ipo-board.md)、[前两图撤下](../releases/2026-11-22-observer147-remove-unverified-boards.md) |
 | 系统职责 | WT 独立拥有 QMT 通信、采集/历史、策略和交易；观衡独立部署、只读消费。 | [架构](../architecture/overview.md)、[ADR-0016](../architecture/adr/0016-independent-wt-runtime-and-observer.md) |
 | 交易恢复核查 | 11月28日正式执行器已恢复并加载新版报价插件。两策略分账逐标的总量与QMT一致，保留原102条委托并补记2笔旧成交。观衡两套策略已显示在线，专用行情和自然委托回报继续验收。 | [交易恢复发布](../releases/2026-11-28-wt-trading-quote-row-recovery.md) |

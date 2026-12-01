@@ -67,3 +67,4 @@
 - [ADR-0033 柜台当前费用与差额更正](adr/0033-current-broker-fees.md)：原成交精确费用、暂记状态和按原观察顺序进行差额更正。
 - [ADR-0034 策略启动与账户交易资格分开](adr/0034-strategy-start-and-account-readiness.md)：账户等待保留运行与原账，原调度核同后继续。
 - [ADR-0035 共享账户对向目标的分账结转](adr/0035-shared-account-net-allocation.md)：原WT净交易与ASA内部份额、资金同步。
+- [ADR-0036 存储位置按职责配置](adr/0036-storage-path-configuration.md)：accepted，配置统一物理位置，模块保留文件结构与采用恢复所有权。

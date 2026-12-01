@@ -4,6 +4,8 @@
 
 本索引是开发与维护的任务路由。每次从 [AGENTS.md](../AGENTS.md) 和 `python -B scripts/project.py start` 进入，按任务读取相关正文。
 
+存储目录及整理：[路径配置规格](specs/storage-path-configuration.md) → [操作手册](runbooks/storage-lifecycle.md) → [完整清理与恢复方案](migration/data-storage-consolidation-plan.md)。
+
 ## 系统与模块
 
 - [WonderTrader原生能力与支持边界](development/wondertrader-capabilities.md)：开发前必读，明确原生、扩展、可选子项目及已知限制。

@@ -1,5 +1,7 @@
 # 观衡量化系统移植入口
 
+- [数据目录整理与系统恢复方案](data-storage-consolidation-plan.md)：实施中；完整私有处置清单、E盘正式行情及D盘账本/报告现址保护、非正式材料整理、实际恢复链与持续清理。
+
 - [WT 私有持久化迁移与写入排查](wt-private-persistence-migration.md)记录重复写入优先级、离线迁移、正式切换及回退。
 
 - [QMT撤单异常与跨日旧单同步方案](qmt-cancel-reconciliation-proposal.md)：独立worktree实施；自有查询调度及隔离验证已完成，历史查询实际接入与整链联调继续。
