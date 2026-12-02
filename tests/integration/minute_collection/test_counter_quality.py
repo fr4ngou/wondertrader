@@ -67,7 +67,10 @@ class CounterQualityTests(unittest.TestCase):
         owner._days = lambda now: ('2026-11-05', '2026-11-06')
         owner.dates = ('2026-11-05', '2026-11-06')
         owner.symbols = ['SZSE.988007']; owner.codes = {'SZSE.988007':'SZSE.IDX.988007'}
-        owner.producer = SimpleNamespace(base=SimpleNamespace(expected_minutes=lambda *args: []))
+        owner.producer = SimpleNamespace(
+            base=SimpleNamespace(expected_minutes=lambda *args: []),
+            track_maintenance_day=lambda *args, **kwargs: None,
+        )
         owner.profile = {}; owner.rows = {}; owner.jobs = deque(); owner.queued = set(); owner.retry_at = {}
         owner.reader = None
         owner.reader_retry_at, owner.reader_error = 0., None

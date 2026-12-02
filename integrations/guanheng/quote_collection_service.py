@@ -161,7 +161,8 @@ def _read(path, maximum, expected=None):
         opened = os.fstat(stream.fileno())
         _need((opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) ==
               (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns))
-        raw = stream.read(maximum + 1)
+        # 按观察到的文件长度加一字节分配读取缓冲，避免小收据按max_bytes预分配8MiB。
+        raw = stream.read(min(before.st_size + 1, maximum + 1))
         after = os.fstat(stream.fileno())
     final = _inspect(path)
     identity = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
@@ -462,10 +463,13 @@ def serve(configuration, configuration_sha256, control_directory, control_id):
                     maintenance.last_error_type = kind
                     maintenance.next_step = time.monotonic() + maintenance.c['retry_seconds']
                 stage = 'collection'
-            if maintenance is not None and maintenance.completion is not None:
-                maintenance.completion.event.wait(.05)
-            else:
-                time.sleep(.05)
+            next_step = getattr(maintenance, 'next_step', None)
+            wait_seconds = 0. if (type(next_step) in (int, float) and next_step <= time.monotonic()) else .05
+            if wait_seconds > 0.:
+                if maintenance is not None and maintenance.completion is not None:
+                    maintenance.completion.event.wait(wait_seconds)
+                else:
+                    time.sleep(wait_seconds)
     except BaseException as exception:
         remember_failure(stage, exception)
         if collection is not None and failure_snapshot is None:

@@ -139,6 +139,10 @@ class MinuteCollectionMaintenance:
     def local_partial_proofs(self):
         return {}  # 按证券和日期保存从准备收据核对过的DAT指纹、网格摘要及条数。
 
+    @cached_property
+    def expected_day_grids(self):
+        return {}  # 已结束交易日的标准分钟标签网格缓存，避免重复启停原生Reader。
+
     def _accept_local_partial(self, key, count):
         """保留原生缺口明细，单独展示本地已归档的有效分钟数。"""
         self.rows[key] = dict(self.rows[key], state='local_partial', local_source_count=count,
@@ -251,6 +255,8 @@ class MinuteCollectionMaintenance:
                                          if key[1] in dates}
             self.local_incomplete_counts = {key: count for key, count in self.local_incomplete_counts.items()
                                             if key[1] == today and today in dates}
+            self.expected_day_grids = {key: grid for key, grid in self.expected_day_grids.items()
+                                       if key[1] in dates or key in self.queued or key in self.retry_at}
             self.cursor = 0
         # 有已发现的当日重点缺口或本地队列尚有积压且未到节流点时先消费本地原件，避免每补一窗重开原生Reader。
         skip_scan = (local_priority and bool(self.priority_jobs)) or (
@@ -333,7 +339,14 @@ class MinuteCollectionMaintenance:
             self.local_partial_proofs.pop(key, None)
             try:
                 with timing.phase('expected_minutes'):
-                    grid = self.producer.base.expected_minutes(symbol, day)
+                    if day < today:
+                        grid = self.expected_day_grids.get(key)
+                        if grid is None:
+                            grid = self.producer.base.expected_minutes(symbol, day)
+                            if grid:
+                                self.expected_day_grids[key] = list(grid)
+                    else:
+                        grid = self.producer.base.expected_minutes(symbol, day)
             except (OSError, ValueError, RuntimeError) as error:
                 self.retry_at[key] = self.clock() + self.c['retry_seconds']
                 timing.outcome = 'session_unavailable'
@@ -430,9 +443,10 @@ class MinuteCollectionMaintenance:
                 else:
                     timing.retry_ms = round(self.c['retry_seconds'] * 1000)
                     self.retry_at[key] = self.clock() + self.c['retry_seconds']
-                    if (self.notified_key is not None or (self.queued and self.completion is not None
+                    if (self.notified_key is not None or (self.queued and local_cache is not None)
+                            or (self.queued and self.completion is not None
                             and self.completion.future is not None and self.completion.key == key)):
-                        # 已受理的慢请求不占着下一轮，其他队列中的缓存可马上补。
+                        # 已受理的慢请求或反压重试不占着下一轮，其他队列中的缓存可马上补。
                         self.next_step = self.clock()
                         return
         elif not source_ready and (self.queued or self.retry_at):
@@ -476,10 +490,13 @@ class MinuteCollectionMaintenance:
                             unexpected_count=None, observed_at=self.wall_clock(), recovered_count=None)
                         continue
                     invalid_count = negative_counter_count(result['bars'])
+                    full_grid = list(result['expected_minutes']) if (day < today and result['expected_minutes']) else None
+                    if full_grid is not None:
+                        self.expected_day_grids[key] = full_grid
                     old = self.rows.get(key)
                     restored = old is not None and old['state'] == 'recovered'
                     if restored and (result['missing_minutes'] or invalid_count):
-                        grid = self.producer.base.expected_minutes(symbol, day)
+                        grid = full_grid if full_grid is not None else self.producer.base.expected_minutes(symbol, day)
                         if grid:
                             try:
                                 proof = self.producer.observe_published_day(
@@ -518,7 +535,7 @@ class MinuteCollectionMaintenance:
                             queue = current_recovery if local_cache is not None and day == today else self.priority_jobs
                         else:
                             queue = self.jobs
-                        grid = self.producer.base.expected_minutes(symbol, day)
+                        grid = full_grid if full_grid is not None else self.producer.base.expected_minutes(symbol, day)
                         previous = self.local_partial_proofs.pop(key, None)
                         if grid:
                             query = self._day_query(symbol, grid)

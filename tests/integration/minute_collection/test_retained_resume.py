@@ -32,7 +32,7 @@ from guanheng_qmt_shm.app import create_app
 from guanheng_qmt_shm.auth import sign_request
 from guanheng_qmt_shm.read_retention_runtime import RetainedReadRuntime
 from integrations.guanheng.source_history_transport import BoundHistorySource
-from integrations.guanheng import collection_maintenance
+from integrations.guanheng import collection_maintenance, quote_collection_service
 from integrations.guanheng.collection_maintenance import MinuteCollectionMaintenance
 from guanheng_wt_runtime.runtime_diagnostics import ProcessEventLog
 
@@ -1110,6 +1110,127 @@ class RetainedResumeTests(unittest.TestCase):
             self.assertTrue(worker.step(source_ready=True))
             self.assertEqual(len(scans), 4)
             self.assertEqual(len(resume_calls), 2)
+
+    def test_scan_reuses_closed_day_expected_minutes_without_reopening_reader(self):
+        worker, first = self.maintenance(lambda deadline: dict(state='none'))
+        now = 100.
+        worker.cycle = 0
+        worker.clock = lambda: now
+        worker.wall_clock = lambda: datetime(
+            2026, 10, 23, 16, tzinfo=collection_maintenance.ZONE).timestamp()
+        worker.c['local_qmt_dat_root'] = 'fixture'
+        worker.jobs.clear()
+        worker.queued.clear()
+        worker.rows.clear()
+        worker.dates = ('2026-10-22', '2026-10-23')
+        worker.symbols = ['SSE.510300']
+        worker.codes = {'SSE.510300': 'SSE.ETF.510300'}
+        worker.priority_symbols = frozenset()
+        worker.profile = {}
+        worker.reader = None
+        expected_calls = []
+        closed_grid = [202610220931, 202610220932]
+        today_grid = [202610230931]
+        worker.producer.base = SimpleNamespace(
+            expected_minutes=lambda sym, day: expected_calls.append((sym, day)) or (
+                today_grid if day == '2026-10-23' else closed_grid))
+        worker.producer.observe_local_partial_day = lambda *args, **kwargs: None
+        worker.producer.track_maintenance_day = lambda *args, **kwargs: None
+        worker.producer.recover_local_day = lambda query, grid, root: len(grid)
+
+        class Reader:
+            def __init__(self, profile, selected):
+                pass
+
+            def read_day(self, code, day, cutoff):
+                grid = closed_grid if day == '2026-10-22' else today_grid
+                return dict(expected_minutes=grid, missing_minutes=grid, unexpected_minutes=[], bars=[])
+
+            def close(self):
+                pass
+
+        with patch.object(collection_maintenance, 'CollectionMinuteReader', Reader):
+            scan_now = datetime(2026, 10, 23, 16, tzinfo=collection_maintenance.ZONE)
+            worker._scan_coverage(['SSE.510300'], worker.dates, scan_now, 'fixture')
+        self.assertEqual(worker.expected_day_grids[('SSE.510300', '2026-10-22')], closed_grid)
+        self.assertNotIn(('SSE.510300', '2026-10-23'), worker.expected_day_grids)
+        self.assertEqual(expected_calls, [('SSE.510300', '2026-10-23')])
+        expected_calls.clear()
+        worker.next_scan_at = now + 60.
+        worker.next_resume_at = now + 60.
+        self.assertTrue(worker.step(source_ready=True))
+        self.assertEqual(expected_calls, [])
+        now = worker.next_step
+        self.assertTrue(worker.step(source_ready=True))
+        self.assertEqual(expected_calls, [('SSE.510300', '2026-10-23')])
+
+    def test_backpressure_with_local_backlog_does_not_sleep_interval(self):
+        worker, first = self.maintenance(lambda deadline: dict(state='none'))
+        now = 100.
+        worker.clock = lambda: now
+        worker.wall_clock = lambda: datetime(
+            2026, 10, 23, 16, tzinfo=collection_maintenance.ZONE).timestamp()
+        worker.c['local_qmt_dat_root'] = 'fixture'
+        worker.symbols = ['SSE.510300', 'SZSE.000001']
+        worker.codes = {s: s for s in worker.symbols}
+        worker.priority_symbols = frozenset()
+        worker.profile = {}
+        worker.reader = None
+        second = ('SSE.510300', first[1])
+        worker.jobs.clear()
+        worker.queued.clear()
+        worker.jobs.append(second)
+        worker.queued.add(second)
+        worker.retry_at = {first: now}
+        worker.prefer_retry = True
+        worker.rows[first] = dict(state='missing')
+        worker.rows[second] = dict(state='missing')
+        worker.expected_day_grids[first] = [202610220931]
+        worker.next_scan_at = now + 60.
+        worker.next_resume_at = now + 60.
+        worker.producer.base = SimpleNamespace(expected_minutes=lambda *args: [202610220931])
+        worker.producer.recover_local_day = lambda query, grid, root: 0
+
+        def raise_budget(query, grid):
+            raise SourcePreparationBudget('busy')
+
+        worker.producer.recover_source_day = raise_budget
+        self.assertTrue(worker.step(source_ready=True))
+        self.assertEqual(worker.rows[first]['recovery_status'], 'Backpressure')
+        self.assertEqual(worker.next_step, now)
+
+    def test_read_limits_allocation_to_observed_file_size(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[3]) as temporary:
+            target = Path(temporary) / 'receipt.json'
+            payload = b'{"ok":true}'
+            target.write_bytes(payload)
+            read_sizes = []
+            real_open = Path.open
+
+            class TrackedStream:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def __enter__(self):
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *args):
+                    return self._inner.__exit__(*args)
+
+                def fileno(self):
+                    return self._inner.fileno()
+
+                def read(self, size=-1):
+                    read_sizes.append(size)
+                    return self._inner.read(size)
+
+            with patch.object(Path, 'open', lambda p, *a, **kw: TrackedStream(real_open(p, *a, **kw))):
+                raw = quote_collection_service._read(target, 8388608)
+            self.assertEqual(raw, payload)
+            self.assertEqual(read_sizes, [len(payload) + 1])
+            with self.assertRaises(ValueError):
+                quote_collection_service._read(target, len(payload) - 1)
 
 
 if __name__=='__main__':unittest.main()
