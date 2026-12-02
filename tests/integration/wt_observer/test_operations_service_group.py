@@ -218,7 +218,7 @@ def test_transient_pending_retries_within_budget_and_isolated_timeout(tmp_path, 
     def flaky_read(path, max_bytes=65536):
         if Path(path) == Path(row1['wt_current_file']) and calls['transient'] == 0:
             calls['transient'] += 1
-            raise CollectionStatusPending('transient sharing violation')
+            raise CollectionStatusPending()
         return real_read(path, max_bytes)
 
     monkeypatch.setattr(obs, 'read_status_snapshot', flaky_read)
@@ -228,7 +228,7 @@ def test_transient_pending_retries_within_budget_and_isolated_timeout(tmp_path, 
 
     def stuck_first(path, max_bytes=65536):
         if Path(path) == Path(row1['wt_current_file']):
-            raise CollectionStatusPending('persistent pending')
+            raise CollectionStatusPending()
         return real_read(path, max_bytes)
 
     monkeypatch.setattr(obs, 'read_status_snapshot', stuck_first)
