@@ -238,7 +238,11 @@ class MinuteCollectionMaintenance:
         local_cache = self.c.get('local_qmt_dat_root')
         local_priority = bool(local_cache is not None and self.priority_jobs
                               and self.priority_jobs[0][1] == now.date().isoformat())
-        if self.cursor == 0 and not local_priority:
+        # 有已发现的当日重点缺口或本地队列尚有积压且未到节流点时先消费本地原件，避免每补一窗重开原生Reader或空转资料校验。
+        skip_scan = (local_priority and bool(self.priority_jobs)) or (
+            local_cache is not None and bool(self.queued)
+            and self.clock() < getattr(self, 'next_scan_at', 0.))
+        if self.cursor == 0 and not local_priority and not skip_scan:
             with timing.phase('reference'):
                 self._refresh_metadata()
         dates = self._days(now)
@@ -259,10 +263,6 @@ class MinuteCollectionMaintenance:
             self.expected_day_grids = {key: grid for key, grid in self.expected_day_grids.items()
                                        if key[1] in dates or key in self.queued or key in self.retry_at}
             self.cursor = 0
-        # 有已发现的当日重点缺口或本地队列尚有积压且未到节流点时先消费本地原件，避免每补一窗重开原生Reader。
-        skip_scan = (local_priority and bool(self.priority_jobs)) or (
-            local_cache is not None and bool(self.queued)
-            and self.clock() < getattr(self, 'next_scan_at', 0.))
         symbols = [] if skip_scan else self.symbols[self.cursor:self.cursor + self.c['batch_size']]
         if symbols and dates and self.clock() >= self.reader_retry_at:
             try:

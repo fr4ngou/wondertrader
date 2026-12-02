@@ -1285,5 +1285,44 @@ class RetainedResumeTests(unittest.TestCase):
         self.assertTrue(worker.step(source_ready=True))
         self.assertEqual(calls[-1], ('source', 'SSE.000820'))
 
+    def test_throttled_scan_at_cursor_zero_skips_redundant_metadata_refresh(self):
+        worker, first = self.maintenance(lambda deadline: dict(state='none'))
+        now = 100.
+        worker.cursor = 0
+        worker.cycle = 1
+        worker.clock = lambda: now
+        worker.wall_clock = lambda: datetime(
+            2026, 10, 23, 16, tzinfo=collection_maintenance.ZONE).timestamp()
+        worker.c['local_qmt_dat_root'] = 'fixture'
+        worker.c['retry_seconds'] = 60.
+        worker.symbols = ['SSE.510300']
+        worker.codes = {'SSE.510300': 'SSE.ETF.510300'}
+        worker.priority_symbols = frozenset()
+        worker.profile = {}
+        worker.reader = None
+        worker.next_scan_at = now + 300.
+        worker.next_resume_at = now + 300.
+        queued = [first, ('SSE.510300', first[1])]
+        worker.jobs.clear()
+        worker.queued.clear()
+        worker.jobs.extend(queued)
+        worker.queued.update(queued)
+        worker.rows.update({key: dict(state='missing') for key in queued})
+        refresh_calls = []
+        worker._refresh_metadata = lambda: refresh_calls.append(now) or True
+        worker.producer.base = SimpleNamespace(expected_minutes=lambda *args: [202610220931])
+        worker.producer.recover_local_day = lambda query, grid, root: len(grid)
+        for _ in range(2):
+            self.assertTrue(worker.step(source_ready=True))
+            now = worker.next_step
+        self.assertEqual(refresh_calls, [])
+        self.assertFalse(worker.queued)
+        with patch.object(collection_maintenance, 'CollectionMinuteReader', lambda *args: SimpleNamespace(
+                read_day=lambda *a: dict(expected_minutes=[202610220931], missing_minutes=[], unexpected_minutes=[],
+                                         bars=[dict(minute=202610220931, volume=1, amount=1)]),
+                close=lambda: None)):
+            self.assertTrue(worker.step(source_ready=True))
+        self.assertEqual(len(refresh_calls), 1)
+
 
 if __name__=='__main__':unittest.main()
