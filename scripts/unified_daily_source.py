@@ -95,7 +95,7 @@ def build(work, *, python, backend, wheelhouse, native_directory, seconds):
     shutil.copyfile(backend, sdk_work / 'deps' / backend.name)
     sdk_code='import sys;from pathlib import Path;sys.path.insert(0,sys.argv[1]);from client_sdk import build_sdk;build_sdk(Path(sys.argv[2]),output=Path(sys.argv[3]),offline=True)'
     native.run([python, '-I', '-B', '-c',sdk_code, ROOT / 'scripts',sdk_work,sdk_work/'wheels'], cwd=ROOT, env=dict(os.environ),
-        timeout=remaining(), log=work / 'sdk-build.log', private_console=True)
+        timeout=remaining(), log=work / 'sdk-build.log', private_console=True, require_full_output=False)
     sdk = json.loads((sdk_work / 'wheels/receipt.json').read_bytes())
     sdk_info = roles._wheel_info(Path(sdk['wheel']))
     if sdk_info['name'] != 'guanheng-market-client' or sdk_info['sha256'] != sdk['sha256']:
@@ -113,7 +113,8 @@ def build(work, *, python, backend, wheelhouse, native_directory, seconds):
     output.mkdir()
     environment = dict(os.environ, SOURCE_DATE_EPOCH='315532800', PYTHONDONTWRITEBYTECODE='1', PYTHONIOENCODING='utf-8')
     native.run([python, '-I', '-B', '-c', 'import sys;sys.path.insert(0,sys.argv[1]);from flit_core.buildapi import build_wheel;build_wheel(sys.argv[2])',
-        backend, output], cwd=stage, env=environment, timeout=remaining(), log=work / 'core-build.log', private_console=True)
+        backend, output], cwd=stage, env=environment, timeout=remaining(), log=work / 'core-build.log',
+        private_console=True, require_full_output=False)
     wheels = list(output.glob('*.whl'))
     if len(wheels) != 1:
         raise ValueError('daily core wheel count differs')

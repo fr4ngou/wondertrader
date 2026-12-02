@@ -1298,15 +1298,18 @@ def _shutdown_runtime_resources(control_dir, *, refresh_stop, workers, refresher
     logger = logging.getLogger(__name__)
     refresh_stop.set()
     if last_error is not None:
-        # 私有有限诊断只记类型/调用位置；账户、变量内容和异常正文保持在原owner内。
-        value = _callback_failure_details(last_error)
-        if attribution is not None and attribution.failure is last_error:
-            value['attribution'] = attribution.failure_diagnostic
+        # 有限旁证只记类型和位置；文件及备用输出都失败时仍要回收原交易资源。
         try:
+            value = _callback_failure_details(last_error)
+            if attribution is not None and attribution.failure is last_error:
+                value['attribution'] = attribution.failure_diagnostic
             with (control_dir / 'callback-failure.json').open('xb') as stream:
                 stream.write(_encode(value))
-        except OSError as diagnostic_error:
-            print('CTA callback diagnostic failed: ' + type(diagnostic_error).__name__, file=sys.stderr, flush=True)
+        except Exception:
+            try:
+                print('CTA callback diagnostic unavailable', file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
     for worker in workers:
         try:
             worker.request_close()

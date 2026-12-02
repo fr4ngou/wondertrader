@@ -1,5 +1,6 @@
 """展示快照共享冲突根因回归；真实Windows句柄、SDK替换与原Runtime入口，零QMT调用。"""
 import errno
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -119,10 +120,8 @@ class SnapshotPublisherTests(unittest.TestCase):
         self.assertEqual(candidate.read_bytes(), b'other owner')
         self.assertIsNone(publisher.pending_file)
         publisher = SnapshotPublisher(self.root, replace=entry.replace_status)
-        with self.assertRaises(ValueError):
-            publisher.publish({'oversize': 'x' * MAX_SNAPSHOT_BYTES})
-        with self.assertRaises(ValueError):
-            publisher.publish({'nonfinite': float('nan')})
+        self.assertFalse(publisher.publish({'oversize': 'x' * MAX_SNAPSHOT_BYTES}))
+        self.assertFalse(publisher.publish({'nonfinite': float('nan')}))
         self.assertEqual(set(self.root.iterdir()), {candidate})
 
     def test_replaced_pending_candidate_does_not_overwrite_another_owner(self):
@@ -238,6 +237,94 @@ class SnapshotPublisherTests(unittest.TestCase):
             self.assertEqual((row['phase'], row['errno'], row['control_id']),
                              ('loop_status_publish', errno.ENOSPC, control_id))
         self.assertEqual(selected[1]['captured_at'], selected[0]['captured_at'])
+
+    def test_oversized_live_status_keeps_original_snapshot_and_supervision(self):
+        directory = self.root / 'oversized'
+        config = self.configuration()
+        control_id, sha = str(uuid4()), 'd' * 64
+        runtime = BoundedRuntime(directory, dict(control_id=control_id, instance_id=config.instance_id,
+                                                  configuration_sha256=sha))
+        status = runtime.status
+
+        def oversized_status():
+            value = status()
+            if runtime.checks == 1:
+                # 一轮展示超额，读者仍取得原字节，健康核查和接下来的关闭持续推进。
+                self.assertEqual(json.loads((directory / 'status.json').read_bytes())['revision'], 0)
+                value['extra'] = 'x' * MAX_SNAPSHOT_BYTES
+            if runtime.checks == 2:
+                value['extra'] = float('nan')
+            return value
+
+        runtime.status = oversized_status
+        try:
+            with patch.object(entry, 'Runtime', return_value=runtime):
+                self.assertEqual(entry.run(config, sha, directory, control_id), 0)
+            self.assertEqual(runtime.checks, 40)
+            self.assertTrue((directory / 'closed.json').exists())
+        finally:
+            if runtime.reader is not None:
+                runtime.reader.close()
+
+    def test_initial_and_final_status_write_errors_leave_control_receipts_valid(self):
+        directory = self.root / 'status-write'
+        config = self.configuration()
+        control_id, sha = str(uuid4()), 'e' * 64
+        runtime = BoundedRuntime(directory, dict(control_id=control_id, instance_id=config.instance_id,
+                                                  configuration_sha256=sha))
+
+        def deny_status(*unused):
+            raise OSError(errno.ENOSPC, 'private display write failure')
+
+        with patch.object(entry, 'Runtime', return_value=runtime), \
+                patch.object(entry, 'replace_status', side_effect=deny_status):
+            self.assertEqual(entry.run(config, sha, directory, control_id), 0)
+        self.assertEqual(runtime.checks, 40)
+        self.assertFalse((directory / 'status.json').exists())
+        self.assertTrue((directory / 'ready.json').exists())
+        self.assertTrue((directory / 'closed.json').exists())
+        self.assertEqual(len(list(directory.glob('.status.json.*'))), 1)
+
+    def test_observer_packaged_entry_keeps_control_receipts_when_display_is_unavailable(self):
+        source = ROOT / 'packages/observer-read-side/wt_runtime/guanheng_wt_runtime/__main__.py'
+        spec = importlib.util.spec_from_file_location('guanheng_wt_runtime.observer_entry_test', source)
+        observer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(observer)
+        directory = self.root / 'observer'
+        config = self.configuration()
+        control_id, sha = str(uuid4()), 'f' * 64
+        runtime = BoundedRuntime(directory, dict(control_id=control_id, instance_id=config.instance_id,
+                                                  configuration_sha256=sha))
+        runtime.wait_close_request = lambda _seconds: runtime.closed
+        status = runtime.status
+        attempted = []
+
+        def snapshot():
+            value = status()
+            if runtime.checks == 1:
+                # 超额状态保持旧文件，下一份正常状态仍沿原替换入口。
+                value['extra'] = 'x' * MAX_SNAPSHOT_BYTES
+            return value
+
+        def replace(candidate, target):
+            revision = json.loads(candidate.read_bytes())['revision']
+            attempted.append(revision)
+            if revision == 2:
+                raise OSError(errno.ENOSPC, 'synthetic display file failure')
+            entry.replace_status(candidate, target)
+
+        runtime.status = snapshot
+        with patch.object(observer, 'Runtime', return_value=runtime), \
+                patch.object(observer, '_path', lambda path, **unused: Path(path)), \
+                patch.object(observer, 'replace_status', side_effect=replace):
+            self.assertEqual(observer.run(config, sha, directory, control_id), 0)
+        self.assertEqual(runtime.checks, 40)
+        self.assertNotIn(1, attempted)
+        self.assertIn(2, attempted)
+        self.assertIn(3, attempted)
+        self.assertEqual(json.loads((directory / 'status.json').read_bytes())['state'], 'closed')
+        self.assertFalse(list(directory.glob('.status.json.*')))
+        self.assertTrue((directory / 'closed.json').exists())
 
     def test_background_keeps_latest_candidate_during_blocked_write(self):
         entered, release, latest = (threading.Event() for _ in range(3))
