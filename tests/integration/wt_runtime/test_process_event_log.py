@@ -27,11 +27,17 @@ class ProcessLogTests(unittest.TestCase):
             log.feed(1, f'GH_TRADE_REPLY_INTERRUPTED PRIVATE unknown {command}\n'.encode())
             log.feed(1, f'GH_TRADE_REPLY_INTERRUPTED binding_closed replied {command} PRIVATE\n'.encode())
             self.assertTrue(log.drain(5))
-            events = [json.loads(line) for line in (Path(directory)/'process-events.jsonl').read_text().splitlines()]
-            self.assertEqual(len(events), 1)
+            raw_log = (Path(directory)/'process-events.jsonl').read_text()
+            self.assertNotIn('PRIVATE', raw_log)
+            events = [json.loads(line) for line in raw_log.splitlines()]
+            self.assertEqual(len(events), 3)
             entry = events[0]
             self.assertEqual((entry['event'], entry['rpc_error'], entry['delivery'], entry['command_sha256']),
                              ('trade_reply_interrupted', 'call_expired', 'unknown', command))
+            for rejected in events[1:]:
+                self.assertEqual((rejected['event'], rejected['level'], rejected['prefix']),
+                                 ('unrecognized_structured_line', 'WARNING', 'GH_TRADE_REPLY_INTERRUPTED'))
+                self.assertGreater(rejected['line_bytes'], 0)
 
     def test_trade_diagnostic_frames_do_not_consume_the_ordinary_output_budget(self):
         with tempfile.TemporaryDirectory() as directory:

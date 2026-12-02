@@ -95,7 +95,7 @@ def build(root: Path, work: Path, *, python: Path, backend: Path, wheelhouse: Pa
         roles._require(remaining > 0, 'source build deadline exhausted')
         _, elapsed = run(tuple(map(str, argv)), cwd=cwd, env=environment,
             log=logs / (label + '.log'), timeout=min(maximum, remaining),
-            private_console=True, max_output_bytes=4 * 1024**2)
+            private_console=True, max_output_bytes=4 * 1024**2, require_full_output=False)
         commands.append(dict(name=label, elapsed=elapsed, original_job_tree_eof_join=True))
         roles._require(time.monotonic() < deadline and inputs(root)[2] == before, 'source build identity/deadline')
 

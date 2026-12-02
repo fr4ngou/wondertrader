@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from .collection_observation import empty_observation
-from .operations import query_status, utc_now
+from .operations import query_status, utc_now, observe_service_group, service_group_summary
 from .wt_runtime_observation import RuntimeObservationConfig, observe_runtime
 
 
@@ -23,7 +23,8 @@ def _process(snapshot, name):
                     reason='独立WT尚未提供此组件的发布状态', action='请维护人员核对WT运行装配与只读连接。')
     return dict(state=component['state'], label=component['label'], ready=component['ready'],
         pending=component['pending'], forced=component['forced'], pid=None,
-        error='WT发布了组件失败状态，请由维护人员核查' if component['state']=='faulted' else None,
+        error=((component.get('issue') or {}).get('summary')
+               or 'WT发布了组件失败状态，请由维护人员核查') if component['state']=='faulted' else None,
         reason='WT最近发布：'+component['label']+'；当前存活与业务可用需分别核实。',
         action='请维护人员在WT入口核查运行状态；观衡只读取已发布结果。')
 
@@ -37,10 +38,10 @@ def router(settings, client_factory=None):
         invalid = True
     routes = APIRouter()
 
-    async def read(request, deadline, operation):
+    async def read(request, deadline, operation, *, primary=False):
         future = None
         try:
-            if invalid:
+            if primary and invalid:
                 raise ValueError('invalid WT observation')
             future = request.app.state.reader.submit(operation, deadline)
             wrapped = asyncio.wrap_future(future)
@@ -56,21 +57,32 @@ def router(settings, client_factory=None):
     async def operations(request: Request):
         if request.query_params or request.headers.get('content-length','0')!='0' or request.headers.get('transfer-encoding'):
             raise HTTPException(422,'状态读取不接受额外参数')
-        deadline = monotonic() + min(2.0,settings.wondertrader_market_timeout_seconds)
-        try:
-            snapshot = await read(request,deadline,lambda _remaining:observe_runtime(configuration,deadline))
-        except HTTPException:
-            snapshot=dict(state='unavailable',runtime=None,published_at=None,reason='WT发布状态暂不可读取')
-        try:
-            query = await read(request,deadline,lambda remaining:query_status(settings,remaining,client_factory))
-        except HTTPException:
-            query=dict(state='unavailable',reason='行情查询状态暂不可读取，请重新读取',history_supported=None,snapshot_supported=None,source=None)
+        # 行情 SDK 自行约束传输时间；本机状态使用运维读取原有的两秒总预算。
+        deadline = monotonic() + 2
+        async def source(operation, fallback, *, primary=False):
+            try:
+                return await read(request, deadline, operation, primary=primary)
+            except HTTPException:
+                return fallback
+
+        sources = {'wt_runtime': source(lambda _: observe_runtime(configuration, deadline),
+                                        dict(state='unavailable',runtime=None,published_at=None,reason='WT发布状态暂不可读取'),
+                                        primary=True)}
+        if settings.wt_instance_catalog:
+            sources['service_group'] = source(lambda _: observe_service_group(settings.wt_instance_catalog, deadline,
+                                              primary=configuration, primary_invalid=invalid), service_group_summary([], unavailable=True))
+        sources['query'] = source(lambda remaining: query_status(settings, remaining, client_factory),
+                                  dict(state='unavailable',reason='行情查询状态暂不可读取，请重新读取',
+                                       history_supported=None,snapshot_supported=None,source=None))
+        # 本机故障检测与行情网络查询共享读池和原截止，慢查询不会吞掉已取得的本机证据。
+        observed = dict(zip(sources, await asyncio.gather(*sources.values())))
+        snapshot = observed['wt_runtime']
         telemetry=empty_observation('unavailable')
         telemetry['reason']='采集业务明细尚未接入WT公开观察；进程发布状态见上方。'
         return JSONResponse(headers={'Cache-Control':'no-store'},content=dict(
             schema_version='guanheng.operations.v2',read_only=True,observed_at=utc_now(),
             collection=_process(snapshot,'collection'),host=_process(snapshot,'host'),
-            query=query,telemetry=telemetry,wt_runtime=snapshot))
+            telemetry=telemetry, **observed))
 
     @routes.get('/v1/ui/source-market')
     @routes.get('/v1/ui/execution-process')
@@ -81,7 +93,7 @@ def router(settings, client_factory=None):
         if request.query_params or request.headers.get('content-length','0')!='0' or request.headers.get('transfer-encoding'):
             raise HTTPException(422,'状态读取不接受额外参数')
         deadline=monotonic()+2
-        snapshot=await read(request,deadline,lambda _remaining:observe_runtime(configuration,deadline))
+        snapshot=await read(request,deadline,lambda _remaining:observe_runtime(configuration,deadline), primary=True)
         leaf=request.url.path.rsplit('/',1)[-1]
         name={'source-market':'history','execution-process':'execution','qmt-host':'host','qmt-collection':'collection'}.get(leaf)
         process=_process(snapshot,name)

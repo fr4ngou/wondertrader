@@ -1,6 +1,7 @@
 """独立WT持有原生账户单轮；发布原帧，不计算金融投影或策略归属。"""
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -24,6 +25,20 @@ PUBLICATION_BYTES = FRAME_BYTES + 65536
 
 def _utc():
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+
+
+def _replace_observation(temporary, target, raw):
+    # 只有独占创建成功的候选归本轮。失败后清理候选，留住既有完整发布。
+    stream = temporary.open('xb')
+    try:
+        with stream:
+            stream.write(raw)
+            stream.flush()
+        replace_status(temporary, target)
+    except BaseException:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
+        raise
 
 
 @dataclass(frozen=True)
@@ -127,10 +142,7 @@ class AccountObservationProcess:
         _require(len(raw) <= PUBLICATION_BYTES)
         # 唯一写者始终另写完整文件再原子换名；消费者可继续持有完整旧句柄。
         temporary = self._directory / ('.observation.' + str(uuid4()))
-        with temporary.open('xb') as stream:
-            stream.write(raw)
-            stream.flush()
-        replace_status(temporary, self._directory / 'observation.json')
+        _replace_observation(temporary, self._directory / 'observation.json', raw)
         # 固定定位只发布当前owner引用；金融正文和各批原时间仍归原observation文件。
         reference = dict(
             schema='guanheng.account-observation-reference.v1',  # 固定定位协议版本；仅引用原观察正文。
@@ -140,11 +152,18 @@ class AccountObservationProcess:
             path=str(self._directory/'observation.json'),  # 本代原始观察帧绝对路径；正文/原时间归账户owner，消费者只读。
             ready_path=str(self._directory/'ready.json'))  # 同代ready收据绝对路径；由同owner拥有，必填，不授金融新鲜度。
         pointer = self.config.control_root / ('.current.'+str(uuid4()))
-        with pointer.open('xb') as stream:
-            stream.write(json.dumps(reference, separators=(',', ':')).encode('utf8')); stream.flush()
-        replace_status(pointer, self.config.control_root/'current.json')
+        _replace_observation(pointer, self.config.control_root/'current.json',
+                             json.dumps(reference, separators=(',', ':')).encode('utf8'))
         with self._condition:
             self._observation_state = state
+
+    def _publish_round(self, state, error_code=None):
+        # 文件失败或正文超额只影响观察可见性。保留原帧时点，下轮照常扫描并发布。
+        try:
+            self._publish(state, error_code)
+        except (OSError, ValueError):
+            with self._condition:
+                self._observation_state = 'degraded'
 
     def _verify_native(self, deadline):
         for name, digest in self.config.native_sha256:
@@ -155,21 +174,21 @@ class AccountObservationProcess:
     def _run(self):
         try:
             while not self._stop.is_set():
+                self._publish_round('refreshing')
                 deadline = self._clock() + self.config.scan.total_seconds
-                self._publish('refreshing')
                 self._verify_native(deadline)
                 result = self._scanner.run(self.config.scan, str(uuid4()), deadline, self._round_stop)
                 self._attempt = dict(scan_id=result.scan_id, completion=result.completion, close=result.close)
                 if result.complete:
                     self._success = dict(scan_id=result.scan_id, observation=result.observation,
                         completion=result.completion, close=result.close, last_success_at=_utc())
-                self._publish('ready' if result.complete else 'degraded',
-                              None if result.complete else result.close['error_code'])
+                self._publish_round('ready' if result.complete else 'degraded',
+                                    None if result.complete else result.close['error_code'])
                 # 原轮资源未知时保留同owner并退出，不启动第二轮。
                 if self._scanner.pending:
                     raise RuntimeError('account_round_reclaim_pending')
                 self._stop.wait(self.config.refresh_seconds)
-            self._publish('stopped')
+            self._publish_round('stopped')
         except BaseException:
             with self._condition:
                 self._state, self._error = 'faulted', 'observation_runtime'

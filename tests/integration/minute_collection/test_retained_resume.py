@@ -1,9 +1,11 @@
 """旧分钟窗口退出lookback后，原请求先交接完整终态，禁止新派发。"""
 from pathlib import Path
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from io import StringIO
+import json
 import tempfile
 import threading
 import time
@@ -32,6 +34,7 @@ from guanheng_qmt_shm.read_retention_runtime import RetainedReadRuntime
 from integrations.guanheng.source_history_transport import BoundHistorySource
 from integrations.guanheng import collection_maintenance
 from integrations.guanheng.collection_maintenance import MinuteCollectionMaintenance
+from guanheng_wt_runtime.runtime_diagnostics import ProcessEventLog
 
 
 class RetainedResumeTests(unittest.TestCase):
@@ -419,6 +422,24 @@ class RetainedResumeTests(unittest.TestCase):
         worker.step(source_ready=True)
         self.assertEqual(worker.retained_read_resume['state'],'unavailable')
         self.assertEqual(worker.rows[key]['state'], 'recovered')
+
+    def test_retained_resume_without_window_work_publishes_its_actual_outcome(self):
+        log = ProcessEventLog(self.root, 'test', 'qmt-quote-collector-process')
+        for state in ('unavailable', 'scanning'):
+            with self.subTest(state=state):
+                worker, _ = self.maintenance(lambda deadline: dict(state=state))
+                worker.jobs.clear()
+                worker.queued.clear()
+                with redirect_stderr(StringIO()) as stderr:
+                    self.assertTrue(worker.step())
+                wire = stderr.getvalue().encode('ascii')
+                self.assertTrue(wire)
+                self.assertEqual(log.feed(1, wire), 0)
+                self.assertEqual(worker.retained_read_resume['state'], state)
+        self.assertTrue(log.drain(5))
+        events = [json.loads(line) for line in (self.root / 'process-events.jsonl').read_bytes().splitlines()]
+        self.assertEqual([(event['event'], event['outcome']) for event in events], [
+            ('minute_recovery_timing', 'retained_unavailable'), ('minute_recovery_timing', 'retained_scanning')])
 
     def test_known_window_recovers_while_host_and_windows_date_are_unavailable(self):
         worker, key = self.maintenance(lambda deadline: self.fail('QMT must not be contacted'))

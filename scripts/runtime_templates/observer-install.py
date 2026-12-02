@@ -44,7 +44,8 @@ def install(root,expected,target,python,uv,deadline):
     files._copy(root,{name:record['sha256'] for name,record in files._files(root).items()},payload)
     verify(payload,expected)
     def command(argv,**options):
-        return native.run(argv,private_console=True,max_output_bytes=4*1024**2,**options)
+        return native.run(argv, private_console=True, max_output_bytes=4*1024**2,
+                          require_full_output=False, **options)
     installed=roles.install_artifacts(payload/'roles',value['role_manifest_sha256'],target/'runtime',python,uv,
         command,deadline=deadline)
     verify(root,expected);verify(payload,expected)

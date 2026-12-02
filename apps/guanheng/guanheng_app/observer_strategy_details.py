@@ -3,14 +3,12 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import re
 import hashlib
-import os
 from pathlib import Path
 from time import monotonic
-from types import SimpleNamespace
 
 from .strategy_catalog import strategy_definition
 from .wt_runtime_observation import (RuntimeObservationConfig, RuntimeCurrentFile, read_runtime_snapshot,
-    observe_runtime, resolve_runtime_configuration, execution_startup_status)
+    observe_runtime, resolve_runtime_configuration, execution_startup_status, catalog_instances)
 from .reading import ReadCapacityError
 from guanheng_market_client.runtime_status import read_status_snapshot
 
@@ -186,49 +184,16 @@ def observe_details(settings, configuration, deadline, strategy_id=None, securit
         returns=returns)
 
 
-def load_instances(settings):
-    """显式安装目录清单；最多8个身份，不扫描或加载WT私有运行配置。"""
-    primary = RuntimeObservationConfig.from_settings(settings)
-    rows = [('账户WT', primary)]
-    filename = os.environ.get('GUANHENG_WT_INSTANCE_CATALOG', '')
-    if not filename:
-        return rows
-    path = Path(filename)
-    if not path.is_absolute():
-        raise ValueError('invalid WT instance catalog')
-    value = read_status_snapshot(path, 65536).value
-    if type(value) is not dict or set(value) != {'schema', 'instances'} or value['schema'] != 'guanheng.wt-instance-catalog.v1':
-        raise ValueError('invalid WT instance catalog')
-    items = value['instances']
-    if type(items) is not list or len(items) > 7:
-        raise ValueError('invalid WT instance count')
-    seen = {primary.instance_id} if isinstance(primary, RuntimeObservationConfig) else {str(primary.path)} if isinstance(primary, RuntimeCurrentFile) else set()
-    fields = {'wt_status_file', 'wt_control_id', 'wt_instance_id', 'wt_configuration_sha256'}
-    for item in items:
-        if type(item) is not dict or set(item) not in (fields | {'label'}, {'label', 'wt_current_file'}):
-            raise ValueError('invalid WT instance item')
-        label = item['label']
-        if type(label) is not str or not 1 <= len(label) <= 64 or any(ord(c) < 32 for c in label):
-            raise ValueError('invalid WT instance label')
-        if 'wt_current_file' in item and (type(item['wt_current_file']) is not str
-                or not item['wt_current_file'] or not Path(item['wt_current_file']).is_absolute()):
-            raise ValueError('invalid WT instance current file')
-        config = RuntimeObservationConfig.from_settings(SimpleNamespace(**{key: value for key, value in item.items() if key != 'label'}))
-        identity = str(config.path) if isinstance(config, RuntimeCurrentFile) else config.instance_id if config else None
-        if identity is None or identity in seen:
-            raise ValueError('duplicate WT instance')
-        seen.add(identity)
-        rows.append((label, config))
-    return rows
-
-
 def observe_instances(rows, deadline):
     result = []
     for label, config in rows:
         # 动态行的展示身份由稳定公开指针位置确定；账户金融scope仍由实际本代身份生成。
-        identity = str(config.path) if isinstance(config, RuntimeCurrentFile) else config.instance_id if config else 'unconfigured'
+        identity = (str(config.path) if isinstance(config, RuntimeCurrentFile) else config.instance_id if config
+                    else 'unconfigured' if label == '账户WT' else label)
         scope = hashlib.sha256(identity.encode('utf8')).hexdigest()
         try:
+            if config is None and label != '账户WT':
+                raise ValueError('invalid WT instance')
             value = observe_runtime(config, deadline)
         except (ValueError, OSError, TimeoutError):
             value = dict(state='unavailable', reason='此WT实例读取失败，请核对其状态文件和运行身份。', published_at=None, runtime=None)
@@ -244,10 +209,12 @@ def router(settings, configuration, invalid, securities=None, market_client_fact
     from fastapi.responses import JSONResponse
 
     routes = APIRouter()
+    instances, catalog_error = [('账户WT', configuration)], False
     try:
-        instances, catalog_error = load_instances(settings), False
+        if settings.wt_instance_catalog:
+            instances.extend(catalog_instances(settings.wt_instance_catalog, configuration))
     except (ValueError, OSError, TypeError):
-        instances, catalog_error = [('账户WT', configuration)], True
+        catalog_error = True
 
     @routes.get('/v1/ui/strategy-details')
     @routes.get('/v1/ui/wt-instances')

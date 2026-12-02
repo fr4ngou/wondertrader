@@ -152,7 +152,10 @@ class ManagedLocalProcess:
         self._stop_deadline = None
         self._monitor = self._job = self._host_handle = None
         self._readers, self._buffers = [], [bytearray(), bytearray()]
-        self._eof = [False, False]
+        # 每流仅其读取线程写入，监督者在 join 后核对读取是否结束。
+        self._eof = [False, False]  # 读取已结束，包括管道降级。
+        self._output_truncated = [False, False]  # 普通输出预算首次被超过。
+        self._pipe_read_degraded = [False, False]  # 管道因读取异常结束。
         self._attempted = self._constructing = self._reaping = False
         self._job_start_claimed = self._job_start_finished = False
         self._reaped = self._graceful = self._graceful_confirmed = self._forced = False
@@ -177,10 +180,27 @@ class ManagedLocalProcess:
         with self._condition:
             pending = self._constructing or (self._monitor is not None and self._monitor.pending)
             pending = pending or self._job is not None and not self._reaped or self._host_handle is not None
-            return {'schema': self._status_schema, 'state': self._state,
-                    'ready': self._state == 'ready' and not self._stop.is_set(),
-                    'qmt_connection': 'not_checked', 'pending': bool(pending),
-                    'error_code': self._error, 'forced': self._forced, 'pid': self._host_pid}
+            # 仅在存在非致命诊断降级或拒收帧时公开告警码，正常状态保持原字段集合。
+            warnings = []
+            if any(self._output_truncated):
+                warnings.append('output_truncated')
+            if any(self._pipe_read_degraded):
+                warnings.append('pipe_read_degraded')
+            diagnostic = self._diagnostic
+            if diagnostic is not None:
+                try:
+                    snap = diagnostic.snapshot()
+                    if isinstance(snap, dict) and snap.get('unrecognized_structured_count', 0) > 0:
+                        warnings.append('unrecognized_structured_line')
+                except Exception:
+                    pass
+            result = {'schema': self._status_schema, 'state': self._state,
+                      'ready': self._state == 'ready' and not self._stop.is_set(),
+                      'qmt_connection': 'not_checked', 'pending': bool(pending),
+                      'error_code': self._error, 'forced': self._forced, 'pid': self._host_pid}
+            if warnings:
+                result['warning_codes'] = warnings
+            return result
 
     def _failure(self, code):
         first = False
@@ -249,30 +269,48 @@ class ManagedLocalProcess:
             raise OSError('Host identity outside owned Job')
         self._host_pid = pid
 
-    def _reader(self, index, pipe):
+    def _note_output_truncated(self, index, ordinary, limit):
+        """每流首次超额时提交诊断，回调异常不影响排空。"""
+        if ordinary <= limit or self._output_truncated[index]:
+            return
+        self._output_truncated[index] = True
         try:
-            while True:
+            fn = getattr(self._diagnostic, 'output_truncated', None)
+            if callable(fn):
+                fn(stream='stdout' if index == 0 else 'stderr', ordinary_bytes=ordinary, max_output_bytes=limit)
+        except Exception:
+            pass
+
+    def _reader(self, index, pipe):
+        """保留有限前缀并持续排空，由 Job 退出状态决定进程健康。"""
+        limit, prefix = self.config.max_output_bytes, self._buffers[index]
+        while True:
+            try:
                 chunk = pipe.read(4096)
-                if not chunk:
-                    if self._diagnostic is not None:
-                        if self._diagnostic.finish(index) > self.config.max_output_bytes:
-                            self._failure('output_limit')
-                    self._eof[index] = True
-                    self._wake.set()
-                    return
-                prefix = self._buffers[index]
-                ordinary = (self._diagnostic.feed(index, chunk) if self._diagnostic is not None
-                            else len(prefix) + len(chunk))
-                remaining = self.config.max_output_bytes - len(prefix)
-                if remaining:
-                    prefix.extend(chunk[:remaining])
-                if ordinary > self.config.max_output_bytes:
-                    self._failure('output_limit')
-                # 超额后仍排空；原始字节只留有限私有内存，status从不暴露它。
-        except BaseException as error:
-            if self._diagnostic is not None:
-                self._diagnostic.event('process_failure', code='pipe_read', error=error)
-            self._failure('pipe_read')
+            except Exception as error:
+                self._pipe_read_degraded[index] = True
+                try:
+                    fn = getattr(self._diagnostic, 'pipe_read_degraded', None)
+                    if callable(fn):
+                        fn(stream='stdout' if index == 0 else 'stderr', error=error)
+                except Exception:
+                    pass
+                break
+            ordinary = len(prefix) + len(chunk)
+            remaining = limit - len(prefix)
+            if remaining:
+                prefix.extend(chunk[:remaining])
+            try:
+                if self._diagnostic is not None:
+                    ordinary = self._diagnostic.feed(index, chunk) if chunk else self._diagnostic.finish(index)
+            except Exception:
+                # 解析异常时仍排空管道，按已保留的前缀判断本块是否超额。
+                pass
+            self._note_output_truncated(index, ordinary, limit)
+            if not chunk:
+                break
+        self._eof[index] = True
+        self._wake.set()
 
     def _start_readers(self):
         for index, pipe in enumerate((self._job.stdout, self._job.stderr)):

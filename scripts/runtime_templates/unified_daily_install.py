@@ -71,13 +71,15 @@ def install(artifact, manifest_sha256, destination, python, *, seconds):
     logs = destination / 'logs'
     logs.mkdir()
     native.run([python, '-I', '-B', '-m', 'venv', '--copies', destination / 'venv'],
-        cwd=destination, env=environment, timeout=remaining(), log=logs / 'venv.log', private_console=True)
+        cwd=destination, env=environment, timeout=remaining(), log=logs / 'venv.log',
+        private_console=True, require_full_output=False)
     executable = destination / 'venv/Scripts/python.exe'
     native.run([executable, '-I', '-B', '-m', 'pip', 'install', '--no-index', '--no-compile', '--require-hashes',
         '--find-links', artifact / 'wheels', '-r', artifact / 'requirements.lock'],
-        cwd=destination, env=environment, timeout=remaining(), log=logs / 'install.log', private_console=True)
+        cwd=destination, env=environment, timeout=remaining(), log=logs / 'install.log',
+        private_console=True, require_full_output=False)
     native.run([executable, '-I', '-B', '-m', 'pip', 'check'], cwd=destination, env=environment,
-        timeout=remaining(), log=logs / 'pip-check.log', private_console=True)
+        timeout=remaining(), log=logs / 'pip-check.log', private_console=True, require_full_output=False)
     shutil.copytree(artifact / 'native', destination / 'native')
     query = ('import json,sys,importlib.metadata as m;'
              'print(json.dumps(dict(version=sys.version,base_prefix=sys.base_prefix,executable=sys.executable,'
