@@ -10,6 +10,7 @@ import { StatusBadge } from './StatusBadge'
 const time = (value: string | null) => value ? absoluteChinaTime(value) : '未知'
 const support = (value: boolean | null) => value === null ? '未知' : value ? '支持' : '未声明支持'
 const queryLabels = { unconfigured: '未配置', responding: '本次可响应', unavailable: '不可用' }
+const healthLabels = { ready: '已就绪', degraded: '诊断降级', faulted: '不可用', unavailable: '读取失败' }
 const issueLabels = {first_reported: '首先报告的问题', also_reported: '同时报告的问题', unattributed: '问题说明'}
 
 type InstancesReadView = {
@@ -49,8 +50,10 @@ export default function OperationsWorkspace() {
   },
     retry:false,refetchInterval:15_000,refetchOnWindowFocus:false,refetchOnReconnect:false})
   const operations = useQuery({queryKey:['independent-operations'],queryFn:({signal})=>fetchOperations(signal),
-    retry:false,refetchOnWindowFocus:false,refetchOnReconnect:false})
+    retry:false,refetchInterval:q => q.state.data?.service_group ? 15_000 : false,
+    refetchOnWindowFocus:false,refetchOnReconnect:false})
   const data = runtime.data?.current; const query = operations.data?.query
+  const group = operations.data?.service_group
   const fetching = runtime.isFetching || operations.isFetching
   return <section className="workspace-page operations-workspace">
     <header className="page-heading"><h1>系统状态</h1><button disabled={fetching}
@@ -58,7 +61,19 @@ export default function OperationsWorkspace() {
     {runtime.isError ? <p role="alert">WT运行状态读取失败。{data ? '当前保留上次成功结果和时间。' : '请稍后重新读取。'}</p> : null}
     {data?.catalog_reason ? <p role="alert">{data.catalog_reason}</p> : null}
     <WorkspaceDock layoutId="operations" primaryTitle="WT 运行实例" secondaryTitle="行情查询服务"
-      primary={<>{data?.instances.map(instance => {
+      primary={<>{group ? <section className="surface-card runtime-instance" aria-label="WT 服务组健康">
+        <header><div><h2>WT 服务组健康</h2><StatusBadge state={operations.isError ? 'unavailable' : group.state}
+          label={operations.isError ? '当前未知' : healthLabels[group.state]} /></div><time>{time(operations.data!.observed_at)}</time></header>
+        {operations.isError ? <p role="alert">本轮读取失败，当前服务健康未知。</p> : <>
+          {group.state === 'unavailable' && <p role="alert">无法核实完整服务组，请核对只读实例清单。</p>}
+          {group.services.length > 0 && <><p>{group.counts.total} 个服务，{group.counts.faulted} 个不可用，{group.counts.degraded} 个诊断降级</p>
+            <ul className="runtime-component-list">{group.services.map(service => <li key={service.name}>
+              <div>{service.name}{service.issues.map(i => <small key={i.code}>{i.label}</small>)}
+                {service.components.flatMap((c, index) => c.issues.map(i =>
+                  <small key={index + i.code}>{c.name} · {i.label}</small>))}</div>
+              <StatusBadge state={service.state} label={healthLabels[service.state]} />
+            </li>)}</ul></>}</>}
+      </section> : null}{data?.instances.map(instance => {
       const retained = instance.state === 'unavailable' ? runtime.data?.successful[instance.scope_id] : undefined
       const published = instance.runtime ?? retained?.runtime
       return <section key={instance.scope_id} className="surface-card runtime-instance" aria-label={`${instance.label}运行状态`}>
