@@ -1,5 +1,5 @@
 """WT已落盘行情快照及证券资料合同；原件归数据侧，消费者只读。"""
-from datetime import date,datetime,timezone
+from datetime import date,datetime
 from copy import deepcopy
 import hashlib,json,re
 from . import MarketProtocolError,_object,_text,_number,_list
@@ -18,9 +18,10 @@ def _hash(value):
 
 
 def _clock(value):
+    """校验已发布事实的带时区时间格式，资格由来源和消费规则判定。"""
     if type(value)is not str:raise MarketProtocolError('market snapshot source clock invalid')
     parsed=datetime.fromisoformat(value)
-    if parsed.tzinfo is None or parsed.utcoffset()is None or parsed>datetime.now(timezone.utc):
+    if parsed.tzinfo is None or parsed.utcoffset()is None:
         raise MarketProtocolError('market snapshot source clock invalid')
 
 

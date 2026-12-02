@@ -1155,6 +1155,14 @@ QmtBoundResult QmtBoundReadCore::read_full_tick(const std::string& input,std::ui
     if(wire.size()>impl_->http_request_cap)return reject(fail(ErrorCode::Backpressure,"qmt_host_http_request_capacity"));
     try {
         auto response=impl_->http.exchange("POST","/internal/v1/bound-operations/market.full_tick",wire,until,impl_->http_response_cap);
+        // 完整的Host容量拒绝发生在Journal插入之前。未知运输结果仍保留原票据。
+        if(impl_->retained_snapshot()&&response.response_complete&&!response.delivery_unknown&&response.code==503){
+            Document denied;
+            if(parse(response.body,denied,16384)&&keys(denied,{"error_code","error_message"})
+                &&field(denied,"error_code")&&text(denied["error_code"])=="read_retention_capacity_exhausted"
+                &&string(denied["error_message"],4096))
+                return reject(fail(ErrorCode::Pending,"qmt_read_retention_capacity_exhausted"));
+        }
 #if defined(_WIN32) && defined(GH_QMT_HTTP_DRAIN_TESTING)
         unsigned expected=1;if(bound_test_fault.compare_exchange_strong(expected,0))throw std::bad_alloc();
 #endif

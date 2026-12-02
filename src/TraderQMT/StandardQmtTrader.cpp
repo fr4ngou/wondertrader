@@ -1568,9 +1568,11 @@ struct StandardQmtTrader::Impl {
   if(value.read_not_dispatched||value.read_interrupted||ended_retained_read(value))return true;
   if(value.status.ok())return Clock::now()>=value.deadline&&!value.event_page.gap;
   const auto& status=value.status;
-  // Common只在真实WinHTTP交换失败时产生该固定原因。普通账户读取回到原身份核查/等待；
-  // 已进入POST的查询由下方held_reads续核原receipt，事件链继续其原运输分类，委托/撤单保持原路径。
-  if((value.kind==Kind::Query||value.kind==Kind::Resolve)
+  // Common只在真实WinHTTP交换失败时产生该固定原因。普通账户读取与已排空事件页/事件核查回到原等待与身份重取；
+  // 已进入POST的查询/事件查询由下方held_reads续核原receipt，未排空或可重连事件页交settle_event_read，委托/撤单保持原路径。
+  if((value.kind==Kind::Query||value.kind==Kind::Resolve
+    ||value.kind==Kind::EventQuery||value.kind==Kind::EventResolve
+    ||(value.kind==Kind::EventPage&&!value.event_drain_pending&&!event_transport_retry(value)))
    &&status.code==ErrorCode::IoError&&status.reason=="qmt_http_exchange_failed")return true;
   if(status.code==ErrorCode::Timeout||status.code==ErrorCode::SubmissionUnknown)return true;
   if(status.code==ErrorCode::StaleSession)return status.reason=="qmt_host_binding_changed"
@@ -2909,12 +2911,15 @@ int StandardQmtTrader::orderInsert(wtp::WTSEntrust* value)
 int StandardQmtTrader::orderAction(wtp::WTSEntrustAction* value)
 {
  auto& x=*impl_;Impl::Ingress ingress(x);if(!ingress.entered||!value||!x.logged_in||!x.permits(Impl::Kind::Cancel)||!x.expected.writes_enabled)return StandardQmtUnavailable;
+ // Zero-allocation pre-enqueue checks reject malformed caller actions without faulting the healthy broker channel.
+ const char* raw_entrust=value->getEntrustID();
+ const char* raw_broker=value->getOrderID();
+ if(value->getActionFlag()!=wtp::WAF_CANCEL||value->getBusinessType()!=wtp::BT_CASH
+  ||!raw_entrust||!*raw_entrust||!raw_broker||!*raw_broker)return StandardQmtInvalid;
  try {
-  require(value->getActionFlag()==wtp::WAF_CANCEL&&value->getBusinessType()==wtp::BT_CASH,"qmt_standard_action_unsupported");
   Impl::Task task;task.kind=Impl::Kind::Cancel;task.deadline=x.deadline();
-  auto& order=task.order;order.insert.entrust_id=copied(value->getEntrustID());
-  order.insert.exchange=copied(value->getExchg());order.insert.code=copied(value->getCode());order.broker=copied(value->getOrderID());
-  require(!order.insert.entrust_id.empty()&&!order.broker.empty(),"qmt_standard_cancel_identity_missing");
+  auto& order=task.order;order.insert.entrust_id=copied(raw_entrust);
+  order.insert.exchange=copied(value->getExchg());order.insert.code=copied(value->getCode());order.broker=copied(raw_broker);
   {std::lock_guard<std::mutex> lock(x.mutex);auto found=x.identities.find(order.insert.entrust_id);
    require(found!=x.identities.end()&&found->second.code==order.insert.code&&found->second.exchange==order.insert.exchange
     &&(found->second.broker.empty()||found->second.broker==order.broker),"qmt_standard_cancel_identity_unknown");

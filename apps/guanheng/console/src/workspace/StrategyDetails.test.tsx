@@ -278,3 +278,24 @@ test('策略身份不符时保持持仓与资金未取得',async()=>{
  expect(screen.queryByRole('table',{name:'持仓与目标仓位'})).toBeNull()
  expect(screen.queryByRole('region',{name:'策略资金'})).toBeNull()
 })
+
+test('策略持仓展示自有成本、零持仓已实现盈亏及费用口径', async () => {
+ const calculation = { ...structuredClone(runtimeFixture.strategy), position_basis: 'strategy-allocated',
+  cost_fee_status: 'provisional', positions: [
+   { ...runtimeFixture.strategy.positions[1], broker_quantity: 100, broker_sellable: 100,
+    market_value_cny: '200.00', market_value_observed_at: '2026-11-01T01:00:00Z',
+    unrealized_pnl_cny: '50.00', position_cost: { remaining_cost_cny: '150.00', average_cost_cny: '1.500000', realized_pnl_cny: null } },
+   { ...runtimeFixture.strategy.positions[0], symbol: '159780.SZ', broker_quantity: 0, broker_sellable: 0,
+    position_cost: { remaining_cost_cny: '0.00', average_cost_cny: null, realized_pnl_cny: '42.00' } },
+  ] }
+ const value = { ...fixture(), assignment: { ...fixture().assignment, scope: 'strategy-allocated' }, calculation }
+ vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(value)))
+ mount()
+ const table = await screen.findByRole('table', { name: '持仓与目标仓位' })
+ expect(within(table).getByText('1.500000')).toBeVisible()
+ expect(within(table).getByText('历史待核')).toBeVisible()
+ expect(within(table).getByText('159780.SZ')).toBeVisible()
+ expect(within(table).getByTitle('42.00元')).toBeVisible()
+ expect(within(table).getByTitle('50.00元')).toBeVisible()
+ expect(screen.getByText(/手续费按 QMT 当前回报暂记/)).toBeVisible()
+})

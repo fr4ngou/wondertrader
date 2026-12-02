@@ -5,9 +5,11 @@ from pathlib import Path
 import hashlib
 import re
 from time import monotonic, sleep
+from types import SimpleNamespace
 from uuid import UUID
 
 from guanheng_market_client.runtime_status import CollectionStatusPending, read_status_snapshot
+from .operations import _ERRORS
 
 _STATES = {
     'disabled': '未配置', 'new': '待启动', 'starting': '启动中', 'ready': '已就绪',
@@ -22,6 +24,19 @@ _DATA_PHASES = {'constructed': '数据更新尚未开始', 'waiting_source': '�
                 'reading_source': '正在读取策略数据', 'native_refresh': '正在更新策略数据',
                 'published': '策略数据已发布', 'failed': '策略数据更新失败', 'stopped': '策略数据更新已停止'}
 _NOTE = '以下为WT最近发布的状态；当前存活、来源连接、行情时效和策略执行结果需分别核实。'
+
+
+_GROUP_SERVICE_NAMES = ('账户WT', '行情WT', '策略WT', '交易WT',
+                       '历史补齐', '证券资料', '行情采集', '报价查询', '日更批读', '日线与资料', '交易与策略')
+
+
+def public_service_name(label, position):
+    """受控标签可能误填路径或凭据；未知名称按清单位置显示。"""
+    if type(label) is str and label in _COMPONENTS:
+        return _COMPONENTS[label]
+    if label in _COMPONENTS.values() or label in _GROUP_SERVICE_NAMES:
+        return label
+    return f'WT 服务 {position}'
 
 
 def _require(value):
@@ -66,7 +81,40 @@ class RuntimeCurrentFile:
     path: Path
 
 
-def _read_snapshot(path, deadline, max_bytes=65536):
+def catalog_instances(filename, primary):
+    """解析原只读实例清单；单行身份无效以空配置返回，供调用者按成员告警。"""
+    path = Path(filename)
+    _require(path.is_absolute())
+    value = read_status_snapshot(path).value
+    _require(set(value) == {'schema', 'instances'} and value['schema'] == 'guanheng.wt-instance-catalog.v1')
+    items = value['instances']
+    _require(type(items) is list and len(items) <= 7)
+    fields = {'wt_status_file', 'wt_control_id', 'wt_instance_id', 'wt_configuration_sha256'}
+    seen = set()
+    if primary is not None:
+        seen.add(primary.path if isinstance(primary, RuntimeCurrentFile) else primary.instance_id)
+    names, rows = {'账户WT'}, []
+    for position, item in enumerate(items, 1):
+        name = public_service_name(item.get('label') if isinstance(item, dict) else None, position)
+        if name in names:
+            name = f'WT 服务 {position}'
+        names.add(name)
+        try:
+            _require(isinstance(item, dict) and set(item) in (fields | {'label'}, {'label', 'wt_current_file'}))
+            if 'wt_current_file' in item:
+                _require(isinstance(item['wt_current_file'], str) and Path(item['wt_current_file']).is_absolute())
+            config = RuntimeObservationConfig.from_settings(SimpleNamespace(**item))
+            _require(config is not None)
+            identity = config.path if isinstance(config, RuntimeCurrentFile) else config.instance_id
+            _require(identity not in seen)
+            seen.add(identity)
+        except (ValueError, TypeError):
+            config = None
+        rows.append((name, config))
+    return rows
+
+
+def _read_snapshot(path, deadline, max_bytes=65536, *, retry_pending=True):
     """沿原SDK句柄与同一次截止处理发布替换，不回退到旧文件或旧身份。"""
     while True:
         if monotonic() >= deadline:
@@ -75,6 +123,8 @@ def _read_snapshot(path, deadline, max_bytes=65536):
             snapshot = read_status_snapshot(path, max_bytes)
             break
         except CollectionStatusPending:
+            if not retry_pending:
+                raise
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise TimeoutError('WT状态读取超过本次时间') from None
@@ -84,15 +134,14 @@ def _read_snapshot(path, deadline, max_bytes=65536):
     return snapshot
 
 
-def resolve_runtime_configuration(configuration, deadline):
+def resolve_runtime_configuration(configuration, deadline, *, retry_pending=True):
     """每次业务读取入口解析一次CURRENT，后续根/结果复核共用同一四身份。"""
     if not isinstance(configuration, RuntimeCurrentFile):
         return configuration
-    value = _read_snapshot(configuration.path, deadline, 65536).value
+    value = _read_snapshot(configuration.path, deadline, 65536, retry_pending=retry_pending).value
     fields = {'wt_status_file', 'wt_control_id', 'wt_instance_id', 'wt_configuration_sha256'}
     _require(type(value) is dict and set(value) == fields | {'schema'}
              and value['schema'] == 'guanheng.wt-current.v1')
-    from types import SimpleNamespace
     result = RuntimeObservationConfig.from_settings(SimpleNamespace(**{key: value[key] for key in fields}))
     _require(isinstance(result, RuntimeObservationConfig))
     return result
@@ -170,6 +219,8 @@ def _failure_details(name, value):
     code = value.get('error_code')
     if type(code) is str and code == 'stop_timeout':
         return label + '停止超时' + ('，已使用强制回收' if value['forced'] else '')
+    if isinstance(code, str) and code in _ERRORS:
+        return label + '：' + _ERRORS[code] + ('，已使用强制回收' if value['forced'] else '')
     if value['forced']:
         return label + '报告过强制回收，正常关闭资格待核查'
     return None
@@ -206,17 +257,19 @@ def _component_issue(name, value, first):
                 action='由维护人员核对该服务的原停止记录和资源回收结果，保留原运行身份。')
 
 
-def read_runtime_snapshot(configuration, deadline):
+def read_runtime_snapshot(configuration, deadline, *, check_health=False):
     """内部共享读取边界：核固定运行身份及已声明组件，返回同句柄SDK快照。"""
     _require(configuration is not None)
-    configuration = resolve_runtime_configuration(configuration, deadline)
-    snapshot = _read_snapshot(configuration.path, deadline)
+    # 多服务健康轮询遇到 Windows 原子替换共享冲突时做短暂有界重试，避免单毫秒替换瞬间误报失活。
+    snapshot_deadline = min(deadline, monotonic() + 0.15) if check_health else deadline
+    configuration = resolve_runtime_configuration(configuration, snapshot_deadline)
+    snapshot = _read_snapshot(configuration.path, snapshot_deadline)
     value = snapshot.value
     _require(value.get('schema') == 'guanheng.wt-runtime-status.v1'
              and value.get('control_id') == configuration.control_id
              and value.get('instance_id') == configuration.instance_id
              and value.get('configuration_sha256') == configuration.configuration_sha256
-             and type(value.get('pid')) is int and 0 < value['pid'] < 2**32)
+             and (check_health or type(value.get('pid')) is int and 0 < value['pid'] < 2**32))
     _published_state(value)
     components = value.get('components')
     _require(type(components) is dict and bool(components))
@@ -311,14 +364,14 @@ def observe_runtime(configuration, deadline):
     names = [name for name in _COMPONENTS if name in components]
     names.extend(name for name in components if name not in _COMPONENTS)
     runtime['components'] = []
-    for name in names:
+    for index, name in enumerate(names):
         component = components[name]
         published = _published_state(component, component=True)
         if name == 'execution' and value['state'] == 'ready':
             startup = execution_startup_status(component)
             if startup is not None:
                 published['label'] = startup['label']
-        runtime['components'].append(dict(name=name, display_name=_COMPONENTS.get(name, '其他运行组件'),
+        runtime['components'].append(dict(name=name if name in _COMPONENTS else f'other_{index}', display_name=_COMPONENTS.get(name, '其他运行组件'),
             **published, issue=_component_issue(name, component, first),
             data=_analysis_data(component) if name == 'analysis_window' else None,
             execution_control=_execution_control(configuration, value, deadline) if name == 'execution' else None))

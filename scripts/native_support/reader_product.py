@@ -151,7 +151,8 @@ def main():
         commands.append(dict(argv=argv, log=name))
         save(work / "COMMANDS.json", commands)
         native.run(argv, env=env, cwd=work, log=work / name,
-                   timeout=remaining(deadline, "command launch: " + name), private_console=True)
+                   timeout=remaining(deadline, "command launch: " + name), private_console=True,
+                   require_full_output=False)
         remaining(deadline, "command returned: " + name)
 
     if args.writer_lifecycle:

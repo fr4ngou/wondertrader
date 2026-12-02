@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from itertools import chain
 
 from ..guanheng_market_client.source_history import source_selection_metadata, validate_source_data
 
@@ -10,7 +11,7 @@ class SourceSelectionConflict(ValueError):
     """最终选择中同分钟原值冲突，调用方保留原根并显式报告。"""
 
 
-def select_sources(batches, request, *, preferred_ranges=()):
+def select_sources(batches, request, *, preferred_ranges=(), fallback=()):
     """默认同分钟差异保持冲突；仅已验证完整闭合日可显式选择其固定数据版本。"""
     if type(preferred_ranges) not in (tuple, list):
         raise ValueError('source preferred ranges invalid')
@@ -21,7 +22,8 @@ def select_sources(batches, request, *, preferred_ranges=()):
             raise ValueError('source preferred range identity invalid')
     selected = {}
     conflicts = set()
-    for data in batches:
+    for data, fills_only in chain(((data, False) for data in batches),
+                                  ((data, True) for data in fallback)):
         validate_source_data(data, request)
         pieces = data.get('provenance')
         piece = 0
@@ -38,7 +40,7 @@ def select_sources(batches, request, *, preferred_ranges=()):
             if versions and metadata['dataset_version'] not in versions:
                 continue
             if minute in selected:
-                if selected[minute][0] != bar:
+                if not fills_only and selected[minute][0] != bar:
                     conflicts.add(minute)
             else:
                 selected[minute] = (bar, metadata)

@@ -19,6 +19,11 @@ from .price_quality import PriceRangeQuality
 from .qmt_dat_layout import MAGIC, RECORD_BYTES, DATASET_VERSION, COUNTERS
 
 SHANGHAI=timezone(timedelta(hours=8))
+_SECONDS_PER_DAY = 24 * 60 * 60
+_SHANGHAI_OFFSET = int(SHANGHAI.utcoffset(None).total_seconds())
+_EPOCH_DATE = date(1970, 1, 1)
+_MINUTE_FIRST_SECOND = (date(1992, 1, 1) - _EPOCH_DATE).days * _SECONDS_PER_DAY - _SHANGHAI_OFFSET
+_MINUTE_END_SECOND = (date(2100, 1, 1) - _EPOCH_DATE).days * _SECONDS_PER_DAY - _SHANGHAI_OFFSET
 MAX_FILE_BYTES=268435456
 DEFAULT_TOTAL_ROWS=10000000
 
@@ -128,6 +133,10 @@ def _record_values(raw, offset):
 def _export_one(root,symbol,csv_path,max_rows,max_input_bytes,block_records,period='1m',*,from_date=None,to_date=None,max_scan_rows=None,
                 dates=None,consume=None,check=lambda:None):
     start,end,selection=_date_window(from_date,to_date)
+    first_day = (start - _EPOCH_DATE).days if start is not None else None
+    last_day = (end - _EPOCH_DATE).days if end is not None else None
+    wanted_days = {(day - _EPOCH_DATE).days for day in dates} if dates is not None else None
+    daily = period == '1d'
     code,market=symbol.split('.')
     directory_name,unused,unused2,unused3=_period(period)
     directory=root/market/directory_name;_ordinary(root/market,True);_ordinary(directory,True)
@@ -169,13 +178,18 @@ def _export_one(root,symbol,csv_path,max_rows,max_input_bytes,block_records,peri
             for offset in range(0,size,RECORD_BYTES):
                 seconds=struct.unpack_from('<I',block,offset)[0]
                 _need(seconds%60==0 and (previous is None or seconds>previous),'minute_order')
-                label=datetime.fromtimestamp(seconds,SHANGHAI)
-                # 日线日期范围由uint32纪元秒及零点+08标签推出；分钟沿原范围。
-                _need(period=='1d' or 1992<=label.year<=2099,'timestamp')
-                if period=='1d':_need(not (label.hour or label.minute or label.second),'timestamp')
+                # 所有标签仍按北京时间验证，区间外记录只省略时间对象转换。
+                local_seconds = seconds + _SHANGHAI_OFFSET
+                if daily:
+                    _need(local_seconds % _SECONDS_PER_DAY == 0, 'timestamp')
+                else:
+                    _need(_MINUTE_FIRST_SECOND <= seconds < _MINUTE_END_SECOND, 'timestamp')
                 previous=seconds;observed+=1
-                if (start is not None and label.date()<start) or (end is not None and label.date()>end):continue
-                if dates is not None and label.date() not in dates:continue
+                local_day = local_seconds // _SECONDS_PER_DAY
+                if (first_day is not None and local_day < first_day or last_day is not None and local_day > last_day
+                        or wanted_days is not None and local_day not in wanted_days):
+                    continue
+                label=datetime.fromtimestamp(seconds,SHANGHAI)
                 _need(selected<max_rows,'budget')
                 prices,volume,amount=_record_values(block,offset)
                 op,high,low,close=prices
@@ -227,23 +241,42 @@ def read_cache_dates(cache_root,symbol,days,*,period,check):
     return rows,evidence['source_sha256']
 
 
-def read_minute_grid(cache_root, symbol, grid, *, check):
-    """按WT完整交易日标签读一个连续DAT区间；摘要只绑定本次固定片段。"""
+def _minute_dat_path(cache_root, symbol):
     root = _root(cache_root)
     code, market = _symbol(symbol).split('.')
     directory = root / market / _period('1m')[0]
     _ordinary(directory.parent, True)
     _ordinary(directory, True)
-    source = directory / (code + '.DAT')
+    return directory / (code + '.DAT')
+
+
+def _minute_dat_stamp(info):
+    return f'{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}'
+
+
+def minute_dat_stamp(cache_root, symbol):
+    """取得配置目录下当前分钟文件的指纹，供维护扫描判断是否需要重读。"""
+    return _minute_dat_stamp(_ordinary(_minute_dat_path(cache_root, symbol)))
+
+
+def read_minute_grid(cache_root, symbol, grid, *, check):
+    """读交易时段内实际有效的DAT分钟；摘要绑定本次读到的原始片段。"""
+    rows, digest, _ = read_stamped_minute_grid(cache_root, symbol, grid, check=check)
+    return rows, digest
+
+
+def read_stamped_minute_grid(cache_root, symbol, grid, *, check):
+    """返回有效分钟、原始片段摘要及稳定文件指纹；读取期间发生追加时仍交付核过的片段。"""
+    source = _minute_dat_path(cache_root, symbol)
     before = _ordinary(source)
-    _need(8 <= before.st_size <= MAX_FILE_BYTES and (before.st_size - 8) % RECORD_BYTES == 0, 'layout')
     _need(bool(grid))
-    count = (before.st_size - 8) // RECORD_BYTES
     check()
     with source.open('rb') as stream:
         opened = os.fstat(stream.fileno())
-        _need(_same_file(before, opened), 'source_changed')
-        _need(stream.read(8) == MAGIC, 'layout')
+        identity = (opened.st_dev, opened.st_ino)
+        _need((before.st_dev, before.st_ino) == identity, 'source_changed')
+        _need(8 <= opened.st_size <= MAX_FILE_BYTES and stream.read(8) == MAGIC, 'layout')
+        count = (opened.st_size - 8) // RECORD_BYTES
 
         def seconds(index):
             stream.seek(8 + index * RECORD_BYTES)
@@ -251,35 +284,49 @@ def read_minute_grid(cache_root, symbol, grid, *, check):
             _need(len(raw) == 4, 'source_changed')
             return struct.unpack('<I', raw)[0]
 
-        if not count or int(datetime.fromtimestamp(seconds(count - 1), SHANGHAI).strftime('%Y%m%d%H%M')) < grid[-1]:
-            return [], None
         expected = [int(datetime.strptime(str(label), '%Y%m%d%H%M').replace(tzinfo=SHANGHAI).timestamp())
                     for label in grid]
         first = bisect_left(range(count), expected[0], key=seconds)
+        end = bisect_left(range(first, count), expected[-1] + 1, key=seconds) + first
+        if first == end:
+            return [], None, None
         check()
-        if first + len(expected) > count:
-            return [], None
         stream.seek(8 + first * RECORD_BYTES)
-        raw = stream.read(len(expected) * RECORD_BYTES)
-        _need(len(raw) == len(expected) * RECORD_BYTES, 'source_changed')
-        if (first and seconds(first - 1) >= expected[0]
-                or first + len(expected) < count and seconds(first + len(expected)) <= expected[-1]):
-            return [], None
-        rows = []
-        for index, stamp in enumerate(expected):
-            offset = index * RECORD_BYTES
-            if struct.unpack_from('<I', raw, offset)[0] != stamp:
-                return [], None
-            prices, volume, amount = _record_values(raw, offset)
-            rows.append((stamp * 1000, *(value / 1000.0 for value in prices), volume, amount))
-        # 写入端可能尚未提交新mtime；再核本次只读片段，仍只读取目标日。
+        raw = stream.read((end - first) * RECORD_BYTES)
+        _need(len(raw) == (end - first) * RECORD_BYTES, 'source_changed')
+        expected_set = set(expected)
+        selected = {}
+        previous = -1
+        for offset in range(0, len(raw), RECORD_BYTES):
+            stamp = struct.unpack_from('<I', raw, offset)[0]
+            _need(stamp >= previous, 'order')
+            duplicate = stamp == previous
+            previous = stamp
+            if stamp not in expected_set:
+                continue
+            if duplicate:
+                selected.pop(stamp, None)  # 同标签重复时留缺口，继续读取其他分钟。
+                continue
+            try:
+                prices, volume, amount = _record_values(raw, offset)
+            except CacheExportError:
+                continue  # 数量或价格坏值只影响当前分钟。
+            selected[stamp] = (stamp * 1000, *(value / 1000.0 for value in prices), volume, amount)
+        rows = list(selected.values())
+        # QMT 可继续追加其他日期。重读目标片段和边界，只拒绝与本次数据有关的变化。
+        stream.seek(0)
+        _need(stream.read(8) == MAGIC, 'source_changed')
         stream.seek(8 + first * RECORD_BYTES)
         _need(stream.read(len(raw)) == raw, 'source_changed')
-        after, current = os.fstat(stream.fileno()), _ordinary(source)
-        _need(_stamp(after) == _stamp(opened) and _stamp(current) == _stamp(before)
-              and _same_file(current, after), 'source_changed')
+        current = _ordinary(source)
+        _need((current.st_dev, current.st_ino) == identity, 'source_changed')
+        if ((first and seconds(first - 1) >= expected[0])
+                or (8 + end * RECORD_BYTES + 4 <= current.st_size and seconds(end) <= expected[-1])):
+            raise CacheExportError('source_changed')
+        opened_stamp = _minute_dat_stamp(opened)
+        file_stamp = opened_stamp if opened_stamp == _minute_dat_stamp(current) else None
     check()
-    return rows, hashlib.sha256(MAGIC + raw).hexdigest()
+    return rows, hashlib.sha256(MAGIC + raw).hexdigest(), file_stamp
 
 
 def _select_cache(root,symbols,all_cache):

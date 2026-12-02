@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -70,6 +71,45 @@ def regional_response(market, day):
                RZYE=8*multiplier, RZMRE=2*multiplier, RZCHE=3*multiplier,
                RZJME=-multiplier, RQYE=multiplier, RZRQYE=9*multiplier)
     return dict(success=True, code=0, result=dict(count=1,pages=1,data=[row]))
+
+
+def test_margin_report_prefetch_preserves_unfinished_regional_fallback(tmp_path):
+    from integrations.guanheng.market_supplement_capture import collect_supplement
+
+    class MarginFetch(FrozenFetch):
+        allowed_hosts = (MARGIN_REGIONAL_HOST,)
+
+        def get(self, url, params=None, referer=None):
+            self.budget.request()
+            self.calls.append(params)
+            if url.endswith('/details2'):
+                return json.dumps(regional_response(params['mkt'], params['fd'])).encode()
+            day = next(d for d in DAYS if d in params['filter'])
+            result = regional_response('sh', day)
+            if day == DAYS[-1]:
+                result['result']['data'][0]['RZMRE'] = 'bad'
+            return json.dumps(result).encode()
+
+    metric = 'margin_summary_fin_buy'
+    targets = plan((metric, MARGIN_DAILY_SUMMARY), required=False)
+    work = tmp_path / 'work'
+    objects = ContentStore(tmp_path / 'raw')
+    prefetch = MarginFetch()
+    prefetch.budget.max_requests = 1
+    def capture(fetch, transport, *, reports_only=False):
+        return collect_supplement(targets, DAYS[-1], DAYS, work, objects=objects, fetch=fetch,
+            qmt_transport=transport, calendar_coverage=(DAYS[0], DAYS[-1]), deadline=time.monotonic()+20,
+            reports_only=reports_only)
+
+    capture(prefetch, None, reports_only=True)
+    state = json.loads((work / 'STATE.json').read_bytes())
+    assert state['report_preparation']['gaps'][f'{DAYS[-1]}|{metric}|{MARGIN_DAILY_SUMMARY}'] == 'request_budget_exceeded'
+    full = MarginFetch()
+    descriptor = capture(full, QmtTransport())
+    result = json.loads(Path(descriptor['path']).read_bytes())
+    assert result['complete']
+    assert {call['mkt'] for call in full.calls if call.get('fd') == DAYS[-1]} == {'sh', 'sz', 'bj'}
+    assert next(row['value'] for row in result['rows'] if row['date'] == DAYS[-1]) == '12'
 
 
 def test_margin_regional_requires_every_market_and_retains_prior_exact_summary(tmp_path):

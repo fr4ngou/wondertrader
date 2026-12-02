@@ -139,7 +139,7 @@ def create_app(runtime, *, http_keys):
                     message=RetainedHostRequest('retention.status')
                 else:
                     parts=path.split('/')
-                    if request.method!='POST' or len(parts)!=3 or parts[0]!='read-results' or parts[2] not in ('lookup','consumed'):
+                    if request.method!='POST' or len(parts)!=3 or parts[0]!='read-results' or parts[2] not in ('lookup','consumed','wait'):
                         return render(error(400,'invalid_arguments'))
                     message=RetainedHostRequest('retention.'+parts[2],raw,request_id=parts[1])
             else:

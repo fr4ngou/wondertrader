@@ -17,18 +17,20 @@ STATUS_HEARTBEAT_SECONDS = 1.0
 
 
 def _encode(value):
-    raw = json.dumps(value, ensure_ascii=True, allow_nan=False,
-                     sort_keys=True, separators=(',', ':')).encode('ascii')
-    if not 0 < len(raw) <= MAX_SNAPSHOT_BYTES:
-        raise ValueError('runtime snapshot exceeds read capacity')
-    return raw
+    # 读端只认完整合规的快照。坏数据或超额只舍弃本轮，保留原状态和发布时间。
+    try:
+        raw = json.dumps(value, ensure_ascii=True, allow_nan=False,
+                         sort_keys=True, separators=(',', ':')).encode('ascii')
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return None
+    return raw if len(raw) <= MAX_SNAPSHOT_BYTES else None
 
 
 class SnapshotPublisher:
     """串行接收最新状态，每次只尝试一次原子发布，不等待、不重试或延长原业务D。
 
     只有WinError32/33表示本轮暂缺；既有status保留原字节，下一正常周期提交最新值。
-    所有其它编码/文件异常原样传播，由原Runtime失败收口及安全诊断处理。
+    其它编码/文件异常由调用者按观察或控制职责处理。
     """
     def __init__(self, directory, *, replace):
         self.target = Path(directory) / 'status.json'  # 可重建展示投影；严格控制收据由原入口独立发布。
@@ -43,8 +45,9 @@ class SnapshotPublisher:
         return self._candidate if self._pending else None
 
     def publish(self, value):
-        """一次提交最新值；True表示可见，False仅表示本轮32/33共享冲突。"""
-        return self.publish_bytes(_encode(value))
+        """尝试发布完整状态；坏数据、超额或共享冲突时保留上次可读快照。"""
+        raw = _encode(value)
+        return raw is not None and self.publish_bytes(raw)
 
     def publish_bytes(self, raw):
         """发布由本模块验证过的不可变快照字节。"""
@@ -75,8 +78,8 @@ class SnapshotPublisher:
 
 class BackgroundSnapshotPublisher:
     """常态只提交最新快照，首份和停止快照沿监督入口同步发布。"""
-    def __init__(self, publisher, *, initial_published=None):
-        self._publisher = publisher  # 初始发布结束后，普通写入只归工作线程。
+    def __init__(self, publish_bytes, *, initial_published=None):
+        self._publish_bytes = publish_bytes  # 初始发布结束后，普通写入只归工作线程。
         self._initial_published = None if initial_published is None else _encode(initial_published)  # 已发布的首帧。
         self._initial_time = time.monotonic()  # 首帧发布和工作线程交接时点。
         self._condition = threading.Condition()  # 只保护候选和回执；持锁期间不写盘。
@@ -92,6 +95,8 @@ class BackgroundSnapshotPublisher:
         with self._condition:
             if self._failure is not None:
                 raise self._failure
+            if raw is None:
+                return
             self._pending = raw
             self._condition.notify()
 
@@ -107,7 +112,7 @@ class BackgroundSnapshotPublisher:
                 now = time.monotonic()
                 if raw == last_published and now - published_at < STATUS_HEARTBEAT_SECONDS:
                     continue
-                if self._publisher.publish_bytes(raw):
+                if self._publish_bytes(raw):
                     last_published, published_at = raw, time.monotonic()
         except Exception as error:
             with self._condition:

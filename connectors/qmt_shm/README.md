@@ -1,18 +1,18 @@
 # QMT SHM 独立只读连接包
 
-新电脑部署入口：[通信架构与配对入门](../../docs/runbooks/qmt-connection-onboarding.md)。可填写模板位于 [examples/qmt-trade-config.example.json](examples/qmt-trade-config.example.json) 和 [examples/qmt-operation-policy.example.json](examples/qmt-operation-policy.example.json)，使用虚构账户并关闭交易写入；实际运行资格按对应部署验收核实。下文旧阶段版本与验收范围按各段对应记录阅读。
+新电脑部署入口：[执行模块](../../docs/modules/execution.md) 与 [运行与运维手册](../../docs/runbooks/runtime-operations.md)。可填写模板位于 [examples/qmt-trade-config.example.json](examples/qmt-trade-config.example.json) 和 [examples/qmt-operation-policy.example.json](examples/qmt-operation-policy.example.json)，使用虚构账户并关闭交易写入；实际运行资格按对应部署验收核实。下文旧阶段版本与验收范围按各段对应记录阅读。
 
-交易开发状态：原委托关联、原生C++客户端及显式account2.0运输已接通；STQ-P7现复用唯一金融mapper，将完整token证明恢复为WT原EntrustID/UserTag，external/unresolved保留真实金融批次。529项兼容回归、六组原生CTest（57身份与128旧金融场景）及真实共享内存闭环通过。标准TraderQMT生产Factory/SPI、消费恢复、正式独立安装及真实券商交易继续开发；已安装只读入口保持。详见[标准插件规格](../../docs/specs/native-qmt-standard-trader.md)和[账户身份验证](../../docs/evidence/2026-10-24-qmt-account-identity.md)。
+交易开发状态：原委托关联、原生C++客户端及显式account2.0运输已接通；STQ-P7现复用唯一金融mapper，将完整token证明恢复为WT原EntrustID/UserTag，external/unresolved保留真实金融批次。529项兼容回归、六组原生CTest（57身份与128旧金融场景）及真实共享内存闭环通过。标准TraderQMT生产Factory/SPI、消费恢复、正式独立安装及真实券商交易继续开发；已安装只读入口保持。详见 [执行与容错规格](../../docs/specs/execution-fault-recovery.md)。
 
 控制2静态定义由终端外构建工具生成：在仓库根执行`python -B scripts/generate_qmt_trade_control.py`，校验执行`python -B scripts/generate_qmt_trade_control.py --check`。工具读取固定base1.0和差异JSON，精确保留uint64及原base摘要，生成Agent包内control_wire_trade.py；QMT运行阶段只使用嵌入源码，不读取协议文件。修改消息字段先更新QST，生成后验证默认旧版本拒绝新包及各版本原截止/ACK行为。
 
-当前源码为Agent 0.1.0a3／Host 0.1.0a4开发候选，支持显式v3账户组合profile及QSW-R12无文件策略。独立安装、目标Python3.6.8和合成共享内存证据见[内存接入记录](../../docs/evidence/2026-10-23-qmt-memory-entry.md)；真实券商终端、账户与生产资格分别验收，order_ready=false保持。开发候选以完整源码及安装摘要区分，版本号本身不转授资格。
+当前源码为Agent 0.1.0a3／Host 0.1.0a4开发候选，支持显式v3账户组合profile及QSW-R12无文件策略。独立安装与目标Python3.6.8说明见 [运行与运维手册](../../docs/runbooks/runtime-operations.md)；真实券商终端、账户与生产资格分别验收，order_ready=false保持。开发候选以完整源码及安装摘要区分，版本号本身不转授资格。
 
-内部私有制品：`Private :: Do Not Upload`。保留原源码头和来源摘要；用户授权内部迁入，不推断公开再分发许可。唯一行为要求见[QSW](../../docs/specs/qmt-shm-wt-binding.md)。
+内部私有制品：`Private :: Do Not Upload`。保留原源码头和来源摘要；用户授权内部迁入，不推断公开再分发许可。行为要求见 [执行与容错规格](../../docs/specs/execution-fault-recovery.md)。
 
 `agent/`发行`guanheng-qmt-shm-agent`，Python3.6.8+、仅标准库；`host/`发行`guanheng-qmt-shm-host`，Python3.10+、独立锁定Agent及HTTP/DTO依赖。实际版本资格按冻结安装证据核实。Host在终端外运行；旧shm模式由策略从受管Agent目录加载，新builtin-shm模式由QMT加载完整生成策略正文，Agent目录只作终端外冻结/验证来源。构建、运行和维护都不依赖旧`qmt_platform`、旧`qmt_agent`、旧venv、PostgreSQL或Docker。
 
-Agent a2 / Host a3显式允许`market.full_tick`或`market.history_1m`与base control 1.0，要求见[QH](../../docs/specs/qmt-shm-history.md)。保留原Session、SHM帧/环、ACL和可靠CALL/REPLY/ACK。账户、下载、订阅、订单、撤单及扩展control版本不可用；`order_ready=false`。运输不解释行情量/额单位，券商登录、实时性和交易资格分别验证。
+Agent a2 / Host a3显式允许`market.full_tick`或`market.history_1m`与base control 1.0，历史与行情边界见 [行情与历史数据模块](../../docs/modules/market-data.md)。保留原Session、SHM帧/环、ACL和可靠CALL/REPLY/ACK。账户、下载、订阅、订单、撤单及扩展control版本不可用；`order_ready=false`。运输不解释行情量/额单位，券商登录、实时性和交易资格分别验证。
 
 full_tick-only保持原v1完整profile及原字节。启用history必须在Host配置和Agent bootstrap显式增加`read_profile_version=qmt.read-profile.v2`和`operation_profiles`，每项精确包含policy_id/policy_version/execution_timeout_ms/limits；操作集合排序唯一，global timeout等于各项最大值。history limits明确schema/max_calendar_days/max_rows/max_data_bytes，联合实际result/frame/control/HTTP/Journal额度。共用标准库read_capabilities拥有这些准入规则，返回独立普通dict；v2所有入口传实际max_result_bytes，缺少上下文拒绝。
 
@@ -40,7 +40,7 @@ full_tick-only保持原v1完整profile及原字节。启用history必须在Host�
 
 新内存入口的SDK元数据由外部构建/维护阶段在实际目标解释器采集，字段与qmt.memory-sdk.v1严格一致；配对生成器不自动启动解释器。许可、实际解释器/DLL和源码摘要不符即拒绝。v2额外输出CPYTHON-LICENSE.txt和memory_runtime身份；verify从当前安装及目标SDK重建全文并逐字节比较，不能只核manifest自报SHA。
 
-配对输出含私有凭证，创建时即施加当前用户保护DACL；目录/文件独占新建，manifest最后写入。配对会冻结实际Host/Agent源、策略/Host生成字节及私有policy副本；源policy后继修改不会漂移到该配对。验证只读来源字节，生成/验证/检查不启动Host、QMT或SDK，不打开Journal。命令成功只授材料身份一致，`qualified_in_qmt=false`保持。实际加载前沿国信操作手册重新核对本轮制品与接入窗口。
+配对输出含私有凭证，创建时即施加当前用户保护DACL；目录/文件独占新建，manifest最后写入。配对会冻结实际Host/Agent源、策略/Host生成字节及私有policy副本；源policy后继修改不会漂移到该配对。验证只读来源字节，生成/验证/检查不启动Host、QMT或SDK，不打开Journal。命令成功只授材料身份一致，`qualified_in_qmt=false`保持。实际加载前按 [运行与运维手册](../../docs/runbooks/runtime-operations.md) 核对本轮制品与接入窗口。
 
 以下为full_tick的v1配置基线；历史v2和账户v3的显式扩展字段分别沿QH/QAR，不从该基线推断全部能力。
 
@@ -75,7 +75,7 @@ owned Server停止开始即关闭业务准入；shutdown hook在Uvicorn排空HTT
 
 显式交易开发API为`guanheng_qmt_shm.trade_bootstrap.build_trade_runtime(config, credentials=...)`，请求值为`guanheng_qmt_shm.trade_bound.HostTradeRequest`。Host配置在完整v4私有配置上另给`event_storage`与`event_poll_seconds`；源策略继续使用原交易配置，不接收Host存储预算。工厂默认采用已核GetTickCount64时钟，构造只取得通信存储owner，启动和关闭仍由同一Server负责。旧CLI run/check/pair及旧build_runtime继续拒绝v4，交易安装材料尚待另行贯通。
 
-交易认证出口为GET `/internal/v1/trade-status`、POST `/internal/v1/trade-commands`、GET `/internal/v1/trade-commands/{UUID}`、POST `/internal/v1/trade-events`及POST `/internal/v1/trade-order-lookup`。提交保留原业务截止；相同命令重取原记录，写开关正常关闭不影响原结果查询。原委托查找只接收原WT二元身份或完整token，撤单使用已持久真实回报证明，不提供裸broker号全局认领。源结果未知、柜台接受与WT实际应用分别记录，HTTP200仅表示成功读取已保存事实。事件原文保存在同一通信SQLite，源确认不删除记录；无第二套账户、订单或持仓账本。字段、预算、阶段和错误以[QST-R18至R21](../../docs/specs/qmt-shm-trading.md)为准。
+交易认证出口为GET `/internal/v1/trade-status`、POST `/internal/v1/trade-commands`、GET `/internal/v1/trade-commands/{UUID}`、POST `/internal/v1/trade-events`及POST `/internal/v1/trade-order-lookup`。提交保留原业务截止；相同命令重取原记录，写开关正常关闭不影响原结果查询。原委托查找只接收原WT二元身份或完整token，撤单使用已持久真实回报证明，不提供裸broker号全局认领。源结果未知、柜台接受与WT实际应用分别记录，HTTP200仅表示成功读取已保存事实。事件原文保存在同一通信SQLite，源确认不删除记录；无第二套账户、订单或持仓账本。字段、预算、阶段和错误以 [执行与容错规格](../../docs/specs/execution-fault-recovery.md) 为准。
 
 使用签名`GET /internal/v1/read-binding`取得实际Session绑定和完整profile原字节；来源SHA包含原control_profile。POST只提交一次，未知送达保留原request_id并GET原结果。Journal持久保存原body、语义摘要、准入/派发/结果三绑定和原终态；发送前先提交dispatching，原终态与result_binding提交后才ACK。重启不重发dispatching；旧queued不能迁到新Host/channel，旧终态继续保留原身份。无绑定旧记录为`legacy_unqualified`，GET可审计、POST不补当前绑定。
 
@@ -85,13 +85,13 @@ owned Server停止开始即关闭业务准入；shutdown hook在Uvicorn排空HTT
 
 `source-manifest.json`记录精确旧文件SHA、改动类别及新增模块；旧路径仅是静态来源，不是运行依赖。`protocol/`保留原两份公开协议JSON，原生成器只作为来源摘要，不在新包安装/运行时执行。
 
-测试入口为`tests/integration/qmt_shm_package`及`tests/integration/qmt_shm_builtin_transport`。隔离测试使用新wheel、新安装和合成Context，包含真实Win32映射/故障、HTTP全链及独立Python3.6.8。真实源012原件保持，只授当次源端full_tick；本仓新制品真实终端、WT C++接线、实际单位、账户、历史、RT、交易与生产分别验收。运维正文由仓库国信操作/维护/排障手册拥有。
+测试入口为`tests/integration/qmt_shm_package`及`tests/integration/qmt_shm_builtin_transport`。隔离测试使用新wheel、新安装和合成Context，包含真实Win32映射/故障、HTTP全链及独立Python3.6.8。真实源012原件保持，只授当次源端full_tick；本仓新制品真实终端、WT C++接线、实际单位、账户、历史、RT、交易与生产分别验收。安装与故障排查见 [运行与运维手册](../../docs/runbooks/runtime-operations.md) 与 [故障处理规范](../../docs/runbooks/incidents.md)。
 
 
 ## 显式常驻只读API
 
 QSW-R20提供开发中的build_read_service(config, credentials=..., reconnect_seconds=...)及ReconnectingReadAgent(..., enabled=True, reconnect_seconds=...)。它们复用原单连接实现、同路径通信Journal和原ContextInfo线程；首个对端可以晚于原连接窗口到达，运输断开后仅在旧owner关闭确认后重建并重新认证。
 
-原build_runtime、CLI与pair/verify仍保持单连接生成方式。本API的合成测试不表示现有磁盘策略、安装包或系统登录自动启动已切换；后续需接入生成器、独立安装与统一启动入口，实际终端常驻另外验收。只读恢复不启用交易自动恢复，明确识别的认证/资源故障停止重试。完整职责和源码接缝见[常驻模块](../../docs/modules/qmt-connection-lifecycle.md)。
+原build_runtime、CLI与pair/verify仍保持单连接生成方式。本API的合成测试不表示现有磁盘策略、安装包或系统登录自动启动已切换；后续需接入生成器、独立安装与统一启动入口，实际终端常驻另外验收。只读恢复不启用交易自动恢复，明确识别的认证/资源故障停止重试。完整职责和源码接缝见 [执行模块](../../docs/modules/execution.md)。
 
-显式历史缓存补齐使用独立v6开发入口，固定注入QMT全局download_history_data，复用原认证SHM、队列、Host bound Journal及常驻owner；原默认入口保持关闭。接口、预算、未知结果和离线配对见[历史补齐模块](../../docs/modules/qmt-history-preparation.md)，实际终端资格由操作owner另外验收。
+显式历史缓存补齐使用独立v6开发入口，固定注入QMT全局download_history_data，复用原认证SHM、队列、Host bound Journal及常驻owner；原默认入口保持关闭。接口、预算、未知结果和离线配对见 [行情与历史数据模块](../../docs/modules/market-data.md)，实际终端资格由操作owner另外验收。

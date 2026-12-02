@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 import math
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP, localcontext
 import sys
 from threading import RLock, local
@@ -269,6 +269,8 @@ class AttributionCoordinator:
         self._clock, self._utcnow = clock, utcnow
         self._broker_query_observation = broker_query_observation  # 生产使用现有后台日志队列。
         self._lock, self._metadata, self._plan = RLock(), {}, None
+        self._target_prices = {}  # 从本次策略setter到原WT完整合并提交的共同报价。
+        self._internal_waiting = {}  # 对向归属未完成的证券及可重评原因。
         self._seen_strategies, self._merged, self._armed = set(), {}, False
         self._native_targets = {}  # 原Local保留的每证券原目标。全量提交中省略的证券不授新准入。
         self._has_commit = False  # 本代两份策略意图齐备后收到过原WT全量提交。
@@ -390,7 +392,8 @@ class AttributionCoordinator:
             try:
                 self.allocation.observe_account(snapshot, deadline=deadline)
             except AllocationError as error:
-                if error.reason in ('account_position_mismatch', 'account_sellable_mismatch', 'account_freeze_unbound'):
+                if error.reason in ('account_position_mismatch', 'account_sellable_mismatch',
+                                    'account_freeze_unbound', 'account_future_day', 'account_stale'):
                     return error.reason
                 raise
             self._account_fingerprint = fingerprint
@@ -470,21 +473,49 @@ class AttributionCoordinator:
         _need(type(tag) is str and bool(tag), 'attribution_wt_identity_missing')
         return tag
 
-    def _current_plan(self, deadline):
+    def refresh_internal(self, read_prices, *, deadline):
+        """合格账户观察后的自然调度只复查待结转证券。"""
+        if not self._internal_waiting:
+            return
+        self._enter(deadline)
+        try:
+            if self._armed and self._internal_waiting and self._can_settle_internal():
+                self._current_plan(deadline, read_prices(tuple(self._internal_waiting)))
+        finally:
+            self._lock.release()
+
+    def _can_settle_internal(self):
+        # 预览到bind之间仍归原计划。实际成交或冻结变化后，等最新券商观察核同。
+        return (not self._authorizations and not self._broker_projection_needs_account
+                and self._qualified_account is not None
+                and self._qualified_account[1:] == (self._order_revision, self._last_mutating_fill_ms))
+
+    def _current_plan(self, deadline, prices=()):
         intents = self.allocation.current_targets(deadline=deadline)
         observations = {sid: self.allocation.view(sid, deadline=deadline) for sid in self.strategy_ids}
         # 已绑定组、成交、占款或WT目标变化后重评。原意图继续提供策略归属和买入上界。
         fingerprint = repr((intents, tuple((sid, v.positions, v.pending_groups, v.ledger_cash_cny,
                             v.reserved_cash_cny, v.unknown_fee_count) for sid, v in observations.items()),
                             tuple(sorted(self._execution_targets.items()))))
-        if self._plan is None or self._plan[0] != fingerprint:
+        if not self._can_settle_internal():
+            prices = ()
+        price_key = tuple(sorted((p.symbol, p.price_cny, p.qualified, p.participants,
+            tuple(datetime.fromisoformat(p.known_at.replace('Z','+00:00')) >=
+                  datetime.fromisoformat(intents[sid].known_at.replace('Z','+00:00'))
+                  for sid in p.participants if intents.get(sid) is not None)) for p in prices))
+        if (self._plan is None or self._plan[0] != fingerprint
+                or (self._plan[2] != price_key and any(
+                    self._internal_waiting.get(price.symbol) not in (None, 'internal_pending_group')
+                    for price in prices))):
             # 同一目标可经其他目标后再次出现；每次重新生效都要建立新计划，
             # 历史同形计划的剩余份额仍用于核对原组，不能替代当前计划。
             previous_plan_id = None if self._plan is None else self._plan[1]
             plan_id = self._identity(self._control, 'plan', previous_plan_id, fingerprint)
-            result = self.allocation.plan(plan_id, (), deadline=deadline,
+            result = self.allocation.plan(plan_id, prices, deadline=deadline,
                                           execution_targets=self._execution_targets)
-            self._plan = fingerprint, result.plan_id
+            self._plan = fingerprint, result.plan_id, price_key
+            self._internal_waiting = {symbol: reason for symbol, reason in result.blocked_reasons.items()
+                                      if reason != 'pending_group'}
         return self._plan[1]
 
     def _accept_execution_targets(self, deadline):
@@ -526,10 +557,6 @@ class AttributionCoordinator:
             executed = datetime.strptime(str(body['trading_date']), '%Y%m%d').replace(
                 hour=tick//10000000, minute=tick//100000 % 100, second=tick//1000 % 100,
                 microsecond=tick % 1000*1000, tzinfo=ZoneInfo('Asia/Shanghai')).astimezone(timezone.utc)
-            # 柜台成交字段可按整秒取整；保留原时钟，等本机到达该时点后再应用。
-            ahead = executed - datetime.now(timezone.utc)
-            if timedelta(0) < ahead <= timedelta(seconds=1):
-                raise AttributionError('fill_clock_pending')
             settlement = self._settlement(day) if body['side'] == 'buy' else day
             amount = self._source_decimal(body['amount_cny'], '.01')
             applied_new_fill = self.allocation.apply_fill(FillFact(body['trade_id'], command.command_id,
@@ -597,8 +624,7 @@ class AttributionCoordinator:
             reason, recorded = self._record_event_failure(event_id, error, event.deadline)
             # O先于D或插入结果缺归属时，保留原事实等待核查。
             if not recorded or reason not in (
-                    'terminal_missing_fills', 'attribution_command_unmapped', 'attribution_wt_identity_missing',
-                    'fill_clock_pending'):
+                    'terminal_missing_fills', 'attribution_command_unmapped', 'attribution_wt_identity_missing'):
                 raise
             self._reconcile_pending = True
             return 'pending'
@@ -802,8 +828,12 @@ class AttributionCoordinator:
                     if previous is None or previous.intent_id != intent_id:
                         self._armed = False  # 首setter前的新意图须等原WT合并commit，旧已绑定组仍继续原责任。
                 self._seen_strategies.add(sid)
+                self._target_prices.update((price.symbol, price) for price in metadata[4])
             elif event.kind in (2, 3):
+                prices = ()
                 if event.kind == 2:
+                    prices = tuple(self._target_prices.values())
+                    self._target_prices.clear()
                     rows = body['targets']
                     _need(type(rows) is list and len({row['symbol'] for row in rows}) == len(rows), 'attribution_targets')
                     self._merged = {row['symbol']: self._quantity(row['quantity']) for row in rows}
@@ -817,7 +847,7 @@ class AttributionCoordinator:
                     self._native_targets[symbol] = self._merged[symbol] = target
                 self._accept_execution_targets(deadline)
                 if self._armed:
-                    self._current_plan(deadline)
+                    self._current_plan(deadline, prices)
             elif event.kind == 4:
                 if self._broker_projection_needs_account or not self._armed or body['symbol'] not in self._execution_targets:
                     return 0

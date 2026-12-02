@@ -7,8 +7,8 @@ from pathlib import Path
 import time
 from typing import TypedDict
 
-from .auxiliary_store import SOURCES, aware_time, read_capture, validate_key
-from .official_auxiliary import capture, parse_source, source_failure
+from .auxiliary_store import SOURCES, aware_time, validate_key
+from .official_auxiliary import capture, observed_capture, source_failure
 from .source import write_json
 
 
@@ -32,13 +32,14 @@ class SourceCoverage(TypedDict):
 class AuxiliaryRefresh:
     """一个WT owner串行持有；网络失败留下日期和稳定原因，原件保持可读。"""
 
-    def __init__(self, directory, *, seed_directory=None):
+    def __init__(self, directory, *, seed_directory=None, record_cache=None):
         self.directory = Path(directory).resolve()
         self.seed_directory = Path(seed_directory).resolve(strict=True) if seed_directory is not None else None
         if self.seed_directory == self.directory:
             raise ValueError('auxiliary_seed_must_be_readonly')
         self.path = self.directory / 'CONTINUITY.json'
         self.state = {}  # 来源/日期对应的重试与核查时钟；仅本Owner写入。
+        self.record_cache = {} if record_cache is None else record_cache  # 同一Owner的刷新与发布共用已核原件。
         self.directory.mkdir(parents=True, exist_ok=True)
         from guanheng_wt_runtime.__main__ import _InstanceLease
         self._lease = _InstanceLease(self.directory, 'auxiliary')
@@ -71,12 +72,6 @@ class AuxiliaryRefresh:
             self._lease.__exit__(None, None, None)
             self._closed = True
 
-    def _record(self, source, day):
-        record = read_capture(self.directory, source, day, parse_source)
-        if record is None and self.seed_directory is not None:
-            record = read_capture(self.seed_directory, source, day, parse_source)
-        return record
-
     def _save(self):
         write_json(self.path, dict(schema='guanheng.auxiliary-continuity.v1', sources=self.state))
 
@@ -91,6 +86,11 @@ class AuxiliaryRefresh:
             raise ValueError('auxiliary_refresh_capacity')
         active = {source + '/' + day for source in SOURCES for day in days}
         self.state = {key: value for key, value in self.state.items() if key in active}
+        for name in tuple(self.record_cache):
+            path = Path(name)
+            if path.parent.name + '/' + path.stem not in active:
+                del self.record_cache[name]
+
         now = datetime.now(timezone.utc)
         pending = []
         present = {source: [] for source in SOURCES}
@@ -98,7 +98,8 @@ class AuxiliaryRefresh:
             check()
             for source in SOURCES:
                 key = source + '/' + day
-                record = self._record(source, day)
+                record = observed_capture(self.directory, source, day, cache=self.record_cache,
+                                          seed_root=self.seed_directory)
                 if record is not None:
                     present[source].append(day)
                 previous = self.state.get(key, {})

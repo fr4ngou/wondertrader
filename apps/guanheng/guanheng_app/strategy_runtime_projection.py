@@ -350,6 +350,8 @@ def _allocated_strategy(identity,report,definition,symbols,allocation):
         rows.append(dict(symbol=symbol,target_weight=None,theoretical_quantity=None,theoretical_sellable=None,
             pending_target=None,stage_target=None if targets is None else targets.get(symbol),
             broker_quantity=None if p is None else p['quantity'],broker_sellable=None if p is None else p['sellable']))
+        if p is not None and 'position_cost' in p:
+            rows[-1]['position_cost'] = p['position_cost']
     from .strategy_current_auxiliary_projection import project_current_auxiliary
     auxiliary,auxiliary_state,auxiliary_reason=project_current_auxiliary(None,symbols)
     extra=dict(diagnostics=None,diagnostics_state='absent',diagnostics_reason='not_calculated',
@@ -377,6 +379,9 @@ def _allocated_strategy(identity,report,definition,symbols,allocation):
                 row.update(
                     market_value_cny=format(Decimal(quote['price_cny']) * quote['quantity'], 'f'),  # 自有份额乘已核原价，人民币元。
                     market_value_observed_at=quote['observed_at'])  # 该标的原报价时间，带时区。
+    if any('position_cost' in row for row in rows):
+        extra['cost_fee_status'] = ('pending' if allocation['unknown_fee_count'] else
+                                    'provisional' if allocation['provisional_fee_count'] else 'confirmed')
     from .strategy_capital_projection import project_baseline, project_capital_return
     baseline = project_baseline(report.get('capital_baseline'))
     capital_return = None

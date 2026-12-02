@@ -21,6 +21,7 @@ from integrations.guanheng.daily_data_update import run_update, _save, _load
 from integrations.guanheng.data_process_diagnostics import DataFailureDiagnostic
 from integrations.guanheng.daily_data_inputs import prepare_report_inputs, prepare_update
 from integrations.guanheng.daily_input_recovery import observe_input_reads, close_input_discovery, registered_requests
+from integrations.guanheng.daily_gap_plan import GapPlanHistory
 from integrations.guanheng.market_generation import GenerationPublisher, read_fixed, read_generation
 from integrations.guanheng_market_client import strict_json
 
@@ -231,6 +232,24 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
     close_deadline = None
     diagnostic = DataFailureDiagnostic(lambda name, value: _save(directory / name, value),
         control_id=control_id, configuration_sha256=configuration['sha256'], role='daily_data')
+    retry_diagnostic = None
+    retry_date = None
+
+    def publish_status(status):
+        # 展示状态可随下一次变化补发。INDEX、CURRENT 和控制收据继续按原规则提交。
+        try:
+            _save(directory / 'status.json', status)
+        except OSError:
+            pass
+
+    def record_retry_failure(day, phase, failure):
+        nonlocal retry_diagnostic, retry_date
+        if retry_diagnostic is None or retry_date != day:
+            retry_date = day
+            retry_diagnostic = DataFailureDiagnostic(
+                lambda _name, value: _save(directory / 'retry-diagnostic.json', dict(value, market_date=day)),
+                control_id=control_id, configuration_sha256=configuration['sha256'], role='daily_data')
+        retry_diagnostic.capture(phase, failure)
 
     def stopped():
         nonlocal close_deadline
@@ -283,6 +302,7 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                               discovery={},  # 未完成目录迭代及其开始观察的目标日，退出租约前关闭。
                               discovered=set())  # 已完整发现过的根；用于区分待发现与已确认无新槽。
             input_resources.callback(close_input_discovery, read_state)
+            gap_history = GapPlanHistory()
             while not stopped():
                 now = datetime.now(timezone.utc) if clock is None else clock()
                 calendar = _load(config['template']['calendar'])
@@ -341,12 +361,13 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                 except InterruptedError:
                     break
                 except Exception as failure:
+                    record_retry_failure(day, 'input_recovery', failure)
                     input_recovery_failed = True
                     status['state'] = 'update_failed'
                     status['input_recovery_error_type'] = type(failure).__name__  # 原件损坏等明确阻断，未吞成成功。
                     observed_inputs = True
                 if observed_inputs:
-                    _save(directory/'status.json', status)
+                    publish_status(status)
                 entry = index.get(day, {})
                 # 09:00约束新日期首次建任务；已登记任务跨零点或重启后沿原身份立即续接。
                 scheduled = once or bool(entry) or observation_id or (now.astimezone(ZONE).hour, now.astimezone(ZONE).minute) >= (9, 0)
@@ -365,11 +386,24 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                     raise ValueError('daily service continuation flag invalid')
                 continuation=continuation or price_continuation or supplement_refresh or section_refresh or observation_id
                 if scheduled and not input_recovery_failed and (entry.get('state') != 'published'or continuation) and time.monotonic() >= retry_at:
+                    revision = entry.get('revision', 0) + 1 if entry.get('state') == 'published' else None
                     if day not in index and len(index) >= 366:
-                        raise ValueError('daily service retained task capacity')
-                    if entry.get('state')=='published'and continuation:
-                        revision=entry.get('revision',0)+1
-                        if revision>366:raise ValueError('daily service continuation capacity')
+                        capacity_error = 'daily_retained_task_capacity'
+                    elif revision is not None and revision > 366:
+                        capacity_error = 'daily_continuation_capacity'
+                    else:
+                        capacity_error = None
+                    if capacity_error is not None:
+                        # 索引还保存旧请求和未决读取的身份。当前任务延后，既有版本和查询服务继续可用。
+                        status.update(state='update_failed', active_date=day, error_code=capacity_error)
+                        publish_status(status)
+                        if once:
+                            raise ValueError(capacity_error)
+                        retry_at = time.monotonic() + config['retry_seconds']
+                        time.sleep(config['schedule']['poll_seconds'])
+                        continue
+                    status.pop('error_code', None)
+                    if revision is not None:
                         history=[*entry.get('history_requests',[]),entry['request']]
                         entry=dict(
                             **{key:value for key,value in entry.items()if key.startswith('price_') or key=='observation_repair'},
@@ -400,7 +434,11 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                     if observation_id:
                         report_observation_repair(observation_repository, entry['observation_repair'], day)
 
+                    cycle_phase = 'cycle_start'
+
                     def report_phase(phase):
+                        nonlocal cycle_phase
+                        cycle_phase = phase
                         if observation_id and time.monotonic() < deadline and not stopped():
                             repair = entry['observation_repair']
                             if repair.get('phase') != phase:
@@ -413,7 +451,7 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                                                           deadline=deadline, cancelled=stopped)
                     deadline = time.monotonic() + config['cycle_seconds']
                     status.update(state='updating', active_date=day)
-                    _save(directory / 'status.json', status)
+                    publish_status(status)
                     reports = None
                     try:
                         if report_queue is not None and not request_file.exists():
@@ -465,7 +503,7 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
 
                             report_phase('price_first')
                             price_result=price_refresh(config,day,Path(price_entry['price_request']).parent,
-                                publisher=publisher,deadline=deadline,cancelled=price_cancelled,
+                                publisher=publisher,deadline=deadline,cancelled=price_cancelled,gap_history=gap_history,
                                 # 新根首轮也继承配置中原请求的保护区间，INDEX及价格记录按同一身份去重。
                                 previous_requests=list(dict.fromkeys([
                                     *config['inputs'].get('previous_requests',()),*registered,*prior_prices])))
@@ -475,9 +513,11 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                                 price_result=price_result['price_result'],price_continuation_required=price_result['continuation_required'])
                             status.update(last_price_success=day,price_state='published',
                                           auxiliary_observation_date=price_result['auxiliary_observation_date'])
-                            _save(index_path,index);_save(directory/'status.json',status)
+                            _save(index_path, index)
+                            publish_status(status)
                         if not request_file.exists():
                             if reports is not None:
+                                cycle_phase = 'reports'
                                 reports.result()  # 报表归还采集日志后，原owner才领取、核对并发布。
                             report_phase('inputs')
                             previous=list(config['inputs'].get('previous_requests',[]))
@@ -487,7 +527,7 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                             previous_publication = history_requests[-1] if history_requests else None
                             prepared = prepare_update(config, day, work / 'inputs', deadline=deadline,
                                 cancelled=stopped, previous_requests=previous, published_price_receipt=price_result,
-                                previous_publication=previous_publication,
+                                previous_publication=previous_publication, gap_history=gap_history,
                                 prior_price_requests=[p for row in index.values()for p in
                                     [*row.get('price_history_requests',[]),*([row['price_request']]if row.get('price_request')else[])]
                                     if Path(p).is_file()], **public_request_options)
@@ -520,9 +560,13 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                             entry['observation_repair'].pop('phase', None)
                         if index[day]['continuation_required']:retry_at=time.monotonic()+config['retry_seconds']
                         status.update(state='waiting', active_date=None, last_success=day)
+                        if retry_diagnostic is not None:
+                            retry_diagnostic.finish()
+                            retry_diagnostic = None
                     except InterruptedError:
                         status.update(state='stopping')
                     except Exception as failure:
+                        record_retry_failure(day, cycle_phase, failure)
                         status.update(state='update_failed', error_type=type(failure).__name__,error_code=getattr(failure,'code',None))
                         index[day].update(
                             state='failed',  # 当前轮次失败，原CURRENT与已成功阶段保留。
@@ -536,7 +580,7 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                     _save(index_path, index)
                     if observation_id:
                         report_observation_repair(observation_repository, entry['observation_repair'], day)
-                    _save(directory / 'status.json', status)
+                    publish_status(status)
                     if once:
                         if status['state'] == 'update_failed':
                             raise RuntimeError('daily service one cycle failed')
@@ -568,6 +612,8 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
                 raise
         finally:
             diagnostic.finish()
+            if retry_diagnostic is not None:
+                retry_diagnostic.finish()
 
 
 def main():

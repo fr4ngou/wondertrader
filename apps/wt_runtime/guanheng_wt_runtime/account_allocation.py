@@ -1,4 +1,4 @@
-"""ASA归属事实：借用原金融租约，记录原意图/命令/实际成交，绝不提交金融命令。"""
+"""同账户策略份额归属：借用原金融租约，记录原意图/命令/实际成交，绝不提交金融命令。"""
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
@@ -19,11 +19,14 @@ from threading import Event, RLock, local
 from time import monotonic
 from uuid import UUID
 
+from .allocation_cost import PositionCostView, PositionCosts
 from .allocation_money import decimal_value, encode_fraction, restore_money
-from .allocation_records import (KINDS, Records, broker_receipt_key, decode, digest,
+from .allocation_records import (FILL_STRATEGY_TRIGGERS, KINDS, PENDING_FEE_GROUP_TRIGGERS,
+                                 Records, broker_receipt_key, decode, digest,
                                  finite_fee_value,
                                  ensure_broker_receipt_index, ensure_fill_strategy_index,
-                                 create_pending_fee_groups, pending_fee_group_counts, save_proof, schema)
+                                 create_pending_fee_groups, pending_fee_group_counts,
+                                 save_proof, schema, verify_triggers)
 from .thread_owner import ThreadOwner
 from .strategy_state import StrategyStateConflict, StrategyStateWrite
 
@@ -283,11 +286,12 @@ class StrategyObservation:
     account_source_sha256: str  # 原账户观察依据，用于来源核同。
     trading_day: str  # 原账户上海交易日。
     opening_cycles: dict[str, OpeningCycle | None]  # 按标准证券区分原实际开仓周期/未知/空仓。
-    book_scope_sha256: str | None = None  # 原ASA账本身份摘要；旧DTO缺失时按运行代隔离展示历史。
+    book_scope_sha256: str | None = None  # 策略份额归属账本身份摘要；旧DTO缺失时按运行代隔离展示历史。
     observed_at: str | None = field(default=None, compare=False)  # 原owner读取UTC时刻；不参与经济事实相等性，不授估值clock。
     targets: dict[str, int] | None = None  # 原已提交完整目标份额；None表示尚无意图，区别全零。
     fills: tuple[OwnedFillObservation, ...] | None = None  # 仅原实际D已记账分配；旧DTO未知为None，完整空为()。
     fills_truncated: bool = False  # 仅发布最近2000条展示投影；原账本全部原件保留。
+    position_costs: dict[str, PositionCostView] | None = field(default=None, compare=False)  # 同一账本版本逐证券成本，可选展示，不改变策略比较。
 
 
 
@@ -429,7 +433,7 @@ class AccountAllocation:
         self._checkpoint_stop = Event()
         self._checkpoint_owner = None  # 原执行进程退出前收回WAL维护线程。
         self._closed = False  # 停止后禁止重新打开旧账本。
-        self._fee_groups_verified = False  # 首次接账须核原事实与派生计数，成功提交后标记。
+        self._verified_schema_version = None  # 缓存同实例最近已核并提交的 SQLite schema_version，结构变更即重核全量表/触发器/费用组计数。
         self._projection = local()  # 查询回报借用同线程原账事务，禁止跨线程共享连接。
 
     def _check(self, deadline):
@@ -476,54 +480,52 @@ class AccountAllocation:
             db.execute('PRAGMA busy_timeout='+str(max(0, int((deadline-self.clock())*1000))))
             changes_before = db.total_changes
             db.execute('BEGIN IMMEDIATE')
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
-            has_fill_strategy_index = 'asa_fill_strategy' in tables
-            has_pending_fee_groups = 'asa_pending_fee_group' in tables
-            tables.discard('asa_fill_strategy')
-            tables.discard('asa_pending_fee_group')
-            original_tables = {'asa_identity', 'asa_book', 'asa_events', 'asa_inbox', 'asa_conflicts'}
-            current_tables = original_tables | {'asa_record', 'asa_source_proof'}
-            _need(tables in (original_tables, current_tables) or (not tables and not self._require_existing),
-                  'storage_invalid')
-            db.execute('CREATE TABLE IF NOT EXISTS asa_identity (id INTEGER PRIMARY KEY, value TEXT NOT NULL)')
-            db.execute('CREATE TABLE IF NOT EXISTS asa_book (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, value TEXT NOT NULL, sha256 TEXT NOT NULL)')
-            db.execute('CREATE TABLE IF NOT EXISTS asa_events (identity TEXT PRIMARY KEY, payload TEXT NOT NULL)')
-            db.execute('CREATE TABLE IF NOT EXISTS asa_inbox (sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, raw_json BLOB NOT NULL, payload_sha256 TEXT NOT NULL, source_sha256 TEXT, applied INTEGER NOT NULL CHECK(applied IN(0,1)), reason TEXT)')
-            db.execute('CREATE TABLE IF NOT EXISTS asa_conflicts (identity TEXT PRIMARY KEY, kind TEXT NOT NULL, fact_id TEXT NOT NULL, payload TEXT NOT NULL, source_sha256 TEXT NOT NULL)')
-            row = db.execute('SELECT value FROM asa_identity WHERE id=1').fetchone()
+            schema_version = db.execute('PRAGMA schema_version').fetchone()[0]
             identity = _wire({'schema': 'asa-book.v4', **asdict(self.identity)})
-            if tables != current_tables:
-                schema(db)
-            if row is None:
-                _need(not tables, 'storage_invalid')
-                db.execute('INSERT INTO asa_identity VALUES (1,?)', (identity,))
-            elif row[0] != identity:
-                if tables == original_tables and row[0] == _wire({'schema': 'asa-book.v2', **asdict(self.identity)}):
-                    self._migrate_records(db, deadline)
+            if self._verified_schema_version == schema_version and db is self._connection:
+                row = db.execute('SELECT value FROM asa_identity WHERE id=1').fetchone()
+                _need(row is not None and row[0] == identity, 'book_identity_conflict')
+            else:
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+                has_fill_strategy_index = 'asa_fill_strategy' in tables
+                has_pending_fee_groups = 'asa_pending_fee_group' in tables
+                tables.discard('asa_fill_strategy')
+                tables.discard('asa_pending_fee_group')
+                original_tables = {'asa_identity', 'asa_book', 'asa_events', 'asa_inbox', 'asa_conflicts'}
+                current_tables = original_tables | {'asa_record', 'asa_source_proof'}
+                _need(tables in (original_tables, current_tables) or (not tables and not self._require_existing),
+                      'storage_invalid')
+                db.execute('CREATE TABLE IF NOT EXISTS asa_identity (id INTEGER PRIMARY KEY, value TEXT NOT NULL)')
+                db.execute('CREATE TABLE IF NOT EXISTS asa_book (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, value TEXT NOT NULL, sha256 TEXT NOT NULL)')
+                db.execute('CREATE TABLE IF NOT EXISTS asa_events (identity TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+                db.execute('CREATE TABLE IF NOT EXISTS asa_inbox (sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, raw_json BLOB NOT NULL, payload_sha256 TEXT NOT NULL, source_sha256 TEXT, applied INTEGER NOT NULL CHECK(applied IN(0,1)), reason TEXT)')
+                db.execute('CREATE TABLE IF NOT EXISTS asa_conflicts (identity TEXT PRIMARY KEY, kind TEXT NOT NULL, fact_id TEXT NOT NULL, payload TEXT NOT NULL, source_sha256 TEXT NOT NULL)')
+                row = db.execute('SELECT value FROM asa_identity WHERE id=1').fetchone()
+                if tables != current_tables:
+                    schema(db)
+                if row is None:
+                    _need(not tables, 'storage_invalid')
+                    db.execute('INSERT INTO asa_identity VALUES (1,?)', (identity,))
+                elif row[0] != identity:
+                    if tables == original_tables and row[0] == _wire({'schema': 'asa-book.v2', **asdict(self.identity)}):
+                        self._migrate_records(db, deadline)
+                    else:
+                        _need(tables == current_tables and row[0] == _wire({'schema': 'asa-book.v3', **asdict(self.identity)}),
+                              'book_identity_conflict')
+                    db.execute('UPDATE asa_identity SET value=? WHERE id=1', (identity,))
                 else:
-                    _need(tables == current_tables and row[0] == _wire({'schema': 'asa-book.v3', **asdict(self.identity)}),
-                          'book_identity_conflict')
-                db.execute('UPDATE asa_identity SET value=? WHERE id=1', (identity,))
-            else:
-                _need(tables == current_tables, 'storage_invalid')
-            ensure_broker_receipt_index(db)
-            db.execute("""CREATE INDEX IF NOT EXISTS asa_inbox_fee_latest ON asa_inbox(
-                json_extract(CAST(raw_json AS TEXT), '$.trading_date'),
-                json_extract(CAST(raw_json AS TEXT), '$.trade_id'), sequence DESC)
-                WHERE kind='8' AND json_extract(CAST(raw_json AS TEXT), '$.fee_cny') IS NOT NULL""")
-            if not has_fill_strategy_index:
-                ensure_fill_strategy_index(db)
-            else:
-                _need(db.execute("SELECT count(*) FROM sqlite_master WHERE type='trigger' "
-                                 "AND name IN ('asa_fill_strategy_insert','asa_fill_strategy_fee') "
-                                 "AND tbl_name='asa_record'").fetchone()[0] == 2,
-                      'storage_invalid')
-            if has_pending_fee_groups:
-                _need(db.execute("SELECT count(*) FROM sqlite_master WHERE type='trigger' "
-                                 "AND name IN ('asa_pending_fee_group_insert','asa_pending_fee_group_update') "
-                                 "AND tbl_name='asa_record'").fetchone()[0] == 2,
-                      'storage_invalid')
-            if not self._fee_groups_verified or not has_pending_fee_groups:
+                    _need(tables == current_tables, 'storage_invalid')
+                ensure_broker_receipt_index(db)
+                db.execute("""CREATE INDEX IF NOT EXISTS asa_inbox_fee_latest ON asa_inbox(
+                    json_extract(CAST(raw_json AS TEXT), '$.trading_date'),
+                    json_extract(CAST(raw_json AS TEXT), '$.trade_id'), sequence DESC)
+                    WHERE kind='8' AND json_extract(CAST(raw_json AS TEXT), '$.fee_cny') IS NOT NULL""")
+                if not has_fill_strategy_index:
+                    ensure_fill_strategy_index(db)
+                else:
+                    _need(verify_triggers(db, FILL_STRATEGY_TRIGGERS), 'storage_invalid')
+                if has_pending_fee_groups:
+                    _need(verify_triggers(db, PENDING_FEE_GROUP_TRIGGERS), 'storage_invalid')
                 check_deadline = lambda: self._check(deadline)
                 try:
                     counts = pending_fee_group_counts(db, _wire, check_deadline)
@@ -542,8 +544,10 @@ class AccountAllocation:
             self._check(deadline)
             snapshot = self._snapshot_after_changes(db, changes_before)
             self._check(deadline)
+            committed_schema_version = db.execute('PRAGMA schema_version').fetchone()[0]
             db.execute('COMMIT')
-            self._fee_groups_verified = True
+            if db is self._connection:
+                self._verified_schema_version = committed_schema_version
             if snapshot is not None:
                 self._committed = snapshot
             # 提交后到达原D时保留已提交事实；调用方按原ID重读，不能当未执行。
@@ -607,6 +611,7 @@ class AccountAllocation:
             return False
         try:
             self._closed = True
+            self._verified_schema_version = None
             if self._connection is not None:
                 self._connection.close()
                 self._connection = None
@@ -630,7 +635,8 @@ class AccountAllocation:
         snapshot = self._committed.get(strategy_id)
         _need(snapshot is not None, 'strategy_state_unavailable')
         return replace(snapshot, opening_cycles=dict(snapshot.opening_cycles),
-                       targets=None if snapshot.targets is None else dict(snapshot.targets))
+                       targets=None if snapshot.targets is None else dict(snapshot.targets),
+                       position_costs=None if snapshot.position_costs is None else dict(snapshot.position_costs))
 
     def _migrate_records(self, db, deadline):
         row = db.execute('SELECT revision,value,sha256 FROM asa_book WHERE id=1').fetchone()
@@ -918,6 +924,11 @@ class AccountAllocation:
             _need(db.execute('SELECT id FROM asa_book').fetchone() is None, 'already_initialized')
             raw = _wire({key: value for key, value in state.items() if key not in KINDS})
             db.execute('INSERT INTO asa_book VALUES (1,1,?,?)', (raw, hashlib.sha256(raw.encode('ascii')).hexdigest()))
+            costs = PositionCosts(db, _wire)
+            for sid, strategy in strategies.items():
+                for symbol in strategy['universe']:
+                    costs.seed(sid, symbol, strategy['positions'].get(symbol, {}).get('quantity', 0))
+            costs.save()
 
     @staticmethod
     def _priority(state):
@@ -1153,10 +1164,10 @@ class AccountAllocation:
         return demands
 
     def plan(self, plan_id, prices: tuple[CommonPrice, ...], *, deadline, execution_targets=None):
-        """实装双策略沿WT执行目标分配净差。无执行目标的独立归属演练沿原内部转移合同。"""
+        """同批结转对向策略的归属，柜台需求仍沿WT有效执行目标分配。"""
         _uuid(plan_id); _need(type(prices) is tuple, 'price_invalid')
         if execution_targets is not None:
-            _need(type(execution_targets) is dict and not prices, 'execution_targets_invalid')
+            _need(type(execution_targets) is dict, 'execution_targets_invalid')
             execution_targets = dict(execution_targets)
             for symbol, quantity in execution_targets.items():
                 _symbol(symbol); _quantity(quantity)
@@ -1176,31 +1187,39 @@ class AccountAllocation:
                 return self._plan_view(state['plans'][plan_id])
             _need(plan_id not in state['plans'], 'storage_invalid')
             blocked = {g['symbol']: 'pending_group' for _, g in state['groups'].items(active_only=True)}
-            if execution_targets is not None:
-                demands = self._native_demands(state, execution_targets, blocked)
-                plan = {'plan_id': plan_id, 'demands': demands, 'transfers': [], 'blocked_reasons': blocked,
-                        'intents': {sid: s['intent'] for sid, s in state['strategies'].items()}}
-                state['plans'][plan_id] = plan; state['active_plan'] = plan_id
-                self._save(db, rev, state)
-                return self._plan_view(plan)
+            internal_waits = {}
             deltas = {}
+            account_targets = {}
             for sid in self._priority(state):
                 strategy = state['strategies'][sid]
                 wanted = strategy['intent']['targets'] if strategy['intent'] is not None else {
                     symbol: p['quantity'] for symbol, p in strategy['positions'].items()}
                 for symbol, quantity in wanted.items():
-                    delta = quantity-self._pos(strategy, symbol)['quantity']
+                    if execution_targets is not None:
+                        account_targets[symbol] = account_targets.get(symbol, 0) + quantity
+                    # 独立归属调用继续返回已观察的零持仓；WT净额规划只读本次差额。
+                    position = (self._pos(strategy, symbol) if execution_targets is None
+                                else strategy['positions'].get(symbol, {}))
+                    delta = quantity-position.get('quantity', 0)
                     if delta:
                         deltas.setdefault(symbol, []).append({'strategy': sid, 'quantity': delta})
             transfers, demands = [], {}
+            costs = PositionCosts(db, _wire)
             cash_reserves, _ = self._reserves(state)
             for symbol, entries in sorted(deltas.items()):
-                if symbol in blocked:
-                    continue
-                # 一个证券的全部配对原子生效；其等待不回滚其他独立证券。
-                trial = deepcopy(state['strategies']); paired = []
                 buys = [dict(e) for e in entries if e['quantity'] > 0]
                 sells = [dict(e) for e in entries if e['quantity'] < 0]
+                if execution_targets is not None:
+                    unallocated = state['unallocated_positions'].get(symbol, {}).get('quantity', 0)
+                    if not (buys and sells) or execution_targets.get(symbol) != account_targets[symbol] + unallocated:
+                        continue
+                    if symbol in blocked:
+                        internal_waits[symbol] = 'internal_pending_group'
+                        continue
+                elif symbol in blocked:
+                    continue
+                # 一个证券的全部配对原子生效；其等待不回滚其他独立证券。
+                trial = deepcopy(state['strategies']); paired = []; cost_movements = []
                 try:
                     while buys and sells:
                         buyer, seller = buys[0], sells[0]; price = quotes.get(symbol)
@@ -1221,6 +1240,8 @@ class AccountAllocation:
                             self._open_cycle(new, buyer['strategy'], symbol,
                                 ['internal-transfer', plan_id, seller['strategy'], buyer['strategy']],
                                 at.astimezone(timezone.utc).isoformat(), price['source_sha256'])
+                        cost_movements.extend(((seller['strategy'], symbol, op['quantity'], -qty, amount),
+                                               (buyer['strategy'], symbol, np['quantity'], qty, amount)))
                         old['cash'] += amount; new['cash'] -= amount
                         op['quantity'] -= qty; op['sellable'] -= qty; np['quantity'] += qty; np['sellable'] += qty
                         if not op['quantity']: old['cycles'].pop(symbol, None)
@@ -1234,17 +1255,24 @@ class AccountAllocation:
                     if error.reason not in ('common_price_unqualified', 'common_price_clock', 'clock_invalid',
                             'internal_sellable_insufficient', 'internal_price_cap', 'strategy_cash_insufficient'):
                         raise
-                    blocked[symbol] = error.reason
+                    (blocked if execution_targets is None else internal_waits)[symbol] = error.reason
                     continue
+                for movement in cost_movements:
+                    costs.move(*movement, transfer_id=plan_id)
                 state['strategies'] = trial; transfers.extend(paired)
                 left = buys or sells
                 if left:
                     demands[symbol] = {'side': 'buy' if buys else 'sell', 'remaining': [
                         {'strategy': e['strategy'], 'quantity': abs(e['quantity'])} for e in left]}
                 self._check(deadline)
+            if execution_targets is not None:
+                # 配对暂未完成时，账户的真实净差仍可以交给柜台。
+                demands = self._native_demands(state, execution_targets, blocked)
+                blocked.update(internal_waits)
             plan = {'plan_id': plan_id, 'demands': demands, 'transfers': transfers, 'blocked_reasons': blocked,
                     'intents': {sid: s['intent'] for sid, s in state['strategies'].items()}}
             state['plans'][plan_id] = plan; state['active_plan'] = plan_id
+            costs.save()
             self._save(db, rev, state)
             return self._plan_view(plan)
 
@@ -1474,7 +1502,7 @@ class AccountAllocation:
             return (None if child is None else WTChildDisposition(child['group'], wt_order_id,
                     child['command'], child['not_called'], None if command is None else command['terminal']))
 
-    def _fee(self, db, state, fill, fee, source_event):
+    def _fee(self, db, state, fill_id, fill, fee, source_event):
         group = state['groups'][fill['group']]
         previous = fill['fee'] or 0
         delta = fee-previous
@@ -1484,9 +1512,12 @@ class AccountAllocation:
             self._event(db, 'fee_reservation_exceeded:' + source_event,
                         dict(group_id=fill['group'], reserved_cents=group['fee_bound'], paid_cents=paid))
         parts = [(a['strategy'], a['quantity']) for a in fill['allocations']]
+        costs = PositionCosts(db, _wire)
         for (sid, _), before, after in zip(parts, _split(previous, parts), _split(fee, parts)):
             # 真实已发生费用完整归原策略；有符号亏欠不转嫁其他策略，不拒收原成交。
             state['strategies'][sid]['cash'] -= after-before
+            costs.fee_delta(sid, group['symbol'], group['side'], fill_id, after-before)
+        costs.save()
         group['fee_paid'] = paid; fill['fee'] = fee
         state['account']['adjustment'] -= delta
 
@@ -1504,11 +1535,13 @@ class AccountAllocation:
         _quantity(fact.quantity, positive=True); price = _price(fact.price_cny); amount = _money(fact.amount_cny)
         _day(fact.trading_day); _day(fact.settlement_day)
         _symbol(fact.symbol); _need(fact.side in ('buy', 'sell'), 'fill_invalid')
-        _need(fact.trading_day <= datetime.now(timezone(timedelta(hours=8))).date().isoformat(), 'fill_future_day')
         fee = None if fact.fee_cny is None else _fee_money(fact.fee_cny)
-        executed = None if fact.executed_at is None else _stamp(fact.executed_at).astimezone(timezone.utc).isoformat()
-        if executed is not None:
-            _need(_stamp(executed).astimezone(timezone(timedelta(hours=8))).date().isoformat() == fact.trading_day, 'fill_execution_day')
+        executed = None
+        if fact.executed_at is not None:
+            # 柜台已确认事实用原交易日核对；本机时钟漂移不影响已发生的成交入账。
+            source_time = _stamp(fact.executed_at, allow_future=True)
+            _need(source_time.astimezone(timezone(timedelta(hours=8))).date().isoformat() == fact.trading_day, 'fill_execution_day')
+            executed = source_time.astimezone(timezone.utc).isoformat()
         _need(amount == _gross(price, fact.quantity), 'fill_amount')
         economics = self._fill_economics(fact, price, amount)
         with self._transaction(deadline) as db:
@@ -1534,7 +1567,7 @@ class AccountAllocation:
                             if cycle.get('origin_fill_id') == fact.fill_id and cycle['opened_at'] is None:
                                 cycle.update(opened_at=executed, source_sha256=fact.source_sha256, status='held')
                 if fee is not None and existing['fee'] is None:
-                    self._fee(db, state, existing, fee, 'fill:'+fact.fill_id); changed = True
+                    self._fee(db, state, fact.fill_id, existing, fee, 'fill:'+fact.fill_id); changed = True
                 if changed: self._save(db, rev, state)
                 return False
             _need(self._event(db, 'fill:'+fact.fill_id, asdict(fact)), 'storage_invalid')
@@ -1561,8 +1594,11 @@ class AccountAllocation:
                 parts.append((allocation['strategy'], quantity))
         _need(left == 0, 'allocation_quantity')
         allocations = []
+        costs = PositionCosts(db, _wire)
         for (sid, quantity), gross in zip(parts, _split(amount, parts)):
             strategy = state['strategies'][sid]; p = self._pos(strategy, group['symbol'])
+            signed = quantity if group['side'] == 'buy' else -quantity
+            costs.move(sid, group['symbol'], p['quantity'], signed, gross, fill_id=fact.fill_id)
             if group['side'] == 'buy':
                 # BUY资格在派发前成立；后到的实际费用不能使已发生D丢失。
                 if not p['quantity']:
@@ -1581,8 +1617,9 @@ class AccountAllocation:
                 'fee': None, 'allocations': allocations, 'source_sha256': fact.source_sha256,
                 'economics': economics, 'executed_at': executed}
         state['fills'][fact.fill_id] = fill; group['fills'].append(fact.fill_id)
+        costs.save()
         if fee is not None:
-            self._fee(db, state, fill, fee, 'fill:'+fact.fill_id)
+            self._fee(db, state, fact.fill_id, fill, fee, 'fill:'+fact.fill_id)
 
     def apply_fee(self, fact: FeeFact, *, deadline):
         """按原收件顺序记费用差额；返回金额或费用资格是否改变，供账户观察屏障使用。"""
@@ -1621,7 +1658,7 @@ class AccountAllocation:
                 return False
             was_provisional = prior is not None
             changed = fill['fee'] != fee or was_provisional != (sequence is not None)
-            self._fee(db, state, fill, fee, 'fee:'+fact.event_id)
+            self._fee(db, state, fact.fill_id, fill, fee, 'fee:'+fact.event_id)
             fill['fee_observation'] = None if sequence is None else {
                 'sequence': sequence,  # 原持久收件顺序，旧事实重放不能获得新顺序。
                 'event_id': fact.source_event_id,  # 费用来源原收件 UUID。
@@ -1712,9 +1749,12 @@ class AccountAllocation:
                 cycle = strategy['cycles'].get(symbol)
                 cycles[symbol] = OpeningCycle(symbol, None, None, None, 'unknown') if cycle is None else OpeningCycle(**{k:cycle[k]for k in fields})
         intent = strategy['intent']
+        costs = PositionCosts(state['fills'].db, _wire)
+        positions = {row.symbol: row.quantity for row in view.positions}
         return StrategyObservation(view, state['account']['revision'], state['account']['source_sha256'],
             state['account']['day'], cycles, self._book_scope, datetime.now(timezone.utc).isoformat(),
-            None if intent is None else dict(intent['targets']))
+            None if intent is None else dict(intent['targets']),
+            position_costs={symbol: costs.view(strategy_id, symbol, positions.get(symbol, 0)) for symbol in cycles})
 
     @contextmanager
     def _observation_transaction(self, deadline):

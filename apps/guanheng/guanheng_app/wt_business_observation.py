@@ -48,9 +48,7 @@ def read_business(configuration,deadline):
 
 def _stamp(value):
     _need(type(value) is int and 0<value<253402300800000)
-    result=datetime.fromtimestamp(value/1000,timezone.utc)
-    _need(result<=datetime.now(timezone.utc))
-    return result.isoformat()
+    return datetime.fromtimestamp(value/1000,timezone.utc).isoformat()
 
 
 def _number(value,*,quantity=False):
@@ -79,7 +77,6 @@ def project_broker(strategies,configuration,reference,runtime_state):
                 if not broker[flag]:continue
                 rev=broker.get(revision);_need(type(rev) is int and 0<rev<=9007199254740991)
                 stamp,published=_stamp(broker.get(received)),_stamp(broker.get('published_epoch_ms'))
-                _need(broker[received]<=broker['published_epoch_ms'])
                 rows=[]
                 if kind=='account':
                     fields={key:unknown() for key in FIELD_MAP[kind]}

@@ -171,7 +171,7 @@ class MarketDailyPreparation:
             else:
                 # 容量等待在原请求生成前完成，保留完整SDK/policy预算；等待本身也有界。
                 capacity_deadline = min(deadline,time.monotonic()+scope['total_timeout_ms']/1000.)
-                observe(lambda:client.wait_capacity(capacity_deadline),capacity_deadline)
+                observe(lambda:client.wait_capacity(capacity_deadline, operation=OPERATION),capacity_deadline)
                 remaining = min(scope['total_timeout_ms'], int((deadline-time.monotonic())*1000))
                 if remaining < 100:
                     raise RetainedReadPending('market_daily_workflow_deadline')
@@ -194,7 +194,7 @@ class MarketDailyPreparation:
                         raise
                     # 明确受理前拒绝也让出同一观察节拍，避免容量GET刚空出时热循环重交。
                     time.sleep(min(client.poll_seconds,max(0,call_deadline-time.monotonic())))
-                    observe(lambda:client.wait_capacity(call_deadline),call_deadline)
+                    observe(lambda:client.wait_capacity(call_deadline, operation=OPERATION),call_deadline)
             if result['reply']['data'] != returned(args):
                 raise ValueError('market_daily_preparation_result')
             raw = slot.read_bytes()

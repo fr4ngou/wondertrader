@@ -1,12 +1,44 @@
 """闭合日日线回读只对已确认的调用前拒绝创建后继槽。"""
+from contextlib import nullcontext
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from integrations.guanheng.daily_batch_source import DailyBatchAnalysisSource
 from guanheng_qmt_shm import read_retention_client
 from guanheng_qmt_shm_agent.analysis_batch import POLICY
+
+
+@pytest.mark.parametrize(('daily', 'expiring', 'expected_polls'), [
+    (True, 60, 2),
+    (True, 0, 1),
+    (False, 60, 1),
+])
+def test_daily_batch_waits_for_confirmed_capacity_to_recycle(daily, expiring, expected_polls):
+    polls = 0
+
+    def exchange(method, path, body, deadline):
+        nonlocal polls
+        assert (method, path, body) == ('GET', '/internal/v1/read-retention-status', b'')
+        polls += 1
+        assert polls <= expected_polls
+        return 200, dict(capacity=64, retained=64 if polls == 1 else 63,
+                         held_unknown=64-expiring, awaiting_ticket_end=expiring-(polls-1),
+                         queued_or_running=0, awaiting_consumer=0)
+
+    transport = SimpleNamespace(exchange=exchange, plan=lambda *_: pytest.fail('unexpected new ticket'),
+                                rpc_budget=lambda _: nullcontext())
+    client = (DailyBatchAnalysisSource(transport).client if daily else
+              read_retention_client.RetainedReadClient(transport))
+    deadline = time.monotonic()+2
+    if expected_polls == 2:
+        client.wait_capacity(deadline)
+    else:
+        with pytest.raises(read_retention_client.RetainedReadPending, match='read_retention_held_responsibility'):
+            client.wait_capacity(deadline)
+    assert polls == expected_polls
 
 
 @pytest.mark.parametrize(('reply', 'expected'), [

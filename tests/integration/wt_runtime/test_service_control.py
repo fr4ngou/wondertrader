@@ -365,6 +365,17 @@ class ServiceControlTests(unittest.TestCase):
         self.assertNotEqual(failed["current"]["wt_control_id"], repeated["current"]["wt_control_id"])
         self.assertEqual(len(self.fixture.processes), 2)
 
+    def test_start_reports_faulted_live_supervisor_without_creating_second_instance(self):
+        self.assertEqual(self.controller.start()[0], 0)
+        last = json.loads(self.current.read_bytes())
+        status_path = Path(last['wt_status_file'])
+        status = json.loads(status_path.read_bytes())
+        _write(status_path, dict(status, state='faulted', ready=False, error_code='component_runtime_execution'))
+        code, snapshot = self.controller.start()
+        self.assertEqual((code, snapshot['state'], snapshot['changed']), (0, 'faulted', False))
+        self.assertEqual(snapshot['current'], last)
+        self.assertEqual(len(self.fixture.processes), 1)
+
     def test_public_current_rejects_extra_or_ambiguous_fields(self):
         valid = {
             "schema": "guanheng.wt-current.v1",

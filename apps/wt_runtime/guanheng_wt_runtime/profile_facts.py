@@ -58,27 +58,49 @@ def configured_native_facts(configuration,native,mapping,*,deadline):
     return identities,frozen,native_price_ticks(mapping,frozen)
 
 
+MAX_QUOTE_CLOCK_LEAD = timedelta(seconds=10)
+
+
+def _quote_time(quote):
+    clock=quote.action_time
+    return datetime.strptime(str(quote.action_date), '%Y%m%d').replace(
+        hour=clock//10000000,minute=clock//100000%100,second=clock//1000%100,
+        microsecond=clock%1000*1000,tzinfo=ZoneInfo('Asia/Shanghai')).astimezone(timezone.utc)
+
+
 def quote_value(context,symbol,tick,*,now,max_age):
     quote=context.quote(symbol)
     if quote is None:return None
-    clock=quote.action_time
-    stamp=datetime.strptime(str(quote.action_date), '%Y%m%d').replace(hour=clock//10000000,minute=clock//100000%100,
-        second=clock//1000%100,microsecond=clock%1000*1000,tzinfo=ZoneInfo('Asia/Shanghai')).astimezone(timezone.utc)
-    if not stamp<=now<stamp+timedelta(seconds=max_age):return None
-    price=canonical_raw_price(quote.price_cny,tick)
-    return price,quote
+    stamp=_quote_time(quote)
+    same_day = quote.action_date == getattr(getattr(context, 'event', None), 'tdate', None)
+    if same_day:
+        # 同交易日已应用 tick 允许小幅源时钟领先，但拒绝明显未来错时且按 max_age 过期。
+        if not (stamp <= now + MAX_QUOTE_CLOCK_LEAD and now < stamp + timedelta(seconds=max_age)):
+            return None
+    elif not stamp <= now < stamp + timedelta(seconds=max_age):
+        return None
+    return canonical_raw_price(quote.price_cny,tick),quote
 
 
-def common_prices(context,mapping,ticks,participants,*,now,max_age):
+def common_prices(context,mapping,ticks,participants,*,now,max_age,symbols=None):
     """每证券独立验证原quote；观察时点与tick源时间分别绑定，缺项只跳过对应证券。"""
     from .account_allocation import CommonPrice
     rows=[]
     for symbol in mapping.values():
+        if symbols is not None and symbol not in symbols:continue
         accepted=tuple(participants.get(symbol,()))
         if len(accepted)<2:continue
-        value=quote_value(context,symbol,ticks[symbol],now=now,max_age=max_age)
-        if value is None:continue
-        price,quote=value;observed=datetime.now(timezone.utc).isoformat()
+        quote=context.quote(symbol)
+        if quote is None or quote.action_date!=context.event.tdate:continue
+        # 已应用tick确已可知，源时钟允许有限领先并保留过期保护。
+        try:
+            stamp = _quote_time(quote)
+            if not (stamp <= now + MAX_QUOTE_CLOCK_LEAD and now < stamp + timedelta(seconds=max_age)):
+                continue
+            price=canonical_raw_price(quote.price_cny,ticks[symbol])
+        except ValueError:
+            continue
+        observed=datetime.now(timezone.utc).isoformat()
         proof=digest(dict(schema='guanheng.common-native-quote.v1',symbol=symbol,quote=asdict(quote),observed_at=observed,max_age_seconds=max_age))
         rows.append(CommonPrice(symbol,Decimal(price.numerator)/Decimal(price.denominator),observed,proof,accepted,True))
     return tuple(rows)
@@ -102,7 +124,7 @@ def announce_shared_hold(context,strategy_id,symbols,observation,allocation,*,so
 
 
 def allocation_projection(observation, *, include_read_projection=False):
-    """ASA Decimal以CNY文本投影；缺省保留原金融五字段，报告端显式附加只读观察。"""
+    """份额归属 Decimal 以 CNY 文本投影；缺省保留原金融五字段，报告端显式附加只读观察。"""
     def encode(value):
         if isinstance(value,Decimal):return format(value,'f')
         if isinstance(value,dict):return {k:encode(v) for k,v in value.items()}
@@ -110,9 +132,11 @@ def allocation_projection(observation, *, include_read_projection=False):
         if isinstance(value,list):return [encode(v) for v in value]
         return value
     value=encode(asdict(observation))
+    if value.get('position_costs') is None:
+        value.pop('position_costs', None)
     if not include_read_projection:
         # 原金融指纹仅含原五字段；展示clock/D窗口不会触发策略重新决策。
-        for key in ('book_scope_sha256','observed_at','targets','fills','fills_truncated'):value.pop(key,None)
+        for key in ('book_scope_sha256','observed_at','targets','fills','fills_truncated','position_costs'):value.pop(key,None)
     return value
 
 

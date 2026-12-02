@@ -14,7 +14,7 @@ if(!old_result && !b.receipt.request_body.empty()){
     resume_reason=resumed.result.status.reason;
 }
 bool after_rebind_receipt=false;
-if(b.result.status.reason=="qmt_host_transport_replaced_before_submit"){
+if(b.result.status.reason=="qmt_host_transport_replaced_before_submit" || b.result.status.reason=="qmt_read_retention_capacity_exhausted"){
     auto c=client.read_full_tick("{\"stocks\":[\"000001.SZ\"]}",1500);
     after_rebind_receipt=!c.receipt.request_body.empty();
 }

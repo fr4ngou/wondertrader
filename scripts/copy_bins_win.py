@@ -76,5 +76,6 @@ a = (paths[:-1] + ("Rar.exe",))
 rar_path = os.path.join(*a)
 #调用scripts下的Rar.exe压缩pdb文件
 import subprocess
-cmd = '"%s" a -ep1 -r -o+ -m5 -df "%s.rar" "%s"' % (rar_path, os.path.realpath(pdbBakDir), os.path.realpath(pdbBakDir))
-subprocess.call(cmd)
+rc = subprocess.call([rar_path, "a", "-ep1", "-r", "-o+", "-m5", "-df", f"{os.path.realpath(pdbBakDir)}.rar", os.path.realpath(pdbBakDir)])
+if rc != 0:
+    raise SystemExit(f"Rar.exe failed with exit code {rc}")

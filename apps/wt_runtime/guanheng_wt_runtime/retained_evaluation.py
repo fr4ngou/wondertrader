@@ -22,12 +22,12 @@ class RetainedDecision:
 def evaluate_retained(request: RetainedInput, policy: QuantityPolicy, *,
                       historical_model: RetainedHistoricalModel | None = None,
                       previous_target: EconomicTarget | None = None,
-                      budget=EvaluationBudget()) -> RetainedDecision:
+                      budget=EvaluationBudget(), input_digest=None, phase=None) -> RetainedDecision:
     """一次调用唯一纯核，再将封闭结果完整交原NSQ；此层不算份数或撮合。"""
     if type(policy) is not QuantityPolicy:
         raise ValueError('需要原NSQ明确的策略理论资本policy')
     policy = QuantityPolicy(**{name: getattr(policy, name) for name in policy.__dataclass_fields__})
-    result = (evaluate_current_view(request, budget=budget) if historical_model is None
+    result = (evaluate_current_view(request, budget=budget, input_digest=input_digest, phase=phase) if historical_model is None
         else evaluate_historical_model(request, historical_model, budget=budget))
     value = result.to_dict()
     return RetainedDecision(result, target_for_result(value, policy, previous_target=previous_target))

@@ -1,13 +1,85 @@
 """历史准备复用既有保留客户端；旧协议显式保留，新协议不再自行提交或消费结果。"""
+from concurrent.futures import Future
 import json
 from pathlib import Path
 import re
+import threading
 from uuid import uuid4
 
 from .source_history_transport import SourcePending, require
 
 
 READ_TICKET_ENDED = 'read_ticket_ended_unretained'
+
+
+class HistoryCompletion:
+    """单条受理后的通知连接。窗口与原收据仍由调用线程持有。"""
+    def __init__(self, transport):
+        self.transport = transport  # 独立回环HTTP连接，后台仅取已受理原结果。
+        self.event = threading.Event()  # 结果完成的线程安全唤醒信号。
+        self.future = None  # 唯一原通知结果，等待与完成均由同一Future表示。
+        self.request_id = None  # 当前通知连接对应的已受理ID。
+        self.key = None  # 对应证券和交易日，供维护循环唤醒原窗口。
+        self.early_retry_id = None  # 单个原请求的通知断线只提前续查一次。
+
+    def take(self, request_id):
+        from guanheng_qmt_shm.read_retention_client import RetainedReadPending
+        if self.future is None:
+            return None
+        if not self.future.done():
+            raise RetainedReadPending('history completion pending')
+        future, self.future = self.future, None
+        if self.request_id != request_id:
+            # Host仍保留已完成原结果，新窗口无权消费另一份结果。
+            return None
+        try:
+            code, value = future.result()
+        except SourcePending:
+            return None
+        # 通知断线或超期后，下一次调度直接续查原ID。
+        return (code, value) if code in (200, 410) else None
+
+    def watch(self, record, lookup):
+        request = record['request']
+        args = request['arguments']
+        code, market = args['symbol'].split('.')
+        date = args['end_time'][:8]
+        self.key = ({'SH': 'SSE', 'SZ': 'SZSE', 'BJ': 'BSE'}[market] + '.' + code,
+                    '-'.join((date[:4], date[4:6], date[6:])))
+        self.request_id = request['request_id']
+        path = '/internal/v1/read-results/' + self.request_id + '/wait'
+        future = Future()
+        self.future = future
+        def wait():
+            try:
+                future.set_result(self.transport.exchange('POST', path, lookup,
+                                  self.transport.clock() + self.transport.timeout))
+            except Exception as error:
+                future.set_exception(error)
+            finally:
+                self.event.set()
+        # 此线程只认领独立HTTP读连接。停止时原票据/结果仍在既有Host和本地slot。
+        try:
+            threading.Thread(target=wait, name='minute-read-notify', daemon=True).start()
+        except RuntimeError as error:
+            from guanheng_qmt_shm.read_retention_client import RetainedReadPending
+            self.future = None
+            raise RetainedReadPending('history completion unavailable') from error
+
+    def completed_key(self):
+        if not self.event.is_set():
+            return None
+        self.event.clear()
+        if self.future is None or not self.future.done():
+            return None
+        error = self.future.exception()
+        if error is None and self.future.result()[0] in (200, 410):
+            return self.key
+        if (isinstance(error, SourcePending) or (error is None and self.future.result()[0] == 503)
+                ) and self.early_retry_id != self.request_id:
+            self.early_retry_id = self.request_id
+            return self.key
+        return None
 
 
 def retained_resume_state(state, request_id=None, scanned_windows=0):
@@ -50,7 +122,35 @@ class HistoryReadOperations:
             # 原协议 result 已持久存在时 observe 只校验与解码。
             return self.transport.observe(record, lambda: None, float('inf'))
         from guanheng_qmt_shm.read_retention_client import inspect_saved_result
+        if record.get('retained_result_sha256') is not None:
+            original = json.loads(self._slot(record).read_bytes())
+            require(type(original) is dict and original.get('consumed') is True
+                    and original['request'] == record['request']
+                    and original['binding'] == record['binding']
+                    and original['result']['result_body_sha256'] == record['retained_result_sha256'])
+            record = original
         return inspect_saved_result(record)
+
+    def compact_capture(self, capture):
+        """已退出活跃处理的分页，只在原保留文件与当前完整终态相同时用引用替代。"""
+        if self.client is None or capture is None:
+            return
+        for record in capture['pages']:
+            if record.get('consumed') is not True or record.get('result') is None:
+                continue
+            try:
+                original = json.loads(self._slot(record).read_bytes())
+            except (OSError, ValueError):
+                continue  # 保留现有完整证明；原保留文件缺失不阻断下一轮。
+            if original == {key: value for key, value in record.items() if key != 'retained_slot'}:
+                record['retained_result_sha256'] = record['result']['result_body_sha256']
+                record['result'] = None
+
+    def _slot(self, record):
+        slot = Path(record['retained_slot'])
+        self._directory(slot.parent.parent)
+        require(slot.parent.name == 'retained-reads' and re.fullmatch(r'[0-9a-f]{32}\.json', slot.name) is not None)
+        return slot
 
     def can_replace_local_plan(self, record):
         """原保留槽生成后拥有固定请求身份，窗口中的尚未同步投影不能覆盖它。"""
@@ -67,18 +167,15 @@ class HistoryReadOperations:
             return self.transport.observe(record, save, deadline)
         from guanheng_qmt_shm.read_retention_client import (
             RetainedReadPending, RetainedReadFailure, RetainedReadTicketEnded)
-        slot = Path(record['retained_slot'])
-        self._directory(slot.parent.parent)
-        require(slot.parent.name == 'retained-reads' and re.fullmatch(r'[0-9a-f]{32}\.json', slot.name) is not None)
+        slot = self._slot(record)
         operation, arguments = record['request']['operation_id'], record['request']['arguments']
         require(operation in ('market.history_1m', 'market.history_prepare'))
         read_end = record.get('read_end')
         if read_end == READ_TICKET_ENDED:
             raise SourcePending(read_end)
         if record.get('consumed') is True:
-            from guanheng_qmt_shm.read_retention_client import inspect_saved_result
-            # 原窗口已经保存完整响应；成功页复用相同严格校验，避免分页恢复反复读旧slot。
-            reply = inspect_saved_result(record)
+            # 已交接成功页从原保留文件回读；其他终态沿现有客户端的未知/失败规则。
+            reply = self.saved_reply(record)
             if reply is not None and reply['ok'] is True:
                 return reply
         try:
@@ -109,9 +206,7 @@ class HistoryReadOperations:
         """只交接已派发的原slot；从不创建slot或提交bound-operation。"""
         if self.client is None or record.get('retained_slot') is None or record.get('read_end') == READ_TICKET_ENDED:
             return None
-        slot = Path(record['retained_slot'])
-        self._directory(slot.parent.parent)
-        require(slot.parent.name == 'retained-reads' and re.fullmatch(r'[0-9a-f]{32}\.json', slot.name) is not None)
+        slot = self._slot(record)
         if not slot.exists():
             return None
         original = json.loads(slot.read_bytes())

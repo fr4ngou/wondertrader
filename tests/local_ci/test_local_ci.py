@@ -57,6 +57,36 @@ def test_failure_retained_without_master_change(tmp_path):
         ci.integrate(candidate, master, output / 'RESULT.json')
 
 
+@pytest.mark.parametrize('exit_code', [0, 7])
+def test_log_overflow_keeps_draining_and_uses_real_exit_code(tmp_path, exit_code):
+    import native
+
+    log = tmp_path / 'command.log'
+    proof = tmp_path / 'child-completed'
+    # 多于管道缓冲区的纯日志，之后才写独立业务结果并返回真实退出码。
+    code = ('import os, pathlib, sys; os.write(1, b"x" * (512 * 1024)); '
+            'pathlib.Path(sys.argv[1]).touch(); sys.exit(int(sys.argv[2]))')
+    argv = [sys.executable, '-I', '-B', '-c', code, proof, str(exit_code)]
+    options = dict(cwd=tmp_path, log=log, timeout=20, max_output_bytes=1024,
+                   private_console=True, require_full_output=False)
+    if exit_code:
+        with pytest.raises(RuntimeError, match=r'command failed \(7\)'):
+            native.run(argv, **options)
+    else:
+        capture, _ = native.run(argv, **options)
+        assert capture == 'x' * 1024 + '\nOUTPUT_LIMIT_EXCEEDED\n'
+    assert proof.is_file()
+    assert log.read_text(encoding='utf8') == 'x' * 1024 + '\nOUTPUT_LIMIT_EXCEEDED\n'
+
+
+def test_structured_stdout_overflow_still_rejects_incomplete_command_result(tmp_path):
+    import native
+
+    argv = [sys.executable, '-I', '-B', '-c', 'print("x" * 8192)']
+    with pytest.raises(RuntimeError, match='command output limit exceeded'):
+        native.run(argv, cwd=tmp_path, timeout=20, max_output_bytes=1024, private_console=True)
+
+
 def test_changed_source_rejects_old_receipt(tmp_path):
     master, candidate = repository(tmp_path)
     receipt = ci.run_check(candidate, candidate / 'build/result', tmp_path / 'unused.json')

@@ -1,7 +1,9 @@
 #include "QmtHostEndpoint.h"
 #include "QmtTickMapping.h"
+#include "../GuanhengCommon/BoundedSignedHttp.h"
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <type_traits>
 #include <stdexcept>
 
@@ -12,8 +14,7 @@ namespace
 Status fail(ErrorCode code,const char* reason){return {code,reason};}
 Status snapshot_failure(const qmt_mapping::SnapshotMappingError& error)
 {
-    return {ErrorCode::InvalidInput,std::string("qmt_host_snapshot_invalid:")+error.field+
-        (error.symbol.empty()?"":":"+error.symbol)};
+    return {ErrorCode::InvalidInput,qmt_mapping::snapshot_reason(error)};
 }
 bool retryable_snapshot(const Status& status){
     if(status.code==ErrorCode::Pending||status.code==ErrorCode::Timeout||status.code==ErrorCode::SubmissionUnknown)return true;
@@ -26,6 +27,22 @@ bool retryable_snapshot(const Status& status){
         if(status.reason==prefix||status.reason.compare(0,prefix.size()+1,prefix+":")==0)return true;
     }
     return false;
+}
+Status confirmed_snapshot_status(const QmtBoundResult& original,Status status)
+{
+    if(!original.result.terminal||original.result.remote_ok
+        ||status.code!=ErrorCode::IoError||status.reason!="qmt_host_native_operation_failed")return status;
+    rapidjson::Document body;
+    // 此处已确认消费。只从已核验的原结果提取可公开错误码，未知结果保留原处置。
+    if(!parse_bounded_qmt_json(original.native_result_json,body,original.native_result_json.size())
+        ||!body.IsObject()||!body.HasMember("error_code")||!body["error_code"].IsString())return status;
+    const auto& code=body["error_code"];
+    const std::string reason(code.GetString(),code.GetStringLength());
+    if(reason=="queue_timeout"||reason=="queue_full"||reason=="source_binding_changed")
+        return {ErrorCode::Pending,"qmt_host_snapshot_terminal_retry:"+reason};
+    if(reason=="invalid_arguments"||reason=="capability_unavailable"||reason=="preparation_not_executed")
+        return {ErrorCode::IoError,"qmt_host_snapshot_terminal_failed:"+reason};
+    return status;
 }
 std::uint32_t remaining(std::chrono::steady_clock::time_point until)
 {
@@ -136,7 +153,8 @@ Status QmtHostEndpoint::read_snapshots(const std::vector<std::string>& codes,
             }
             // 其他暂时失败在下一轮重新验证原绑定。
             const bool timed_out=cause.code==ErrorCode::Timeout && (cause.reason=="qmt_host_deadline"
-                || cause.reason=="qmt_http_deadline" || cause.reason=="qmt_http_exchange_failed");
+                || cause.reason=="qmt_http_deadline" || cause.reason=="qmt_http_remote_timeout"
+                || cause.reason=="qmt_http_exchange_failed");
             const bool transport=(cause.code==ErrorCode::IoError || cause.code==ErrorCode::Backpressure) && retryable_snapshot(cause);
             if(timed_out || transport)
                 return {ErrorCode::Pending,"qmt_host_snapshot_before_submit:"+cause.reason};
@@ -168,8 +186,12 @@ Status QmtHostEndpoint::read_snapshots(const std::vector<std::string>& codes,
                 original_error_=fail(ErrorCode::StaleSession,"qmt_host_source_changed");return original_error_;
             }
             try{
-                auto mapped=qmt_mapping::map_ticks(held_codes_,held_->result.data_json,profile_,source_,true);
-                if(!replaced)held_snapshots_=std::move(mapped);
+                std::vector<qmt_mapping::SnapshotRejection> rejected;
+                auto mapped=qmt_mapping::map_ticks(held_codes_,held_->result.data_json,profile_,source_,true,&rejected);
+                if(!replaced) {
+                    held_snapshots_=std::move(mapped);
+                    held_rejections_=std::move(rejected);
+                }
             }catch(const qmt_mapping::SnapshotMappingError& error){held_status_=snapshot_failure(error);}
         }
         mapped_=true;
@@ -181,7 +203,7 @@ Status QmtHostEndpoint::read_snapshots(const std::vector<std::string>& codes,
         return fail(ErrorCode::Pending,"qmt_host_original_consumption_pending");
     }
     // ACK前完整原结果和全部映射均在此owner；ACK丢失只重确认，不再次SDK读取。
-    snapshots=std::move(held_snapshots_);status=std::move(held_status_);
+    snapshots=std::move(held_snapshots_);status=confirmed_snapshot_status(*held_,std::move(held_status_));
     if(status.code==ErrorCode::StaleSession && status.reason=="qmt_host_transport_replaced_after_result")
         transport_replacement_pending_=true;
     held_.reset();held_codes_.clear();mapped_=false;return status;
@@ -207,7 +229,10 @@ Status QmtHostEndpoint::pump(std::size_t limit,std::uint32_t milliseconds)
         // retained轮询层识别原结果/ACK等待并保持连接；原事件时间由消费者核验。
         if(!status.ok())return status;
         // 已退订的旧请求仍须确认消费；完成后按本代订阅准入，不交付旧证券。
+        auto rejected=std::exchange(held_rejections_, {});
         if(original_codes!=batch)continue;
+        snapshot_rejections_.insert(snapshot_rejections_.end(),std::make_move_iterator(rejected.begin()),
+                                    std::make_move_iterator(rejected.end()));
         // 已确认消费的整批先记轮转进度；投递阶段用完预算也要让后续证券获得下轮机会。
         cursor_=(cursor_+size)%codes.size();
         i+=size;

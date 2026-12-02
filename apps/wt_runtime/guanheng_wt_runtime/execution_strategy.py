@@ -644,12 +644,13 @@ class CtaRuntime:
                   and row.quantity > 0 and 0 <= row.sellable <= row.quantity, 'broker_position')
             positions.append(BrokerPositionValue(code, bool(row.is_long), row.quantity, row.sellable))
         _need(len({(p.symbol,p.is_long) for p in positions}) == len(positions), 'broker_position')
+        # 发布钟可能回拨。接收时刻原样传递，策略按账户观察的新鲜度和结算日单独判断资格。
         if facts.positions_known:
-            _need(facts.position_revision > 0 and 0 < facts.position_received_ms <= facts.published_epoch_ms, 'broker_received_time')
+            _need(facts.position_revision > 0 and facts.position_received_ms > 0, 'broker_received_time')
         else:
             _need(not positions, 'broker_unknown_positions')
         if facts.account_known:
-            _need(facts.account_revision > 0 and 0 < facts.account_received_ms <= facts.published_epoch_ms
+            _need(facts.account_revision > 0 and facts.account_received_ms > 0
                   and math.isfinite(facts.balance) and math.isfinite(facts.available), 'broker_received_time')
         return BrokerObservationValue(bool(facts.positions_known), bool(facts.account_known),
             facts.position_revision, facts.position_received_ms if facts.positions_known else None,
@@ -696,7 +697,7 @@ class CtaRuntime:
             origin=item.submission_revision if self._broker_trades_v2 else 0
             _need((submission_revision is not None and origin<=submission_revision) or not origin,'broker_trade_origin')
             _need(row.is_buy in (0,1) and 0<=row.first_live_revision<=facts.live_revision
-                  and 0<row.received_ms<=facts.published_epoch_ms
+                  and row.received_ms>0
                   and 19000101<=row.trade_date<=99991231 and row.trade_time<240000000
                   and all(math.isfinite(v) for v in (row.quantity,row.price,row.amount))
                   and row.quantity>0 and row.price>0 and row.amount>=0,'broker_trade_value')
@@ -705,8 +706,8 @@ class CtaRuntime:
                 row.received_ms,row.quantity,row.price,row.amount,origin))
         _need(len({v.trade_id for v in values})==len(values),'broker_trade_identity')
         if facts.known:
-            _need(facts.error==0 and facts.query_revision>0 and 0<facts.query_received_ms<=facts.published_epoch_ms
-                  and 0<facts.received_ms<=facts.published_epoch_ms,'broker_trades_time')
+            _need(facts.error==0 and facts.query_revision>0 and facts.query_received_ms>0
+                  and facts.received_ms>0,'broker_trades_time')
         else:_need(not values,'broker_trades_unknown')
         return BrokerTradesValue(bool(facts.known),facts.error,facts.revision,facts.received_ms or None,
             facts.query_revision,facts.query_received_ms or None,facts.live_revision,facts.published_epoch_ms,tuple(values),submission_revision)

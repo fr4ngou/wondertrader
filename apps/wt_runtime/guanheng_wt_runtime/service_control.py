@@ -1326,7 +1326,7 @@ class ServiceController:
                             execution_origin = self._pre_native_execution_origin(previous, previous_status)
                         self._record_missing_execution_exit(execution_origin or previous)
                     elif previous_status is None or self._runtime_owner_active(previous) is True:
-                        state = "ready" if previous_status and previous_status.get("ready") else "starting"
+                        state = previous_status.get("state", "starting") if previous_status else "starting"
                         return 0, _safe_projection(action, previous, previous_status, state, changed=False)
                     elif self._runtime_owner_active(previous) is False and self._record_process_loss(previous):
                         pass

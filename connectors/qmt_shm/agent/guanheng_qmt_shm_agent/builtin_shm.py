@@ -3,7 +3,7 @@
 
 The Host alone selects an immutable peer nonce. Concurrent Agent arrivals only
 write an admission mailbox and cannot replace the selected peer or its frames.
-Two bounded single-writer slots carry complete reliable Session packets. Native
+Bounded single-writer slots carry complete reliable Session packets. Native
 resource creation and protected ACL checks belong to builtin_shm_native.
 """
 import hashlib
@@ -22,6 +22,7 @@ from .protocol import ProtocolError, canonical, decode, identity
 
 # 本仓新配对版本；install-008无schema配置须重新配对，不能隐式转为此版本。
 PROFILE_SCHEMA = 'qmt.builtin-shm.v1'
+PIPELINED_PROFILE_SCHEMA = 'qmt.builtin-shm.v2'
 MAGIC = b'QBIM0001'
 HEADER_BYTES, SLOT_HEADER_BYTES = 256, 64
 CLAIM_OFFSET, SELECTED_OFFSET = 96, 144
@@ -41,10 +42,22 @@ class BuiltinMemoryProfile(object):
         # atomic-publication adapter rather than silently reusing this layout.
         if sys.platform != 'win32' or struct.calcsize('P') != 8 or 'AMD64' not in sys.version.upper():
             raise ValueError('builtin SHM requires qualified Windows AMD64 Python')
-        if (type(config) is not dict or set(config) != {'kind', 'schema_version', 'name', 'max_mapped_bytes',
-                'poll_seconds', 'windows_session_id'} or config['kind'] != 'builtin-shm'
-                or config['schema_version'] != PROFILE_SCHEMA):
+        if type(config) is not dict or config.get('kind') != 'builtin-shm':
             raise ValueError('invalid builtin SHM profile fields')
+        fields = {'kind', 'schema_version', 'name', 'max_mapped_bytes', 'poll_seconds', 'windows_session_id'}
+        schema = config.get('schema_version')
+        if schema == PIPELINED_PROFILE_SCHEMA:
+            from .quote_stream_contract import WARMUP_PROFILE_SCHEMA
+            slots = config.get('agent_slots')
+            if (set(config) != fields | {'agent_slots'} or type(slots) is not int or not 2 <= slots <= 16
+                    or type(business_profile) is not dict
+                    or business_profile.get('schema_version') != WARMUP_PROFILE_SCHEMA):
+                raise ValueError('invalid pipelined quote SHM layout')
+        elif schema == PROFILE_SCHEMA and set(config) == fields:
+            slots = 1
+        else:
+            raise ValueError('invalid builtin SHM profile fields')
+        self.agent_slots = slots  # Agent 到 Host 的循环槽数量，反向确认仍为一个槽。
         if not isinstance(config['name'], str) or not re.fullmatch(r'qmt-broker-[A-Za-z0-9_-]{1,80}', config['name']):
             raise ValueError('invalid builtin SHM private name')
         if type(max_frame) is not int or not 1024 <= max_frame <= 4194304:
@@ -55,7 +68,7 @@ class BuiltinMemoryProfile(object):
         if type(poll) not in (int, float) or not math.isfinite(poll) or not .001 <= poll <= .05:
             raise ValueError('invalid builtin SHM polling seconds')
         self.slot_bytes = ((SLOT_HEADER_BYTES + max_frame + 63) // 64) * 64
-        self.mapped_bytes = HEADER_BYTES + 2 * self.slot_bytes
+        self.mapped_bytes = HEADER_BYTES + (1 + self.agent_slots) * self.slot_bytes
         if type(maximum) is not int or not self.mapped_bytes + HEADER_BYTES <= maximum <= 67108864:
             raise ValueError('builtin SHM exceeds declared mapped-byte budget')
         self.max_frame, self.poll_seconds = max_frame, float(poll)
@@ -186,13 +199,33 @@ class BuiltinMemoryFramer(object):
             raise ProtocolError('builtin SHM Session generation differs')
         self._authenticated = True
 
-    def _slot(self, outbound):
-        host_direction = (self.role == 'host') == outbound
-        return HEADER_BYTES + (0 if host_direction else self.profile.slot_bytes), b'H' if host_direction else b'A'
+    def _slot(self, outbound, sequence):
+        if (self.role == 'host') == outbound:
+            return HEADER_BYTES, b'H', 1
+        slots = self.profile.agent_slots
+        index = (sequence - 1) % slots
+        return HEADER_BYTES + (index + 1) * self.profile.slot_bytes, b'A', slots
 
     def _packet_mac(self, direction, sequence, packet):
         return _mac(self.secret, b'packet', self._generation + self.profile.profile_hash + self._peer
             + direction + struct.pack('<QI', sequence, len(packet)) + packet)
+
+    def try_drain_sent(self, deadline):
+        """检查本方向最后一帧的运输确认，不替代业务消费确认。"""
+        self._check()
+        if self._sent:
+            offset, _, _ = self._slot(True, self._sent)
+            if struct.unpack('<Q', self.view[offset+8:offset+16])[0] != self._sent:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('builtin SHM send deadline expired')
+                raise PendingIO()
+
+    def drain_sent(self, deadline):
+        while True:
+            try:
+                return self.try_drain_sent(deadline)
+            except PendingIO:
+                self._wait(deadline)
 
     def try_send(self, value, deadline):
         self._check()
@@ -202,15 +235,16 @@ class BuiltinMemoryFramer(object):
         self._check()
         if self._peer is None or not 1 <= len(packet) <= self.profile.max_frame or self._sent >= MAX_SEQUENCE:
             raise ProtocolError('builtin SHM frame exceeds its boundary')
-        offset, direction = self._slot(True)
-        if struct.unpack('<Q', self.view[offset+8:offset+16])[0] != self._sent:
+        sequence = self._sent + 1
+        offset, direction, slots = self._slot(True, sequence)
+        previous = max(0, sequence - slots)
+        if struct.unpack('<Q', self.view[offset+8:offset+16])[0] != previous:
             if time.monotonic() >= deadline:
                 raise TimeoutError('builtin SHM send deadline expired')
             raise PendingIO()
         self._check()
         if time.monotonic() >= deadline:
             raise TimeoutError('builtin SHM send deadline expired')
-        sequence = self._sent + 1
         self.view[offset+64:offset+64+len(packet)] = packet
         self.view[offset+16:offset+24] = struct.pack('<II', len(packet), 0)
         self.view[offset+24:offset+56] = self._packet_mac(direction, sequence, packet)
@@ -232,14 +266,15 @@ class BuiltinMemoryFramer(object):
                 self._wait(deadline)
 
     def try_receive(self, deadline):
-        offset, direction = self._slot(False)
+        expected = self._received + 1
+        offset, direction, slots = self._slot(False, expected)
         self._check()
         sequence = struct.unpack('<Q', self.view[offset:offset+8])[0]
-        if sequence == self._received:
+        if sequence == max(0, expected - slots):
             if time.monotonic() >= deadline:
                 raise TimeoutError('builtin SHM deadline expired')
             raise PendingIO()
-        if sequence != self._received + 1 or sequence > MAX_SEQUENCE:
+        if sequence != expected or sequence > MAX_SEQUENCE:
             raise ProtocolError('builtin SHM frame sequence differs')
         if time.monotonic() >= deadline:
             raise TimeoutError('builtin SHM receive deadline expired')

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import json
 import os
 import signal
@@ -16,15 +17,33 @@ from .runtime import Runtime, RuntimeConfig
 
 def _publish(directory, name, value, *, replace=False):
     """正文完整关闭后再发布；status用原共享读取/原子替换协议。"""
+    # 读端上限内才发布完整的展示投影；控制收据仍按原身份协议严格提交。
+    try:
+        raw = json.dumps(value, ensure_ascii=True, allow_nan=False,
+                         sort_keys=True, separators=(',', ':')).encode('ascii')
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        if not replace:
+            raise
+        return
+    if replace and len(raw) > 65536:
+        return
     temporary = directory / ('.' + name + '.' + str(uuid4()))
-    raw = json.dumps(value, ensure_ascii=True, allow_nan=False,
-                     sort_keys=True, separators=(',', ':')).encode('ascii')
-    with temporary.open('xb') as stream:
-        stream.write(raw)
-    if replace:
-        replace_status(temporary, directory / name)
-    else:
-        temporary.rename(directory / name)
+    try:
+        stream = temporary.open('xb')
+        try:
+            with stream:
+                stream.write(raw)
+            if replace:
+                replace_status(temporary, directory / name)
+            else:
+                temporary.rename(directory / name)
+        except BaseException:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+            raise
+    except OSError:
+        if not replace:
+            raise
 
 
 class _InstanceLease:

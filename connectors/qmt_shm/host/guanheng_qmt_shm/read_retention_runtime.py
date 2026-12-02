@@ -1,6 +1,7 @@
 """显式票据准入与消费确认 HTTP 门面；源派发仍复用原 HostControlLoop。"""
 from dataclasses import dataclass
 import sqlite3
+import time
 from guanheng_qmt_shm_agent.protocol import canonical, decode
 from guanheng_qmt_shm_agent.read_retention import ENVELOPE, ReadTicketEnded
 from . import bound
@@ -21,7 +22,7 @@ class RetainedHostRequest:
         if self.operation == 'retention.status':
             if self.body or self.request_id is not None:
                 raise ValueError('invalid retention status request')
-        elif self.operation in ('retention.lookup', 'retention.consumed'):
+        elif self.operation in ('retention.lookup', 'retention.consumed', 'retention.wait'):
             bound.request_id(self.request_id)
         else:
             raise ValueError('unsupported retained read request')
@@ -29,6 +30,16 @@ class RetainedHostRequest:
 
 class RetainedReadRuntime(HostReadRuntime):
     read_retention_enabled = True
+
+    def request_close(self):
+        super().request_close()
+        self.cancel_read_waits()
+
+    def cancel_read_waits(self):
+        """关闭本代HTTP等待，原请求仍由正常关闭流程接续。"""
+        wake_closed = getattr(self.journal, 'wake_closed', None)
+        if wake_closed is not None:
+            wake_closed()
 
     def bound_submit(self, operation, raw):
         try:
@@ -76,6 +87,16 @@ class RetainedReadRuntime(HostReadRuntime):
             if request.operation == 'retention.consumed':
                 saved = self.journal.consumed(request.request_id, value, self.host_instance_id)
                 return error(410, 'read_result_unretained') if saved is None else response(200, saved)
+            if request.operation == 'retention.wait':
+                wait_result = getattr(self.journal, 'wait_result', None)
+                if wait_result is None or self.max_http_inflight <= 1:
+                    return error(503, 'capability_unavailable')
+                try:
+                    code, result = wait_result(request.request_id, value, self.host_instance_id,
+                                               time.monotonic() + self.budget.io_seconds)
+                except TimeoutError:
+                    return error(503, 'read_wait_unavailable')
+                return response(code, result) if code in (200, 202) else error(code, result)
             code, result = self.journal.lookup(request.request_id, value, self.host_instance_id)
             return response(code, result) if code in (200, 202) else error(code, result)
         except JournalConflict:

@@ -2,7 +2,7 @@
 
 类型：入门操作手册。适用于国金 QMT 和国信 iQuant（国信 QMT）的 Windows 新机部署，覆盖账户查询和行情、历史、分析及证券资料的组合只读接入。示例关闭下单和撤单。
 
-两家客户端在本项目的接入层共用迅投 QMT 内置 Python 策略接口、原策略回调，以及同一套 Host、Agent、Windows 共享内存和配对流程。部署时采集目标终端的实际 SDK，按现场填写安装路径和策略文件位置，并核对账户权限与行情板块。更换终端安装或账户时，为目标环境生成新配对，再做只读验收。[迅投 QMT Python 说明](https://dict.thinktrader.net/innerApi/related_instructions.html) · [国信 iQuant 操作手册](guosen-qmt-operations.md)
+两家客户端在本项目的接入层共用迅投 QMT 内置 Python 策略接口、原策略回调，以及同一套 Host、Agent、Windows 共享内存和配对流程。部署时采集目标终端的实际 SDK，按现场填写安装路径和策略文件位置，并核对账户权限与行情板块。更换终端安装或账户时，为目标环境生成新配对，再做只读验收。[迅投 QMT Python 说明](https://dict.thinktrader.net/innerApi/related_instructions.html)
 
 ## 通信架构
 
@@ -30,16 +30,16 @@ flowchart LR
 
 | 部件 | 运行位置与责任 | 入口 |
 |---|---|---|
-| QMT Agent | 在 QMT 内运行完整生成正文，核对配对与权限，原策略线程调用 SDK；依赖源码和参数已嵌入内存 | [Agent 源码](../../connectors/qmt_shm/agent/guanheng_qmt_shm_agent/)、[来源运行模式](qmt-source-runtime.md) |
-| SHM | 同机进程通过 Windows 命名内存对象交换认证消息、请求、结果和回报；映射名、Windows 会话及密钥必须匹配 | [连接规格](../specs/qmt-shm-wt-binding.md) |
-| Host | QMT 外部的独立 Python 进程，拥有认证 HTTP 接口、共享内存对端和通信恢复；生命周期由 WT 管理 | [Host 源码](../../connectors/qmt_shm/host/guanheng_qmt_shm/)、[托管步骤](qmt-trade-host-product.md) |
-| Journal | Host 保存请求身份、派发阶段、结果、回报和未知责任的 SQLite。资金账和策略账继续由各自业务模块拥有 | [交易规格](../specs/qmt-shm-trading.md) |
-| WT | 原生 Parser/Trader 对接 Host；策略和执行器消费行情、生成目标、处理风控及委托回报 | [执行模块](../modules/execution.md)、[行情插件](../modules/qmt-polling-parser.md) |
+| QMT Agent | 在 QMT 内运行完整生成正文，核对配对与权限，原策略线程调用 SDK；依赖源码和参数已嵌入内存 | [Agent 源码](../../connectors/qmt_shm/agent/guanheng_qmt_shm_agent/) |
+| SHM | 同机进程通过 Windows 命名内存对象交换认证消息、请求、结果和回报；映射名、Windows 会话及密钥必须匹配 | [Agent 传输入口](../../connectors/qmt_shm/agent/guanheng_qmt_shm_agent/transport.py) |
+| Host | QMT 外部的独立 Python 进程，拥有认证 HTTP 接口、共享内存对端和通信恢复；生命周期由 WT 管理 | [Host 源码](../../connectors/qmt_shm/host/guanheng_qmt_shm/)、[WT 托管入口](../../apps/wt_runtime/guanheng_wt_runtime/trade_host_process.py) |
+| Journal | Host 保存请求身份、派发阶段、结果、回报和未知责任的 SQLite。资金账和策略账继续由各自业务模块拥有 | [交易存储实现](../../connectors/qmt_shm/host/guanheng_qmt_shm/trade_runtime.py) |
+| WT | 原生 Parser/Trader 对接 Host；策略和执行器消费行情、生成目标、处理风控及委托回报 | [执行模块](../modules/execution.md)、[行情插件源码](../../src/ParserQMTHostRetainedV6/) |
 | 观衡 | 独立部署的只读消费者，显示 WT 提供的事实 | [职责决策](../architecture/adr/0016-independent-wt-runtime-and-observer.md) |
 
 HTTP、磁盘配置、包文件及 Journal 都在 QMT 外部处理。QMT 正文运行时使用内存加载与共享内存，遵守终端的外部文件和网络访问约束。本文的同机 SHM 连接需要把 Host 部署在运行 QMT 的电脑上。
 
-一次账户查询沿“WT → 签名 HTTP → Host → SHM → QMT 原线程调用 SDK → 原路返回”完成。获准交易时，委托沿同一路径进入 SDK，柜台回报再返回；HTTP 成功受理、SDK 返回、柜台接受和实际成交是分别可核查的阶段。发生超时或结果未知时，保留原命令身份，查询原命令与柜台事实，恢复规则见[交易通信手册](qmt-trade-host-product.md#停止恢复与回退)。
+一次账户查询沿“WT → 签名 HTTP → Host → SHM → QMT 原线程调用 SDK → 原路返回”完成。获准交易时，委托沿同一路径进入 SDK，柜台回报再返回；HTTP 成功受理、SDK 返回、柜台接受和实际成交是分别可核查的阶段。发生超时或结果未知时，保留原命令身份，查询原命令与柜台事实，恢复规则见[执行故障核查与恢复](../specs/execution-fault-recovery.md)。
 
 常驻 Host 等待 QMT 上线，运输断开后按原生命周期清理旧连接并重新认证。WT 重启后的新连接仍须核对新 binding、递增心跳及真实业务读取；Host 的 ready 只表示监听就绪。旧未知委托继续沿原身份核查。
 
@@ -47,7 +47,7 @@ HTTP、磁盘配置、包文件及 Journal 都在 QMT 外部处理。QMT 正文�
 
 需要 Windows、Python 3.10+ 的 Host 环境以及与目标 QMT 相符的 CPython **3.6.8 / 64 位** SDK。当前 [SDK 准入](../../connectors/qmt_shm/host/guanheng_qmt_shm/memory_runtime.py)固定检查该版本、二进制、标准库与许可证；更换版本需要适配和验证。
 
-从可信的同一源码版本安装 Agent 和 Host。已有正式安装时沿[运行时安装手册](python-runtime.md)核对版本；研究新安装可以在独立环境安装仓库项目及其锁定依赖：
+已有安装时核对 Agent、Host 与源码版本。独立环境可按下例安装 Agent 和 Host。组合实例从[Windows 首次安装](#windows-首次安装)开始。
 
 ```powershell
 # 以下路径均为示例；程序、私有材料和配对目录分别管理。
@@ -85,7 +85,7 @@ Copy-Item "$Repo\connectors\qmt_shm\examples\qmt-operation-policy.example.json" 
 | `read_profile_version`、`read_operations`、`operation_profiles` | 当前 v4 组合协议，仅声明账户读取；账户结果按 `CNY / cny_cash_shsz_v1` 解释，policy 版本 `1.0` 是基础查询投影，费用/身份增强投影沿对应规格另配 |
 | `trade_profile.schema_version`、`clock_schema`、`operations`、`binding_sha256` | `qmt.trade-profile.v1`、同机 Windows 启动毫秒时钟及协议支持的下单/撤单操作集合；摘要绑定完整 `trade_binding`，写入实际受 `writes_enabled=false` 阻断 |
 | `trade_profile`、`trade_binding.max_commands`、`max_trade_bytes` | 完整协议及通信记录预算；模板保留最多 16 条交易命令、每条正文/调用结果各 4096 字节、有效期 5000 毫秒、交易域逻辑预算 200000 字节；写开关仍关闭 |
-| `max_records`、`max_journal_bytes` | 读取记录上限 64、逻辑预算 1048576 字节；容量满拒绝新工作，保留已有记录，后续按[读取保留规格](../specs/qmt-read-retirement.md)选择正式保留方案 |
+| `max_records`、`max_journal_bytes` | 读取记录上限 64、逻辑预算 1048576 字节；容量满拒绝新工作，保留已有记录，后续按[读取保留实现](../../connectors/qmt_shm/host/guanheng_qmt_shm/read_retention_journal.py)选择正式保留方案 |
 | `max_frame`、`max_result_bytes`、`max_http_inflight` | 帧 262144 字节、单读取结果 16384 字节、HTTP 在途上限 4；示例用于连接验证，大账户结果可能超额拒绝 |
 | `connect_seconds`、`io_seconds`、`control_profile` | 连接 5 秒、I/O 2 秒；control2 中 CALL 8192、REPLY 32768、保留 300000、单周期 8 条/65536 字节、调用上限 10 秒及 4 个在途调用槽，联合预算由原校验器验证 |
 | `transport.poll_seconds`、`max_mapped_bytes`、`control_profile.poll_seconds` | 共享内存和控制调度间隔 0.005 秒，映射预算 4194304 字节；影响通信调度与内存容量 |
@@ -124,7 +124,7 @@ if ($process.ExitCode -ne 0 -or !(Test-Path "$Private\sdk.json")) { throw 'SDK�
 
 ## 生成并核验完整正文
 
-`--output` 使用 Windows 本机固定卷上已有父目录下的新绝对路径。本手册的组合实例将配对与通信 SQLite 放在同一个私有父目录，WT 服务只声明 `trade_host`，Host 仅监听 `127.0.0.1` 且关闭写入。单卷交易配对的路径和写开关配置见 [交易 Host 手册](qmt-trade-host-product.md#配置单卷实例)。
+`--output` 使用 Windows 本机固定卷上已有父目录下的新绝对路径。本手册的组合实例将配对与通信 SQLite 放在同一个私有父目录，WT 服务只声明 `trade_host`，Host 仅监听 `127.0.0.1` 且关闭写入。单卷交易配对的路径和写开关配置见 [独立 QMT 配对规格](../specs/wt-private-persistence.md#独立-qmt-配对)。
 
 ```powershell
 $Pair = Join-Path $Private 'pair-001' # 与 journal_path 使用同一个实例父目录
@@ -140,11 +140,25 @@ $Agent = & $HostPython -I -B -c 'from pathlib import Path; import guanheng_qmt_s
 if ($LASTEXITCODE -ne 0) { throw '配对核验失败' }
 ```
 
-`0.2` 是本示例采用的断连重试间隔（秒），接受范围为 0.1～60 秒。`strategy_tick` 显式采用原策略回调驱动，省略时使用默认 thread 模式。切换模式时生成新配对及对应正文，原配对和通信库继续保留。具体线程要求见[来源运行手册](qmt-source-runtime.md)。
+`0.2` 是本示例采用的断连重试间隔（秒），接受范围为 0.1～60 秒。`strategy_tick` 显式采用原策略回调驱动，省略时使用默认 thread 模式。切换模式时生成新配对及对应正文，原配对和通信库继续保留。
 
 成功后生成 `strategy.py`、`host.py`、`deployment.json`、`policy.json`、`manifest.json`、`CPYTHON-LICENSE.txt`。`pair/verify` 只生成/读取材料，保持 Journal、共享内存、HTTP 服务和 QMT SDK 调用未启动。核验成功证明材料一致性；真实连接、业务数据和交易能力要在对应环境分别验证。
 
-本模板产生账户查询接入正文。完整系统需要按[组合账户手册](qmt-account-composed-source.md)及[交易托管手册](qmt-trade-host-product.md)另行配置行情、历史准备、分析、证券资料与执行通道；已有运行正文应保留原件，按完整能力组合生成后再替换。
+本模板生成账户查询正文。需要行情、历史补齐、分析和证券资料时，使用下文的[组合部署](#单盘组合只读部署)生成完整正文。为已有实例更换配对时，保留原配对、通信库及未决请求记录。
+
+### 手工准备单卷实例目录
+
+自定义配对可用已安装的 Host Python 创建实例根并设置可继承的私有 ACL。将 `$RuntimeRoot` 设为选定实例卷上已存在的私有根，`$Instance` 应尚不存在。
+
+```powershell
+$Instance = Join-Path $RuntimeRoot 'qmt-instance-01'
+& $HostPython -I -B -c 'import sys; from guanheng_qmt_shm.private_files import create_private_control_directory; create_private_control_directory(sys.argv[1], inherit=True)' $Instance
+if ($LASTEXITCODE -ne 0) { throw '私有实例目录创建失败' }
+$Pair = Join-Path $Instance 'pair'
+$Journal = Join-Path $Instance 'communication.sqlite'
+```
+
+生成配对时，`--output` 使用 `$Pair`，配置 `journal_path` 使用 `$Journal`，`listen_host` 使用 `127.0.0.1`。需要启用写入时，按[独立 QMT 配对规格](../specs/wt-private-persistence.md#独立-qmt-配对)准备新配置和新配对，再用生成的新正文替换目标 QMT 模型。本文的一键准备和启动流程用于只读实例。
 
 ## Windows 首次安装
 
@@ -253,7 +267,7 @@ Invoke-RestMethod "http://127.0.0.1:$Port/health"
 
 检查 `status=available`、`lifecycle=connected`、`order_ready=false`。资金、持仓、委托和成交应分别返回 `OK`。完整返回 0 条是有效结果。需要关闭实例时，先在同一策略编辑器点击「停止」，再执行 `& $Service stop --service-config "$Root\service.json"`。同一实例再次启动沿用原配置、配对和库。
 
-首次安装可用目标 QMT 的内置样例验收历史回测，国金实测使用的是「指数增强回测示例」。设置回测参数后记录区间、基准、模拟初始资金、净值和模拟成交。日志中的缺行情及按停牌跳过属于数据覆盖问题。同一终端切入历史回测可能停止原编辑器运行的 Agent。回测结束后如需继续只读查询，重新运行原配对的策略并用探针确认。项目自有策略沿 [WT 原生隔离回测](native-backtest.md)使用冻结历史和独立输出。
+首次安装可用目标 QMT 的内置样例验收历史回测，国金实测使用的是「指数增强回测示例」。设置回测参数后记录区间、基准、模拟初始资金、净值和模拟成交。日志中的缺行情及按停牌跳过属于数据覆盖问题。同一终端切入历史回测可能停止原编辑器运行的 Agent。回测结束后如需继续只读查询，重新运行原配对的策略并用探针确认。项目自有策略沿 [WT 研究回测](runtime-operations.md#研究回测与查看)使用冻结历史和独立输出。
 
 ## 单盘组合只读部署
 
@@ -293,7 +307,7 @@ Copy-Item "$Repo\connectors\qmt_shm\examples\qmt-market.example.json" $MarketPro
 
 首次使用或更换配对时，沿上节的策略安装步骤，把 `$Root\pair\strategy.py` 安装到对应的 QMT 策略条目并核对摘要。以后开机复用该模型和原配对。
 
-打开目标 QMT 并登录。用同一个 Windows 用户，在 QMT 所在会话的 PowerShell 中进入工程根目录，执行[启动脚本](../../scripts/qmt_start.ps1)。 如需在 Windows PowerShell 5.1 中本地编辑该脚本，保存时保留 UTF-8 BOM，以便解释器正确读取中文注释及后续命令。
+打开目标 QMT 并登录。用同一个 Windows 用户，在 QMT 所在会话的 PowerShell 中进入工程根目录，执行[启动脚本](../../scripts/qmt_start.ps1)。如需在 Windows PowerShell 5.1 中本地编辑该脚本，保存时保留 UTF-8 BOM，以便解释器正确读取中文注释及后续命令。
 
 ```powershell
 .\scripts\qmt_start.ps1
@@ -323,19 +337,19 @@ $HostPython = "$Base\host\Scripts\python.exe"
 
 ### 业务验收
 
-四个市场角色使用匹配的 Host 端口和私有 HTTP 凭据，通过原 `RetainedReadClient` 提交带票据的请求，保存和确认原结果。现有历史准备消费者需启用 `retained_reads`。账户探针沿原账户协议。小样本先核证券、日期、时间窗及覆盖。
+四个市场角色使用匹配的 Host 端口和私有 HTTP 凭据，通过 [RetainedReadClient](../../connectors/qmt_shm/host/guanheng_qmt_shm/read_retention_client.py) 提交带票据的请求，保存和确认原结果。现有历史准备消费者需启用 `retained_reads`。账户探针沿原账户协议。小样本先核证券、日期、时间窗及覆盖。
 
 | 角色 | 核验 |
 |---|---|
 | 快照与实时行情 | 调用 `market.full_tick` 核对快照证券及源时间。实时接收器独立看到心跳、快照和盘中新鲜的增量后，分别记录这三项 |
-| 历史 | 参照[分钟历史读取](qmt-shm-history.md#首次读取)核对证券、过去交易日和小窗参数，通过保留读取客户端提交。需要补齐时沿[历史补齐](qmt-history-preparation.md)对已允许的证券发一次请求，核原回执后复读同一时间窗。结果未知时按原 ID 查询 |
-| 分析 | 核单证券日线 `market.market_data`、复权因子 `market.divid_factors` 以及[批量日线](qmt-analysis-batch-source.md)的逐证券状态。两种日线读取都使用 QMT 已有的日线数据。样本返回空时，换用终端已有数据的证券和日期，或在 QMT「操作 → 数据管理 → 补充数据」中选「日线数据」，按指定品种和所需区间补充后发起新查询。国金的指定品种采用 `SH_510300`、`SZ_159919` 这类格式。分别记录接口响应和实际数据覆盖。组合实例的缓存补齐只适用于分钟线 |
-| 证券资料 | 沿[证券资料](qmt-security-reference.md)读取 `market.security_details` 和 `market.security_universe`，核同一 catalog 的分页、组状态及成员计数 |
+| 历史 | 用 `market.history_1m` 查询一只证券过去交易日内的小窗口，核对时间边界和返回条数。需要补齐时，用 `market.history_prepare` 对允许的证券提交同一天的分钟窗口，核原回执后复读同一窗口。结果未知时按原 ID 查询 |
+| 分析 | 核单证券日线 `market.market_data`、复权因子 `market.divid_factors` 以及批量角色上 `market.market_data` 的逐证券状态。两种日线读取都使用 QMT 已有的日线数据。样本返回空时，换用终端已有数据的证券和日期，或在 QMT「操作 → 数据管理 → 补充数据」中选「日线数据」，按指定品种和所需区间补充后发起新查询。国金的指定品种采用 `SH_510300`、`SZ_159919` 这类格式。分别记录接口响应和实际数据覆盖。组合实例的缓存补齐只适用于分钟线 |
+| 证券资料 | 读取 `market.security_details` 和 `market.security_universe`，核同一 catalog 的分页、组状态及成员计数 |
 
 ## 启动、验真和故障定位
 
-1. 按[独立 WT 手册](wt-independent-runtime.md)及[交易 Host 手册](qmt-trade-host-product.md#wt-一次启动)登记此安装的 Python、Agent、配对目录和摘要，WT 管理 Host；隔离直启只用于明确的验证实例。
-2. 在目标 QMT 登录账户，按前文步骤保存并运行匹配的完整 `strategy.py`，核对实际入口身份。国信界面操作见[国信操作手册](guosen-qmt-operations.md#策略保存与执行方式)。
+1. 由准备脚本生成用于 WT 托管 Host 的描述符，绑定本次 Python、Agent、配对目录和摘要。沿前文对应实例的命令启动。
+2. 在目标 QMT 登录账户，按前文步骤保存并运行匹配的完整 `strategy.py`，核对实际入口身份。
 3. 先核本代 Host 监听，再核认证 binding、来源心跳及账户查询实际成功。签名请求由正式客户端构造，`/health` 和进程存在分别只表示中间状态。
 4. 换账户使用新路由/绑定、密钥及独立通信库和策略账。旧库、旧未知委托及原始回报保留在原账户归属下。
 
@@ -343,7 +357,7 @@ $HostPython = "$Base\host\Scripts\python.exe"
 |---|---|
 | 缺少 config | `--config` 必填；将示例复制为私有 JSON，确认它和 `operation_policies_path` 指向的文件均存在 |
 | `admission_or_operation_failed` | CLI 统一错误码。依次核文件绝对路径、两个密钥环境变量、账户两处一致性与摘要、容量联合约束、SDK 原件、许可证以及本地卷与新目录条件 |
-| Host ready、QMT 未连接 | 核实际策略运行、Windows SessionId、映射名、配对身份和认证；继续按[SHM 排障手册](guosen-qmt-troubleshooting.md)检查 |
+| Host ready、QMT 未连接 | 核实际策略运行、Windows SessionId、映射名、配对身份和认证，再核对 QMT 策略日志及 Host 本代启动日志 |
 | 资金查询已受理，结果返回 503 | 保留原请求 ID，核 Host 代际、QMT 日志和通信库终态。该现象在国金新机的默认 thread 配对中出现过，现场另用 `strategy_tick` 配对后完成了四项只读验收 |
 | 账户查询成功、行情未就绪 | 本模板声明账户查询；沿完整组合流程加入所需行情能力并验真 |
 | 离线 verify 成功、真实终端报错 | 保存该配对身份和脱敏错误，核券商 SDK/回调和实际解释器兼容性；实机加载与离线核验分别验收 |

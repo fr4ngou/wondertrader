@@ -1,6 +1,6 @@
 # 历史辅助来源缺口适配
 
-类型：独立模块说明。状态：已实现，现场采用由运行owner执行。合同沿 [SDO](../../docs/specs/strategy-data-and-observability.md)；实现为同目录 `auxiliary_history_sources.py`，有限QA入口为 `scripts/auxiliary_history_gap.py`。
+类型：独立模块说明。状态：已实现，现场采用由运行owner执行。模块说明见 [行情与历史数据模块](../../docs/modules/market-data.md)；实现为同目录 `auxiliary_history_sources.py`，有限QA入口为 `scripts/auxiliary_history_gap.py`。
 
 ## 职责与来源顺序
 

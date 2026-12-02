@@ -611,7 +611,7 @@
         },
         "src/GuanhengCommon/QmtBoundReadCore.cpp": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengCommon/QmtBoundReadCore.cpp",
-          "sha256": "7c21a17834dcbf0d8bdccd05c1c2abf661b9c69ef378be7066bed10baf6f88cd"
+          "sha256": "4cd445bd004535c0d58d0a0ca5b6b3cbbc532bd7df6a02752fbc1eaf466910be"
         },
         "src/GuanhengCommon/QmtBoundReadCore.h": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengCommon/QmtBoundReadCore.h",
@@ -695,11 +695,11 @@
         },
         "src/GuanhengData/QmtHostEndpoint.cpp": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtHostEndpoint.cpp",
-          "sha256": "9a1ec72911e642c72a96579d29ffc71a5b07fd905d2496695ca7c2155bf2cf5a"
+          "sha256": "6972fe2b1c33fb70b2152eb0c48f452f86fdf30cb6e806de370d7cef70f6f725"
         },
         "src/GuanhengData/QmtHostEndpoint.h": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtHostEndpoint.h",
-          "sha256": "4d93324ac4f90bf0a19a69c8b0f6f39ec4e8c2282ba061419d5b131bb70b2ebb"
+          "sha256": "f44e400015fe96bfbe32a233bfce39fb3b9ad64203cf43e244ff8f7eec48cf36"
         },
         "src/GuanhengData/QmtHttpClient.cpp": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtHttpClient.cpp",
@@ -719,7 +719,7 @@
         },
         "src/GuanhengData/QmtPollingParser.cpp": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtPollingParser.cpp",
-          "sha256": "b06ecc94ad1fc3faccb7795fe8c98634e49165ec7418002f83dc1314f8cdcae3"
+          "sha256": "3e5a306257a42b70dc3f39d53af077fd7e492d5e807148267f4389a8e0ce1142"
         },
         "src/GuanhengData/QmtPollingParser.h": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtPollingParser.h",
@@ -727,11 +727,11 @@
         },
         "src/GuanhengData/QmtTickMapping.cpp": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtTickMapping.cpp",
-          "sha256": "d1567ec7b9d098561a66c01625964bf1a1debc31fa26d784e248275b741f9bd4"
+          "sha256": "3987aeb037167aa4a47ba5ca01a76dec522249a61a4f4824c5d4935f3486a44d"
         },
         "src/GuanhengData/QmtTickMapping.h": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/QmtTickMapping.h",
-          "sha256": "a4e0dcc5f3a8033329cb991cd85f12cb97f41b07b11be9ffd4597dc4f3532d57"
+          "sha256": "a8e8a8662ae41d33aea70bb2c986c721a70532c8800c5eb50976254a0127cea7"
         },
         "src/GuanhengData/ReaderHttpClient.h": {
           "source": "config/native-data-variants/parser_retained_v6/src/GuanhengData/ReaderHttpClient.h",

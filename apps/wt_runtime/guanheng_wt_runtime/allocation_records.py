@@ -56,6 +56,52 @@ def ensure_broker_receipt_index(db):
         db.execute('CREATE UNIQUE INDEX asa_inbox_receipt ON asa_inbox(receipt_key) WHERE receipt_key IS NOT NULL')
 
 
+FILL_STRATEGY_TRIGGERS = {
+    'asa_fill_strategy_insert': """CREATE TRIGGER asa_fill_strategy_insert AFTER INSERT ON asa_record
+        WHEN NEW.kind='fills' BEGIN
+        INSERT INTO asa_fill_strategy
+        SELECT DISTINCT json_extract(value, '$.strategy'), NEW.id, NEW.active
+        FROM json_each(NEW.payload, '$.allocations');
+        END""",
+    'asa_fill_strategy_fee': """CREATE TRIGGER asa_fill_strategy_fee AFTER UPDATE OF active ON asa_record
+        WHEN NEW.kind='fills' AND NEW.active<>OLD.active BEGIN
+        UPDATE asa_fill_strategy SET fee_pending=NEW.active WHERE fill_id=NEW.id;
+        END""",
+}
+
+PENDING_FEE_GROUP_TRIGGERS = {
+    'asa_pending_fee_group_insert': """CREATE TRIGGER asa_pending_fee_group_insert AFTER INSERT ON asa_record
+        WHEN NEW.kind='fills' AND NEW.active=1 BEGIN
+        INSERT INTO asa_pending_fee_group VALUES (json_extract(NEW.payload, '$.group'), 1)
+        ON CONFLICT(group_id) DO UPDATE SET pending_count=pending_count+1;
+        END""",
+    'asa_pending_fee_group_update': """CREATE TRIGGER asa_pending_fee_group_update AFTER UPDATE OF active ON asa_record
+        WHEN NEW.kind='fills' AND OLD.active=1 AND NEW.active=0 BEGIN
+        UPDATE asa_pending_fee_group SET pending_count=pending_count-1
+        WHERE group_id=json_extract(OLD.payload, '$.group');
+        SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'pending fee group missing') END;
+        DELETE FROM asa_pending_fee_group WHERE group_id=json_extract(OLD.payload, '$.group') AND pending_count=0;
+        END""",
+}
+
+
+def verify_triggers(db, expected):
+    """核对触发器名称、目标表与规范化定义 SQL，防止外部 DDL 同名篡改。"""
+    placeholders = ','.join('?' for _ in expected)
+    rows = db.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name='asa_record' AND name IN ({placeholders})",
+        tuple(expected),
+    ).fetchall()
+    actual = {
+        name: ' '.join((sql or '').split()).rstrip(';')
+        for name, sql in rows
+    }
+    return set(actual) == set(expected) and all(
+        actual[name] == ' '.join(sql.split()).rstrip(';')
+        for name, sql in expected.items()
+    )
+
+
 def ensure_fill_strategy_index(db):
     """在原账事务内从成交事实重建一次归属索引，后续随原行同步。"""
     db.execute("""CREATE TABLE asa_fill_strategy (
@@ -66,18 +112,10 @@ def ensure_fill_strategy_index(db):
         SELECT DISTINCT json_extract(part.value, '$.strategy'), record.id, record.active
         FROM asa_record AS record, json_each(record.payload, '$.allocations') AS part
         WHERE record.kind='fills'""")
-    db.execute("""CREATE TRIGGER asa_fill_strategy_insert AFTER INSERT ON asa_record
-        WHEN NEW.kind='fills' BEGIN
-        INSERT INTO asa_fill_strategy
-        SELECT DISTINCT json_extract(value, '$.strategy'), NEW.id, NEW.active
-        FROM json_each(NEW.payload, '$.allocations');
-        END""")
+    db.execute(FILL_STRATEGY_TRIGGERS['asa_fill_strategy_insert'])
     db.execute('CREATE INDEX asa_fill_strategy_pending ON asa_fill_strategy(strategy_id) WHERE fee_pending=1')
     db.execute('CREATE INDEX asa_fill_strategy_by_fill ON asa_fill_strategy(fill_id)')
-    db.execute("""CREATE TRIGGER asa_fill_strategy_fee AFTER UPDATE OF active ON asa_record
-        WHEN NEW.kind='fills' AND NEW.active<>OLD.active BEGIN
-        UPDATE asa_fill_strategy SET fee_pending=NEW.active WHERE fill_id=NEW.id;
-        END""")
+    db.execute(FILL_STRATEGY_TRIGGERS['asa_fill_strategy_fee'])
 
 
 def pending_fee_group_counts(db, wire, check_deadline):
@@ -100,18 +138,8 @@ def create_pending_fee_groups(db, counts, check_deadline):
     for group, count in counts.items():
         check_deadline()
         db.execute('INSERT INTO asa_pending_fee_group VALUES (?,?)', (group, count))
-    db.execute("""CREATE TRIGGER asa_pending_fee_group_insert AFTER INSERT ON asa_record
-        WHEN NEW.kind='fills' AND NEW.active=1 BEGIN
-        INSERT INTO asa_pending_fee_group VALUES (json_extract(NEW.payload, '$.group'), 1)
-        ON CONFLICT(group_id) DO UPDATE SET pending_count=pending_count+1;
-        END""")
-    db.execute("""CREATE TRIGGER asa_pending_fee_group_update AFTER UPDATE OF active ON asa_record
-        WHEN NEW.kind='fills' AND OLD.active=1 AND NEW.active=0 BEGIN
-        UPDATE asa_pending_fee_group SET pending_count=pending_count-1
-        WHERE group_id=json_extract(OLD.payload, '$.group');
-        SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'pending fee group missing') END;
-        DELETE FROM asa_pending_fee_group WHERE group_id=json_extract(OLD.payload, '$.group') AND pending_count=0;
-        END""")
+    db.execute(PENDING_FEE_GROUP_TRIGGERS['asa_pending_fee_group_insert'])
+    db.execute(PENDING_FEE_GROUP_TRIGGERS['asa_pending_fee_group_update'])
 
 
 def broker_receipt_key(kind, payload, wire):

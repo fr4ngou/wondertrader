@@ -227,6 +227,18 @@ it.each([true,false])('页首与更新页共同读取配置计划，含不可用
   expect(screen.queryByText(/20:30主采/)).not.toBeInTheDocument()
 })
 
+it.each([true,false])('从调度状态和发布结果显示北交所 PB 备用源，采用=%s',async(saved)=>{
+  const {query}=await open('/observation/quality')
+  act(()=>query.setQueryData(['observation','updates'], {
+    scheduler:{enabled:true,state:'running',ant_bse_pb_enabled:true},
+    runs:[{status:saved?'success':'failed',completed_at:'2026-11-30T09:00:00Z',sources:[
+      {source_id:'ant.bse.pb',status:'success',loaded_period:'2026-11-27'},
+    ]}],
+  }))
+  expect(await screen.findByText(saved?/北交所历史 PB 备用源 · 已启用.*归档至 2026-11-27/
+    :/北交所历史 PB 备用源 · 已启用.*目录未确认采用/)).toBeVisible()
+})
+
 it('旧截止保留且明确新末期，用户主动查看最新时保留六个月，部分失败如实显示',async()=>{
   pcrState.newer=true
   await open('/observation?metric=pcr_510050&start=2026-04-16&end=2026-10-16&preset=m6')

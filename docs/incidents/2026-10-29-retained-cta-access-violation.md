@@ -59,11 +59,11 @@
 
 股票执行单元的关闭异常与前述运行中`0xab620`故障分别调查。`stock-main-003`及新自有关闭候选`stock-main-005`均捕获执行已释放内存的`c0000005`。后一例已完成一次替身卖出200及后继收敛，关闭时原进程exit2；dump栈顶候选返回地址为`WtExeFact.dll+0x1baff`。固定原工厂对应位置是股票单元析构的`_comm_info->release()`调用；栈扫描结果按候选返回地址保留，没有当作完整展开栈。
 
-固定原工厂的独立初始化/销毁实验记录于`build/ms-stock-reference-001/RESULT.json`：观察引用使初始计数为2；原单元init后仍为2（应为3），销毁后为1（应为2）。源码链为原BaseDataMgr借出资料、单元缓存retain、`get_minOrderQty`对第二次借用release、析构再次release。这证明此固定股票组件存在一次引用缺额；无需引入线程交错即可复现该计数错误。[既有提案](../migration/native-stock-metadata-ownership-proposal.md)保持未实施，新框架源码修改为0。
+固定原工厂的独立初始化/销毁实验记录于`build/ms-stock-reference-001/RESULT.json`：观察引用使初始计数为2；原单元init后仍为2（应为3），销毁后为1（应为2）。源码链为原BaseDataMgr借出资料、单元缓存retain、`get_minOrderQty`对第二次借用release、析构再次release。这证明此固定股票组件存在一次引用缺额；无需引入线程交错即可复现该计数错误。
 
 实际关闭还暴露自有边界错误：此前Standard.close在Local/单元仍存活时返回成功，Session随后生成clean，最终析构才发生异常。自有P24现已把Local/Adapter销毁纳入close，并在它们完成后释放行情/上下文依赖、生成恢复证明。`stock-main-004`曾在native003完成两代自然exit0；native004的`stock-main-005`再次失败，因此当前不能宣布股票退出故障修复。新候选失败后无clean、无成功closed收据，Host/Source/server/proxy六项物理关闭全部为true。
 
-`sellable-004`同候选关闭exit2、SDK0且无clean，未附异常调试器，具体原因保持unknown。`p24-unclean-003`复制`stock-main-005`留下的5份金融文件，缺clean的恢复在Ready前拒绝；4查询、SDK0，原件及副本共10项SHA不变，完整回收。当前结果及身份见[唯一实时桥与关闭边界证据](../evidence/2026-10-29-retained-cta-and-close-boundary.md)。
+`sellable-004`同候选关闭exit2、SDK0且无clean，未附异常调试器，具体原因保持unknown。`p24-unclean-003`复制`stock-main-005`留下的5份金融文件，缺clean的恢复在Ready前拒绝；4查询、SDK0，原件及副本共10项SHA不变，完整回收。相关差异见[上游差异登记](../maintenance/upstream-overrides.md)。
 
 ## 恢复与后续动作
 

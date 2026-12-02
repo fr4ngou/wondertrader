@@ -5,6 +5,7 @@ import tempfile
 from types import SimpleNamespace
 import time
 import unittest
+import pytest
 from uuid import uuid4
 
 from guanheng_qmt_shm_agent.account_query import AccountQueryAdapter
@@ -16,6 +17,73 @@ from guanheng_qmt_shm_agent.results import finalize_result
 from guanheng_qmt_shm.bound import digest
 from guanheng_qmt_shm.journal import JournalFull
 from guanheng_qmt_shm.read_retention_journal import RetainedAccountJournal, RetainedTradingJournal
+
+
+@pytest.mark.parametrize("quotes_first", [False, True])
+def test_history_admission_keeps_quote_capacity_and_dispatches_both(tmp_path, quotes_first):
+    from contextlib import nullcontext
+    from guanheng_qmt_shm.read_retention_client import RetainedReadClient, RetainedReadPending
+    from guanheng_qmt_shm_agent.history_preparation import MARKET_LIMITS_SCHEMA, OPERATION
+    from guanheng_qmt_shm_agent.read_capabilities import HISTORY
+    from guanheng_qmt_shm.read_retention_journal import RetainedPreparationJournal
+
+    quote = 'market.full_tick'
+    entries = {
+        quote: dict(policy_id='qmt.standard-read.v1', policy_version='1.0',
+                    execution_timeout_ms=1000, limits={}),
+        HISTORY: dict(policy_id='qmt.history-read.v1', policy_version='1.0',
+                      execution_timeout_ms=1000, limits=dict(schema_version='qmt.history-1m.v1',
+                          max_calendar_days=5, max_rows=100, max_data_bytes=8192)),
+        OPERATION: dict(policy_id='qmt.history-preparation.v1', policy_version='1.0',
+            execution_timeout_ms=1000, limits=dict(schema_version=MARKET_LIMITS_SCHEMA, periods=['1m'],
+                max_calendar_days={'1m': 5, '1d': 5}, max_tasks=2, max_queued=2, total_timeout_ms=3000)),
+    }
+    control = dict(schema_version='1.0', max_pending_calls=2, max_call_bytes=8192,
+        max_reply_bytes=327680, max_retained_bytes=1048576, max_cycle_messages=4,
+        max_cycle_bytes=524288, poll_seconds=0.01, max_call_seconds=3)
+    profile = build_read_profile(sorted(entries), 1000, control, entries, max_result_bytes=16384,
+        read_retention=dict(schema='qmt.read-retention.v1', max_lifetime_ms=5000))
+    route = dict(route_id='history-reserve', executor_id='synthetic', route_epoch=1)
+    epoch = 'a'*32
+    binding = host_binding(route=route, generation='c'*32, host_instance_id=epoch, journal_generation=None,
+        observation_identity=None, capability_sha256=digest(canonical(profile)))
+    journal = RetainedPreparationJournal(tmp_path/'history.sqlite', route, max_records=4,
+        max_result_bytes=16384, max_request_bytes=4096, max_journal_bytes=4*(4096+16384+16384),
+        read_profile=profile, clock=SimpleNamespace(seconds=lambda: 10.0))
+    def admit(operation, args):
+        ticket = dict(schema='qmt.read-ticket.v1', epoch=epoch, expires_ms=14000)
+        request = dict(correlation_id=str(uuid4()), operation_id=operation, arguments=args, timeout_ms=1000,
+            policy_id=entries[operation]['policy_id'], policy_version='1.0', priority_class='normal')
+        request['request_id'] = content_id(request, ticket)
+        return journal.submit_ticket(canonical(request), binding, ticket, queue_timeout_ms=5000)
+
+    try:
+        args = dict(symbol='510300.SH', start_time='20261022093100', end_time='20261022100000', max_rows=100)
+        if quotes_first:
+            quotes = [admit(quote, dict(stocks=['510300.SH'])) for _ in range(2)]
+            with pytest.raises(JournalFull):
+                admit(quote, dict(stocks=['510300.SH']))
+        histories = [admit(HISTORY, args) for _ in range(2)]
+        with pytest.raises(JournalFull):
+            admit(HISTORY, args)
+        if not quotes_first:
+            status = journal.retention_status(epoch)
+            assert status['retained'] < status['capacity']
+            assert status['lanes']['history']['retained'] == 2
+            transport = SimpleNamespace(rpc_budget=lambda *_: nullcontext(), exchange=lambda *_: (200, status), plan=lambda *_: None)
+            client = RetainedReadClient(transport)
+            with pytest.raises(RetainedReadPending, match='read_retention_held_responsibility'):
+                client.wait_capacity(time.monotonic()+1, operation=OPERATION)
+            client.wait_capacity(time.monotonic()+1, operation=quote)
+            status['lanes'] = {'history': {'retained': 2}}
+            client.wait_capacity(time.monotonic()+1, operation=OPERATION)
+            quotes = [admit(quote, dict(stocks=['510300.SH'])) for _ in range(2)]
+        for quoted, history in zip(quotes, histories, strict=True):
+            assert journal.claim_bound(binding)[0] == quoted
+            assert journal.claim_bound(binding)[0] == history
+        assert journal.retention_status(epoch)['queued_or_running'] == 4
+    finally:
+        journal.close()
 
 
 class AccountExpiryTests(unittest.TestCase):

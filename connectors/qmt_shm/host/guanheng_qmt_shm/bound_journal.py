@@ -136,9 +136,7 @@ class BoundReadJournal(HostReadJournal):
                     raise JournalConflict('bound request identity already has different bytes or source')
                 return rid
             self._before_bound_admission(db,raw_request,admitted,body)
-            if (db.execute('SELECT COUNT(*) FROM read_operations').fetchone()[0]>=self.max_records
-                    or self._used(db)+reservation>self.max_journal_bytes):
-                raise JournalFull('communication Journal admission capacity exhausted')
+            self._check_bound_capacity(db, request.operation_id, reservation)
             expires=self._admit_new_bound(raw_request,queue_timeout_ms)
             if queue_expires_at is not None:
                 expires=min(expires,queue_expires_at)
@@ -158,14 +156,25 @@ class BoundReadJournal(HostReadJournal):
         """专用责任元数据与原 queued 同提交；默认路径保持为空。"""
         pass
 
+    def _bound_lane_capacities(self):
+        return {}
+
+    def _check_bound_capacity(self, db, operation, reservation):
+        if (db.execute('SELECT COUNT(*) FROM read_operations').fetchone()[0] >= self.max_records
+                or self._used(db) + reservation > self.max_journal_bytes):
+            raise JournalFull('communication Journal admission capacity exhausted')
+
+    def _next_queued_bound(self, db):
+        return db.execute('''SELECT request_id,operation_id,body,expires_at,admitted_binding
+            FROM read_operations WHERE state='queued' ORDER BY seq LIMIT 1''').fetchone()
+
     def claim_bound(self, actual_binding, *, deadline=None):
         self._finish_deadline(deadline)
         actual=canonical(self._validated_binding(actual_binding))
         with self._transaction(deadline) as db:
             while True:
                 self._finish_deadline(deadline)
-                row=db.execute('''SELECT request_id,operation_id,body,expires_at,admitted_binding
-                    FROM read_operations WHERE state='queued' ORDER BY seq LIMIT 1''').fetchone()
+                row=self._next_queued_bound(db)
                 if row is None:
                     return None
                 rid,operation,body,expires,admitted=row

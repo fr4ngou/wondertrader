@@ -46,7 +46,8 @@ def main():
     else:
         import native
         def run(argv,**options):
-            return native.run(argv,private_console=True,max_output_bytes=4*1024**2,**options)
+            return native.run(argv, private_console=True, max_output_bytes=4*1024**2,
+                              require_full_output=False, **options)
         result = runtime.install(args.root,args.manifest_sha256,args.target,args.python,args.uv,run,deadline=args.deadline)
     print(json.dumps(result,ensure_ascii=False))
     return 0

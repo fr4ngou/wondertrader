@@ -12,8 +12,7 @@ import uuid
 from .daily_data_update import DAILY_UPDATE_REQUEST_BYTES, _save, _load, _descriptor, price_maintenance_with_slots
 from .source_archive_identity import DAILY_ARCHIVE_MANIFEST_BYTES
 from .market_generation import encode, read_fixed, read_generation
-from .daily_gap_plan import (committed_gap_plans, load_gap_plan, read_protected_request,
-                             terminal_hpr_paths, MAX_PROTECTED_SLOTS)
+from .daily_gap_plan import GapPlanHistory, MAX_PROTECTED_SLOTS, committed_gap_plans, read_protected_request
 from ..guanheng_market_client import strict_json
 
 
@@ -188,14 +187,14 @@ def _published_price_result(receipt, previous_publication, day, current, current
 
 def prepare_update(configuration, day, directory, *, deadline, cancelled=lambda: False,
                    environ=None, previous_requests=(), prior_price_requests=(), baostock_daily_timeout_seconds=None,
-                   published_price_receipt=None, previous_publication=None):
+                   published_price_receipt=None, previous_publication=None, gap_history=None):
     """调用方持publication锁；同目录输入请求及原slot固定，恢复不改capture_id。
 
     configuration.template为单轮更新静态配置，inputs为公开事实/原批读的有限预算。
     日事实、股票池、原缓存都实际保存后才写UPDATE.json；其摘要供单轮owner固定。
     旧任务的未决HPR槽继续保护及续核。已固定计划已证明的HPR终态沿原目录留证。
     published_price_receipt由同一租约内的独立价格阶段提供，previous_publication为上轮同日完整请求。
-    新意图按实际父CURRENT固定可复用结果。
+    新意图按实际父CURRENT固定可复用结果；gap_history复用同一发布owner已核计划。
     """
     from .day_facts_capture import capture_day_facts
     from .day_facts_prepare import extend_facts_catalog
@@ -274,7 +273,11 @@ def prepare_update(configuration, day, directory, *, deadline, cancelled=lambda:
     from .daily_strategy_history import strategy_slots
     protected.update(strategy_slots((*previous_requests,*prior_price_requests)))
     plans = [];scope_history=[]
+    if gap_history is None:
+        gap_history = GapPlanHistory()
     terminal_paths = set()  # 从已准入原PLAN读取的不可变HPR终态引用。
+    observed_plans = set()  # 同一原计划及工作根在本轮只发现一次，保留首个原顺序。
+    plan_symbols = {}  # 原计划 SHA 对应的原序号证券，后续无需再次解码计划。
     committed_captures = []  # 原INDEX已发布的同日归档，沿原请求固定身份。
     latest_download = {}  # 证券的最新原HPR接收时刻；只淘汰该证券更早的行情回包。
 
@@ -302,24 +305,31 @@ def prepare_update(configuration, day, directory, *, deadline, cancelled=lambda:
         from .daily_strategy_history import strategy_prior_plans
         prior_plans.extend(strategy_prior_plans((request_path,)))  # hot原HPR跨日也沿同一owner续核，后继计划保护其区间。
         for plan,gap_work in prior_plans:
-            value=load_gap_plan(plan,deadline=deadline,cancelled=cancelled);pending=[]
-            terminal_paths.update(terminal_hpr_paths(value))
-            for task in value['tasks']:
-                slot=gap_work/'preparation'/('%06d.json'%task['index'])
+            plan_key = (plan['path'], plan['sha256'], gap_work)
+            if plan_key in observed_plans:
+                continue
+            observed_plans.add(plan_key)
+            value = gap_history.read(plan, deadline=deadline, cancelled=cancelled)
+            terminal_paths.update(value.terminal_slots)
+            pending = []
+            for index, symbol in enumerate(value.symbols):
+                slot = gap_work/'preparation'/('%06d.json'%index)
                 if not slot.exists():continue
-                protected.add(str(slot));observed=gap_work/'observations'/('%06d.json'%task['index'])
+                protected.add(str(slot));observed=gap_work/'observations'/('%06d.json'%index)
                 row = strict_json(read_fixed(observed,maximum=1048576))['row'] if observed.exists() else {}
-                if value['authorized_to'] >= inputs['cache_from']:
+                if value.authorized_to >= inputs['cache_from']:
                     clock = (row.get('record') or {}).get('received_at') if row.get('state')=='call_returned' else None
                     if clock is not None:
-                        returned_download(clock,task['symbol'])
+                        returned_download(clock,symbol)
                     else:
                         # HPR先持久写原slot才写观察；跨进程恢复也能看到已完成的补齐时点。
                         read_protected_request(slot,deadline=deadline,cancelled=cancelled,on_returned=returned_download)
                 if row.get('state') == 'call_returned':
                     continue
-                pending.append(task['index'])
-            if pending:plans.append((plan,gap_work,pending))
+                pending.append(index)
+            if pending:
+                plans.append((plan, gap_work, pending))
+                plan_symbols[plan['sha256']] = value.symbols
     protected.difference_update(terminal_paths)
     if len(protected) > MAX_PROTECTED_SLOTS:
         raise ValueError('daily protected request capacity')
@@ -560,12 +570,10 @@ def prepare_update(configuration, day, directory, *, deadline, cancelled=lambda:
         if configuration['price_scope'].get('strategy_history')is not None:
             template['price_maintenance']['strategy_history']=configuration['price_scope']['strategy_history']  # 额外策略窗口，不改变全市场authorized_from。
             template['price_maintenance']['strategy_history_previous_requests']=list(dict.fromkeys((*previous_requests,*prior_price_requests)))  # 固定旧工作流身份，后继续核不重发。
-        by_plan={descriptor['sha256']:load_gap_plan(descriptor,deadline=deadline,cancelled=cancelled)
-                 for descriptor,_,_ in plans}
         pending=set()
         for observation in prior_observations:
             for index in observation['task_indices']:
-                qmt=by_plan[observation['plan_sha256']]['tasks'][index]['symbol'];code,market=qmt.split('.')
+                code,market=plan_symbols[observation['plan_sha256']][index].split('.')
                 pending.add({'SH':'SSE','SZ':'SZSE','BJ':'BSE'}[market]+'.'+code)
         template['prior_pending_symbols']=sorted(pending)  # 原身份仍待核的证券集合，已可读Native不因此失去价格资格。
         if published_prices is not None and published_prices.get('retry_pending') and pending:

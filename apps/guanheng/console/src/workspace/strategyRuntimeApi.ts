@@ -73,6 +73,12 @@ export type RuntimePosition = {
   /** 自有持仓按已核原价计算的市值，人民币元。 */ market_value_cny?: string
   /** 该标的原报价时间，带时区。 */ market_value_observed_at?: string
   /** 持仓表按 WT 最近一笔已验证报价计算的市值。 */ market_value_basis?: 'last-quote'
+  /** 原ASA逐证券成本，同账本快照，旧发布可缺。 */ position_cost?: {
+    /** 已计入买入费用的剩余总成本（元）；null表示成本待核。 */ remaining_cost_cny: string | null
+    /** 每份移动加权成本（元）；空仓及成本未知为null。 */ average_cost_cny: string | null
+    /** 累计已实现净盈亏（元）；null表示历史成本缺项。 */ realized_pnl_cny: string | null
+  }
+  /** 与本行市值共用同一原价及时间的浮动盈亏（元）；缺合格报价时可缺。 */ unrealized_pnl_cny?: string
 }
 export type StrategyRuntime = {
   /** 原公开运行结果协议版本，新增诊断采用可选字段兼容旧响应。 */ schema_version: 'guanheng.strategy-runtime.v1'
@@ -108,6 +114,7 @@ export type StrategyRuntime = {
     /** 原兼容字段固定false，实际执行观察资格由下一字段表达。 */ broker_position_qualified: false
     /** 原执行观察是否通过准入，旧响应可缺失。 */ execution_position_qualified?: boolean
     /** ASA自有归属与旧账户范围分开，旧响应可缺。 */ position_basis?: 'strategy-allocated'
+    /** 当前成本引用的策略费用口径，旧发布可缺。 */ cost_fee_status?: 'pending' | 'provisional' | 'confirmed'
     /** 原策略证券的理论及券商事实，均保留各自缺失值。 */ positions: RuntimePosition[]
     /** V1统一诊断；未计算/旧生产者未记录为null，旧公开响应可缺失。 */ diagnostics?: StrategyDiagnostics | null
     /** 附加诊断自身的可用性，独立于已核资金、持仓及策略状态；旧响应可缺失。 */ diagnostics_state?: 'available' | 'absent' | 'unavailable'
@@ -270,6 +277,10 @@ export function validateStrategyRuntime(data: unknown): StrategyRuntime {
     || Object.hasOwn(s, 'execution_position_qualified') && typeof s.execution_position_qualified !== 'boolean'
     || !(s.decision_at === null || time(s.decision_at)) || !(s.broker_observed_at === null || time(s.broker_observed_at))
     || !Array.isArray(s.positions) || s.positions.length > 64) return invalid()
+  const money = (v: unknown) => typeof v === 'string' && /^-?\d{1,64}(?:\.\d{1,64})?$/.test(v)
+  const optionalCost = (v: unknown) => v === null || money(v)
+  const costFeeStatus = ['pending', 'provisional', 'confirmed'].includes(String(s.cost_fee_status)) ? s.cost_fee_status : undefined
+  const positions = []
   const seen = new Set<string>()
   for (const row of s.positions) {
     if (!record(row) || typeof row.symbol !== 'string' || !/^\d{6}\.(SH|SZ)$/.test(row.symbol) || seen.has(row.symbol)
@@ -281,6 +292,13 @@ export function validateStrategyRuntime(data: unknown): StrategyRuntime {
       || (row.market_value_cny !== undefined || row.market_value_observed_at !== undefined || row.market_value_basis !== undefined)
         && (s.position_basis !== 'strategy-allocated' || typeof row.market_value_cny !== 'string'
           || !/^\d{1,64}(?:\.\d{1,64})?$/.test(row.market_value_cny) || !time(row.market_value_observed_at))) return invalid()
+    const { position_cost: cost, unrealized_pnl_cny: floating, ...base } = row
+    if (s.position_basis === 'strategy-allocated' && record(cost)
+      && optionalCost(cost.remaining_cost_cny) && optionalCost(cost.average_cost_cny) && optionalCost(cost.realized_pnl_cny)) {
+      base.position_cost = cost
+      if (money(floating) && time(row.market_value_observed_at)) base.unrealized_pnl_cny = floating
+    }
+    positions.push(base)
     seen.add(row.symbol)
   }
   if (s.consumed_signal !== undefined) {
@@ -306,7 +324,7 @@ export function validateStrategyRuntime(data: unknown): StrategyRuntime {
     }
   }
   validateCapitalFields(s)
-  return { ...data, strategy: { ...s, ...projectDiagnosticFields(s, seen), ...projectCurrentAuxiliary(s, seen) } } as StrategyRuntime
+  return { ...data, strategy: { ...s, positions, cost_fee_status: costFeeStatus, ...projectDiagnosticFields(s, seen), ...projectCurrentAuxiliary(s, seen) } } as StrategyRuntime
 }
 
 export async function fetchStrategyRuntime(signal: AbortSignal, strategyId?: string): Promise<StrategyRuntime> {

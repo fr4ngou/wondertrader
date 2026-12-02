@@ -9,7 +9,7 @@ import time
 from guanheng_qmt_shm_agent.protocol import canonical
 from guanheng_qmt_shm_agent.transport import LocalTransport
 from guanheng_qmt_shm_agent.quote_stream_contract import (
-    validate_settings, validate_batch, validate_heartbeat, WARMUP_PROFILE_SCHEMA,
+    validate_settings, validate_bound_batch, validate_heartbeat, WARMUP_PROFILE_SCHEMA,
     WARMUP_COMPLETE_SCHEMA, WARMUP_READY_SCHEMA, NATIVE_BATCH_LIMIT, warmup_marker, validate_warmup_marker, transport_digest)
 
 
@@ -21,6 +21,7 @@ class QuoteStreamReceiver:
     """
     def __init__(self, *, settings, on_batch):
         self._settings = validate_settings(settings)
+        self._symbols = frozenset(self._settings["symbols"])  # 初始化已核与认证合同一致，全帧复用。
         if not callable(on_batch):
             raise ValueError("quote stream callback required")
         self._on_batch = on_batch
@@ -169,7 +170,7 @@ class QuoteStreamReceiver:
                                 self._heartbeat = heartbeat
                                 self._heartbeats += 1
                         else:
-                            batch = validate_batch(packet, settings["profile"], settings["symbols"])
+                            batch = validate_bound_batch(packet, settings["profile"]["max_batch"], self._symbols)
                             if self._stop.is_set():
                                 break
                             tick_count = len(batch["ticks"])

@@ -212,6 +212,26 @@ def _capture_dates(days, symbols, root, *, workers):
     return completed
 
 
+def observed_capture(root, source, day, *, cache=None, seed_root=None):
+    """复用已核原件，日期指针或原文变化时重新核验。"""
+    base = Path(root)
+    path = base/source/(day+'.json')
+    if not path.exists() and seed_root is not None:
+        base = Path(seed_root)
+        path = base/source/(day+'.json')
+    if not path.exists():
+        return None
+    cached = cache.get(str(path)) if cache is not None else None
+    if cached is not None and cached[0] == capture_signature(base, source, day, cached[1]):
+        return cached[1]
+    record = read_capture(base, source, day, parse_source)
+    if record['url'] != source_request(source, day)[0]:
+        raise ValueError('auxiliary_cache_identity')
+    if cache is not None:
+        cache[str(path)] = (capture_signature(base, source, day, record), record)
+    return record
+
+
 def observed_publications(root, days, *, cache=None, seed_root=None):
     """从已提交原文重建可用于后续决策的事实，使用本系统实际取得时刻。
 
@@ -222,23 +242,8 @@ def observed_publications(root, days, *, cache=None, seed_root=None):
     result = []
     root = Path(root)
     for day in sorted(set(days)):
-        records = {}
-        for source in SOURCES:
-            path = root/source/(day+'.json')
-            if not path.exists() and seed_root is not None:
-                path = Path(seed_root)/source/(day+'.json')
-            if not path.exists():
-                continue
-            cached = cache.get(str(path)) if cache is not None else None
-            if cached is not None and cached[0] == capture_signature(path.parent.parent, source, day, cached[1]):
-                records[source] = cached[1]
-                continue
-            record = read_capture(path.parent.parent, source, day, parse_source)
-            if record['url'] != source_request(source, day)[0]:
-                raise ValueError('auxiliary_cache_identity')
-            records[source] = record
-            if cache is not None:
-                cache[str(path)] = (capture_signature(path.parent.parent, source, day, record), record)
+        records = {source: observed_capture(root, source, day, cache=cache, seed_root=seed_root)
+                   for source in SOURCES}
         statistic_date = date.fromisoformat(day)
         shares = records.get('sse-shares')
         if shares:

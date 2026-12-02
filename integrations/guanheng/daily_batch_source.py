@@ -246,7 +246,8 @@ class DailyBatchAnalysisSource(BatchAnalysisSource):
     """
 
     def __init__(self, transport, *, lifetime_ms=30000):
-        self.client = _DailyBatchClient(transport, lifetime_ms=lifetime_ms)  # 原SDK请求owner，随调用线程关闭transport。
+        self.client = _DailyBatchClient(transport, lifetime_ms=lifetime_ms,
+            poll_seconds=.1, wait_for_active_capacity=True)  # 沿批准备节拍等待票据回收，避免密集轮询耗尽认证容量。
 
     def _batches(self, directory, request, scope):
         layout = directory/'BATCHES.json'

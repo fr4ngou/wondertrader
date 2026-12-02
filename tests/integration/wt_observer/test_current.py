@@ -278,6 +278,26 @@ def test_current_strategy_result_follows_changed_business_reference(strategy_pub
         assert client.get('/v1/ui/strategy-runtime').status_code == 200
 
 
+def test_observer_keeps_account_facts_when_windows_clock_moves_back(strategy_publication):
+    from datetime import datetime, timedelta, timezone
+
+    settings, values, _files, write = strategy_publication
+    broker = values['result']['strategies']['resonance-regime-v1']['broker_observation']
+    now = datetime.now(timezone.utc)
+    received = int((now + timedelta(seconds=4)).timestamp()*1000)
+    published = int(now.timestamp()*1000)
+    broker.update(position_received_ms=received, account_received_ms=received, published_epoch_ms=published)
+    write()
+    with TestClient(create_app(settings)) as client:
+        response = client.get('/v1/ui/account/overview')
+        assert response.status_code == 200
+        for kind in ('position', 'account'):
+            group = response.json()['groups'][kind]
+            assert group['status'] == 'complete'
+            assert datetime.fromisoformat(group['received_at']).timestamp() == received/1000
+            assert datetime.fromisoformat(group['published_at']).timestamp() == published/1000
+
+
 @pytest.mark.parametrize('clock_behind_seconds', [0, 4.36])
 def test_strategy_details_distinguishes_completed_analysis_from_quote_wait(strategy_publication, monkeypatch, clock_behind_seconds):
     from datetime import datetime, timedelta

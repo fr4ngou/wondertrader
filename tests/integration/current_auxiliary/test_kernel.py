@@ -50,6 +50,65 @@ def panic_current_request():
 
 
 class CurrentAuxiliaryKernel(unittest.TestCase):
+    def test_live_market_digest_preserves_canonical_result_and_changes_with_inputs(self):
+        from guanheng_strategy_v1.latest import LiveInputDigest
+
+        cache = LiveInputDigest()
+        request = current_request()
+        refreshed = replace(request, decision_cutoff=request.decision_cutoff + timedelta(seconds=1),
+                            current_auxiliary=view(request))
+        for value in (request, refreshed, panic_current_request()):
+            with self.subTest(cutoff=value.decision_cutoff, auxiliary=value.current_auxiliary is not None):
+                self.assertEqual(evaluate_current_view(value, input_digest=cache).to_dict(),
+                                 evaluate_current_view(value).to_dict())
+
+    def test_market_file_keeps_current_request_and_invalidates_on_publication(self):
+        import tempfile
+        import time
+
+        from guanheng_wt_runtime.execution_market_window import MarketWindowFile
+        from guanheng_wt_runtime.execution_strategy import CtaBridgeError
+
+        request = current_request()
+        changed = panic_current_request()
+        roles = dict.fromkeys(SYMBOLS, {})
+        fields = dict(schema='guanheng.qmt-native-analysis-window.v1', analysis_ready=True,
+            units=dict(price='CNY', volume='lot', amount='unknown'), input_sha256='a'*64,
+            native_output_sha256='b'*64, native_identity={}, references=[], factor_events=roles,
+            native_securities=roles, selection={}, qualification={})
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'current.json'
+            window = MarketWindowFile(path, 172800)
+            def publish(value):
+                pending = path.with_suffix('.tmp')
+                pending.write_bytes(canonical_bytes(dict(fields, history=value.history,
+                    analysis=value.analysis, current_view=value.current_view)))
+                pending.replace(path)
+
+            publish(request)
+            deadline = time.monotonic() + 8
+            first = window.read(request, deadline=deadline)
+            self.assertIsNotNone(first.request, first.reason)
+            first.publication['units']['price'] = 'other'
+            later = replace(request, decision_cutoff=request.decision_cutoff + timedelta(seconds=1))
+            second = window.read(later, deadline=deadline)
+            self.assertIs(first.request.history, second.request.history)
+            self.assertEqual(second.request.decision_cutoff, later.decision_cutoff)
+            self.assertEqual(second.publication['units']['price'], 'CNY')
+            stale = replace(request, decision_cutoff=request.current_view.received_at + timedelta(days=2))
+            self.assertEqual(window.read(stale, deadline=deadline).reason, 'market_window_stale')
+            publish(changed)
+            third = window.read(request, deadline=deadline)
+            self.assertNotEqual(third.request.history, first.request.history)
+            self.assertNotEqual(third.publication['publication_sha256'], first.publication['publication_sha256'])
+            path.unlink()
+            self.assertEqual(window.read(request, deadline=deadline).reason, 'market_window_unavailable')
+            pending = path.with_suffix('.tmp')
+            pending.write_bytes(b'{}')
+            pending.replace(path)
+            with self.assertRaisesRegex(CtaBridgeError, 'market_window_protocol'):
+                window.read(request, deadline=deadline)
+
     def test_complete_projection_preserves_history_and_legacy_wire(self):
         old=current_request();before=canonical_bytes(old.history)
         self.assertNotIn('current_auxiliary',json.loads(canonical_bytes(old)))

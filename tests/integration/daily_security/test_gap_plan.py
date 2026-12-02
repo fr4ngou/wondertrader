@@ -111,18 +111,35 @@ def test_prepare_update_consumes_historical_plan_and_preserves_all_original_iden
     request=previous/'REQUEST.json';request.write_bytes(encode(dict(protected_slots=[str(slot)])))
     (previous/'work/STATE.json').write_bytes(encode(dict(stages=dict(gap_plan=descriptor))))
     before={path:path.read_bytes()for path in (slot,request,Path(descriptor['path']))}
-    observed=[];load=inputs.load_gap_plan
+    observed=[];load=plans.load_gap_plan
     def read(*args,**kwargs):
         result=load(*args,**kwargs);observed.append(result['protected_requests'][0]);return result
-    monkeypatch.setattr(inputs,'load_gap_plan',read)
-    result=inputs.prepare_update(config,pool['date'],tmp_path/'next-inputs',
-        previous_requests=[str(request)],deadline=monotonic()+20)
-    fixed=json.loads(Path(result['path']).read_bytes())
+    monkeypatch.setattr(plans,'load_gap_plan',read)
+    history = plans.GapPlanHistory()
+    for directory in ('next-inputs', 'another-revision'):
+        result=inputs.prepare_update(config,pool['date'],tmp_path/directory,
+            previous_requests=[str(request)],deadline=monotonic()+20,gap_history=history)
+        fixed=json.loads(Path(result['path']).read_bytes())
+        assert str(slot)in fixed['protected_slots']
+    assert inputs.prepare_update(config,pool['date'],tmp_path/'another-revision',
+        previous_requests=[str(request)],deadline=monotonic()+20,gap_history=history)==result
     assert observed==[dict(identity,execution_state='unknown')]
-    assert str(slot)in fixed['protected_slots']
     assert all(path.read_bytes()==raw for path,raw in before.items())
-    assert inputs.prepare_update(config,pool['date'],tmp_path/'next-inputs',
-        previous_requests=[str(request)],deadline=monotonic()+20)==result
+
+
+def test_historical_plan_reuse_rechecks_changed_original(tmp_path):
+    _slot, _value, descriptor = legacy_marker(tmp_path)
+    history = plans.GapPlanHistory()
+    options = dict(deadline=monotonic()+5, cancelled=lambda: False)
+    assert history.read(descriptor, **options).symbols == ('510300.SH',)
+    with pytest.raises(InterruptedError):
+        history.read(descriptor, **dict(options, cancelled=lambda: True))
+    with pytest.raises(ValueError, match='file changed'):
+        history.read(dict(descriptor, sha256='a'*64), **options)
+    path = Path(descriptor['path'])
+    path.write_bytes(path.read_bytes() + b' ')
+    with pytest.raises(ValueError, match='file changed'):
+        history.read(descriptor, **options)
 
 
 def test_large_plan_writer_descriptor_and_consumer_share_one_capacity(tmp_path):

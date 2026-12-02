@@ -292,6 +292,9 @@ def _validate_proxy_plan(parts, dates):
 
 REPORT_METRICS = frozenset((MARGIN_PURCHASE, IPO_PROCEEDS, SHAREHOLDER_REDUCTION, BUYBACK_EXECUTION,
                             GOV10Y_YIELD, *MARGIN_SUMMARY_FIELDS, *SHENWAN_FIELDS))
+_DEFERRED_REPORT_REASONS = frozenset(('cycle_budget_or_source_gap', 'collection_timeout',
+                                      'request_budget_exceeded', 'capture_budget_exceeded',
+                                      'decode_budget_exceeded'))
 
 
 class _LocalReductionPrices:
@@ -497,7 +500,9 @@ def _collect_supplement(plan, day, calendar_dates, directory, *, objects, fetch,
         operations = ()
     else:
         if reports is not None:
-            cells = [cell for cell in cells if cell[1] not in REPORT_METRICS]
+            # 预取预算耗尽不是来源结论；完整阶段继续核这些单元，其他报表沿原准备结果。
+            cells = [cell for cell in cells if cell[1] not in REPORT_METRICS
+                     or reports['gaps'].get(_key(*cell)) in _DEFERRED_REPORT_REASONS]
         client = RetainedReadClient(qmt_transport, lifetime_ms=30000)
         # 本轮先取得实际绑定；失败/未知直接保持任务，不能解释为没有该QMT能力。
         fetch.budget.request('sdk')
@@ -744,9 +749,10 @@ def _collect_supplement(plan, day, calendar_dates, directory, *, objects, fetch,
                 _save(state_path,state)
 
     regional_available = MARGIN_REGIONAL_HOST in getattr(fetch, 'allowed_hosts', ())
+    regional_deferred = None  # 区域备用因本轮预算未查完时，保留接续资格。
 
     def fill_margin_summary(*, latest):
-        nonlocal regional_available
+        nonlocal regional_available, regional_deferred
         pending = {}
 
         def discard_requests(keys):
@@ -779,7 +785,7 @@ def _collect_supplement(plan, day, calendar_dates, directory, *, objects, fetch,
             for d in reversed(part):
                 metrics = unreported[d]
                 for m in metrics:
-                    reasons[_key(d, m, MARGIN_DAILY_SUMMARY)] = invalid.get((d, m), missing)
+                    reasons[_key(d, m, MARGIN_DAILY_SUMMARY)] = regional_deferred or invalid.get((d, m), missing)
                 if regional_available and metrics:
                     all_regional_keys = set()
                     requested_keys.clear()
@@ -796,8 +802,10 @@ def _collect_supplement(plan, day, calendar_dates, directory, *, objects, fetch,
                             discard_requests(requested_keys)  # 只重新抓取校验失败的市场。
                         else:
                             regional_available = False  # HTTP 已耗尽退避或预算，本轮保留给其他来源。
+                            if error.code in _DEFERRED_REPORT_REASONS:
+                                regional_deferred = error.code
                         for m in metrics:
-                            reasons[_key(d, m, MARGIN_DAILY_SUMMARY)] = invalid.get((d, m), error.code)
+                            reasons[_key(d, m, MARGIN_DAILY_SUMMARY)] = regional_deferred or invalid.get((d, m), error.code)
                         continue
                     record_batch([(d, m, MARGIN_DAILY_SUMMARY, regional[m]) for m in metrics if m in regional])
                     for m in metrics:

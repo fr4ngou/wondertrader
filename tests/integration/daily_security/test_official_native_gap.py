@@ -1,6 +1,7 @@
 """原价补采先核真实Native记录，官方来源仍只填实际目标日缺口。"""
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
+import hashlib
 import struct
 import tempfile,time,unittest
 from contextlib import ExitStack
@@ -11,6 +12,7 @@ from integrations.guanheng.daily_gap_plan import load_gap_plan
 from integrations.guanheng.daily_price_inputs import prepare_price_inputs
 from integrations.guanheng.qmt_dat_layout import COUNTERS, MAGIC, RECORD_BYTES
 from integrations.guanheng.qmt_local_dat import SHANGHAI
+from integrations.guanheng import qmt_local_dat as dat
 from guanheng_qmt_shm.analysis_batch_source import BatchAnalysisSource
 
 
@@ -26,6 +28,25 @@ def dat_file(path, labels):
 
 
 class NativeGap(unittest.TestCase):
+    def test_selected_date_avoids_datetime_conversion_of_unrelated_history(self):
+        day = datetime(2026, 11, 9, tzinfo=SHANGHAI)
+        selected = [day, day + timedelta(minutes=1)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            minute = root / 'SH' / '60' / '000925.DAT'
+            history = [day - timedelta(minutes=i) for i in range(2000, 0, -1)]
+            dat_file(minute, [*history, *selected, day + timedelta(days=1)])
+            with patch.object(dat, 'datetime', wraps=datetime) as clock:
+                rows, proof = dat.read_cache_dates(root, '000925.SH', {'2026-11-09'}, period='1m', check=lambda: None)
+                self.assertEqual(clock.fromtimestamp.call_count, 4)
+            self.assertEqual([row[0] for row in rows], selected)
+            self.assertEqual(proof, hashlib.sha256(minute.read_bytes()).hexdigest())
+
+            # 区间外的不连续顺序仍导致整个原件被识别为无效。
+            dat_file(minute, [history[0], selected[0], history[-1], *selected])
+            with self.assertRaisesRegex(dat.CacheExportError, 'minute_order'):
+                dat.read_cache_dates(root, '000925.SH', {'2026-11-09'}, period='1m', check=lambda: None)
+
     def test_existing_target_or_future_tail_with_hole_have_distinct_requests(self):
         for target_present,local in ((True,False),(False,False),(False,True)):
             with self.subTest(present=target_present,local=local),tempfile.TemporaryDirectory()as directory:

@@ -110,6 +110,7 @@ def test_retained_account_wait_restores_state_without_target_or_restart(monkeypa
     class Book:
         current_reason = reason
         def observe_context(self, *a, **kw): return self.current_reason
+        def refresh_internal(self, *a, **kw): pass
         def strategy_state(self, *a, **kw): return NS(strategy=NS(strategy_id=owner.id, positions=()))
         def load_strategy_state(self, *a, **kw): return raw
         def commit_strategy_state(self, *a, **kw): raise AssertionError('waiting rewrote original state')

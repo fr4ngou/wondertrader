@@ -42,6 +42,9 @@ std::string diagnostic_reason(const Status& status)
     static const std::set<std::string> known={
         "qmt_host_snapshot_invalid","qmt_host_binding_invalid","qmt_host_profile_invalid","qmt_host_limits_invalid",
         "qmt_host_native_operation_failed","qmt_host_source_reconnect_deadline","qmt_host_deadline","qmt_host_pump_deadline",
+        "qmt_host_snapshot_terminal_retry:queue_timeout","qmt_host_snapshot_terminal_retry:queue_full",
+        "qmt_host_snapshot_terminal_retry:source_binding_changed","qmt_host_snapshot_terminal_failed:invalid_arguments",
+        "qmt_host_snapshot_terminal_failed:capability_unavailable","qmt_host_snapshot_terminal_failed:preparation_not_executed",
         "qmt_host_original_snapshot_pending","qmt_host_original_consumption_pending","qmt_host_snapshot_ticket_ended","qmt_host_source_changed",
         "qmt_read_retention_held_responsibility","qmt_host_binding_changed",
         "qmt_host_transport_replaced_before_submit","qmt_host_transport_replaced_after_result",
@@ -216,20 +219,30 @@ class PollingEndpoint final : public IMarketEndpoint
     std::shared_ptr<IMarketEndpoint> source_;
     std::function<bool(const std::string&)> admit_;
     std::map<std::string, MarketSnapshot>& accepted_; // worker持有水位，端点换代继续沿用。
-    std::string& recovering_symbol_; // 同一worker的隔离证券，空值表示正常投递。
     std::size_t maximum_;
-    std::string rejection_; // 本地冲突的已准入证券及前后行情值，空值表示没有本地冲突。
     bool retained_;
     bool transport_rebound_; // 跨已认证传输只承认更新的快照时间。
-    std::function<void(wtp::WTSLogLevel,const Status&,const char*)> report_;
+    std::function<void(wtp::WTSLogLevel,const Status&,const char*,const std::string&)> report_;
     std::string waiting_; // 同一轮询等待只在进入、原因变化和合格行情恢复时记录。
+    // 同一证券持续出错只记一次；轮到其他证券时必须保留原诊断。
+    std::map<std::string,std::string> rejected_; // 各请求证券最近一次拒绝原因，合格后移除。
+    void reject(const std::string& key,const Status& status,const std::string& detail)
+    {
+        auto& reason=rejected_[key];
+        if(reason==status.reason)return;
+        reason=status.reason;
+        report_(wtp::LL_WARN,status,"skip_invalid_snapshot",detail);
+    }
+    void recovered(const std::string& key)
+    {
+        if(rejected_.erase(key))report_(wtp::LL_INFO,{},"snapshot_resumed"," symbol="+key);
+    }
 public:
     PollingEndpoint(std::shared_ptr<IMarketEndpoint> source, std::function<bool(const std::string&)> admit,
-        std::map<std::string, MarketSnapshot>& accepted, std::string& recovering_symbol, std::size_t maximum,
-        bool retained,bool transport_rebound,std::function<void(wtp::WTSLogLevel,const Status&,const char*)> report)
+        std::map<std::string, MarketSnapshot>& accepted, std::size_t maximum,
+        bool retained,bool transport_rebound,std::function<void(wtp::WTSLogLevel,const Status&,const char*,const std::string&)> report)
         : source_(std::move(source)), admit_(std::move(admit)), accepted_(accepted),
-          recovering_symbol_(recovering_symbol), maximum_(maximum),retained_(retained),transport_rebound_(transport_rebound),report_(std::move(report)) {}
-    const std::string& rejection() const noexcept { return rejection_; }
+          maximum_(maximum),retained_(retained),transport_rebound_(transport_rebound),report_(std::move(report)) {}
     Capability snapshot_capability() const override { return source_->snapshot_capability(); }
     SourceSession session() const override { return source_->session(); }
     Status start(Receiver receiver) override
@@ -245,8 +258,6 @@ public:
             if (!capability.supported || capability.qualification == Qualification::Unavailable
                 || !value.full_cumulative || !value.source_time_verified)
                 return failure(ErrorCode::Unavailable,"QMT polling snapshot qualification lost");
-            const bool recovering = !recovering_symbol_.empty();
-            if (recovering && key != recovering_symbol_ && admit_(recovering_symbol_)) return Status{};
             auto found = accepted_.find(key);
             if (found != accepted_.end()) {
                 const auto& old = found->second;
@@ -256,10 +267,11 @@ public:
                     if(stamp<=previous)return Status{};
                 }
                 if (stamp <= previous) {
-                    if(recovering)return Status{};
                     const auto difference=stamp==previous?first_difference(old.tick,tick):std::nullopt;
-                    if(stamp==previous && !difference)return Status{};
-                    recovering_symbol_=key;
+                    if(stamp==previous && !difference){recovered(key);return Status{};}
+                    const auto status=failure(ErrorCode::Conflict,stamp<previous ?
+                        "QMT polling timestamp regressed" : "QMT polling same-time snapshot changed");
+                    if(!retained_)return status;
                     std::ostringstream detail;
                     detail.precision(17);
                     detail << " symbol=" << key << " accepted_time=" << previous << " rejected_time=" << stamp
@@ -268,16 +280,17 @@ public:
                            << " accepted_turnover=" << old.tick.total_turnover << " rejected_turnover=" << tick.total_turnover;
                     if(difference)detail << " changed_field=" << difference->field << " depth=" << difference->depth
                                          << " accepted_field_value=" << difference->accepted << " rejected_field_value=" << difference->rejected;
-                    rejection_=detail.str();
-                    return failure(ErrorCode::Conflict,stamp < previous ? "QMT polling timestamp regressed" : "QMT polling same-time snapshot changed");
+                    reject(key,status,detail.str());
+                    return Status{};
                 }
             } else if (accepted_.size() >= maximum_) return failure(ErrorCode::Backpressure,"QMT polling watermark capacity exhausted");
             Status status;
             try { status = receiver(value); }
             catch (...) { return failure(ErrorCode::SubmissionUnknown,"QMT polling downstream outcome unknown"); }
             if (status.ok()) {
-                accepted_[key] = value; recovering_symbol_.clear();
-                if(recovering || !waiting_.empty()) { report_(wtp::LL_INFO,{},"resumed");waiting_.clear(); }
+                accepted_[key] = value;
+                recovered(key);
+                if(!waiting_.empty()) { report_(wtp::LL_INFO,{},"resumed",{});waiting_.clear(); }
             }
             return status;
         });
@@ -287,17 +300,24 @@ public:
     Status pump(std::size_t count,std::uint32_t budget) override
     {
         auto status=source_->pump(count,budget);
+        if(retained_) {
+            if(auto* host=dynamic_cast<QmtHostEndpoint*>(source_.get())) {
+                for(const auto& rejected:host->take_snapshot_rejections())
+                    reject(rejected.security,{ErrorCode::InvalidInput,rejected.reason}," source_values="+rejected.source_values);
+            }
+        }
         const bool original_pending=status.code==ErrorCode::Pending && (status.reason=="qmt_host_original_snapshot_pending"
             || status.reason=="qmt_host_original_consumption_pending");
         const bool next_poll=status.code==ErrorCode::Pending && (status.reason=="qmt_read_retention_held_responsibility"
             || status.reason=="qmt_host_snapshot_ticket_ended"
-            || status.reason.compare(0,32,"qmt_host_snapshot_before_submit:")==0);
+            || status.reason.compare(0,32,"qmt_host_snapshot_before_submit:")==0
+            || status.reason.find("qmt_host_snapshot_terminal_retry:")==0);
         const bool local_deadline=status.code==ErrorCode::Timeout && status.reason=="qmt_host_pump_deadline";
         if(!retained_ || (!original_pending && !next_poll && !local_deadline))return status;
         // 原请求等待留在同一端点，轮询期限只结束本轮，通用MarketParser保持连接和水位。
         if(waiting_!=status.reason) {
             waiting_=status.reason;
-            report_(local_deadline?wtp::LL_ERROR:wtp::LL_WARN,status,original_pending?"continue_original_request":"retry_next_poll");
+            report_(local_deadline?wtp::LL_ERROR:wtp::LL_WARN,status,original_pending?"continue_original_request":"retry_next_poll",{});
         }
         return {};
     }
@@ -402,7 +422,6 @@ struct QmtPollingParser::Impl : std::enable_shared_from_this<Impl>
         Status final;
         std::shared_ptr<QmtHttpClient> http;
         std::map<std::string, MarketSnapshot> accepted;
-        std::string recovering_symbol;
         std::optional<SourceSession> binding;
         bool transport_rebound=false; // 旧报价水位仍有效。
         bool waiting_for_transport_quote=false; // 收到可交付的新报价才恢复连接事件。
@@ -453,14 +472,16 @@ struct QmtPollingParser::Impl : std::enable_shared_from_this<Impl>
                 phase="bind";
                 report_terminal(" candidate_generation="+std::to_string(endpoint->session().generation));
             }
-            if (final.ok() && recovering_symbol.empty() && !waiting_for_transport_quote) set_status({});
+            if (final.ok() && !waiting_for_transport_quote) set_status({});
             if (final.ok()) {
                 if(!binding)binding=endpoint->session();
                 if(!preparing.empty())log(wtp::LL_INFO,{},phase,"binding_ready",generation(),accepted.size());
                 auto decorated=std::make_shared<PollingEndpoint>(endpoint,[this](const std::string& key){return admit(key);},
-                    accepted,recovering_symbol,config.limit,host_full_tick_batches && bool(factory),transport_rebound,
-                    [&](wtp::WTSLogLevel level,const Status& cause,const char* action){log(level,cause,"pump",action,generation(),accepted.size());});
-                Spi proxy(*this,waiting_for_transport_quote || !recovering_symbol.empty()); MarketParser parser(ProviderKind::Qmt,decorated,config.limit,1); parser.registerSpi(&proxy);
+                    accepted,config.limit,host_full_tick_batches && bool(factory),transport_rebound,
+                    [&](wtp::WTSLogLevel level,const Status& cause,const char* action,const std::string& detail){
+                        log(level,cause,"pump",action,generation(),accepted.size(),detail);
+                    });
+                Spi proxy(*this,waiting_for_transport_quote); MarketParser parser(ProviderKind::Qmt,decorated,config.limit,1); parser.registerSpi(&proxy);
                 wtp::CodeSet applied; std::uint64_t applied_revision;
                 { std::lock_guard<std::timed_mutex> lock(mutex); applied=target; applied_revision=revision;
                     if(stopping) final=failure(ErrorCode::Unavailable,"QMT polling startup cancelled"); }
@@ -487,7 +508,6 @@ struct QmtPollingParser::Impl : std::enable_shared_from_this<Impl>
                         replace_transport=host_full_tick_batches && !stopping && final.code==ErrorCode::StaleSession
                             && (final.reason=="qmt_host_transport_replaced_before_submit"
                                 || final.reason=="qmt_host_transport_replaced_after_result");
-                        rebuild=host_full_tick_batches&&factory&&!decorated->rejection().empty()&&!stopping;
                         break;
                     }
                     if(waiting_for_transport_quote && !proxy.defer_connect){
@@ -501,7 +521,6 @@ struct QmtPollingParser::Impl : std::enable_shared_from_this<Impl>
                     else changed.wait_for(lock,std::chrono::milliseconds(config.interval),wake);
                 }
                 if(replace_transport)log(wtp::LL_WARN,final,phase,"rebind_read_transport",generation(),accepted.size());
-                else if(rebuild)log(wtp::LL_ERROR,final,phase,"rebuild_same_source",generation(),accepted.size(),decorated->rejection());
                 else report_terminal();
                 parser.release();
             }

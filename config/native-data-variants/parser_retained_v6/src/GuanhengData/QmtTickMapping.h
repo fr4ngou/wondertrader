@@ -36,11 +36,19 @@ public:
     const char* field; // 固定的本地校验字段。
     std::string symbol; // 请求中的规范化沪深代码，批次级错误为空。
 };
-// 一次解析并完整校验最多 200 证券；任何缺失/重复/额外证券或非法值均失败，
-// 返回前不交付部分结果，顺序与请求 codes 一致。
+// 原股票行的报价校验诊断，数值来自未经单位转换的QMT快照。
+struct SnapshotRejection
+{
+    std::string security; // 规范化的原请求证券，供后续合格报价关联。
+    std::string reason; // 固定校验字段和请求证券。
+    std::string source_values; // 原时间、价格和量额的JSON投影；缺失或类型错误用固定标记。
+};
+std::string snapshot_reason(const SnapshotMappingError& error);
+// 一次解析并完整校验最多 200 证券；返回顺序与请求 codes 一致。
 // omit_unformed仅供持续轮询：开盘前未形成OHLC的完整零成交原值不投递。
+// rejected非空时隔离每个坏行并保存诊断；整批证券身份与覆盖仍完整校验。
 std::vector<MarketSnapshot> map_ticks(const std::vector<std::string>& codes,const std::string& data_json,
-    const QmtHttpProfile& profile,const SourceSession& source,bool omit_unformed=false);
+    const QmtHttpProfile& profile,const SourceSession& source,bool omit_unformed=false,std::vector<SnapshotRejection>* rejected=nullptr);
 MarketSnapshot map_tick(const std::string& code,const std::string& data_json,
     const QmtHttpProfile& profile,const SourceSession& source);
 }

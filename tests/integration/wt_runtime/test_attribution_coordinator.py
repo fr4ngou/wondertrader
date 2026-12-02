@@ -6,12 +6,12 @@ import json
 from time import monotonic
 from uuid import uuid4
 from types import SimpleNamespace
-from dataclasses import replace
 from hashlib import sha256
 
 import pytest
 
 from guanheng_wt_runtime.account_allocation import AccountAllocation, AccountSnapshot, BookIdentity, OwnedPosition, StrategySeed
+from guanheng_wt_runtime import account_allocation
 from guanheng_wt_runtime.account_attribution import AttributionBridge, AttributionCoordinator, NativeEvent, NativeReply
 from guanheng_wt_runtime.strategy_state import StrategyStateWrite
 
@@ -409,7 +409,8 @@ def test_terminal_before_fill_then_replay_and_cross_source_fill_idempotence(tmp_
     assert book.pending_events(deadline=end()) == ()
 
 
-def test_broker_fill_clock_pending_keeps_original_event_and_replays(tmp_path, monkeypatch):
+@pytest.mark.parametrize("local_clock_lag", [0.269, 6.24, 12*3600])
+def test_broker_fill_keeps_source_clock_and_replays_once(tmp_path, monkeypatch, local_clock_lag):
     from datetime import timedelta
     from zoneinfo import ZoneInfo
     from guanheng_wt_runtime import account_allocation, account_attribution
@@ -423,7 +424,7 @@ def test_broker_fill_clock_pending_keeps_original_event_and_replays(tmp_path, mo
         def now(cls, tz=None):
             return current[0].astimezone(tz)
 
-    current = [executed - timedelta(milliseconds=269)]
+    current = [executed - timedelta(seconds=local_clock_lag)]
     monkeypatch.setattr(account_attribution, 'datetime', Clock)
     monkeypatch.setattr(account_allocation, 'datetime', Clock)
     fill = dict(command, source_kind='derived-facts', source_sha256='d'*64,
@@ -431,9 +432,10 @@ def test_broker_fill_clock_pending_keeps_original_event_and_replays(tmp_path, mo
                 quantity=20, price_cny='10.01', amount_cny='200.20',
                 trade_time=93102000, fee_cny=None)
     assert send(bridge, 8, fill)[0] == 0, bridge.failure
-    assert book.pending_events(deadline=end())[0].reason == 'fill_clock_pending'
-    assert book.view('new', deadline=end()).positions == ()
-    current[0] = executed + timedelta(milliseconds=100)
+    assert book.pending_events(deadline=end()) == ()
+    assert book.view('new', deadline=end()).positions[0].quantity == 20
+    assert book.strategy_observation('new', deadline=end()).opening_cycles[CODE].opened_at == executed.astimezone(timezone.utc).isoformat()
+    assert send(bridge, 8, dict(fill, source_kind='query-result', source_sha256='e'*64))[0] == 0, bridge.failure
     coordinator.replay_pending(deadline=end())
     assert book.pending_events(deadline=end()) == ()
     assert book.view('new', deadline=end()).positions[0].quantity == 20
@@ -487,21 +489,58 @@ def test_replay_prioritizes_original_events_with_order_binding(tmp_path):
     assert len(book.pending_events(deadline=end())) == 5
 
 
-def test_opposite_targets_never_transfer_without_broker_fill(tmp_path):
+@pytest.mark.parametrize(('old_target','price_at_commit','residual'), ((9000, True, 0), (8500, False, 500)))
+def test_native_net_targets_settle_opposite_strategy_ownership(tmp_path, old_target, price_at_commit, residual):
     from guanheng_wt_runtime.account_allocation import CommonPrice
+    from guanheng_wt_runtime.execution_strategy import BrokerObservationValue, BrokerPositionValue
+
     book, coordinator, bridge = setup(tmp_path)
-    quote = CommonPrice(CODE, D('2'), STAMP, SHA, ('old', 'new'), True)
-    for sid, quantity, epoch in [('old', 9000, 1), ('new', 1000, 2)]:
+    t = int(datetime.fromisoformat(STAMP).timestamp()*1000)
+    position = BrokerPositionValue(CODE, True, 10000, 10000)
+    facts = BrokerObservationValue(True, True, 1, t, 1, t, t, 2000000., 2000000., (position,))
+    context = SimpleNamespace(broker_observation=lambda: facts)
+    assert coordinator.observe_context(context, deadline=end(), max_age_seconds=60) is None
+    quote = CommonPrice(CODE, D('1'), STAMP, SHA, ('old', 'new'), True)
+    for sid, quantity, epoch in [('old', old_target, 1), ('new', 1000, 2)]:
         coordinator.prepare_intent(sid, epoch, source_sha256=SHA, known_at=STAMP,
-            buy_price_caps={}, common_prices=(quote,), deadline=end())
+            buy_price_caps={}, common_prices=(quote,) if price_at_commit else (), deadline=end())
         assert send(bridge, 1, dict(strategy_id=sid, targets=[dict(symbol=CODE, quantity=quantity)]),
                     epoch=epoch)[0] == 0
-    assert send(bridge, 2, dict(targets=[dict(symbol=CODE, quantity=10000)]))[0] == 0
-    for side in ('buy', 'sell'):
-        order = dict(instance_id='qmt', symbol=CODE, side=side, requested_quantity=1000, limit_price_cny='2')
-        assert send(bridge, 4, order)[1].authorized_quantity == 0
-    assert book.view('old', deadline=end()).positions[0].quantity == 10000
-    assert book.view('new', deadline=end()).positions == ()
+    commit=dict(targets=[dict(symbol=CODE, quantity=old_target+1000)])
+    assert send(bridge, 2, commit)[0] == 0, bridge.failure
+    if not price_at_commit:
+        # 缺共同价时账户真实卖出净差仍可推进，下一轮自然调度复查这只证券。
+        assert book.view('old', deadline=end()).positions[0].quantity == 10000
+        assert coordinator._internal_waiting == {CODE: 'common_price_unqualified'}
+        coordinator.refresh_internal(lambda symbols: (quote,) if CODE in symbols else (), deadline=end())
+    assert book.view('old', deadline=end()).positions[0].quantity == 9000
+    assert book.view('new', deadline=end()).positions[0].quantity == 1000
+    assert book.view('old', deadline=end()).ledger_cash_cny == D('11000')
+    assert book.view('new', deadline=end()).ledger_cash_cny == D('50')
+    assert send(bridge, 2, commit)[0] == 0, bridge.failure
+    coordinator.refresh_internal(lambda symbols: (quote,), deadline=end())
+    assert book.view('new', deadline=end()).ledger_cash_cny == D('50')
+    reopened = AccountAllocation(tmp_path, book.identity, owner_check=lambda: None)
+    recovered = reopened.plan(str(uuid4()), (quote,), execution_targets={CODE:old_target+1000}, deadline=end())
+    assert not recovered.internal_transfers
+    assert reopened.view('new', deadline=end()).ledger_cash_cny == D('50')
+    assert reopened.view('old', deadline=end()).positions[0].quantity == 9000
+    for side, expected in (('buy',0),('sell',residual)):
+        assert reopened.preview_group(recovered.plan_id, CODE, side, 1000, D('2'), D('5'), deadline=end()).quantity == expected
+
+
+def test_internal_quote_uses_same_trading_day_applied_tick_with_clock_skew():
+    from fractions import Fraction
+    from guanheng_wt_runtime.execution_strategy import QuoteValue
+    from guanheng_wt_runtime.profile_facts import common_prices
+
+    other = 'SSE.ETF.510300'
+    quotes = {CODE:QuoteValue(20261106, 145959500, 2.94), other:QuoteValue(20261105, 145959500, 3.2)}
+    context = SimpleNamespace(event=SimpleNamespace(tdate=20261106), quote=quotes.get)
+    prices = common_prices(context, {'one':CODE,'two':other},
+        dict.fromkeys(quotes, Fraction('.001')), dict.fromkeys(quotes, ('old','new')),
+        now=datetime.fromisoformat('2026-11-06T06:59:54+00:00'), max_age=60)
+    assert [(p.symbol,p.price_cny) for p in prices] == [(CODE,D('2.94'))]
 
 
 def test_source_binary_tail_is_normalized_but_material_precision_is_preserved_for_review():
@@ -546,22 +585,44 @@ def test_duplicate_target_epoch_and_inbox_unknown_does_not_starve_later_terminal
 
 
 def test_real_native_broker_value_refresh_has_stable_revision_and_unlocks_t1(tmp_path):
-    from guanheng_wt_runtime.execution_strategy import BrokerObservationValue, BrokerPositionValue
+    from guanheng_wt_runtime.execution_strategy import CtaRuntime, _BrokerFacts
     book, coordinator, bridge = setup(tmp_path, day='2026-11-04', following='2026-11-05', now='2026-11-04T01:32:00+00:00')
     command = prepared(coordinator, bridge, known_at='2026-11-03T07:00:00+00:00')
     source = dict(command, source_kind='query-result', source_sha256='d'*64, trading_date=20261104)
     assert send(bridge, 8, dict(source, trade_id='nqh1.settlement-test', quantity=20, price_cny='10.01',
                               amount_cny='200.20', trade_time=93102000, fee_cny=None))[0] == 0
     # 新完整P/A晚于实际D接收，次日Source明确20份可卖；原按交易日历的lot才成熟。
-    now = datetime(2026, 11, 5, 1, 31, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 4, 16, 0, 3, tzinfo=timezone.utc)
     coordinator._utcnow = lambda: now
     stamp = int(now.timestamp()*1000)
-    broker = BrokerObservationValue(True, True, 9, stamp, 10, stamp, stamp,
-        2000000, 1999799.8, (BrokerPositionValue(CODE, True, 10020, 10020),))
-    context = SimpleNamespace(event=SimpleNamespace(tdate=20261105), broker_observation=lambda: broker)
+    facts = _BrokerFacts(0, 1, 1, 1, 9, stamp, 10, stamp, stamp-4000, 2000000, 1999799.8)
+
+    def read_broker(out, rows, capacity, written):
+        C.memmove(out, C.byref(facts), C.sizeof(facts))
+        rows[0].symbol, rows[0].is_long = CODE.encode(), 1
+        rows[0].quantity = rows[0].sellable = 10020
+        C.cast(written, C.POINTER(C.c_uint32))[0] = 1
+        return 0
+
+    native = SimpleNamespace(_broker_abi=1, _runtime=SimpleNamespace(gh_cta_broker_read=read_broker))
+    context = SimpleNamespace(event=SimpleNamespace(tdate=20261105),
+                              broker_observation=lambda: CtaRuntime.broker_observation(native))
+    before = book.strategy_observation('new', deadline=end())
+
+    class RolledBackClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 4, 15, 59, 59, tzinfo=timezone.utc).astimezone(tz)
+
+    # 深夜跨日时账户已到次日，本机日期短暂回拨。重查同一账户观察前，账与可卖额度保留原值。
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(account_allocation, 'datetime', RolledBackClock)
+        assert coordinator.observe_context(context, deadline=end(), max_age_seconds=30) == 'account_future_day'
+    assert book.strategy_observation('new', deadline=end()) == before
+    assert before.strategy.positions[0].sellable == 0
     assert coordinator.observe_context(context, deadline=end(), max_age_seconds=30) is None
     revision = book.strategy_observation('new', deadline=end()).account_revision
-    broker = replace(broker, published_epoch_ms=stamp+1)
+    facts.published_epoch_ms = stamp+1
     assert coordinator.observe_context(context, deadline=end(), max_age_seconds=30) is None
     assert book.strategy_observation('new', deadline=end()).account_revision == revision
     with pytest.MonkeyPatch.context() as patch:
@@ -571,6 +632,13 @@ def test_real_native_broker_value_refresh_has_stable_revision_and_unlocks_t1(tmp
         assert coordinator.observe_context(context, deadline=end(), max_age_seconds=30) is None
         assert coordinator.strategy_state('new', deadline=end()).account_revision == revision
     assert book.view('new', deadline=end()).positions[0].sellable == 20
+    qualified = book.strategy_observation('new', deadline=end())
+    # 回拨期间新查询也可能以昨日接收时间到达，不回退已入账的结算日。
+    now = RolledBackClock.now(timezone.utc)
+    facts.position_revision, facts.account_revision = 11, 12
+    facts.position_received_ms = facts.account_received_ms = int(now.timestamp()*1000)
+    assert coordinator.observe_context(context, deadline=end(), max_age_seconds=30) == 'account_stale'
+    assert book.strategy_observation('new', deadline=end()) == qualified
 
 
 def test_new_intent_waits_for_native_commit_and_inflight_authorization_keeps_original_plan(tmp_path):

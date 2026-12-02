@@ -43,9 +43,9 @@
 | WT-T04 | 独立算法执行 WtExecMon | 原生C ABI set_position/commit_positions及公开C++ WtExecRunner；原Adapter/Local/Unit工厂 | C ABI使用静态Runner，Runner.release只停日志；Adapter有显式撤销/释放、Local池有wait/join，宿主负责完整组合顺序；时钟按实际执行单元核实 |
 | WT-T05 | 分布式执行 WtDistExecuter | 当前固定版本仅更新目标/日志 | 广播目标部分只有注释，不能当已完成网络执行 |
 | WT-T06 | 套利执行工厂createArbiExeUnit | 公开扩展位 | 固定内置工厂返回空，不能按名称承诺内置套利执行算法 |
-| WT-T07 | 组合/通道风控、人工过滤 | 原生风险插件、TraderAdapter限制、过滤机制 | 规则覆盖和触发点分别核对；人工过滤的能力不代表产品需要逐单人工审批。策略预算采用配置，资金和损益复用原生统计，职责见[业务映射](../migration/business-adaptation-map.md) |
+| WT-T07 | 组合/通道风控、人工过滤 | 原生风险插件、TraderAdapter限制、过滤机制 | 规则覆盖和触发点分别核对；人工过滤的能力不代表产品需要逐单人工审批。策略预算采用配置，资金和损益复用原生统计 |
 | WT-T08 | 订单成交日志/通道快照 | 原生savedata、orders/trades CSV、rtdata JSON | 终态订单和成交推送写日志，初始化查询不回填；不是未决命令日志 |
-| WT-T09 | 断线与恢复 | 各交易SDK/插件、查询链和ready/lost机制 | 不同插件保证不同；固定Close通知不重置Adapter ready状态，StockMinImpact的lost为空，新写/目标屏障由实际插件与宿主落实。成交checkSelfMatch用于自成交检查，输入去重与查询/回报交接由插件保证；同实例重查会保留缺行持仓/旧订单并再累计历史统计，不能视作状态清空；重连、受控重建和跨日分别验。详见[执行模块](../modules/execution.md)与[原生交错验证](../evidence/2026-10-25-native-query-live-counterexamples.md) |
+| WT-T09 | 断线与恢复 | 各交易SDK/插件、查询链和ready/lost机制 | 不同插件保证不同；固定Close通知不重置Adapter ready状态，StockMinImpact的lost为空，新写/目标屏障由实际插件与宿主落实。成交checkSelfMatch用于自成交检查，输入去重与查询/回报交接由插件保证；同实例重查会保留缺行持仓/旧订单并再累计历史统计，不能视作状态清空；重连、受控重建和跨日分别验。详见[执行模块](../modules/execution.md) |
 | WT-T10 | 股票交易/T+1/股票执行单元 | 原生对象和部分股票插件/算法 | 可卖量、今昨、现金和ETF制度依合约及源字段；StockVWap等边界待验证，不能直接泛化实盘资格 |
 | WT-B01 | 回放与回测 WtBtCore/WtBtRunner/WtBtPorter | 原生回放器、策略mocker及输出 | 回测主入口与各种引擎实际接通程度分别核实；不另保留重复撮合底座 |
 | WT-B02 | 模拟成交、费率和滑点 | 原生mocker、费率配置与撮合参数 | 不是真实市场排队/流动性保证；时钟、价量、手续费与T+1模型逐项确认 |
@@ -56,10 +56,10 @@
 | WT-O03 | 消息分发 WtMsgQue | 原生nanomsg pub/sub、主题订阅、心跳 | confirm等待连接不是消费者持久ACK；无此证据时不能替代可靠命令/任务确认 |
 | WT-O04 | Web监控、调度、进程守护 | wtpy.monitor/WatchDog/WtMonSvr | 可选官方应用层；含SQLite等自身依赖，不属于C++裸Runner。采用时单独评估应用依赖 |
 | WT-O05 | 构建/部署/版本 | 原生CMake、VS工程与发布目录 | 无Docker必需；源码/ABI/插件/配置/状态分别管理，不能只看exe文件名 |
-| WT-O06 | UT与接入探针 | TestUnits/gtest及TestParser/Trader/Porter等 | TestTrader含可调用真实委托；测试目录存在不证明系统全E2E覆盖。下游CTest不可计入上游能力 |
+| WT-O06 | 单元测试与接入探针 | TestUnits/gtest及TestParser/Trader/Porter等 | TestTrader含可调用真实委托；测试目录存在不证明系统全E2E覆盖。下游CTest不可计入上游能力 |
 | WT-O07 | 停止/释放/热更新 | 模块局部stop/release存在 | IRdmDtReader公开delete可进入局部join；完整宿主排空、DLL热卸载和借用切片存活按路径核对 |
 
-详细数据、策略/回测和执行边界分别见[数据能力](../modules/wondertrader-data-capabilities.md)、[策略回测能力](../modules/wondertrader-strategy-capabilities.md)、[执行能力](../modules/wondertrader-trading-capabilities.md)。线程框架见[原生并发模型](../architecture/wondertrader-framework.md)。
+详细边界见[原生能力地图](../modules/wondertrader-capabilities.md)与[执行模块](../modules/execution.md)。线程框架见[原生并发模型](../architecture/wondertrader-framework.md)。
 
 ## 运行、观测与部署的明确边界
 
@@ -73,7 +73,7 @@ Windows/Linux构建入口已在上游存在，但各供应商SDK、编译器、�
 
 ## 采用与退出原则
 
-原生重合能力全部采用WonderTrader：行情存储/查询、分钟运行、通用策略状态、目标聚合、执行算法、基础风控、回测撮合和原运行记录分别落其原模块。旧系统相应设计退出目标架构；现有事实通过受控切换保留。独有策略算法、接口及账户权限、产品配置及保留范围的业务页面只保留原生未覆盖部分，依[复用规则](wondertrader-reuse.md)证明缺口。逐单人工风险审批、独立资本归属服务按[业务映射](../migration/business-adaptation-map.md)排除在当前范围外。Grafana、新闻及研究产品按[ADR-0004](../architecture/adr/0004-core-trading-product-scope.md)退出迁入范围。
+原生重合能力全部采用WonderTrader：行情存储/查询、分钟运行、通用策略状态、目标聚合、执行算法、基础风控、回测撮合和原运行记录分别落其原模块。旧系统相应设计退出目标架构；现有事实通过受控切换保留。独有策略算法、接口及账户权限、产品配置及保留范围的业务页面只保留原生未覆盖部分，依[复用规则](wondertrader-reuse.md)证明缺口。逐单人工风险审批、独立资本归属服务排除在当前范围外。Grafana、新闻及研究产品按[ADR-0004](../architecture/adr/0004-core-trading-product-scope.md)退出迁入范围。
 
 每项需要新增代码的需求先引用本目录编号，说明实际原生入口及未覆盖语义。源码边界尚不清楚时先调查，停止基于猜测的开发。原生有能力但宿主接线不足时优先原公开宿主/扩展；核心改动仍按批准范围执行。
 

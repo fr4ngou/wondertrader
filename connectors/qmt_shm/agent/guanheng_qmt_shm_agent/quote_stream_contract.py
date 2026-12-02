@@ -109,13 +109,18 @@ def normalize_tick(row):
 def validate_batch(packet, profile, symbols):
     """整包验证后返回独立ticks；任何非法成员拒绝整包，不产生部分回调。"""
     admitted = validate_profile(profile, symbols)
+    return validate_bound_batch(packet, admitted['max_batch'], frozenset(symbols))
+
+
+def validate_bound_batch(packet, maximum, allowed):
+    """按本实例已认证的容量和证券集合验证各帧，避免逐帧重算全市场摘要。"""
     _fields(packet, ('schema_version', 'kind', 'ticks'))
     if packet['schema_version'] != BATCH_SCHEMA or packet['kind'] not in ('snapshot', 'incremental'):
         raise ValueError('quote stream batch identity invalid')
     rows = packet['ticks']
-    if type(rows) is not dict or not 1 <= len(rows) <= admitted['max_batch']:
+    if type(rows) is not dict or not 1 <= len(rows) <= maximum:
         raise ValueError('quote stream batch size invalid')
-    allowed, ticks = set(symbols), {}
+    ticks = {}
     for symbol, row in rows.items():
         if symbol not in allowed:
             raise ValueError('quote stream batch has unadmitted symbol')

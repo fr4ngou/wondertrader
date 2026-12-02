@@ -1,6 +1,7 @@
 """确定未执行保留原拒绝记录，并由业务owner开始下一捕获；未知保持原ID。"""
 from contextlib import contextmanager
 from datetime import datetime,timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,8 +17,25 @@ from guanheng_analysis_window_producer.source import SourcePending,SourceUnavail
 from guanheng_qmt_shm.read_retention_client import RetainedReadPending,RetainedReadFailure
 from integrations.guanheng.qmt_native_adjustment import SYMBOLS
 
-ROOT=Path('E:/workspace/wondertrader')
-ARTIFACTS=json.loads((ROOT/'build/root-analysis-restart-001/normal005/ANALYSIS.json').read_bytes())['configuration']['producer']['artifacts']
+ROOT = Path(__file__).resolve().parents[3]
+_ANALYSIS_PATH = ROOT / 'build/root-analysis-restart-001/normal005/ANALYSIS.json'
+
+
+def _load_artifacts(root: Path):
+    if _ANALYSIS_PATH.is_file():
+        return json.loads(_ANALYSIS_PATH.read_bytes())['configuration']['producer']['artifacts']
+    # 构建目录无可选真实制品时，按契约生成受控临时合成输入以确保回归用例可在干净检出执行。
+    art_dir = root / 'synthetic_artifacts'
+    art_dir.mkdir(parents=True, exist_ok=True)
+    artifacts = {}
+    for name in ('helper', 'reader', 'probe'):
+        target = art_dir / f'{name}.bin'
+        payload = f'synthetic-{name}'.encode('utf8')
+        target.write_bytes(payload)
+        artifacts[name] = dict(path=str(target), sha256=hashlib.sha256(payload).hexdigest())
+    return artifacts
+
+
 CAP=dict(schema='qmt.read-retention.v1',max_lifetime_ms=300000)
 
 class Transport:
@@ -85,7 +103,7 @@ class PreparationRejectionContracts(unittest.TestCase):
                     self.ready.set();raise SourcePending('isolated_stop_before_native')
             provider=Provider()
             owner=AnalysisWindowProducer(provider,directory=root/'owner',publication=root/'window.json',
-                artifacts=ARTIFACTS,interval_seconds=.05,refresh_seconds=3,
+                artifacts=_load_artifacts(root),interval_seconds=.05,refresh_seconds=3,
                 source_identity=dict(provider='isolated-confirmed-rejection-v1'))
             owner.start(deadline=time.monotonic()+3)
             try:

@@ -171,8 +171,15 @@ class QuoteStreamAgent(object):
     def _send(self, channel, packet, generation_stop):
         if self._stop.is_set() or generation_stop.is_set():
             raise OSError('quote generation closing')
-        channel.send(packet, time.monotonic() + self._settings['io_seconds'])
+        deadline = time.monotonic() + self._settings['io_seconds']
+        if self._pace_warmup():
+            channel.framer.drain_sent(deadline)
+        channel.send(packet, deadline)
         self._sent_packet(packet)
+
+    def _pace_warmup(self):
+        # Native 首次建文件可能较慢；预热确认前沿单帧节拍，热态才使用全部槽。
+        return self._startup_phase == 'warming' and self._settings['transport'].get('agent_slots', 1) > 1
 
     def _sent_packet(self, packet):
         if packet['schema_version'] == BATCH_SCHEMA:
@@ -198,7 +205,9 @@ class QuoteStreamAgent(object):
             if not snapshot:
                 return
             self._startup_phase = 'warming'
-            cold_batch = min(NATIVE_BATCH_LIMIT, self._profile['max_batch'])
+            # 冷库建文件的实测耗时随证券数上涨；多槽版本每次只推进一小批创建。
+            cold_limit = 64 if self._pace_warmup() else NATIVE_BATCH_LIMIT
+            cold_batch = min(cold_limit, self._profile['max_batch'])
             for index in range(0, len(snapshot), cold_batch):
                 yield {'schema_version': BATCH_SCHEMA, 'kind': 'snapshot',
                        'ticks': dict(snapshot[index:index+cold_batch])}

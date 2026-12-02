@@ -5,7 +5,7 @@ from unittest.mock import patch
 from guanheng_analysis_window_producer.source import BoundAnalysisClient,SourcePending,AnalysisSnapshotProvider
 from guanheng_analysis_window_producer.preparation import DailyHistoryPreparation
 from integrations.guanheng.source_history_transport import BoundHistorySource
-P=Path("E:/workspace/wondertrader/tests/integration/analysis_window_producer/test_bound_client.py")
+P=Path(__file__).resolve().with_name("test_bound_client.py")
 s=importlib.util.spec_from_file_location("existing_bound_fixture",P);fixture=importlib.util.module_from_spec(s);s.loader.exec_module(fixture)
 CONFIG=dict(base_url="http://127.0.0.1:1",key_id="sdk-fixture",secret_env="TEST_ONLY",timeout=1)
 ENV={"TEST_ONLY":"isolated-test-key-"*4}

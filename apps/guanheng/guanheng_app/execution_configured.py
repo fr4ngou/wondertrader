@@ -36,7 +36,7 @@ def _quantity(value):
 
 
 def _replace_projection(temporary, target, deadline):
-    """Windows读者持有旧文件时替换可报5/32/33；沿本轮D等待原句柄释放。
+    """Windows读者持有旧文件时替换可报5/32/33；沿本轮截止等待原句柄释放。
 
     本函数只发布本宿主独占的观察投影。失败保留最后原生错误及pending文件，
     调用方沿既有health停止；原持仓/KV及已发生setter继续由原owner持有。
@@ -66,7 +66,7 @@ def _state_fields(cls, value):
 
 
 def _restore_quantity_state(value):
-    """只重建NSQ原公开值，让其构造器复核冻结阶段；本接缝不计算数量。"""
+    """只重建数量执行器原公开值，让其构造器复核冻结阶段；本接缝不计算数量。"""
     if value is None:
         return None
     from guanheng_strategy_native import Basis, EconomicTarget, Price, Quantity, QuantityPolicy, StageState, Weight
@@ -236,7 +236,6 @@ class ConfiguredStrategy:
                 context.store_quantity_state(self._state_payload(None, 0))
             self.initialized = True
             print('CTA strategy initialized', flush=True)
-            print('CTA strategy initialized', file=sys.stderr, flush=True)
             return
         _need(self.initialized, 'strategy_not_initialized')
         deadline = time.monotonic() + self.seconds
@@ -520,7 +519,6 @@ class RetainedStrategy:
             context.store_quantity_state(self._state_payload(None,0,self.cycles,self.exits))
         self.initialized = True
         print('CTA retained strategy initialized',flush=True)
-        print('CTA retained strategy initialized',file=sys.stderr,flush=True)
 
     def _capture(self, context, prices, cutoff, result_sha):
         from guanheng_strategy_native import Basis, NativePosition, Observation, Price
@@ -608,7 +606,7 @@ class RetainedStrategy:
                              quantity_basis=asdict(basis),native_observation=asdict(observed),raw_positions=raw,
                              native_clock=asdict(facts),previous_status=previous_status)
             if vector:candidate['target_readback'] = dict(vector)
-        # 编码和投影预检共用本轮D，随后才进入原setter/KV副作用。
+        # 编码和投影预检共用本轮截止，随后才进入原目标提交/KV副作用。
         text = self._state_payload(state,self.sequence,metadata,exits)
         self.publish(self.id,candidate,preview=True,deadline=deadline);check()
         if vector:
@@ -682,7 +680,7 @@ def main():
                         == 'guanheng.retained-cta.v1' else ConfiguredStrategy)(
                             item,publish,config,native,deadline=args.deadline,code_identity=code_identity)
                        for item in native['strategies'])
-    # -S准入后，关键纯核与NSQ实际导入路径仍逐项属于同一次绑定源码。
+    # -S准入后，关键纯核与数量执行器实际导入路径仍逐项属于同一次绑定源码。
     for name, module in tuple(sys.modules.items()):
         if name.split('.')[0] in _PYTHON_PACKAGES:
             path = Path(module.__file__).absolute()

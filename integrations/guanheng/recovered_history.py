@@ -3,15 +3,19 @@ from itertools import chain
 from contextlib import contextmanager
 from pathlib import Path
 import hashlib
+import logging
 import threading
 import time
 
 from guanheng_qmt_shm_agent.protocol import canonical, decode
 from ..guanheng_market_client import API_VERSION, validate_request, validate_response
 from .market_generation import read_fixed
-from .source_history_repository import PreparedHistoryRepository, PreparedHistoryReader, recovery_preferences
+from .source_history_repository import PreparedHistoryBudget, PreparedHistoryRepository, PreparedHistoryReader, local_history_candidates, recovery_preferences
 from .source_history_selection import select_sources, SourceSelectionConflict
 from .source_history_transport import SourcePending, require
+
+
+_LOG = logging.getLogger(__name__)
 
 
 class RecoveredSourceMarket:
@@ -61,6 +65,30 @@ class RecoveredSourceMarket:
             self.close()
             raise
 
+    def _covering_window(self, query):
+        """沿同一交易时段定位末日整日窗口，仅在其能完整回答查询时使用。"""
+        security = query['exchange'] + '.' + query['code']
+        try:
+            sections = self.base.minute_session_sections(security)
+        except (OSError, ValueError, TypeError, KeyError):
+            return None  # 固定时段提示暂不可用时保留原查找。
+        if not sections:
+            return None
+        day, tail = divmod(query['to'], 10000)
+        first_hour, first_minute = divmod(sections[0][0] + 1, 60)
+        last_hour, last_minute = divmod(sections[-1][1], 60)
+        first = day * 10000 + first_hour * 100 + first_minute
+        last = day * 10000 + last_hour * 100 + last_minute
+        if not first <= query['to'] <= last:
+            return None
+        if query['from'] < first:
+            tail_hour, tail_minute = divmod(tail, 100)
+            cutoff = tail_hour * 60 + tail_minute
+            count = sum(max(0, min(cutoff, end) - start) for start, end in sections)
+            if count < query['limit']:
+                return None  # 请求的更早部分仍可能提供所需数据。
+        return dict(query, **{'from': first, 'to': last})
+
     def call(self, request):
         require(threading.get_ident() == self.owner and not self.closed)
         request = validate_request(decode(canonical(request)))
@@ -72,20 +100,83 @@ class RecoveredSourceMarket:
             return dict(api_version=API_VERSION, status=dict(code=code, reason=reason), data={})
         try:
             original, native_batches = self.base.source_batches(request)
-            if self.clock() >= deadline:
-                raise SourcePending('native base returned after deadline')
-            if self.repository.root.exists():
-                marker = read_fixed(self.repository.root / 'configuration.json', maximum=c['max_bytes'])
-                require(marker == canonical(self.producer))
-            candidates, unused = self.repository.find(request['request'], None, deadline=deadline,
-                byte_budget=[c['max_bytes']], clock=self.clock)
-            prepared = self.reader.batches(candidates, request, deadline)
-            data = select_sources(chain(prepared, native_batches),
-                request['request'], preferred_ranges=recovery_preferences(candidates))
-            if self.clock() >= deadline:
-                raise SourcePending('native selection returned after deadline')
+            query = request['request']
+            unavailable = set()
+            preparation_state = 'Unavailable'
+
+            def receipt_failed(path, error):
+                nonlocal preparation_state
+                unavailable.add(None)
+                if isinstance(error, PreparedHistoryBudget):
+                    preparation_state = 'Budget'
+                elif isinstance(error, SourcePending) and preparation_state != 'Budget':
+                    preparation_state = 'Pending'
+                _LOG.warning('minute recovery receipt unavailable: window=%s error=%s', path.name, type(error).__name__)
+
+            try:
+                if self.repository.root.exists():
+                    marker = read_fixed(self.repository.root / 'configuration.json', maximum=c['max_bytes'])
+                    require(marker == canonical(self.producer))
+                candidates, unused = self.repository.find(query, None, deadline=deadline,
+                    byte_budget=[c['max_bytes']], clock=self.clock, covering_window=self._covering_window,
+                    on_unavailable=receipt_failed)
+            except PreparedHistoryBudget:
+                candidates = []
+                unavailable.add(None)
+                preparation_state = 'Budget'
+            except SourcePending:
+                candidates = []
+                unavailable.add(None)
+                preparation_state = 'Pending'
+            except (OSError, ValueError, KeyError, TypeError):
+                candidates = []
+                unavailable.add(None)
+
+            preferred = []
+
+            def prepared_batches(candidates):
+                for item in candidates:
+                    key, state = item
+                    if state['published'] is None:
+                        continue
+                    try:
+                        claim = recovery_preferences([item])
+                        # 单片验证完成后才参与正式选择，坏片不遮住其他原归档。
+                        data = next(iter(self.reader.batches([item], request, deadline)))
+                    except (OSError, ValueError, KeyError, TypeError, RuntimeError, SourcePending, StopIteration) as error:
+                        unavailable.add(state['query']['from'] // 10000)
+                        _LOG.warning('minute recovery window unavailable: window=%s error=%s', key, type(error).__name__)
+                        if (candidates is first_candidates and len(candidates) == 1
+                                and state['query']['from'] > query['from']):
+                            try:
+                                fallback, unused = self.repository.find(query, None, deadline=deadline,
+                                    byte_budget=[c['max_bytes']], clock=self.clock, on_unavailable=receipt_failed)
+                            except (OSError, ValueError, KeyError, TypeError, SourcePending):
+                                fallback = []
+                            yield from prepared_batches([item for item in fallback if item[0] != key])
+                        continue
+                    preferred.extend(claim)
+                    yield data
+
+            # 有完整日证明的窗口先出，部分窗口和原生分钟再沿原规则选值。
+            candidates.sort(key=lambda item: not (item[1]['published'] or {}).get('reconciled_day'))
+            first_candidates = candidates
+            data = select_sources(chain(prepared_batches(candidates), native_batches), query,
+                                  preferred_ranges=preferred, fallback=prepared_batches(local_history_candidates(candidates)))
             if data is None:
+                if unavailable:
+                    return failure('Pending' if preparation_state == 'Pending' else 'Unavailable', '分钟恢复版本暂不可用')
                 return original
+            if unavailable:
+                days = ','.join(str(day) for day in sorted(unavailable - {None})[:5])
+                reason = ('分钟恢复收据读取额度已用完，返回已核验的原生归档分钟'
+                          if preparation_state == 'Budget' else '部分分钟恢复版本暂不可用，返回已核验分钟')
+                if days:
+                    reason += '。已识别日期 ' + days
+                data['observation'] = dict(schema='qmt.source-selection-observation.v1', state='Partial',
+                    source_window=None, source_rows=0, requested_limit=query['limit'],
+                    selected_rows=len(data['bars']), preparation_state=preparation_state,
+                    preparation_request_id=None, reason=reason)
             require(len(canonical(data)) <= self.maximum)
             return validate_response(dict(api_version=API_VERSION, status=dict(code='Ok', reason=''), data=data), request)
         except SourceSelectionConflict:

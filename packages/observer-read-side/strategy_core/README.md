@@ -1,6 +1,6 @@
 # 观衡 configured Resonance 1.2.0 业务核
 
-独立包 `guanheng-strategy-core==0.1.0a6`，Python 3.12+。业务实现来源固定旧QMT `6cf508a070392ff976b6b4d6b31b0e6219001e71`；来源摘要及逐文件适配见 `source-manifest.json`。公开规格为仓库 `docs/specs/native-strategy-kernel.md`。包安装后只依赖标准库，Windows增加锁定 `tzdata==2026.3`。构建后端为 `flit_core==3.12.0`。
+独立包 `guanheng-strategy-core==0.1.0a6`，Python 3.12+。业务实现来源固定旧QMT `6cf508a070392ff976b6b4d6b31b0e6219001e71`；来源摘要及逐文件适配见 `source-manifest.json`。模块归属见 [策略运行模块](../../../docs/modules/strategy-runtime.md)。包安装后只依赖标准库，Windows增加锁定 `tzdata==2026.3`。构建后端为 `flit_core==3.12.0`。
 
 ## 单一计算入口
 

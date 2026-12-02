@@ -13,6 +13,7 @@ from unittest.mock import patch
 from guanheng_wt_runtime.execution_configured import RetainedStrategy
 from guanheng_wt_runtime.execution_strategy import BrokerObservationValue
 from guanheng_wt_runtime import strategy_capital as capital
+from pytest import MonkeyPatch
 
 
 @dataclass(frozen=True)
@@ -122,6 +123,102 @@ class CapitalWaitQualification(unittest.TestCase):
         self.assertEqual(reports, [])
         self.assertIsNone(strategy.state)
 
+    def test_calculation_timeout_preserves_state_and_next_minute_retries(self):
+        from guanheng_strategy_v1 import RetainedValidationError
+        from unittest.mock import Mock
+
+        strategy, context, reports = self.strategy(True)
+        old_state = SimpleNamespace(target=object())
+        strategy.state = old_state
+        strategy.inputs.policy = object()
+        strategy.input_digest = None
+        strategy.market_window.read = Mock(side_effect=lambda request, **kwargs:
+            SimpleNamespace(request=request, publication={}))
+        strategy.round_diagnostic = Mock()
+        strategy._store_state = Mock()
+        strategy._current_quotes = Mock(return_value=None)
+        decision = SimpleNamespace(result=SimpleNamespace(to_dict=lambda: {'ready': True}))
+        with patch('guanheng_wt_runtime.execution_configured.native_history_matches', return_value=True), \
+                patch('guanheng_wt_runtime.retained_evaluation.evaluate_retained', side_effect=(
+                    RetainedValidationError('calculation_timeout', '策略计算超过总期限'), decision)) as solve:
+            strategy.callback(context)
+            self.assertIs(strategy.state, old_state)
+            strategy._store_state.assert_not_called()
+            self.assertEqual(reports, [])
+            self.assertEqual(strategy.round_diagnostic.call_args.kwargs['reason'], 'calculation_timeout')
+            self.assertFalse(strategy.round_diagnostic.call_args.kwargs['commit_started'])
+
+            context.event.epoch = 8
+            strategy.callback(context)
+            self.assertEqual(solve.call_count, 2)
+            self.assertEqual(reports[-1]['core_result'], {'ready': True})
+            self.assertEqual(reports[-1]['reason'], 'current_applied_quote_unavailable')
+
+    def test_final_projection_timeout_keeps_accepted_target_and_avoids_second_setter(self):
+        from guanheng_wt_runtime.execution_configured import ProjectionPublicationTimeout
+        from unittest.mock import Mock
+
+        @dataclass
+        class Basis:
+            native_nav_verified: bool = True
+
+        @dataclass
+        class Target:
+            symbol: str
+            shares: int
+
+        @dataclass
+        class State:
+            target: str
+
+        @dataclass
+        class Outcome:
+            state: State
+            submit_targets: tuple
+            status: str = 'holding'
+            reason: str = 'test'
+
+        strategy, context, reports = self.strategy(True)
+        strategy.input_digest = None
+        strategy.inputs.policy = object()
+        strategy.mapping = {'510300.SH': 'SSE.ETF.510300'}
+        strategy.market_window.read = lambda request, **_: SimpleNamespace(request=request,
+            publication={'publication_sha256': 'a'*64})
+        strategy._current_quotes = lambda *args: ({}, self.now)
+        strategy._capture = lambda *args, **kwargs: (Basis(), (), Basis(), Basis())
+        strategy._execution_capture = lambda *args: (Basis(), Basis(), Basis())
+        strategy._exit_values = lambda *_: ()
+        strategy._store_state = Mock()
+        strategy.round_diagnostic = Mock()
+        context.pending_orders = lambda: ()
+        context.set_targets = Mock(side_effect=lambda targets: targets)
+        publish = strategy.publish
+        def late_report(*args, **kwargs):
+            if not kwargs['preview']:
+                raise ProjectionPublicationTimeout('projection_deadline')
+            return publish(*args, **kwargs)
+        strategy.publish = late_report
+        decision = SimpleNamespace(target='economic', result=SimpleNamespace(to_dict=lambda:
+            {'input_sha256': 'b'*64, 'next_exits': ()}))
+        recorded = State('same-plan')
+        outcomes = (Outcome(recorded, (Target('510300.SH', 100),)), Outcome(recorded, ()))
+        with patch('guanheng_wt_runtime.execution_configured.native_history_matches', return_value=True), \
+                patch('guanheng_wt_runtime.retained_evaluation.evaluate_retained', return_value=decision), \
+                patch('guanheng_wt_runtime.retained_evaluation.advance_retained',
+                      side_effect=((outcomes[0], None), (outcomes[1], None))) as advance:
+            strategy.callback(context)
+            self.assertIs(strategy.state, recorded)
+            self.assertEqual(reports, [])
+            self.assertEqual(strategy.round_diagnostic.call_args.kwargs['reason'], 'committed_projection_deadline')
+            self.assertTrue(strategy.round_diagnostic.call_args.kwargs['commit_started'])
+
+            strategy.publish = publish
+            context.event.epoch = 8
+            strategy.callback(context)
+            self.assertIs(advance.call_args.args[4], recorded)
+            context.set_targets.assert_called_once_with((('SSE.ETF.510300', 100),))
+            self.assertEqual(reports[-1]['status'], 'holding')
+
     def initial_strategy(self):
         strategy, context, _ = self.strategy(False)
         code = 'SSE.ETF.510500'
@@ -148,9 +245,10 @@ class CapitalWaitQualification(unittest.TestCase):
             'metadata': {'qualification': 'NativeVerified'},
             'snapshots': [dict(symbol='SSE.510500', date=int(source.strftime('%Y%m%d')),
                 action_time=int(source.strftime('%H%M%S'))*1000, source_time_verified=True, price=1.25)]})
-        with patch.dict('os.environ', TEST_CAPITAL_QUOTES='test-read-token'), \
+        with MonkeyPatch.context() as env, \
                 patch('guanheng_market_client.MarketClient') as client, \
                 patch.object(strategy, '_retained_initial_valuation', side_effect=TimeoutError) as history:
+            env.setenv('TEST_CAPITAL_QUOTES', 'test-read-token')
             client.return_value.quotes_query.return_value = reply
             self.assertIs(strategy._read_initial_capital(context, broker), reply)
             history.assert_not_called()
@@ -175,9 +273,10 @@ class CapitalWaitQualification(unittest.TestCase):
             return proof
 
         with patch('guanheng_wt_runtime.execution_configured.time.monotonic', side_effect=lambda: clock[0]), \
-                patch.dict('os.environ', TEST_CAPITAL_QUOTES='test-read-token'), \
+                MonkeyPatch.context() as env, \
                 patch('guanheng_market_client.MarketClient') as client, \
                 patch.object(strategy, '_retained_initial_valuation', side_effect=retained) as history:
+            env.setenv('TEST_CAPITAL_QUOTES', 'test-read-token')
             def quotes(_symbols):
                 timeout(**client.call_args.kwargs)
             client.return_value.quotes_query.side_effect = quotes

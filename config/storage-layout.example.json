@@ -1,0 +1,96 @@
+{
+  "schema": "guanheng.storage-layout.v1",
+  "market_root": "E:/example-market",
+  "market": {
+    "stock_catalog": "stock-sources/catalog.json",
+    "history_reader": "D:/software/example-native-reader/GuanhengNativeBarFile.dll",
+    "native_store": "native/storage",
+    "publication": "daily/publication",
+    "observation": "observer/data",
+    "watchlist": "observer/watchlist",
+    "strategy_history": "observer/strategy-history"
+  },
+  "account_root": "D:/example-private/account",
+  "formal_reports_root": "D:/example-reports/backtests",
+  "work_root": "D:/example-work/wondertrader",
+  "daily": {
+    "task_root": "D:/example-daily/tasks",
+    "raw_store": "D:/example-daily/raw"
+  },
+  "reference": {
+    "calendar": "E:/example-market/reference/calendar.json",
+    "exceptions": "E:/example-market/reference/exceptions.json"
+  },
+  "runtime_root": "E:/example-runtime",
+  "runtime": {
+    "wt_entry": "wt-current",
+    "wt_service": "wt-service",
+    "observer_entry": "observer-current",
+    "control": "controls",
+    "adopted_components": {
+      "hpr": {
+        "control_root": "E:/example-runtime/controls/hpr/host",
+        "pair_directory": "E:/example-runtime/pairs/hpr"
+      },
+      "security_reference": {
+        "control_root": "E:/example-runtime/controls/reference/host",
+        "pair_directory": "E:/example-runtime/pairs/reference"
+      },
+      "batch": {
+        "control_root": "E:/example-runtime/controls/batch/host",
+        "pair_directory": "E:/example-runtime/pairs/batch"
+      },
+      "account_read": {
+        "control_root": "E:/example-runtime/controls/account/host",
+        "pair_directory": "E:/example-runtime/pairs/account"
+      },
+      "analysis_read": {
+        "control_root": "E:/example-runtime/controls/analysis/host",
+        "pair_directory": "E:/example-runtime/pairs/analysis"
+      },
+      "collector": {
+        "control_root": "E:/example-runtime/controls/collector"
+      },
+      "collection_history": {
+        "control_root": "E:/example-runtime/controls/collection-history"
+      },
+      "quotes": {
+        "control_root": "E:/example-runtime/controls/quotes"
+      },
+      "daily_history": {
+        "control_root": "E:/example-runtime/controls/daily-history"
+      },
+      "account_observation": {
+        "control_root": "E:/example-runtime/controls/account-observation"
+      },
+      "financial_quotes": {
+        "control_root": "E:/example-runtime/controls/financial-quotes"
+      },
+      "analysis_window": {
+        "directory": "E:/example-runtime/analysis/producer",
+        "auxiliary_directory": "E:/example-runtime/analysis/auxiliary",
+        "publication": "E:/example-runtime/analysis/publication/current-window.json"
+      },
+      "trade": {
+        "pair_directory": "E:/example-runtime/pairs/trade"
+      }
+    },
+    "viewer_root": "D:/example-build-legacy/adopted-viewer",
+    "storage_tools": "D:/example-tools"
+  },
+  "work": {
+    "development": "development",
+    "tests": "tests",
+    "build": "build",
+    "research": "research",
+    "evidence": "evidence",
+    "cache": "cache",
+    "research_registry": "research/_inputs/frozen-sources.json",
+    "retention": "evidence/storage-retention",
+    "maintenance_reports": "evidence/storage-retention/build-reports"
+  },
+  "maintenance": {
+    "legacy_build_root": "D:/example-build-legacy",
+    "python": "D:/example-python/python.exe"
+  }
+}

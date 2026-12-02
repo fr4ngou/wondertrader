@@ -41,7 +41,9 @@ def prepare_source(request):
     selected = {key: deepcopy(before[key]) for key in names}
     roster = load(request['roster'])
     connection = load(roster['files']['connection'])
-    selected['quotes'].update(symbols=connection['symbols'], profile=connection['profile'])
+    require(connection['route'] == selected['quotes']['route'])
+    # 队列布局与帧容量同样绑定源和接收端，采用同一份固定接收配置。
+    selected['quotes'].update({key: connection[key] for key in ('symbols', 'profile', 'transport', 'max_frame')})
     manifest = load(request['hpr_pair_manifest'])
     require(manifest['schema_version'] == 'qmt.history-preparation-product-pair.v1')
     pair = Path(request['hpr_pair_manifest']['path']).parent

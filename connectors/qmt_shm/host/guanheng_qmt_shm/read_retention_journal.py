@@ -1,9 +1,11 @@
 """已确认读责任回收；账户观察原期限结束后释放交付额度，未知及金融证明保留。"""
 from contextlib import contextmanager
 import threading
+import time
 from guanheng_qmt_shm_agent.protocol import canonical, decode
 from guanheng_qmt_shm_agent.read_retention import (retention, validate_identity,
     require_live, ended, CONSUMED, LOOKUP, result_confirmed)
+from guanheng_qmt_shm_agent.read_capabilities import FULL_TICK
 from .bound import digest, unb64, sha256_text
 from .bound_journal import BoundReadJournal
 from .history_preparation_journal import HistoryPreparationJournal
@@ -165,7 +167,7 @@ class _RetainedJournal:
             retained = db.execute('SELECT 1 FROM read_operations WHERE request_id=?', (rid,)).fetchone() is not None
             return dict(schema='qmt.read-consumed-result.v1', request_id=rid, consumed=True, retained=retained)
 
-    def lookup(self, rid, value, epoch):
+    def lookup(self, rid, value, epoch, *, deadline=None):
         if (type(value) is not dict or set(value) != {'schema', 'ticket', 'request_body_b64', 'request_body_sha256'}
                 or value['schema'] != LOOKUP):
             raise ValueError('invalid retained read lookup')
@@ -177,7 +179,7 @@ class _RetainedJournal:
         original = validate_identity(request, value['ticket'])
         if rid != request['request_id']:
             raise ValueError('lookup path differs from original request')
-        result = self.get_bound(rid)
+        result = self.get_bound(rid, deadline=deadline)
         if result is not None:
             if result['request_body_sha256'] != digest(body):
                 raise JournalConflict('lookup original content differs')
@@ -189,9 +191,16 @@ class _RetainedJournal:
             self._reap(db, epoch)
             counts = dict(queued_or_running=0, held_unknown=0, awaiting_consumer=0, awaiting_ticket_end=0)
             counts.update(self._retention_extra_counts())
+            capacities = self._bound_lane_capacities()
+            lanes = {name: dict(capacity=limit, retained=0, **counts)
+                     for name, (limit, _) in capacities.items()}
             legacy = 0
-            for rid, state, raw, consumed, ticket_id in db.execute('''SELECT o.request_id,o.state,o.result,r.consumed,r.request_id FROM read_operations o
-                    LEFT JOIN read_retention r USING(request_id)'''):
+            for rid, operation, state, raw, consumed, ticket_id in db.execute('''
+                    SELECT o.request_id,o.operation_id,o.state,o.result,r.consumed,r.request_id
+                    FROM read_operations o LEFT JOIN read_retention r USING(request_id)'''):
+                lane = lanes['quote' if operation == FULL_TICK else 'history'] if lanes else None
+                if lane is not None:
+                    lane['retained'] += 1
                 if ticket_id is None:
                     legacy += 1
                     continue
@@ -200,9 +209,14 @@ class _RetainedJournal:
                     'held_financial_proof' if self._read_held_by_financial_proof(db, rid) else
                     'awaiting_consumer' if not consumed else 'awaiting_ticket_end')
                 counts[key] += 1
-            return dict(schema='qmt.read-retention-status.v1', capacity=self.max_records,
+                if lane is not None:
+                    lane[key] += 1
+            status = dict(schema='qmt.read-retention-status.v1', capacity=self.max_records,
                 retained=sum(counts.values())+legacy, logical_bytes=self._used(db),
                 **dict(counts, **({'legacy_records': legacy} if self._allow_legacy_initialization else {})))
+            if lanes:
+                status['lanes'] = lanes
+            return status
 
 
 class RetainedReadJournal(_RetainedJournal, BoundReadJournal):
@@ -211,6 +225,64 @@ class RetainedReadJournal(_RetainedJournal, BoundReadJournal):
 
 class RetainedPreparationJournal(_RetainedJournal, HistoryPreparationJournal):
     """原 HPR 中断与截止算法保持，由本层接手已确认责任的回收。"""
+
+    def __init__(self, *args, **kwargs):
+        self._completion = threading.Condition()  # 仅保护本进程通知状态，数据库事务在锁外。
+        self._revision = 0  # 原事务提交后的内存序号，防止查询到等待之间丢失唤醒。
+        self._waiting = False  # 仅允许采集进程持有一条等待连接。
+        self._closing_waiters = False  # 关闭后等待连接立即交还给宿主。
+        super().__init__(*args, **kwargs)
+
+    @contextmanager
+    def _transaction(self, deadline=None):
+        changed = False
+        try:
+            with super()._transaction(deadline) as db:
+                before = db.total_changes
+                try:
+                    yield db
+                finally:
+                    changed = db.total_changes != before
+        finally:
+            if changed:
+                # commit 成功后即便原调用超期也要发信号；回滚由等待读者核原状态。
+                with self._completion:
+                    self._revision += 1
+                    if self._waiting:
+                        self._completion.notify()
+
+    def wake_closed(self):
+        with self._completion:
+            self._closing_waiters = True
+            self._completion.notify()
+
+    def wait_result(self, rid, value, epoch, deadline):
+        """原票据校验与返回沿 lookup，等待期间不持数据库锁，不反复查库。"""
+        with self._completion:
+            if self._waiting or self._closing_waiters:
+                return 503, 'read_wait_unavailable'
+            self._waiting = True
+        try:
+            while True:
+                with self._completion:
+                    if self._closing_waiters:
+                        return 503, 'read_wait_unavailable'
+                    revision = self._revision
+                code, result = self.lookup(rid, value, epoch, deadline=deadline)
+                if code != 202:
+                    return code, result
+                with self._completion:
+                    if self._closing_waiters:
+                        return 503, 'read_wait_unavailable'
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return code, result
+                    if not self._completion.wait_for(
+                            lambda: self._closing_waiters or revision != self._revision, timeout=left):
+                        return code, result
+        finally:
+            with self._completion:
+                self._waiting = False
 
 
 class RetainedAccountJournal(_RetainedJournal, BoundReadJournal):

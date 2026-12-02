@@ -83,8 +83,8 @@ def _control_directory(config, directory, lease_root):
 def run(config, configuration_sha256, directory, control_id, *, lease_root=None):
     """持续运行直到原stop收据/系统信号；不设来源配对60秒窗口。
 
-    运行长期存在，各组件自己的业务请求及关闭仍有独立预算。发生故障时退出，
-    不自动重启或重新提交金融命令；原未知责任留在原组件持久状态中。
+    各组件自己的请求和关闭保留独立预算。执行器异常退出后继续监督组合实例，
+    交易接续与原结果未知的委托仍由原组件恢复入口负责。
     """
     _sha(configuration_sha256)
     _require(str(UUID(control_id)) == control_id)
@@ -110,11 +110,13 @@ def run(config, configuration_sha256, directory, control_id, *, lease_root=None)
                 snapshot = runtime.status()
                 diagnostic.phase = 'initial_status_publish'
                 initial_status = {**snapshot, **identity}
-                initial_published = snapshots.publish(initial_status)
+                # 展示可在下一轮补发；启动身份仍由独立 ready 收据确认。
+                initial_published = diagnostic.publish_live_status(snapshots.publish, initial_status)
                 diagnostic.phase = 'ready_publish'
                 _publish(directory, 'ready.json', {'schema': 'guanheng.wt-runtime-ready.v1', **identity})
                 background = BackgroundSnapshotPublisher(
-                    snapshots, initial_published=initial_status if initial_published else None)
+                    lambda raw: diagnostic.publish_live_status(snapshots.publish_bytes, raw),
+                    initial_published=initial_status if initial_published else None)
                 diagnostic.phase = 'stop_poll'
                 while not runtime.wait_close_request(0):
                     diagnostic.phase = 'loop_status_snapshot'
@@ -163,11 +165,13 @@ def run(config, configuration_sha256, directory, control_id, *, lease_root=None)
                     if snapshots is not None:
                         diagnostic.phase = 'final_status_snapshot'
                         snapshot = runtime.status()
+                        if snapshot.get('error_code') == 'component_runtime_execution':
+                            failed = failed or 'component_runtime'
                         diagnostic.phase = 'final_status_publish'
                         final_status = {**snapshot, **identity}
-                        if not snapshots.publish(final_status):
+                        if not diagnostic.publish_live_status(snapshots.publish, final_status):
                             # 普通快照已经停写，给瞬时共享冲突一次最终可见机会。
-                            snapshots.publish(final_status)
+                            diagnostic.publish_live_status(snapshots.publish, final_status)
                 diagnostic.phase = 'signal_restore'
                 for sig, handler in previous_handlers.items():
                     signal.signal(sig, handler)

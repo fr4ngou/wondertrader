@@ -160,7 +160,8 @@ def build(work, baseline, deadline, *, python_component=None):
             raise TimeoutError('original source market build deadline')
         with contextlib.redirect_stdout(io.StringIO()):
             native.run(argv, cwd=snapshot, env=env, log=work / (name + '.log'),
-                timeout=min(maximum, remaining), private_console=True, max_output_bytes=8388608)
+                timeout=min(maximum, remaining), private_console=True, max_output_bytes=8388608,
+                require_full_output=False)
         print(json.dumps(dict(stage=name, status='passed')), flush=True)
 
     cmake = work / 'cmake'

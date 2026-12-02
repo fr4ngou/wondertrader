@@ -29,11 +29,11 @@ def _money(value, *, optional=False):
     return format(amount, 'f')
 
 
-def _time(value):
+def _time(value, *, broker_fact=False):
     if value is None: return None
     _need(type(value) is str and len(value) <= 64)
     stamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
-    _need(stamp.utcoffset() is not None and stamp <= datetime.now(timezone.utc))
+    _need(stamp.utcoffset() is not None and (broker_fact or stamp <= datetime.now(timezone.utc)))
     return stamp.astimezone(timezone.utc).isoformat()
 
 
@@ -61,6 +61,22 @@ def project_allocation(identity, report):
         seen.add(row['symbol']); q, sell = _quantity(row['quantity']), _quantity(row['sellable'])
         _need(sell <= q)
         rows[universe[row['symbol']]].update(quantity=q, sellable=sell)
+    costs = original.get('position_costs')
+    if type(costs) is dict:
+        for native, value in costs.items():
+            if native not in universe or type(value) is not dict:
+                continue
+            try:
+                remaining = _money(value['remaining_cost_cny'], optional=True)
+                average = _money(value['average_cost_cny'], optional=True)
+                realized = _money(value['realized_pnl_cny'], optional=True)
+                _need((remaining is None or Decimal(remaining) >= 0) and (average is None or Decimal(average) >= 0))
+                rows[universe[native]]['position_cost'] = dict(
+                    remaining_cost_cny=remaining,  # 原自有剩余成本（元），缺证明为None。
+                    average_cost_cny=average,  # 含已知费用的移动平均成本（元/份），空仓为None。
+                    realized_pnl_cny=realized)  # 原累计已实现净盈亏（元），缺历史为None。
+            except (ValueError, TypeError, KeyError):
+                continue  # 可选成本失效不遮住这只证券的已核持仓。
     stamp = _time(original.get('observed_at'))
     targets = original.get('targets')
     if targets is not None:
@@ -76,12 +92,12 @@ def project_allocation(identity, report):
             _need(type(fill) is dict and fill.get('symbol') in universe and fill.get('side') in ('buy', 'sell'))
             _need(type(fill.get('fill_id')) is str and 0 < len(fill['fill_id']) <= 256 and fill['fill_id'] not in identities)
             identities.add(fill['fill_id'])
-            execution = _time(fill.get('executed_at'))
+            # 已归属成交采用柜台源时钟，观衡和账本快照时钟不参与成交事实校验。
+            execution = _time(fill.get('executed_at'), broker_fact=True)
             day = fill['trading_day']; parsed = datetime.strptime(day, '%Y-%m-%d')
-            _need(parsed.date().isoformat() == day and day <= datetime.now(timezone(timedelta(hours=8))).date().isoformat())
+            _need(parsed.date().isoformat() == day)
             if execution is not None:
                 _need(datetime.fromisoformat(execution).astimezone(timezone(timedelta(hours=8))).date().isoformat() == day)
-                _need(stamp is None or execution <= stamp)
             price, amount, fee = _money(fill['price_cny']), _money(fill['amount_cny']), _money(fill.get('fee_cny'), optional=True)
             _need(Decimal(price) > 0 and Decimal(amount) >= 0 and (fee is None or Decimal(fee) >= 0))
             projected.append(dict(

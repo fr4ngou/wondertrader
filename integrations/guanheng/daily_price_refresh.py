@@ -7,7 +7,7 @@ from pathlib import Path
 from .daily_data_update import _save,_load,_descriptor,price_maintenance_with_slots
 from .daily_price_scope import prepare_price_scope
 from .daily_data_inputs import fixed_price_input_configuration
-from .daily_gap_plan import committed_gap_plans, load_gap_plan, terminal_hpr_paths
+from .daily_gap_plan import GapPlanHistory, committed_gap_plans
 from .daily_price_update import prepare_price_update,compact_price_base
 from .market_generation import GenerationPublisher,encode,read_fixed,read_generation
 from .market_snapshot_prepare import compose_static_archive,_catalog,price_archive_layers
@@ -16,11 +16,12 @@ from ..guanheng_market_client.market_snapshot import snapshot_identity,validate_
 
 
 def price_refresh(configuration,day,directory,*,publisher,deadline,cancelled,environ=None,
-                  previous_requests=()):
+                  previous_requests=(), gap_history=None):
     """原publication租约内先完成全类别价格；不伪造本日股票池、换手或其他日事实。
 
     本日价格请求和所有原slot固定落盘，可随原owner接续；发布后仍由原辅助事实
     任务推进完整指标快照。已有日事实快照日期不前移，实际价格日期归各原Reader行。
+    gap_history复用同一发布owner已核计划，只影响创建新请求前的历史责任发现。
     """
     root=Path(directory).absolute();root.mkdir(parents=True,exist_ok=True)
     if not isinstance(publisher,GenerationPublisher)or publisher._lock is None:
@@ -60,6 +61,8 @@ def price_refresh(configuration,day,directory,*,publisher,deadline,cancelled,env
         if type(fixed_request) is not dict:
             raise ValueError('daily price refresh request differs')
     protected=set(configuration['template']['protected_slots']);previous_archives=[];retired_archives=[]
+    if gap_history is None:
+        gap_history = GapPlanHistory()
     terminal_paths=set()  # 新修订只保留未确认终态的原HPR引用。
     known_plans=set()  # 本轮同一固定计划只准入一次，避免重复读取同一原件。
     for path in previous_requests:
@@ -76,7 +79,7 @@ def price_refresh(configuration,day,directory,*,publisher,deadline,cancelled,env
             for plan,_ in committed_gap_plans(work,stages):
                 key=(plan['path'],plan['sha256'])
                 if key not in known_plans:
-                    terminal_paths.update(terminal_hpr_paths(load_gap_plan(plan,deadline=deadline,cancelled=cancelled)))
+                    terminal_paths.update(gap_history.read(plan, deadline=deadline, cancelled=cancelled).terminal_slots)
                     known_plans.add(key)
         completed=work/'prices'/'RESULT.json'
         if completed.exists() and fixed_request is None:
