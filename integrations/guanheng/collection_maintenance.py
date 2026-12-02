@@ -19,6 +19,13 @@ from .source_history_reads import HistoryCompletion, retained_resume_state
 
 ZONE = timezone(timedelta(hours=8))
 _LOG = logging.getLogger(__name__)
+_RETAINED_TIMING_OUTCOMES = {
+    'consumed': 'retained_consumed',
+    'pending': 'retained_pending',
+    'ticket_ended': 'retained_ticket_ended',
+    'unavailable': 'retained_unavailable',
+    'scanning': 'retained_scanning',
+}
 
 
 def metadata(configuration):
@@ -254,10 +261,12 @@ class MinuteCollectionMaintenance:
             except (OSError, ValueError, KeyError, TypeError) as error:
                 self.retained_read_resume = retained_resume_state('unavailable')
                 _LOG.warning('minute outstanding request scan failed: %s', type(error).__name__)
-            if self.retained_read_resume['state'] in ('consumed', 'pending', 'ticket_ended'):
+            resume_state = self.retained_read_resume['state']
+            # 无窗口结果时保留续查结果；有窗口工作时仍按原轮次派发。
+            timing.outcome = _RETAINED_TIMING_OUTCOMES.get(resume_state, timing.outcome)
+            if resume_state in ('consumed', 'pending', 'ticket_ended'):
                 # 原终态由原client交接；下个管理步保留给原窗口队列，未知历史也不能长期独占。
                 self.prefer_retained_resume = False
-                timing.outcome = 'retained_' + self.retained_read_resume['state']
                 self.next_step = self.clock() + self.c['interval_seconds']
                 return
         if (source_ready or local_cache is not None) and window_work:
@@ -358,7 +367,8 @@ class MinuteCollectionMaintenance:
         elif not source_ready and (self.queued or self.retry_at):
             timing.outcome = 'source_unready'
         elif not window_work and self.retry_at:
-            timing.outcome = 'retry_wait'
+            if timing.outcome == 'idle':
+                timing.outcome = 'retry_wait'
             timing.retry_ms = round(max(0., min(self.retry_at.values()) - self.clock()) * 1000)
         self.next_step = self.clock() + self.c['interval_seconds']
 

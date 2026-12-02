@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 
 from guanheng_wt_runtime.quote_collection_process import QuoteCollectionProcess, QuoteCollectionProcessConfig
+from guanheng_wt_runtime.runtime_diagnostics import ProcessEventLog
 from integrations.guanheng import collection_maintenance, quote_collection_service
 
 
@@ -74,6 +75,15 @@ def test_projection_write_failure_preserves_collection_and_retries(tmp_path, mon
     log = capsys.readouterr().err
     assert log.count(f'GH_COLLECTION_PROJECTION {failed_projection} failed PermissionError - -') == 1
     assert log.count(f'GH_COLLECTION_PROJECTION {failed_projection} recovered') == 1
+    diagnostic = ProcessEventLog(tmp_path, 'test', 'qmt-quote-collector-process')
+    frames = [line.encode('ascii') for line in log.splitlines(keepends=True)
+              if line.startswith('GH_COLLECTION_PROJECTION ')]
+    assert all(len(frame) <= 160 and diagnostic.feed(1, frame) == 0 for frame in frames)
+    assert diagnostic._structured_bytes == sum(map(len, frames))
+    assert diagnostic.drain(5)
+    events = [json.loads(line) for line in (tmp_path / 'process-events.jsonl').read_bytes().splitlines()]
+    assert [(event['event'], event['file']) for event in events] == [
+        ('collection_projection_failed', failed_projection), ('collection_projection_recovered', failed_projection)]
 
 
 @pytest.mark.parametrize('phase', ('startup', 'reader'))

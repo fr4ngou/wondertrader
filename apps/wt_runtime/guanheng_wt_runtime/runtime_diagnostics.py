@@ -31,13 +31,15 @@ _TYPES = (FileNotFoundError, PermissionError, FileExistsError, TimeoutError,
 _RUNTIME_PACKAGE = Path(__file__).resolve().parent
 _MINUTE_TIMING_PREFIX = b'GH_MINUTE_TIMING '
 _MINUTE_TIMING_BYTES = 1024
+_STRUCTURED_PREFIX_LOOKAHEAD = 41  # 最多 40 字节的协议名，另留 1 字节确认分隔符。
 _MINUTE_PHASES = frozenset(('reference', 'scan_archive', 'schedule', 'resume_requests',
     'expected_minutes', 'local_cache', 'source_history', 'publish_status',
     'read_qmt_pages', 'read_local_dat', 'archive_import', 'archive_verify'))
 _MINUTE_OUTCOMES = frozenset(('idle', 'failed', 'complete', 'pending', 'reference_unavailable',
     'source_unready', 'retry_wait', 'no_session', 'session_unavailable', 'native_already_complete',
     'retained_consumed', 'retained_pending',
-    'retained_ticket_ended', 'source_local_pending', 'source_local_complete', 'source_local_incomplete',
+    'retained_ticket_ended', 'retained_unavailable', 'retained_scanning',
+    'source_local_pending', 'source_local_complete', 'source_local_incomplete',
     'source_query_pending', 'source_window_complete', 'source_window_incomplete', 'Backpressure', 'Unavailable'))
 
 
@@ -240,7 +242,8 @@ class ProcessEventLog:
         'startup_timeout', 'unexpected_exit', 'stop_timeout', 'host_exit', 'job_stop',
         'cleanup_unconfirmed', 'output_limit', 'pipe_read', 'monitor_start'))
     _events = frozenset(('process_started', 'process_ready', 'process_failure',
-        'process_closed', 'stream_exception', 'stream_summary'))
+        'process_closed', 'stream_exception', 'stream_summary', 'output_truncated',
+        'pipe_read_degraded', 'unrecognized_structured_line'))
     _critical_events = frozenset(('process_started', 'process_failure', 'process_closed', 'stream_exception'))
     DEFAULT_MAX_BYTES = 1024 * 1024
     DEFAULT_BACKUPS = 3
@@ -248,6 +251,7 @@ class ProcessEventLog:
         'trade-host-process': (b'GH_TRADE_REPLY_INTERRUPTED ', b'GH_ACCOUNT_READ_FINISH ', b'GH_ACCOUNT_READ_IO '),
         'qmt-quote-collector-process': (b'GH_COLLECTION_PROJECTION ', b'GH_MINUTE_MAINTENANCE ', _MINUTE_TIMING_PREFIX),
     }
+    _structured_names = frozenset(prefix.rstrip() for prefixes in _structured_stderr.values() for prefix in prefixes)
 
     def __init__(self, root, control_id, component, *, max_bytes=DEFAULT_MAX_BYTES, backups=DEFAULT_BACKUPS):
         if not 4096 <= max_bytes <= 16*1024*1024 or type(backups) is not int or not 1 <= backups <= 8:
@@ -258,10 +262,13 @@ class ProcessEventLog:
         self.max_bytes, self.backups = max_bytes, backups  # 每文件字节上限和轮转份数，总占用有界。
         self._lock = threading.Lock()  # 只保护内存解析/计数；磁盘IO始终在锁外。
         self._pending = [bytearray(), bytearray()]  # 每流最多8192字节未换行片段，归本对象。
-        self._oversize = [False, False]  # 超长行丢弃到下个换行，避免截断正文被当作异常。
+        self._oversize = [0, 0]  # 超长行累计字节，缓冲区仅留用于识别协议前缀的开头。
         self._hashes = [hashlib.sha256(), hashlib.sha256()]  # 整条流摘要，不保留原文。
         self._sizes = [0, 0]  # 实际消费字节数，区别于受限内存前缀长度。
         self._structured_bytes = 0  # 本代严格准入的stderr诊断字节，独立走有界日志队列。
+        self._truncated_streams = set()  # 本代已报告普通输出截断的管道，每流最多一次。
+        self._pipe_read_degraded_count = 0  # 本代接收的管道读取降级次数。
+        self._unrecognized_structured_count = 0  # 本代收到的未准入结构化行，包括限流丢弃的告警。
         self._frames = [[], []]  # 每条流最多八个已知模块的行位置，不保存路径、源码或局部变量。
         self._errors = 0  # 日志写入失败次数；不覆盖原业务失败或改变交易语义。
         self._written = 0  # 本代成功落盘事件数，供验真核查日志是否实际工作。
@@ -375,6 +382,39 @@ class ProcessEventLog:
         with self._lock:
             self._append(event, value)
 
+    def output_truncated(self, *, stream, ordinary_bytes, max_output_bytes):
+        """记录每流首次超出普通输出预算的字节数；管道线程仅提交到有界日志队列。"""
+        if type(stream) is not str or stream not in ('stdout', 'stderr'):
+            return
+        ordinary = _process_number(ordinary_bytes)
+        maximum = _integer(max_output_bytes)
+        with self._lock:
+            if stream in self._truncated_streams:
+                return
+            self._truncated_streams.add(stream)
+            self._append('output_truncated', dict(
+                level='WARNING',  # 进程继续运行时的降级级别。
+                stream=stream,  # 达到普通输出限额的标准管道。
+                ordinary_bytes=ordinary if ordinary is not None and ordinary >= 0 else None,  # 首次超限时累计字节。
+                max_output_bytes=maximum if maximum is not None and maximum >= 0 else None,  # 配置字节上限。
+                action='truncate_and_drain'))  # 宿主停止保留正文并继续排空管道。
+
+    def pipe_read_degraded(self, *, stream, error):
+        """记录单条标准管道的读故障，异常证据仅包含固定类别与安全错误号。"""
+        if type(stream) is not str or stream not in ('stdout', 'stderr'):
+            return
+        try:
+            details = _event('unknown', error)
+        except Exception:
+            details = _event('unknown', None)
+        with self._lock:
+            self._pipe_read_degraded_count += 1
+            self._append('pipe_read_degraded', dict(
+                level='WARNING',  # 单管道失效时的降级级别。
+                stream=stream,  # 发生读取故障的标准管道。
+                exception=details,  # 异常的有限类别与数值代码。
+                action='continue_process'))  # 进程继续受原监督逻辑管理。
+
     def runtime_exception(self, details, *, pid):
         """提交运行包提取的脱敏异常证据；沿用进程日志队列及落盘预算。"""
         with self._lock:
@@ -421,7 +461,6 @@ class ProcessEventLog:
     def _line(self, index, raw):
         # 只解析标准异常类别和Windows错误码；秘密出现在正文、普通输出或自定义
         # 异常类名时均丢弃。完整输出仅形成摘要，不写入日志或公开状态。
-        line = raw.decode('utf8', errors='replace').strip()
         if (index == 1 and self.component == 'qmt-quote-collector-process'
                 and raw.startswith(_MINUTE_TIMING_PREFIX) and len(raw) <= _MINUTE_TIMING_BYTES
                 and raw.endswith(b'\n')):
@@ -482,6 +521,9 @@ class ProcessEventLog:
                     outcome=finish[1], request_sha256=finish[2]))
                 self._structured_bytes += len(raw)
                 return
+        if index == 1 and self._unrecognized_structured_line(raw, len(raw)):
+            return
+        line = raw.decode('utf8', errors='replace').strip()
         frame = re.fullmatch(r'File "(.*)", line ([0-9]{1,8}), in .*', line)
         if frame:
             filename = frame[1].replace('\\', '/').rsplit('/', 1)[-1]
@@ -499,6 +541,19 @@ class ProcessEventLog:
             errno=int(number[1]) if number else None, frames=list(self._frames[index])))
         self._frames[index].clear()
 
+    def _unrecognized_structured_line(self, raw, line_bytes):
+        if not re.match(rb'GH_[A-Z0-9_]', raw):
+            return False
+        self._unrecognized_structured_count += 1
+        # 每代头八条足以暴露协议漂移，后续只计数，避免挤占正常诊断。
+        if self._unrecognized_structured_count <= 8:
+            name = bytes(raw[:_STRUCTURED_PREFIX_LOOKAHEAD]).split(None, 1)[0]
+            self._append('unrecognized_structured_line', dict(
+                level='WARNING',  # 诊断帧未通过协议检查。
+                prefix=name.decode('ascii') if name in self._structured_names else 'unknown',  # 仅记录已登记的协议名。
+                line_bytes=line_bytes))  # 原始字节数，包含实际收到的行尾。
+        return True
+
     def feed(self, index, chunk):
         """同次消费管道，返回本流计入原普通输出限额的累计字节。"""
         with self._lock:
@@ -507,22 +562,27 @@ class ProcessEventLog:
             for part in chunk.splitlines(keepends=True):
                 pending = self._pending[index]
                 complete = part.endswith(b'\n')
-                if len(pending)+len(part) > 8192:
-                    self._oversize[index] = True
-                    pending.clear()
-                elif not self._oversize[index]:
+                if self._oversize[index]:
+                    self._oversize[index] += len(part)
+                elif len(pending)+len(part) > 8192:
+                    self._oversize[index] = len(pending) + len(part)
+                    pending.extend(part[:max(0, _STRUCTURED_PREFIX_LOOKAHEAD-len(pending))])
+                    del pending[_STRUCTURED_PREFIX_LOOKAHEAD:]
+                else:
                     pending.extend(part)
                 if complete:
                     if not self._oversize[index]:
                         self._line(index, bytes(pending))
+                    elif index == 1:
+                        self._unrecognized_structured_line(pending, self._oversize[index])
                     pending.clear()
-                    self._oversize[index] = False
+                    self._oversize[index] = 0
             prefixes = self._structured_stderr.get(self.component, ())
             if index != 1 or not prefixes:
                 return self._sizes[index]
             pending = self._pending[index]
             # 仅暂缓可能的固定诊断帧；无效整行或超长仍回到原输出预算。
-            provisional = len(pending) if any(
+            provisional = len(pending) if not self._oversize[index] and any(
                 len(pending) <= (_MINUTE_TIMING_BYTES if prefix == _MINUTE_TIMING_PREFIX else 160)
                 and (prefix.startswith(pending) or pending.startswith(prefix)) for prefix in prefixes) else 0
             return self._sizes[index] - self._structured_bytes - provisional
@@ -530,9 +590,13 @@ class ProcessEventLog:
     def finish(self, index):
         """EOF时落盘尾行和整流摘要；原内存前缀稍后清空也保留诊断。"""
         with self._lock:
-            if self._pending[index] and not self._oversize[index]:
+            if self._oversize[index]:
+                if index == 1:
+                    self._unrecognized_structured_line(self._pending[index], self._oversize[index])
+            elif self._pending[index]:
                 self._line(index, bytes(self._pending[index]))
             self._pending[index].clear()
+            self._oversize[index] = 0
             self._append('stream_summary', dict(stream='stdout' if index == 0 else 'stderr',
                 bytes=self._sizes[index], sha256=self._hashes[index].hexdigest()))
             return self._sizes[index] - (self._structured_bytes if index == 1 else 0)
@@ -542,7 +606,10 @@ class ProcessEventLog:
         with self._lock:
             return dict(schema='guanheng.process-log-status.v1', records_written=self._written,
                         write_failures=self._errors, records_pending=self._queued, records_dropped=self._dropped,
-                        max_series_bytes=self.max_bytes*(self.backups+1), queue_capacity=256)
+                        max_series_bytes=self.max_bytes*(self.backups+1), queue_capacity=256,
+                        output_truncated_count=len(self._truncated_streams),  # 本代已截断的标准管道数。
+                        pipe_read_degraded_count=self._pipe_read_degraded_count,  # 本代读降级次数。
+                        unrecognized_structured_count=self._unrecognized_structured_count)  # 本代拒收帧总条数。
 
     def drain(self, timeout=1.):
         """独立验真在既定预算内等候本代落盘；原进程start/close从不调用。"""
