@@ -87,6 +87,7 @@ class MinuteCollectionMaintenance:
         self.cycle = 0  # 本进程完成扫描轮数，不作为历史覆盖资格。
         self.next_scan_at = 0.  # 本地补齐积压期间节流重复原生扫描的下一次单调时刻。
         self.next_resume_at = 0.  # 本地补齐积压期间节流历史收据目录续扫的下一次单调时刻。
+        self.next_cold_retry_at = 0.  # 本地队列积压期间节流冷历史RPC重试的下一次单调时刻。
         self.last_error_type = None  # 可重试观察失败类型；原生关闭失败向外层收束。
         self.retained_read_resume = retained_resume_state('not_scanned')  # 原已派发读取交接进度，独立于滚动分钟日期。
         try:
@@ -279,7 +280,7 @@ class MinuteCollectionMaintenance:
                 self.reader_error = None
                 if local_cache is not None and self.queued:
                     self.next_scan_at = self.clock() + (
-                        self.c['retry_seconds'] if self.cycle >= 1 else self.c['interval_seconds'])
+                        self.c['retry_seconds'] * 5 if self.cycle >= 1 else self.c['interval_seconds'])
                 else:
                     self.next_scan_at = 0.
         # 本地覆盖扫描照常进行；Source尚未连接时保留队首，避免启动失败项排到全市场队尾。
@@ -316,12 +317,19 @@ class MinuteCollectionMaintenance:
                 return
         if (source_ready or local_cache is not None) and window_work:
             notified = self.notified_key
+            cold_retry_due = (not local_priority) and bool(ready_retries) and (
+                local_cache is None or not self.queued
+                or self.clock() >= getattr(self, 'next_cold_retry_at', 0.))
             if retry_turn and ((notified is not None and not local_priority)
-                               or local_retries or (ready_retries and not local_priority)):
+                               or local_retries or cold_retry_due):
                 if notified is not None and not local_priority:
                     ready_at, key = self.retry_at[notified], notified
+                elif local_retries:
+                    ready_at, key = min(local_retries)
                 else:
-                    ready_at, key = min(local_retries or ready_retries)
+                    ready_at, key = min(ready_retries)
+                    if local_cache is not None and self.queued:
+                        self.next_cold_retry_at = self.clock() + self.c['retry_seconds']
                 timing.ready_delay_ms = round((self.clock() - ready_at) * 1000)
                 del self.retry_at[key]
                 symbol, day = key
@@ -332,6 +340,8 @@ class MinuteCollectionMaintenance:
                 queue = self.priority_jobs or self.jobs
                 symbol, day = key = queue.popleft(); self.queued.remove(key)
                 self.prefer_retry = True
+                if not self.queued:
+                    self.next_cold_retry_at = 0.
             self.prefer_retained_resume = True  # 窗口推进或其失败后，下步仍给原责任交接机会。
             timing.symbol, timing.day = symbol, day
             timing.outcome = 'no_session'

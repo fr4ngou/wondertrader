@@ -1232,5 +1232,58 @@ class RetainedResumeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 quote_collection_service._read(target, len(payload) - 1)
 
+    def test_cold_retries_are_throttled_while_local_backlog_drains(self):
+        worker, first = self.maintenance(lambda deadline: dict(state='none'))
+        now = 100.
+        worker.cycle = 1
+        worker.clock = lambda: now
+        worker.wall_clock = lambda: datetime(
+            2026, 10, 23, 16, tzinfo=collection_maintenance.ZONE).timestamp()
+        worker.c['local_qmt_dat_root'] = 'fixture'
+        worker.c['retry_seconds'] = 60.
+        worker.priority_symbols = frozenset()
+        worker.profile = {}
+        worker.reader = None
+        worker.next_scan_at = now + 300.
+        worker.next_resume_at = now + 300.
+        worker.notified_key = None
+        worker.prefer_retry = True
+        cold_keys = [('SSE.000815', first[1]), ('SSE.000820', first[1]), ('SSE.000908', first[1])]
+        local_keys = [('SSE.510300', first[1]), ('SSE.510500', first[1]), ('SSE.588000', first[1])]
+        worker.jobs.clear()
+        worker.queued.clear()
+        worker.jobs.extend(local_keys)
+        worker.queued.update(local_keys)
+        worker.retry_at = {k: now for k in cold_keys}
+        for k in cold_keys + local_keys:
+            worker.rows[k] = dict(state='missing')
+        worker.producer.base = SimpleNamespace(expected_minutes=lambda *args: [202610220931])
+        calls = []
+
+        def recover_local(query, grid, root):
+            symbol = query['exchange'] + '.' + query['code']
+            calls.append(('local', symbol))
+            return len(grid) if (symbol, first[1]) in local_keys else 0
+
+        def recover_source(query, grid):
+            symbol = query['exchange'] + '.' + query['code']
+            calls.append(('source', symbol))
+            raise SourcePending('pending')
+
+        worker.producer.recover_local_day = recover_local
+        worker.producer.recover_source_day = recover_source
+
+        # Step 1: 1 cold retry runs, then sets next_cold_retry_at = now + 60
+        for _ in range(4):
+            self.assertTrue(worker.step(source_ready=True))
+            now = worker.next_step
+        # Expect: 1 cold retry + 3 consecutive local windows, with 0 extra cold retries in between
+        self.assertEqual([c for c in calls if c[0] == 'source'], [('source', 'SSE.000815')])
+        self.assertEqual(worker.queued, set())
+        self.assertEqual(worker.next_cold_retry_at, 0.)
+        # Step 5: once queue is empty, remaining cold retries resume immediately
+        self.assertTrue(worker.step(source_ready=True))
+        self.assertEqual(calls[-1], ('source', 'SSE.000820'))
+
 
 if __name__=='__main__':unittest.main()
