@@ -162,7 +162,7 @@
     "config/native-dependencies.json"
   ],
   "target": "GuanhengCtaHost",
-  "owned_standard_source_sha256": "56b3f8db336ea2564d837cd90854a6c4aeea99dedd8136572cf86bbc843d8dc7",
+  "owned_standard_source_sha256": "134d98c4eefac6b341c89f08a926ce2346e1fac4c86d366f5b2b8464eac9b7c4",
   "source_cmake": "cmake/native/execution_product",
   "old_binary_inputs_allowed": false
 }
