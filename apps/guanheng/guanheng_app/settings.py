@@ -30,6 +30,8 @@ class ConsoleSettings(BaseModel):
     wondertrader_history_semantics: Literal["canonical", "source"] = "canonical"
     # 当前实例公开指针绝对路径；非空时每轮读取，优先于固定四项身份，缺失时等待恢复。
     wt_current_file: str = ""
+    # 只读实例清单绝对路径；空值保持单实例运维输出。显式构造和部署共用原环境入口。
+    wt_instance_catalog: str = Field(default_factory=lambda: os.environ.get("GUANHENG_WT_INSTANCE_CATALOG", ""))
     # 只读策略登记。默认空列表；配置在Web启动时读取，运行事实另由WT发布。
     strategy_registrations: tuple[StrategyRegistration, ...] = Field(default=(), max_length=32)
     # WT公开状态绝对路径；当前指针为空时使用固定四项，不加载运行配置或凭据。

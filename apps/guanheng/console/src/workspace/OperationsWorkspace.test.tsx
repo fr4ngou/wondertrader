@@ -22,6 +22,22 @@ beforeEach(()=>{vi.mocked(fetchOperations).mockResolvedValue(operationsFixture);
 afterEach(()=>{cleanup();clients.splice(0).forEach(c=>c.clear());vi.resetAllMocks()})
 function mount(){const client=new QueryClient({defaultOptions:{queries:{retry:false,gcTime:0}}});clients.push(client);render(<QueryClientProvider client={client}><OperationsWorkspace/></QueryClientProvider>)}
 
+test('独立服务故障与主实例快照同时可见', async () => {
+  vi.mocked(fetchOperations).mockResolvedValue({...operationsFixture, service_group: {
+    state: 'faulted', counts: {total: 1, ready: 0, degraded: 0, faulted: 1},
+    faulted_services: ['行情采集'], degraded_services: [],
+    services: [{name: '行情采集', state: 'faulted', ready: false, pid_alive: true, issues: [],
+      components: [{name: '行情采集', state: 'faulted', ready: false, pid_alive: false,
+        issues: [{code: 'output_limit', label: '进程输出超过限额'}, {code: 'pid_inactive', label: '进程已退出'}]}]}],
+  }})
+  mount()
+  const group = await screen.findByRole('region', {name: 'WT 服务组健康'})
+  expect(group).toHaveTextContent('1 个不可用')
+  expect(group).toHaveTextContent('行情采集 · 进程输出超过限额')
+  expect(group).toHaveTextContent('行情采集 · 进程已退出')
+  expect(screen.getByRole('region', {name: 'WT运行状态'})).toHaveTextContent('基础就绪')
+})
+
 test('中文发布状态与两个时间分别展示，只提供读取动作',async()=>{
  mount()
  const card=await screen.findByRole('region',{name:'WT运行状态'})
