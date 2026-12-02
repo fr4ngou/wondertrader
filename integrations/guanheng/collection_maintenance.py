@@ -85,6 +85,8 @@ class MinuteCollectionMaintenance:
         self.reference_sha = None  # 最近成功资料原件SHA，失败时原成功名册保持。
         self.reference_error = None  # 固定失败类型，不保存来源异常正文。
         self.cycle = 0  # 本进程完成扫描轮数，不作为历史覆盖资格。
+        self.next_scan_at = 0.  # 本地补齐积压期间节流重复原生扫描的下一次单调时刻。
+        self.next_resume_at = 0.  # 本地补齐积压期间节流历史收据目录续扫的下一次单调时刻。
         self.last_error_type = None  # 可重试观察失败类型；原生关闭失败向外层收束。
         self.retained_read_resume = retained_resume_state('not_scanned')  # 原已派发读取交接进度，独立于滚动分钟日期。
         try:
@@ -250,8 +252,11 @@ class MinuteCollectionMaintenance:
             self.local_incomplete_counts = {key: count for key, count in self.local_incomplete_counts.items()
                                             if key[1] == today and today in dates}
             self.cursor = 0
-        # 有已发现的当日重点缺口时先用本地原件推进；队列排空后继续原扫描。
-        symbols = [] if local_priority and self.priority_jobs else self.symbols[self.cursor:self.cursor + self.c['batch_size']]
+        # 有已发现的当日重点缺口或本地队列尚有积压且未到节流点时先消费本地原件，避免每补一窗重开原生Reader。
+        skip_scan = (local_priority and bool(self.priority_jobs)) or (
+            local_cache is not None and bool(self.queued)
+            and self.clock() < getattr(self, 'next_scan_at', 0.))
+        symbols = [] if skip_scan else self.symbols[self.cursor:self.cursor + self.c['batch_size']]
         if symbols and dates and self.clock() >= self.reader_retry_at:
             try:
                 with timing.phase('scan_archive'):
@@ -266,6 +271,11 @@ class MinuteCollectionMaintenance:
                 if self.reader_error:
                     _maintenance_diagnostic('scan_recovered')
                 self.reader_error = None
+                if local_cache is not None and self.queued:
+                    self.next_scan_at = self.clock() + (
+                        self.c['retry_seconds'] if self.cycle >= 1 else self.c['interval_seconds'])
+                else:
+                    self.next_scan_at = 0.
         # 本地覆盖扫描照常进行；Source尚未连接时保留队首，避免启动失败项排到全市场队尾。
         with timing.phase('schedule'):
             ready_retries = [(due, key) for key, due in self.retry_at.items() if due <= self.clock()]
@@ -276,7 +286,9 @@ class MinuteCollectionMaintenance:
         local_priority = bool(local_cache is not None and self.priority_jobs and self.priority_jobs[0][1] == today)
         waiting = self.completion is not None and self.completion.future is not None and not self.completion.future.done()
         if (source_ready and not local_priority and self.notified_key is None and not waiting
-                and (self.prefer_retained_resume or not window_work)):
+                and (self.prefer_retained_resume or not window_work)
+                and (local_cache is None or not self.queued
+                     or self.clock() >= getattr(self, 'next_resume_at', 0.))):
             try:
                 with timing.phase('resume_requests'):
                     self.retained_read_resume = self.producer.resume_read_responsibility(
@@ -285,6 +297,10 @@ class MinuteCollectionMaintenance:
                 self.retained_read_resume = retained_resume_state('unavailable')
                 _LOG.warning('minute outstanding request scan failed: %s', type(error).__name__)
             resume_state = self.retained_read_resume['state']
+            if resume_state == 'scanning' and local_cache is not None and self.queued:
+                self.next_resume_at = self.clock() + self.c['retry_seconds']
+            elif resume_state != 'scanning':
+                self.next_resume_at = 0.
             # 无窗口结果时保留续查结果；有窗口工作时仍按原轮次派发。
             timing.outcome = _RETAINED_TIMING_OUTCOMES.get(resume_state, timing.outcome)
             if resume_state in ('consumed', 'pending', 'ticket_ended'):
@@ -294,8 +310,9 @@ class MinuteCollectionMaintenance:
                 return
         if (source_ready or local_cache is not None) and window_work:
             notified = self.notified_key
-            if notified is not None or (retry_turn and (local_retries or (ready_retries and not local_priority))):
-                if notified is not None:
+            if retry_turn and ((notified is not None and not local_priority)
+                               or local_retries or (ready_retries and not local_priority)):
+                if notified is not None and not local_priority:
                     ready_at, key = self.retry_at[notified], notified
                 else:
                     ready_at, key = min(local_retries or ready_retries)

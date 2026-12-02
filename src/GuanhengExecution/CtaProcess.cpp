@@ -1028,8 +1028,10 @@ void admit_reconciled(const rj::Value& selection,const rj::Value& current,const 
     const bool storage_moved=previous_output!=output;
     Handle previous_lease;
     const auto active_marker=output/".cta-clean.json";
+    const auto prepared_marker=output/".cta-clean.prepared.json";
     const auto consumed=output/".cta-clean.consumed.json";
     auto clean_marker=active_marker;
+    bool prepared_clean_transition=false;
     const auto claimed=output/(".cta-reconciled-"+transition_sha+".json");
     fs::path previous_marker, archived_marker;
     if(storage_moved){
@@ -1239,6 +1241,19 @@ void admit_reconciled(const rj::Value& selection,const rj::Value& current,const 
                     &&compatible_model(parse(snapshot_raw),current));
                 state_owner=parse(snapshot_raw);
             }else need(member(origin,"files")==member(transition,"state_files"));
+        }else if(!initialization_abort&&!transition.HasMember("restoration")&&!storage_moved
+            &&text(closed,"schema")=="guanheng.execution.close-prepared.v1"
+            &&member(closed,"ok").IsTrue()&&member(closed,"recovery_ready").IsTrue()
+            &&member(closed,"error_code").IsNull()&&fs::exists(prepared_marker)&&!fs::exists(active_marker)){
+            // 原Native已写出完整关闭准备证明，外层父进程确认改名前异常退出；核验全字段与状态文件摘要后原子消费。
+            const auto prepared_raw=read(prepared_marker,256*1024);const auto origin=parse(prepared_raw);
+            need(text(origin,"schema")=="guanheng.cta-clean.v2"&&text(origin,"control_id")==text(ready,"control_id")
+                &&text(origin,"config_sha256")==sha(encode(prior_config))&&member(origin,"closed").IsTrue()
+                &&member(origin,"pid")==member(ready,"pid")&&text(origin,"closed_config_sha256")==prior_sha
+                &&text(origin,"installation_sha256")==text(transition,"predecessor_installation_sha256")
+                &&absolute(text(origin,"closed_receipt"))==previous/"closed.json"
+                &&member(origin,"files")==member(transition,"state_files"));
+            prepared_clean_transition=true;
         }else{
             need(text(closed,"schema")=="guanheng.execution.close-prepared.v1"
                 &&member(closed,"ok").IsFalse()&&member(closed,"recovery_ready").IsFalse());
@@ -1262,7 +1277,7 @@ void admit_reconciled(const rj::Value& selection,const rj::Value& current,const 
     if(process.value)need(WaitForSingleObject(process.value,0)==WAIT_OBJECT_0);
     else need(GetLastError()==ERROR_INVALID_PARAMETER);
     need(sha(read(previous/"python-binding.json",256*1024))==text(transition,"predecessor_python_binding_sha256"));
-    if(clean_transition){/* 原成功关闭证明已在同根租约内完整核验。 */}
+    if(clean_transition||prepared_clean_transition){/* 原成功关闭证明已在同根租约内完整核验。 */}
     else if(fs::exists(previous/"installation-identity.json")){
         const auto origin=parse(read(previous/"installation-identity.json",4096));same_origin(origin);
         need(text(origin,"schema")=="guanheng.execution-installation.v1"
@@ -1283,12 +1298,13 @@ void admit_reconciled(const rj::Value& selection,const rj::Value& current,const 
             &&member(source,"error_code").IsNull()&&member(source,"exit_code").IsInt()
             &&member(source,"exit_code").GetInt()==0&&member(source,"resources_closed").IsTrue());
     }else need(false);
-    need((clean_transition||!fs::exists(output/".cta-clean.json"))&&!fs::exists(output/".cta-clean.prepared.json")
+    need((clean_transition||!fs::exists(output/".cta-clean.json"))
+        &&(prepared_clean_transition||!fs::exists(prepared_marker))
         &&encode(transition_state_identity(output,current,state_owner))==encode(member(transition,"state_files")));
     need(!fs::exists(claimed)&&!fs::exists(fs::path(claimed.wstring()+L".pending")));
     auto proof=receipt("guanheng.cta-reconciled.v1",id,configuration,false);auto& a=proof.GetAllocator();
     proof.AddMember("transition_sha256",rj::Value(transition_sha.c_str(),a),a); // 配置绑定的固定发行材料摘要。
-    proof.AddMember("admission_kind",rj::Value(initialization_abort?"initialization_abort_reconciled":transition.HasMember("restoration")?"restored_snapshot":clean_transition?"clean_transition":lost_transition?"process_lost_reconciled":"fault_reconciled",a),a); // 启动失败原状态、正常关闭、显式恢复和故障依据分别保留。
+    proof.AddMember("admission_kind",rj::Value(initialization_abort?"initialization_abort_reconciled":transition.HasMember("restoration")?"restored_snapshot":clean_transition?"clean_transition":prepared_clean_transition?"prepared_clean_reconciled":lost_transition?"process_lost_reconciled":"fault_reconciled",a),a); // 启动失败原状态、正常关闭、关闭准备接续、显式恢复和故障依据分别保留。
     proof.AddMember("successor_installation_sha256",rj::Value(installation.c_str(),a),a); // 本代完整安装清单规范摘要。
     if(transition.HasMember("restoration"))proof.AddMember("restoration_sha256",
         rj::Value(text(transition["restoration"],"sha256",64).c_str(),a),a); // 显式恢复材料，不重放原clean。
@@ -1298,6 +1314,8 @@ void admit_reconciled(const rj::Value& selection,const rj::Value& current,const 
     if(storage_moved&&!fs::exists(archived_marker))
         need(MoveFileExW(previous_marker.c_str(),archived_marker.c_str(),MOVEFILE_WRITE_THROUGH)!=0);
     if(clean_transition&&clean_marker==active_marker)need(MoveFileExW(active_marker.c_str(),consumed.c_str(),
+        MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0);
+    if(prepared_clean_transition)need(MoveFileExW(prepared_marker.c_str(),consumed.c_str(),
         MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0);
     if(!abort_claim.empty())publish(abort_claim,proof);
     publish(claimed,proof);publish(control/"reconciled.json",proof);
@@ -1523,8 +1541,8 @@ int run_process(int argc,const wchar_t* const* argv,GhCtaHealth health,void* hea
                 physical(recovery_output);
                 const auto marker=recovery_output/".cta-clean.json";
                 need(!fs::exists(recovery_output/".cta-clean.json.pending"));
-                need(!fs::exists(recovery_output/".cta-clean.prepared.json")
-                    &&!fs::exists(recovery_output/".cta-clean.prepared.json.pending"));
+                need(!fs::exists(recovery_output/".cta-clean.prepared.json.pending"));
+                need(mode=="resume_reconciled"||!fs::exists(recovery_output/".cta-clean.prepared.json"));
                 if(mode=="resume_reconciled"){
                     admit_reconciled(selection,cfg,recovery_output,recovery_strategies,recovery_installation,id,expected_sha,control);return true;
                 }
