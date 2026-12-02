@@ -309,7 +309,8 @@ struct Exchange
         f.native_operation = operation; f.stage = stage;
         f.recovery = (result.code == 0 || result.code == 200)
             && (error == ERROR_WINHTTP_CANNOT_CONNECT || error == ERROR_WINHTTP_CONNECTION_ERROR
-                || error == ERROR_WINHTTP_TIMEOUT)
+                || error == ERROR_WINHTTP_TIMEOUT || error == ERROR_WINHTTP_INVALID_SERVER_RESPONSE
+                || error == ERROR_WINHTTP_RESEND_REQUEST)
             ? SignedHttpRecovery::TransportInterrupted : SignedHttpRecovery::None;
     }
     bool accept(BOOL accepted, SignedHttpStage stage)

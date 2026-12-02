@@ -1568,9 +1568,11 @@ struct StandardQmtTrader::Impl {
   if(value.read_not_dispatched||value.read_interrupted||ended_retained_read(value))return true;
   if(value.status.ok())return Clock::now()>=value.deadline&&!value.event_page.gap;
   const auto& status=value.status;
-  // Common只在真实WinHTTP交换失败时产生该固定原因。普通账户读取回到原身份核查/等待；
-  // 已进入POST的查询由下方held_reads续核原receipt，事件链继续其原运输分类，委托/撤单保持原路径。
-  if((value.kind==Kind::Query||value.kind==Kind::Resolve)
+  // Common只在真实WinHTTP交换失败时产生该固定原因。普通账户读取与已排空事件页/事件核查回到原等待与身份重取；
+  // 已进入POST的查询/事件查询由下方held_reads续核原receipt，未排空或可重连事件页交settle_event_read，委托/撤单保持原路径。
+  if((value.kind==Kind::Query||value.kind==Kind::Resolve
+    ||value.kind==Kind::EventQuery||value.kind==Kind::EventResolve
+    ||(value.kind==Kind::EventPage&&!value.event_drain_pending&&!event_transport_retry(value)))
    &&status.code==ErrorCode::IoError&&status.reason=="qmt_http_exchange_failed")return true;
   if(status.code==ErrorCode::Timeout||status.code==ErrorCode::SubmissionUnknown)return true;
   if(status.code==ErrorCode::StaleSession)return status.reason=="qmt_host_binding_changed"

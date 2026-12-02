@@ -37,6 +37,69 @@ struct StandardAuditTestAccess {
             &&strcmp(p->second.command_id,"11111111-1111-4111-8111-111111111111")==0
             &&p->second.retained_receipt.command_body=="synthetic-original-receipt"&&x.unknown_fenced;
     }
+    static bool event_exchange_resilience_ok(){
+        using Impl=StandardQmtTrader::Impl;
+        using Kind=Impl::Kind;
+        using Completion=Impl::Completion;
+        auto make_fail=[](Kind kind,bool drain_pending=false,bool retry=false){
+            Completion c;
+            c.kind=kind;
+            c.deadline=Clock::now()+std::chrono::seconds(10);
+            c.status=Status{ErrorCode::IoError,"qmt_http_exchange_failed"};
+            c.event_drain_pending=drain_pending;
+            c.event_failure.outcome=QmtTradeEventReadOutcome::Failure;
+            c.event_failure.transport.recovery=retry?SignedHttpRecovery::TransportInterrupted:SignedHttpRecovery::None;
+            return c;
+        };
+        // 1) 已排空的EventPage与EventQuery/EventResolve的qmt_http_exchange_failed允许temporary_read，不触发hard_fault。
+        {
+            StandardQmtTrader api;ready(api);
+            auto& x=*api.impl_;
+            x.spi=reinterpret_cast<wtp::ITraderSpi*>(0x1);
+            x.read_waiting=false;x.handled_cursor=42;x.read_cursor=50;
+            x.event_chain=std::make_unique<Impl::EventChain>();
+            auto c_page=make_fail(Kind::EventPage,false,false);
+            if(!Impl::temporary_read(c_page))return false;
+            {std::lock_guard<std::mutex> lock(x.mutex);x.fence_terminal_event_locked(c_page);}
+            if(x.hard_fault||x.writes_blocked||x.worker_stop)return false;
+            x.outstanding=1;Impl::TaskCredit credit{x,1};std::size_t charge=0;
+            if(!x.wait_read(c_page,credit,charge)||!x.read_waiting||x.event_chain||x.read_cursor!=42)return false;
+            x.spi=nullptr;
+        }
+        // 2) 未排空或TransportInterrupted的EventPage由settle_event_read继续，也不被fence锁成hard_fault。
+        for(bool retry:{false,true}){
+            StandardQmtTrader api;ready(api);
+            auto& x=*api.impl_;
+            auto c_page=make_fail(Kind::EventPage,!retry,retry);
+            if(Impl::temporary_read(c_page))return false;
+            {std::lock_guard<std::mutex> lock(x.mutex);x.fence_terminal_event_locked(c_page);}
+            if(x.hard_fault||x.writes_blocked||x.worker_stop)return false;
+        }
+        // 3) EventQuery与EventResolve同样保持读等待语义；写操作及本地/排空/交付错误仍严格阻断。
+        {
+            StandardQmtTrader api;ready(api);
+            auto& x=*api.impl_;
+            x.spi=reinterpret_cast<wtp::ITraderSpi*>(0x1);
+            x.read_waiting=false;x.handled_cursor=7;x.read_cursor=9;
+            x.event_chain=std::make_unique<Impl::EventChain>();
+            auto c_eq=make_fail(Kind::EventQuery);
+            auto c_er=make_fail(Kind::EventResolve);
+            if(!Impl::temporary_read(c_eq)||!Impl::temporary_read(c_er))return false;
+            {std::lock_guard<std::mutex> lock(x.mutex);x.fence_terminal_event_locked(c_eq);x.fence_terminal_event_locked(c_er);}
+            if(x.hard_fault||x.writes_blocked||x.worker_stop)return false;
+            x.outstanding=1;Impl::TaskCredit credit{x,2};std::size_t charge=0;
+            if(!x.wait_read(c_er,credit,charge)||!x.read_waiting||x.event_chain||x.read_cursor!=7)return false;
+            x.spi=nullptr;
+            auto c_ins=make_fail(Kind::Insert);
+            auto c_can=make_fail(Kind::Cancel);
+            if(Impl::temporary_read(c_ins)||Impl::temporary_read(c_can))return false;
+            auto c_loc=make_fail(Kind::EventPage);c_loc.local_failure=true;
+            auto c_drn=make_fail(Kind::EventQuery);c_drn.event_drain_failed=true;
+            auto c_del=make_fail(Kind::EventResolve);c_del.delivery_fault=true;
+            if(Impl::temporary_read(c_loc)||Impl::temporary_read(c_drn)||Impl::temporary_read(c_del))return false;
+        }
+        return true;
+    }
 };
 }
 struct Destination final:wtp::IExecCommand {
@@ -107,6 +170,7 @@ int main(int argc,char**){
     guanheng::QueryFirstSubmission native_gate(nullptr,{},false);
     native_gate.invoke(key,view,[&]{++native_calls;return wtp::OrderIDs{};});
     if(native_calls!=1)return 9;
-    std::cout<<"waiting_resume_once=passed unknown_identity_preserved=passed capacity_expired_destination_preserved=passed native_bypass_preserved=passed\n";
+    if(!guanheng::StandardAuditTestAccess::event_exchange_resilience_ok())return 11;
+    std::cout<<"waiting_resume_once=passed unknown_identity_preserved=passed capacity_expired_destination_preserved=passed native_bypass_preserved=passed event_exchange_resilience=passed\n";
     return 0;
 }

@@ -25,6 +25,7 @@ class Allocation:
     def __init__(self):
         self.calls=[];self.reason=None;self.states={};self.own=StrategyObservation(StrategyView(ORIGINAL_ID,'0.2.0a1',Decimal(1000000),Decimal(1000000),Decimal(0),Decimal(1000000),0,(),(),1),1,'b'*64,'2026-11-09',{})
     def observe_context(self,ctx,**kw):self.calls.append('observe');return self.reason
+    def refresh_internal(self,read_prices,*,deadline):return None
     def strategy_state(self,sid,**kw):assert sid==self.own.strategy.strategy_id;self.calls.append('view');return self.own
     def prepare_intent(self,sid,epoch,**kw):self.calls.append(('prepare',sid,epoch,kw))
     def load_strategy_state(self,sid,key,**kw):return self.states.get((sid,key))
@@ -804,3 +805,112 @@ def test_signal_context_prices_outside_universe_do_not_poison_recovery(monkeypat
     assert set(resumed._intent_prices)<=set(resumed.codes)
     assert resumed._buys==owner._buys and resumed._plan==owner._plan
     assert set(json.loads(ctx.kv)['intent_prices'])<=set(owner.codes)
+
+
+def test_confirmation_sizing_reserves_fees_and_buy_cap(monkeypatch):
+    """含fees.json且实时价低于signal-close-cap时，规划须按买入上限与手续费保底，不透支可用资金。"""
+    owner,ctx,asa,signals,_=confirmation_fixture(monkeypatch,actions={'159780':'BUY'},writes_enabled=True)
+    fees={
+        'SSE.ETF':{'byvolume':True,'open':0.01,'close':0.02,'closetoday':0.02},
+        'SZSE.ETF':{'byvolume':True,'open':0.01,'close':0.02,'closetoday':0.02},
+    }
+    monkeypatch.setattr(mod,'configured_native_facts',
+        lambda config,native,mapping,**kw:((),{'fees':json.dumps(fees).encode('utf-8')},dict.fromkeys(mapping.values(),Fraction(1,1000))))
+    signals.small['confirmation']['style_state']=[1,1,1]
+    signals.small['signal_close_prices'].update({'510050':2.962,'159780':0.792})
+    p=dict(owner.parameters)
+    native={'trader':{'writes_enabled':True},'data':{'store':{'symbols':[dict(std_code=sym,symbol=f"{code}.{'SZ' if code.startswith('159') else 'SH'}") for code,sym in owner.mapping.items()]}}}
+    published=[]
+    owner=mod.OriginalLiveStrategy(dict(id=owner.id,parameters={'python_strategy':p}),lambda sid,v,**kw:published.append(v),NS(),native,deadline=time.monotonic()+3,code_identity='f'*64,allocation=asa,signals=signals)
+    sym_510050,sym_159780=owner.mapping['510050'],owner.mapping['159780']
+    live_prices={sym_510050:2.944,sym_159780:0.777}
+    now=datetime.now().astimezone(__import__('zoneinfo').ZoneInfo('Asia/Shanghai'))-timedelta(seconds=1)
+    ctx.quote=lambda s:QuoteValue(int(now.strftime('%Y%m%d')),int(now.strftime('%H%M%S'))*1000+now.microsecond//1000,live_prices.get(s,1.0))
+    owner.callback(ctx)
+    asa.own=replace(asa.own,strategy=replace(asa.own.strategy,
+        cash_cny=Decimal('287.97'),ledger_cash_cny=Decimal('287.97'),spendable_cash_cny=Decimal('287.97'),
+        positions=(PositionView(sym_510050,345900,345900,0),)),
+        opening_cycles={sym_510050:OpeningCycle(sym_510050,'cycle-510050','2026-11-23T14:00:00+08:00','b'*64,'held')})
+    schedule(owner,ctx)
+    targets=out_targets=published[-1]['desired_targets']
+    assert out_targets==ctx.targets
+    sell_qty=345900-targets[sym_510050]
+    buy_qty=targets[sym_159780]
+    assert sell_qty>0 and buy_qty>0 and buy_qty<785800
+    sell_net=Fraction(repr(2.944))*sell_qty-Fraction('0.02')*sell_qty
+    buy_need_at_cap=Fraction('0.792')*buy_qty+Fraction('0.01')*buy_qty
+    assert buy_need_at_cap<=Fraction('287.97')+sell_net
+
+
+def test_confirmation_below_one_lot_cash_converges_residual_target(monkeypatch):
+    """余钱不足买1手且无在途冻结时，收敛未完结BUY尾差并将context目标降为实际持仓。"""
+    owner,ctx,asa,signals,out=confirmation_fixture(monkeypatch,actions={'159780':'BUY'},writes_enabled=True)
+    signals.small['confirmation']['style_state']=[1,1,1]
+    signals.small['signal_close_prices'].update({'510050':2.962,'159780':0.792})
+    sym_510050,sym_159780=owner.mapping['510050'],owner.mapping['159780']
+    # 模拟12-01买完后恢复到12-02：plan挂着785800、实持783200、余钱仅26.67元、无在途单。
+    signals.small.update(decision_date='2026-11-27',eligible_date='2026-11-30',signal_sha256='d'*64,decision_at='2026-11-28T19:11:30+00:00')
+    ctx.event=NS(kind=4,epoch=2,tdate=20261202)
+    asa.own=replace(asa.own,strategy=replace(asa.own.strategy,
+        cash_cny=Decimal('26.67'),ledger_cash_cny=Decimal('26.67'),spendable_cash_cny=Decimal('26.67'),reserved_cash_cny=Decimal('0'),pending_groups=(),
+        positions=(PositionView(sym_510050,138300,138300,0),PositionView(sym_159780,783200,783200,0))))
+    ctx.targets={c:0 for c in owner.targets};ctx.targets[sym_510050]=138300;ctx.targets[sym_159780]=785800
+    saved_state=dict(schema='guanheng.original-live-intent.v1',identity=owner.identity,sequence=1,
+        buys=['159780'],sells=[],plan={c:(138300 if c=='510050' else 785800 if c=='159780' else 0) for c in owner.codes},
+        last_date='2026-11-27',last_source='d'*64,consumed_sha='d'*64,consumed_codes={c:dict(date='2026-11-27',sha256='d'*64) for c in owner.codes},
+        consumed_routes={c:dict(date='2026-11-27',sha256='d'*64,decision_at='2026-11-28T19:11:30+00:00',eligible_date='2026-11-30',actions=[],model_held=False,auxiliary_missing=[]) for c in owner.codes},
+        intent_known_at='2026-11-28T19:11:30+00:00',intent_prices={'510050':2.962,'159780':0.792})
+    saved_state['atr_protection']={}
+    ctx.kv=json.dumps(saved_state);asa.states[owner.id,owner.recovery_state.record.schema]=ctx.kv
+    resumed,restored_ctx,_,_,rep=make(monkeypatch,mode='resume',signals=signals,allocation=asa,strategy_id=owner.id,version=owner.version,writes_enabled=True)
+    # resume时不重设ctx.targets（保留785800）；restore_target从state恢复。
+    live_prices={sym_510050:2.911,sym_159780:0.796}
+    now=datetime.now().astimezone(__import__('zoneinfo').ZoneInfo('Asia/Shanghai'))-timedelta(seconds=1)
+    restored_ctx.quote=lambda s:QuoteValue(int(now.strftime('%Y%m%d')),int(now.strftime('%H%M%S'))*1000+now.microsecond//1000,live_prices.get(s,1.0))
+    restored_ctx.targets=dict(ctx.targets);restored_ctx.kv=ctx.kv
+    resumed.callback(restored_ctx)
+    restored_ctx.event=NS(kind=4,epoch=3,tdate=20261202)
+    resumed.callback(restored_ctx)
+    assert rep[-1][0]['status']=='targets_ready'
+    assert rep[-1][0]['desired_targets'][sym_159780]==783200
+    assert restored_ctx.targets[sym_159780]==783200
+    assert resumed._plan is None and resumed._buys==set()
+    # 下一分钟回调收敛完结；当日信号已就绪时应进入holding。
+    signals.small.update(decision_date='2026-12-01',eligible_date='2026-12-02',signal_sha256='e'*64,
+        signals_today={c:[] for c in owner.codes})
+    resumed.callback(restored_ctx)
+    assert rep[-1][0]['status']=='holding' and rep[-1][0]['reason'] is None
+
+
+@pytest.mark.parametrize('blocker', ['pending', 'reserved', 'enough_cash', 'sells'])
+def test_confirmation_does_not_converge_when_buy_still_possible(monkeypatch, blocker):
+    """存在在途组、预留资金、够买一手余钱或尚待卖出时，不得提前收敛剩余BUY目标。"""
+    owner,ctx,asa,signals,out=confirmation_fixture(monkeypatch,actions={},writes_enabled=True)
+    sym_510050,sym_159780=owner.mapping['510050'],owner.mapping['159780']
+    signals.small.update(decision_date='2026-11-27',eligible_date='2026-11-30',signal_sha256='d'*64,decision_at='2026-11-28T19:11:30+00:00')
+    spendable=Decimal('100.00') if blocker=='enough_cash' else Decimal('26.67')
+    reserved=Decimal('50.00') if blocker=='reserved' else Decimal('0')
+    pending=('g1',) if blocker=='pending' else ()
+    asa.own=replace(asa.own,strategy=replace(asa.own.strategy,
+        cash_cny=spendable+reserved,ledger_cash_cny=spendable+reserved,spendable_cash_cny=spendable,
+        reserved_cash_cny=reserved,pending_groups=pending,
+        positions=(PositionView(sym_510050,138300,138300,0),PositionView(sym_159780,783200,783200,0))))
+    saved_state=dict(schema='guanheng.original-live-intent.v1',identity=owner.identity,sequence=1,
+        buys=['159780'],sells=(['510050'] if blocker=='sells' else []),
+        plan={c:(0 if (blocker=='sells' and c=='510050') else 138300 if c=='510050' else 785800 if c=='159780' else 0) for c in owner.codes},
+        last_date='2026-11-27',last_source='d'*64,consumed_sha='d'*64,consumed_codes={c:dict(date='2026-11-27',sha256='d'*64) for c in owner.codes},
+        consumed_routes={c:dict(date='2026-11-27',sha256='d'*64,decision_at='2026-11-28T19:11:30+00:00',eligible_date='2026-11-30',actions=[],model_held=False,auxiliary_missing=[]) for c in owner.codes},
+        intent_known_at='2026-11-28T19:11:30+00:00',intent_prices={'510050':2.962,'159780':0.792})
+    saved_state['atr_protection']={}
+    ctx.kv=json.dumps(saved_state);asa.states[owner.id,owner.recovery_state.record.schema]=ctx.kv
+    resumed,restored_ctx,_,_,rep=make(monkeypatch,mode='resume',signals=signals,allocation=asa,strategy_id=owner.id,version=owner.version,writes_enabled=True)
+    live_prices={sym_510050:2.911,sym_159780:0.796}
+    now=datetime.now().astimezone(__import__('zoneinfo').ZoneInfo('Asia/Shanghai'))-timedelta(seconds=1)
+    restored_ctx.quote=lambda s:QuoteValue(int(now.strftime('%Y%m%d')),int(now.strftime('%H%M%S'))*1000+now.microsecond//1000,live_prices.get(s,1.0))
+    restored_ctx.targets={c:0 for c in owner.targets};restored_ctx.targets[sym_510050]=138300;restored_ctx.targets[sym_159780]=785800
+    restored_ctx.kv=ctx.kv
+    resumed.callback(restored_ctx)
+    restored_ctx.event=NS(kind=4,epoch=3,tdate=20261202)
+    resumed.callback(restored_ctx)
+    assert resumed._plan is not None and resumed._plan['159780']==785800
+    assert restored_ctx.targets[sym_159780]==785800

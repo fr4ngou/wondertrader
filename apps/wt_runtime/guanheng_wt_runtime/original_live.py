@@ -75,7 +75,8 @@ class OriginalLiveStrategy:
             declared = p['execution_securities']
             _need(type(declared) is list and all(type(code) is str for code in declared)
                   and tuple(sorted(declared)) == self.targets, 'original_execution_securities')
-        _,_,self.ticks=configured_native_facts(configuration,native,self.mapping,deadline=deadline)
+        _,frozen,self.ticks=configured_native_facts(configuration,native,self.mapping,deadline=deadline)
+        self._fees=json.loads(frozen['fees'].decode('utf-8')) if isinstance(frozen,dict) and 'fees' in frozen else {}
         self.signals=signals or OriginalSignalWorker(OriginalSignalConfig.from_dict(p['signal_source']),confirmation=self.confirmation)
         self.seconds=p['evaluation_seconds'];self.max_age=p['broker_max_age_seconds'];self.capital_reader=None;self.participants={}
         self.execution_enabled=native['trader']['writes_enabled'];_need(type(self.execution_enabled)is bool,'execution_permission')
@@ -106,6 +107,39 @@ class OriginalLiveStrategy:
         self._atr_state={}
         self._consumed_routes = {}
         self.recovery_state = SharedStrategyState(INTENT_STATE, allocation, self.id)
+
+    def _fee_bound(self,code,quantity,price,*,side):
+        """按已核原生费率表计算单笔买卖手续费保守上界；无费率表时返回零以兼容无费夹具。"""
+        if quantity<=0:return Fraction(0)
+        rule=self._fees.get(self.mapping[code].rsplit('.',1)[0])
+        if not rule:return Fraction(0)
+        rate=(Fraction(repr(float(rule.get('open',0)))) if side=='buy'
+              else max(Fraction(repr(float(rule.get(k,0)))) for k in ('close','closetoday')))
+        commission=rate*quantity*(1 if rule['byvolume'] else price)
+        if rate>0 and rule.get('minfee'):
+            commission=max(commission,Fraction(repr(float(rule['minfee']))))
+        return commission
+
+    def _planning_buy_price(self,code,market_price,intent_prices):
+        """存在signal-close-cap买入上界时，不低于上限价估算买入成本。"""
+        if self.parameters['price_policy']=='signal-close-cap':
+            raw=intent_prices.get(code)
+            if raw is not None:
+                ratio=canonical_raw_price(raw,self.ticks[self.mapping[code]])
+                return max(market_price,ratio)
+        return market_price
+
+    def _buy_unit_cost(self,code,buy_price):
+        """含开仓手续费的每股保守资金占用估算，用于多标的目标比例分配。"""
+        rule=self._fees.get(self.mapping[code].rsplit('.',1)[0])
+        if not rule:return buy_price
+        rate=Fraction(repr(float(rule.get('open',0))))
+        return buy_price+rate if rule['byvolume'] else buy_price*(1+rate)
+
+    def _buy_lot_cost(self,code,quantity,buy_price):
+        """买入指定份数的全额占用估算（含手续费与最低收费下限）。"""
+        if quantity<=0:return Fraction(0)
+        return quantity*buy_price+self._fee_bound(code,quantity,buy_price,side='buy')
 
     def binding(self):return StrategyBinding(self.id,self.main,self.reads,self.targets if self.execution_enabled else (),self.callback,native_config_abi=2)
 
@@ -446,6 +480,19 @@ class OriginalLiveStrategy:
             value=quote_value(context,self.mapping[c],self.ticks[self.mapping[c]],now=now,max_age=self.parameters['quote_max_age_seconds'])
             if value is not None:prices[c]=value[0]
         if plan is not None and all(actual[c]==q for c,q in plan.items()):plan=None;buys.clear()
+        converged_residual=False
+        if (plan is not None and not sells
+                and not own.strategy.pending_groups
+                and own.strategy.reserved_cash_cny==0
+                and all(actual[c]<=plan[c] for c in self.codes)):
+            remaining_buys=[c for c in self.codes if plan[c]>actual[c]]
+            if remaining_buys and all(c in prices for c in remaining_buys):
+                spendable=Fraction(own.strategy.spendable_cash_cny)
+                if all(spendable<self._buy_lot_cost(c,100,self._planning_buy_price(c,prices[c],intent_prices))
+                       for c in remaining_buys):
+                    plan=None
+                    buys.clear()
+                    converged_residual=True
         if buys and plan is None:
             active=({c for c,q in actual.items() if q>0}|buys)-sells
             if active and all(c in prices for c in active) and all(c in prices for c,q in actual.items() if q):
@@ -456,12 +503,33 @@ class OriginalLiveStrategy:
                         from guanheng_strategy_original.kc50_confirmation import allocation
                         weights, candidate['style'] = allocation(confirmation['style_state'],active)
                     total = sum(weights.values())
-                    plan={c:int(nav*weights[c]/total/prices[c]/100)*100 if c in active else 0 for c in self.codes}
+                    buy_prices={c:self._planning_buy_price(c,prices[c],intent_prices) for c in active}
+                    unit_costs={c:self._buy_unit_cost(c,buy_prices[c]) for c in active}
+                    initial_sells=sum(self._fee_bound(c,actual[c],prices[c],side='sell') for c in sells if actual[c]>0)
+                    budget=max(Fraction(0),nav-initial_sells)
+                    plan={c:int(budget*weights[c]/total/(unit_costs[c] if c in buys else prices[c])/100)*100 if c in active else 0 for c in self.codes}
+                    sell_fees=sum(self._fee_bound(c,actual[c]-plan[c],prices[c],side='sell') for c in self.codes if plan[c]<actual[c])
+                    if sell_fees!=initial_sells:
+                        budget=max(Fraction(0),nav-sell_fees)
+                        plan={c:int(budget*weights[c]/total/(unit_costs[c] if plan[c]>actual[c] else prices[c])/100)*100 if c in active else 0 for c in self.codes}
                     if confirmation is not None:
                         for code in active:
                             if not confirmation['atr_inputs'][code]['qualified'] or (actual[code] and protection[code]['status'] in ('atr_history_resume_required','opening_cycle_unavailable')):
                                 plan[code] = min(plan[code], actual[code])
-        desired={c:(actual[c] if context.position(self.mapping[c]).enum_target is None else int(context.position(self.mapping[c]).enum_target)) for c in self.codes} if plan is None else dict(plan)
+                    sell_net=sum((actual[c]-plan[c])*prices[c]-self._fee_bound(c,actual[c]-plan[c],prices[c],side='sell')
+                                 for c in self.codes if plan[c]<actual[c])
+                    available=Fraction(own.strategy.ledger_cash_cny)+sell_net
+                    buy_need=sum(self._buy_lot_cost(c,plan[c]-actual[c],buy_prices[c]) for c in active if plan[c]>actual[c])
+                    while buy_need>available:
+                        buy_codes=[c for c in active if plan[c]>actual[c]]
+                        if not buy_codes:break
+                        target=max(buy_codes,key=lambda c:((plan[c]-actual[c])*buy_prices[c],plan[c]-actual[c],c))
+                        step_cost=self._buy_unit_cost(target,buy_prices[target])*100
+                        lots=min((plan[target]-actual[target])//100,
+                                 max(1,int((buy_need-available)/step_cost)) if step_cost>0 else 1)
+                        plan[target]-=lots*100
+                        buy_need=sum(self._buy_lot_cost(c,plan[c]-actual[c],buy_prices[c]) for c in active if plan[c]>actual[c])
+        desired=dict(actual) if converged_residual else {c:(actual[c] if context.position(self.mapping[c]).enum_target is None else int(context.position(self.mapping[c]).enum_target)) for c in self.codes} if plan is None else dict(plan)
         for c in sells:desired[c]=0
         vector=tuple((self.mapping[c],desired[c]) for c in self.codes)
         comparison = {code: context.position(symbol).enum_target for code, symbol in self.mapping.items()}
@@ -501,7 +569,7 @@ class OriginalLiveStrategy:
         if self.confirmation:
             state['atr_protection'] = atr_state
         staged = self.recovery_state.stage(state)
-        submitting = changed and (sells or plan is not None) and self.execution_enabled
+        submitting = changed and (sells or plan is not None or converged_residual) and self.execution_enabled
         if submitting:
             _need(all(type(q)is int and q>=0 and q%100==0 for _,q in vector),'original_target_quantity')
             self.allocation.prepare_intent(self.id,context.event.epoch,source_sha256=last_source,known_at=intent_known_at,
