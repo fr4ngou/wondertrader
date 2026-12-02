@@ -1,5 +1,6 @@
 """原采集管理循环的分钟覆盖/闭合日恢复；行情接收线程继续仅交付原Writer。"""
 from collections import Counter, deque
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
 from pathlib import Path
@@ -11,6 +12,7 @@ from guanheng_qmt_shm_agent.protocol import canonical, decode
 from ..guanheng_market_client import MarketUnavailable
 from .collection_minute_reader import CollectionMinuteReader
 from .market_generation import read_fixed, read_generation
+from .minute_counter_quality import negative_counter_count
 from .models import IntegrationUnavailable
 from .quote_collection_service import MinuteRecoveryTiming, _maintenance_diagnostic
 from .security_reference import _descriptor, _reference_catalog, _calendar
@@ -131,6 +133,17 @@ class MinuteCollectionMaintenance:
     def local_incomplete_counts(self):
         return {}  # 本地未齐窗口的上次有效分钟数，覆盖扫描重建行时保留。
 
+    @cached_property
+    def local_partial_proofs(self):
+        return {}  # 按证券和日期保存从准备收据核对过的DAT指纹、网格摘要及条数。
+
+    def _accept_local_partial(self, key, count):
+        """保留原生缺口明细，单独展示本地已归档的有效分钟数。"""
+        self.rows[key] = dict(self.rows[key], state='local_partial', local_source_count=count,
+                              recovered_count=None, recovery_status='source_local_incomplete',
+                              recovery_observed_at=self.wall_clock())
+        self.local_incomplete_counts.pop(key, None)
+
     def _refresh_metadata(self):
         try:
             reference, calendar, reference_descriptor, calendar_descriptor = metadata(self.c['metadata'])
@@ -232,6 +245,8 @@ class MinuteCollectionMaintenance:
                          if key[1] in dates or key in self.queued or key in self.retry_at}
             self.recovery_proofs = {key: proof for key, proof in self.recovery_proofs.items()
                                     if key[1] in dates}
+            self.local_partial_proofs = {key: proof for key, proof in self.local_partial_proofs.items()
+                                         if key[1] in dates}
             self.local_incomplete_counts = {key: count for key, count in self.local_incomplete_counts.items()
                                             if key[1] == today and today in dates}
             self.cursor = 0
@@ -298,6 +313,7 @@ class MinuteCollectionMaintenance:
             timing.symbol, timing.day = symbol, day
             timing.outcome = 'no_session'
             row = self.rows[key]
+            self.local_partial_proofs.pop(key, None)
             try:
                 with timing.phase('expected_minutes'):
                     grid = self.producer.base.expected_minutes(symbol, day)
@@ -330,6 +346,26 @@ class MinuteCollectionMaintenance:
                             count = self.producer.recover_local_day(query, grid, local_cache)
                         complete = count == len(grid)
                         row = self.rows[key] = dict(row, local_source_count=count)
+                        if day < today and 0 < count < len(grid):
+                            if (row.get('invalid_counter_count') is None and hasattr(self, 'profile')
+                                    and symbol in getattr(self, 'codes', ())):
+                                # 重启恢复的窗口可能先于覆盖扫描出队，用同一原生Reader和量额规则核对一次。
+                                try:
+                                    with self._coverage_reader([symbol]) as reader:
+                                        native = reader.read_day(self.codes[symbol], day, 2359)
+                                        invalid_count = negative_counter_count(native['bars'])
+                                except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+                                    invalid_count = None
+                                    _LOG.warning('minute counter inspection failed: symbol=%s day=%s error=%s',
+                                                 symbol, day, type(error).__name__)
+                                row = self.rows[key] = dict(row, invalid_counter_count=invalid_count)
+                            if row.get('invalid_counter_count') == 0:
+                                self.producer.track_maintenance_day(query, pending=False)
+                                self._accept_local_partial(key, count)
+                                timing.outcome = 'source_local_incomplete'
+                                more_ready = self.queued or self.notified_key is not None
+                                self.next_step = self.clock() + (0 if more_ready else self.c['interval_seconds'])
+                                return
                         if complete or day == today:
                             timing.outcome = 'source_local_complete' if complete else 'source_local_incomplete'
                             retry_seconds = self.c['retry_seconds']
@@ -390,15 +426,24 @@ class MinuteCollectionMaintenance:
             timing.retry_ms = round(max(0., min(self.retry_at.values()) - self.clock()) * 1000)
         self.next_step = self.clock() + self.c['interval_seconds']
 
-    def _scan_coverage(self, symbols, dates, now, local_cache):
-        today = now.date().isoformat()
-        if self.reader is not None:
+    @contextmanager
+    def _coverage_reader(self, symbols):
+        """由管理线程持有本批原生句柄，关闭成功后释放引用。"""
+        if getattr(self, 'reader', None) is not None:
             self.reader.close()
             self.reader = None
         selected = {self.codes[symbol]: symbol for symbol in symbols}
         self.reader = reader = CollectionMinuteReader(self.profile, selected)
-        current_recovery = []  # 本批新发现的当日重点缺口，保持配置中的发现次序。
         try:
+            yield reader
+        finally:
+            reader.close()
+            self.reader = None
+
+    def _scan_coverage(self, symbols, dates, now, local_cache):
+        today = now.date().isoformat()
+        current_recovery = []  # 本批新发现的当日重点缺口，保持配置中的发现次序。
+        with self._coverage_reader(symbols) as reader:
             for symbol in symbols:
                 for day in dates:
                     cutoff = now.hour * 100 + now.minute if day == today else 2359
@@ -413,7 +458,6 @@ class MinuteCollectionMaintenance:
                             missing_count=None, first_missing=None, last_missing=None,
                             unexpected_count=None, observed_at=self.wall_clock(), recovered_count=None)
                         continue
-                    from .minute_counter_quality import negative_counter_count
                     invalid_count = negative_counter_count(result['bars'])
                     old = self.rows.get(key)
                     restored = old is not None and old['state'] == 'recovered'
@@ -451,23 +495,35 @@ class MinuteCollectionMaintenance:
                         local_source_count=old.get('local_source_count') if old else None)  # 本地实际有效数，独立于整日恢复。
                     if state in ('recovered', 'observed_complete'):
                         self.local_incomplete_counts.pop(key, None)
+                        self.local_partial_proofs.pop(key, None)
                     if state in ('missing', 'invalid_counters') and key not in self.queued and key not in self.retry_at:
                         if symbol in self.priority_symbols:
                             queue = current_recovery if local_cache is not None and day == today else self.priority_jobs
                         else:
                             queue = self.jobs
                         grid = self.producer.base.expected_minutes(symbol, day)
+                        previous = self.local_partial_proofs.pop(key, None)
                         if grid:
+                            query = self._day_query(symbol, grid)
+                            if day < today and local_cache is not None and invalid_count == 0:
+                                try:
+                                    proof = self.producer.observe_local_partial_day(query, grid, local_cache, previous)
+                                except (OSError, ValueError, KeyError, TypeError, SourcePending,
+                                        SourcePreparationBudget, MarketUnavailable, IntegrationUnavailable) as error:
+                                    proof = None
+                                    _LOG.warning('minute partial receipt unavailable: symbol=%s day=%s error=%s',
+                                                 symbol, day, type(error).__name__)
+                                if proof is not None:
+                                    self.local_partial_proofs[key] = proof
+                                    self._accept_local_partial(key, proof['count'])
+                                    continue
                             try:
-                                self.producer.track_maintenance_day(self._day_query(symbol, grid), pending=True)
+                                self.producer.track_maintenance_day(query, pending=True)
                             except (OSError, ValueError, KeyError, TypeError) as error:
                                 _LOG.warning('minute gap could not be recorded: symbol=%s day=%s error=%s',
                                              symbol, day, type(error).__name__)
                         queue.append(key)
                         self.queued.add(key)
-        finally:
-            reader.close()
-            self.reader = None
         self.priority_jobs.extendleft(reversed(current_recovery))
         self.cursor += len(symbols)
         if self.cursor >= len(self.symbols):

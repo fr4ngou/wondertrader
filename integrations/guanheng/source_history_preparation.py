@@ -490,9 +490,42 @@ class SourcePreparingMarket:
                 shutil.rmtree(root)
             raise SourcePending('invalid minute candidate will be rebuilt')
 
+    def observe_local_partial_day(self, query, grid, cache_root, previous=None):
+        """核对历史日部分归档的观察收据；previous 仅接收该窗口上次成功核对的结果。"""
+        from .qmt_local_dat import CacheExportError, minute_dat_stamp
+        self._check()
+        if (not self.closed_day_recovery or not grid or query['from'] != grid[0]
+                or query['to'] != grid[-1]):
+            return None
+        grid_sha = hashlib.sha256(canonical(list(grid))).hexdigest()
+        symbol = query['code'] + ('.SH' if query['exchange'] == 'SSE' else '.SZ')
+        try:
+            current_stamp = minute_dat_stamp(cache_root, symbol)
+        except (OSError, CacheExportError):
+            current_stamp = None
+
+        def matches(proof):
+            return (current_stamp is not None and isinstance(proof, dict)
+                    and proof.get('dat_stamp') == current_stamp and proof.get('grid_sha256') == grid_sha
+                    and type(proof.get('count')) is int
+                    and 0 < proof['count'] < len(grid))
+
+        if matches(previous):
+            return previous
+        state = self.repository.read_window(query, deadline=self.clock() + self.c['timeout_seconds'],
+            byte_budget=[self.c['max_bytes']], clock=self.clock)
+        if not state or not state.get('local_partials'):
+            return None
+        proof = state.get('local_partial_observation')
+        if not matches(proof):
+            return None
+        if state.get('maintenance_open'):
+            self.track_maintenance_day(query, pending=False)
+        return proof
+
     def recover_local_day(self, query, grid, cache_root):
         """归档本地实际分钟；返回本次本地有效条数，整日资格仍以完整窗口判定。"""
-        from .qmt_local_dat import CacheExportError, read_minute_grid
+        from .qmt_local_dat import CacheExportError, read_stamped_minute_grid
         self._check()
         require(self.closed_day_recovery and grid and query['from'] == grid[0] and query['to'] == grid[-1])
         deadline = self.clock() + self.c['timeout_seconds']
@@ -513,7 +546,7 @@ class SourcePreparingMarket:
 
         try:
             with MinuteRecoveryTiming.detail('read_local_dat'):
-                rows, digest = read_minute_grid(cache_root, symbol, grid, check=check)
+                rows, digest, dat_stamp = read_stamped_minute_grid(cache_root, symbol, grid, check=check)
         except (OSError, CacheExportError):
             return 0
         if not rows:
@@ -529,16 +562,24 @@ class SourcePreparingMarket:
                         for minute in item['minutes']}
             additions = [row for row in rows
                          if label(datetime.fromtimestamp(row[0] / 1000, SHANGHAI)) not in archived]
+            observation = dict(
+                dat_stamp=dat_stamp,  # 本次读取的文件指纹；读取期间变化则留空，下一轮重新读取。
+                count=len(rows),  # 本次DAT的有效条数，历次片段的并集另由local_partials记录。
+                grid_sha256=hashlib.sha256(canonical(list(grid))).hexdigest())  # 本次使用的完整交易网格。
             if additions:
                 self._publish(state, directory, symbol, additions, None, deadline, local_digest=digest,
-                              local_partial=True)
+                              local_partial=True, local_observation=observation)
+            elif state.get('local_partial_observation') != observation:
+                state['local_partial_observation'] = observation
+                self._save(directory, state)
             return len(rows)
         self._publish(state, directory, symbol, rows, None, deadline, local_digest=digest,
                       replace_attempt=replace_attempt)
         self._remember_unfinished_reads(directory, state)
         return len(rows)
 
-    def _publish(self,state,directory,symbol,rows,binding,deadline,*,local_digest=None,local_partial=False,replace_attempt=None):
+    def _publish(self,state,directory,symbol,rows,binding,deadline,*,local_digest=None,local_partial=False,
+                 replace_attempt=None,local_observation=None):
         # 本地原件完整性由核过的整日标签证明，无须等自然日翻页。
         complete = self.closed_day_recovery and not local_partial and self._complete_rows(state, rows)
         if self.follow and self.closed_day_recovery and not local_partial and not complete and state['follow_up']is None:
@@ -585,11 +626,14 @@ class SourcePreparingMarket:
             if local_partial:
                 published['minutes'] = grid  # 实际归档的标签，后续本地回读只写新的标签。
                 state.setdefault('local_partials', []).append(published)
+                if local_observation is not None:
+                    state['local_partial_observation'] = local_observation
             else:
                 state['published'] = published
                 state['empty'] = False
                 if complete:
                     state.pop('local_partials', None)
+                    state.pop('local_partial_observation', None)
                     if state.get('maintenance_open'):
                         state['maintenance_open'] = False
             self._save(directory, state)

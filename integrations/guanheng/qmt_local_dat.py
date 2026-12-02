@@ -241,14 +241,33 @@ def read_cache_dates(cache_root,symbol,days,*,period,check):
     return rows,evidence['source_sha256']
 
 
-def read_minute_grid(cache_root, symbol, grid, *, check):
-    """读交易时段内实际有效的DAT分钟；摘要绑定本次读到的原始片段。"""
+def _minute_dat_path(cache_root, symbol):
     root = _root(cache_root)
     code, market = _symbol(symbol).split('.')
     directory = root / market / _period('1m')[0]
     _ordinary(directory.parent, True)
     _ordinary(directory, True)
-    source = directory / (code + '.DAT')
+    return directory / (code + '.DAT')
+
+
+def _minute_dat_stamp(info):
+    return f'{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}'
+
+
+def minute_dat_stamp(cache_root, symbol):
+    """取得配置目录下当前分钟文件的指纹，供维护扫描判断是否需要重读。"""
+    return _minute_dat_stamp(_ordinary(_minute_dat_path(cache_root, symbol)))
+
+
+def read_minute_grid(cache_root, symbol, grid, *, check):
+    """读交易时段内实际有效的DAT分钟；摘要绑定本次读到的原始片段。"""
+    rows, digest, _ = read_stamped_minute_grid(cache_root, symbol, grid, check=check)
+    return rows, digest
+
+
+def read_stamped_minute_grid(cache_root, symbol, grid, *, check):
+    """返回有效分钟、原始片段摘要及稳定文件指纹；读取期间发生追加时仍交付核过的片段。"""
+    source = _minute_dat_path(cache_root, symbol)
     before = _ordinary(source)
     _need(bool(grid))
     check()
@@ -270,7 +289,7 @@ def read_minute_grid(cache_root, symbol, grid, *, check):
         first = bisect_left(range(count), expected[0], key=seconds)
         end = bisect_left(range(first, count), expected[-1] + 1, key=seconds) + first
         if first == end:
-            return [], None
+            return [], None, None
         check()
         stream.seek(8 + first * RECORD_BYTES)
         raw = stream.read((end - first) * RECORD_BYTES)
@@ -304,8 +323,10 @@ def read_minute_grid(cache_root, symbol, grid, *, check):
         if ((first and seconds(first - 1) >= expected[0])
                 or (8 + end * RECORD_BYTES + 4 <= current.st_size and seconds(end) <= expected[-1])):
             raise CacheExportError('source_changed')
+        opened_stamp = _minute_dat_stamp(opened)
+        file_stamp = opened_stamp if opened_stamp == _minute_dat_stamp(current) else None
     check()
-    return rows, hashlib.sha256(MAGIC + raw).hexdigest()
+    return rows, hashlib.sha256(MAGIC + raw).hexdigest(), file_stamp
 
 
 def _select_cache(root,symbols,all_cache):

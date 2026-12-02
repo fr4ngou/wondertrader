@@ -426,6 +426,180 @@ class NativePartialRecoveryTests(unittest.TestCase):
             finally:
                 market.close()
 
+    def test_historical_sparse_fragments_survive_restart_and_keep_original_read(self):
+        import struct
+        from contextlib import ExitStack
+        from integrations.guanheng.native_history import NativeHistory
+        from integrations.guanheng.qmt_dat_layout import MAGIC, RECORD_BYTES
+        from integrations.guanheng.recovered_history import RecoveredSourceMarket
+
+        fixture = Path(os.environ['MCC_NATIVE_FIXTURE'])
+        configuration = json.loads(fixture.read_bytes())
+        prep = configuration['preparation']
+        nr = configuration['base']['native_reader']
+        self.assertIs(type(prep['max_bytes']), int)
+        wall = preparation.stamp(202611271601).timestamp
+        source = SourceFixture()
+        with tempfile.TemporaryDirectory(dir=fixture.parent) as temporary, ExitStack() as stack:
+            root = Path(temporary)
+            prep.update(workspace=str(root / 'store'), retained_reads=True)
+            declaration = root / 'producer.json'
+            declaration.write_bytes(preparation.canonical(configuration))
+            descriptor = dict(path=str(declaration), sha256=hashlib.sha256(declaration.read_bytes()).hexdigest())
+            cache = root / 'cache'
+            path = cache / 'SH' / '60' / '510300.DAT'
+            path.parent.mkdir(parents=True)
+            stack.enter_context(patch.object(preparation, 'BoundHistorySource', return_value=source))
+            stack.enter_context(patch.object(preparation, 'HistoryReadOperations', ReadFixture))
+            native = NativeHistory(Path(nr['library']), nr['sha256'],
+                                   max_bars=prep['max_rows'], max_file_bytes=prep['max_bytes'])
+            stack.callback(native.close)
+            fields = ('open', 'high', 'low', 'close', 'volume', 'amount')
+
+            def start():
+                return preparation.SourcePreparingMarket(configuration, clock=lambda: 100., wall_clock=wall)
+
+            market = start()
+            stack.callback(lambda: market.close() if not market.closed else None)
+
+            def day_window(day):
+                grid = market.base.expected_minutes('SSE.510300', day)
+                self.assertEqual(len(grid), 240)
+                query = dict(exchange='SSE', code='510300', **{'from': grid[0], 'to': grid[-1]}, limit=240)
+                return grid, query
+
+            grid, query = day_window('2026-11-26')
+            earlier, earlier_query = day_window('2026-11-25')
+            missing = {1103, 1118, 1320, 1458, 1459}
+            sparse = [m for m in grid if m % 10000 != 1459]
+            sparse_earlier = [m for m in earlier if m % 10000 not in missing]
+            self.assertEqual((len(sparse), len(sparse_earlier)), (239, 235))
+            self.assertEqual((sparse[-1] % 10000, sparse_earlier[-1] % 10000), (1500, 1500))
+
+            market.track_maintenance_day(query, pending=True)
+            # 先由原准备流程建立读取记录，模拟已得到回报、尚未发布及交接的读取。
+            source.rows = [dict(time=int(preparation.stamp(grid[0]).timestamp() * 1000),
+                                open=4., high=4.01, low=3.98, close=3.99, volume=42., amount=167.)]
+            with patch.object(market, '_publish', side_effect=preparation.SourcePending('fixture pause')):
+                with self.assertRaises(preparation.SourcePending):
+                    market.recover_source_day(query, grid)
+            _, directory, state = market._state(query)
+            record = next(iter(market._retained_records(state)))
+            rid = '00000000-0000-4000-8000-000000000001'
+            record.update(retained_slot=1, consumed=False, request=dict(
+                operation_id='market.history_1m', request_id=rid,
+                arguments=dict(symbol='510300.SH', start_time=str(grid[0]) + '00', end_time=str(grid[-1]) + '00')))
+            market._save(directory, state)
+
+            expected = {}
+            encoded = {}
+            for index, minute in enumerate([*earlier, *grid]):
+                price = 4000 + index
+                prices = (price, price + 10, price - 20, price - 10)
+                volume, amount = 42 + index, 167 + index
+                expected[minute] = (*(value / 1000 for value in prices), volume, amount)
+                raw = bytearray(RECORD_BYTES)
+                struct.pack_into('<I4I', raw, 0, int(preparation.stamp(minute).timestamp()), *prices)
+                struct.pack_into('<i4xq', raw, 24, volume, amount)
+                encoded[minute] = bytes(raw)
+
+            def install(current):
+                replacement = path.with_suffix('.new')
+                replacement.write_bytes(MAGIC + b''.join(encoded[m] for m in (*sparse_earlier, *current)))
+                replacement.replace(path)
+
+            def check_archives(day_grid, day_query, fragments):
+                _, _, saved = market._state(day_query)
+                self.assertIsNone(saved['published'])
+                parts = saved['local_partials']
+                self.assertEqual([part['count'] for part in parts], [len(minutes) for minutes in fragments])
+                for part, minutes in zip(parts, fragments):
+                    store = Path(part['root'])
+                    history = native.read_source_store(store, 'SSE', '510300',
+                                                       expected_import_sha256=part['import_receipt_sha256'])
+                    receipt = json.loads((store / 'qmt-import.json').read_bytes())
+                    dsb = store / receipt['securities'][0]['path']
+                    direct = native.read_source_file(dsb, '510300.SH', history.metadata)
+                    for result in (history, direct):
+                        self.assertEqual(result.coverage, 'unknown')
+                        self.assertEqual(
+                            [(bar.occurred_at, *(getattr(bar, f) for f in fields)) for bar in result.bars],
+                            [(preparation.stamp(m), *expected[m]) for m in minutes])
+                reader = RecoveredSourceMarket(dict(mode='source-recovered', base=configuration['base'],
+                                                    producer=descriptor))
+                available = sorted(m for fragment in fragments for m in fragment)
+                try:
+                    for first, last, limit in ((day_grid[0], day_grid[-1], 240),
+                                               (day_grid[-4], day_grid[-1], 240),
+                                               (day_grid[90], day_grid[110], 240),
+                                               (day_grid[0], day_grid[-1], 5)):
+                        selection = dict(day_query, **{'from': first, 'to': last}, limit=limit)
+                        reply = reader.call(dict(api_version=API_VERSION, action='history.source-query',
+                                                 request=selection))
+                        self.assertEqual(reply['status']['code'], 'Ok', reply['status'])
+                        self.assertEqual(reply['data']['coverage'], 'Unknown')
+                        minutes = [m for m in available if first <= m <= last][-limit:]
+                        self.assertEqual(
+                            [(bar['minute'], *(bar[f] for f in fields)) for bar in reply['data']['bars']],
+                            [(m, *expected[m]) for m in minutes])
+                finally:
+                    reader.close()
+
+            install(sparse)
+            self.assertEqual(market.recover_local_day(query, grid, str(cache)), 239)
+            self.assertEqual(market.recover_local_day(earlier_query, earlier, str(cache)), 235)
+            check_archives(grid, query, [sparse])
+            check_archives(earlier, earlier_query, [sparse_earlier])
+            _, directory, state = market._state(query)
+            del state['local_partial_observation']
+            imports = list(state['imports'])
+            market._save(directory, state)
+            self.assertIsNone(market.observe_local_partial_day(query, grid, str(cache)))
+            self.assertEqual(market.recover_local_day(query, grid, str(cache)), 239)
+            self.assertEqual(market._state(query)[2]['imports'], imports)
+            market.close()
+            market = start()
+            proof = market.observe_local_partial_day(query, grid, str(cache))
+            self.assertEqual(proof['count'], 239)
+            self.assertFalse(market._state(query)[2]['maintenance_open'])
+            self.assertIn(directory, market._retained_revisit)
+            check_archives(earlier, earlier_query, [sparse_earlier])
+
+            def acknowledge(record, save, deadline):
+                self.assertEqual(record['request']['request_id'], rid)
+                record['consumed'] = True
+                save()
+                return dict(state='consumed', request_id=rid)
+
+            with patch.object(market.reads, 'resume_existing', create=True, side_effect=acknowledge) as resume:
+                self.assertEqual(market.resume_read_responsibility(102.)['request_id'], rid)
+                self.assertEqual(market.resume_read_responsibility(102.)['state'], 'idle')
+                resume.assert_called_once()
+            with patch.object(market.repository, 'read_window', side_effect=AssertionError('热扫描重复读取收据')):
+                self.assertEqual(market.observe_local_partial_day(query, grid, str(cache), proof), proof)
+                for endpoint, value in (('from', grid[1]), ('to', grid[-2])):
+                    self.assertIsNone(market.observe_local_partial_day(dict(query, **{endpoint: value}),
+                                                                       grid, str(cache), proof))
+            self.assertIsNone(market.observe_local_partial_day(query, [grid[0], *grid[2:]], str(cache), proof))
+
+            # 等长替换补入14:59，同时缺少14:58。两份片段合计240根，最新DAT仍只有239根。
+            install([m for m in grid if m % 10000 != 1458])
+            self.assertIsNone(market.observe_local_partial_day(query, grid, str(cache), proof))
+            market.track_maintenance_day(query, pending=True)
+            self.assertEqual(market.recover_local_day(query, grid, str(cache)), 239)
+            second = market.observe_local_partial_day(query, grid, str(cache))
+            self.assertEqual(second['count'], 239)
+            self.assertNotEqual(second['dat_stamp'], proof['dat_stamp'])
+            check_archives(grid, query, [sparse, [m for m in grid if m % 10000 == 1459]])
+            path.unlink()
+            self.assertIsNone(market.observe_local_partial_day(query, grid, str(cache), second))
+            install(grid)
+            self.assertEqual(market.recover_local_day(query, grid, str(cache)), 240)
+            saved = market._state(query)[2]
+            self.assertIn('reconciled_day', saved['published'])
+            self.assertNotIn('local_partials', saved)
+            self.assertNotIn('local_partial_observation', saved)
+
     def test_reconnect_with_unsubmitted_download_fills_remaining_gap_once(self):
         parent = Path('E:/workspace/wondertrader-qa/minute-collection-regressions')
         parent.mkdir(parents=True, exist_ok=True)

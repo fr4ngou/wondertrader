@@ -351,6 +351,7 @@ class RetainedResumeTests(unittest.TestCase):
         worker.retry_at={};worker.prefer_retry=True;worker.prefer_retained_resume=True;worker.rows={key:dict(state='missing')}
         worker.producer=SimpleNamespace(c=dict(timeout_seconds=30),resume_read_responsibility=resume,
             track_maintenance_day=lambda *args, **kwargs: None,
+            observe_local_partial_day=lambda *args: None,
             observe_published_day=lambda *args: None, base=SimpleNamespace(expected_minutes=lambda *args: []))
         return worker,key
 
@@ -739,6 +740,93 @@ class RetainedResumeTests(unittest.TestCase):
         self.assertTrue(worker.step())
         self.assertEqual(worker.rows[key]['state'], 'recovered')
         self.assertNotIn(key, worker.local_incomplete_counts)
+
+    def test_historical_partial_scan_reuses_receipt_until_observation_changes(self):
+        worker, key = self.maintenance(lambda deadline: dict(state='idle'))
+        now = datetime(2026, 10, 23, 16, tzinfo=collection_maintenance.ZONE)
+        worker.wall_clock = now.timestamp
+        worker.clock = lambda: 100.
+        worker.c['local_qmt_dat_root'] = 'fixture'
+        grid = [202610220931, 202610220932]
+        worker.producer.base.expected_minutes = lambda *args: grid
+        worker.producer.recover_local_day = lambda *args: 1
+        worker.producer.recover_source_day = lambda *args: self.fail('稀疏历史日重复派发RPC')
+        tracked = []
+        worker.producer.track_maintenance_day = lambda query, *, pending: tracked.append(pending)
+        worker.rows[key]['invalid_counter_count'] = 0
+        worker.local_incomplete_counts[key] = 1
+        next_key = ('SSE.510300', '2026-10-22')
+        worker.jobs.append(next_key)
+        worker.queued.add(next_key)
+        worker.rows[next_key] = dict(state='missing', invalid_counter_count=0)
+        self.assertTrue(worker.step())
+        self.assertEqual(worker.next_step, 100.)
+        self.assertEqual(tracked, [False])
+        self.assertEqual(worker.rows[key]['state'], 'local_partial')
+        self.assertEqual(worker.rows[key]['recovery_status'], 'source_local_incomplete')
+        self.assertIsNone(worker.rows[key]['recovered_count'])
+        self.assertNotIn(key, worker.retry_at)
+        self.assertNotIn(key, worker.local_incomplete_counts)
+        self.assertTrue(worker.step())
+        self.assertEqual(worker.next_step, 101.)
+        self.assertFalse(worker.queued)
+
+        worker.symbols = [key[0]]
+        worker.codes = {key[0]: 'SZSE.STK.000001'}
+        worker.reader, worker.profile, worker.cycle = None, {}, 0
+        worker.rows.clear()
+        proof = dict(count=1, dat_stamp='fixture', grid_sha256='fixture')
+        with patch.object(collection_maintenance, 'CollectionMinuteReader') as factory, \
+                patch.object(worker.producer, 'observe_local_partial_day', side_effect=[proof, proof, None]) as observe:
+            factory.return_value.read_day.return_value = dict(
+                expected_minutes=grid, missing_minutes=grid, unexpected_minutes=[], bars=[])
+            for previous in (None, proof, proof):
+                worker._scan_coverage(worker.symbols, [key[1]], now, 'fixture')
+                self.assertIs(observe.call_args.args[-1], previous)
+                if observe.call_count <= 2:
+                    self.assertFalse(worker.queued)
+                    self.assertEqual(worker.rows[key]['state'], 'local_partial')
+                    self.assertEqual(worker.rows[key]['missing_count'], len(grid))
+                    self.assertEqual(worker.rows[key]['local_source_count'], 1)
+        self.assertEqual(worker.queued, {key})
+        self.assertEqual(tracked, [False, False, True])
+        self.assertNotIn(key, worker.local_partial_proofs)
+
+    def test_restored_sparse_window_checks_native_counters_before_closing(self):
+        grid = [202610220931, 202610220932]
+        for count, bars, error, configured, expected in (
+                (1, [], None, True, 0), (1, [dict(minute=grid[0], volume=1, amount=-1)], None, True, 1),
+                (1, [], OSError('reader unavailable'), True, None),
+                (0, [], None, True, None), (1, [], None, False, None)):
+            with self.subTest(count=count, configured=configured, expected=expected):
+                worker, key = self.maintenance(lambda deadline: dict(state='idle'))
+                worker.wall_clock = datetime(2026, 10, 23, 16, tzinfo=collection_maintenance.ZONE).timestamp
+                worker.c['local_qmt_dat_root'] = 'fixture'
+                worker.__dict__.pop('reader', None)
+                if configured:
+                    worker.profile = {}
+                    worker.codes = {key[0]: 'SZSE.STK.000001'}
+                else:
+                    worker.__dict__.pop('profile', None)
+                    worker.__dict__.pop('codes', None)
+                worker.restored_days.add(key)
+                worker.producer.native_day_complete = lambda *args: False
+                worker.producer.base.expected_minutes = lambda *args: grid
+                worker.producer.recover_local_day = lambda *args: count
+                with patch.object(collection_maintenance, 'CollectionMinuteReader') as factory, \
+                        patch.object(worker.producer, 'track_maintenance_day') as track, \
+                        patch.object(worker.producer, 'recover_source_day', create=True, return_value=2) as source:
+                    read = factory.return_value.read_day
+                    read.return_value, read.side_effect = dict(bars=bars), error
+                    self.assertTrue(worker.step())
+                    self.assertEqual(worker.rows[key].get('invalid_counter_count'), expected)
+                    self.assertEqual(read.call_count, int(configured and count > 0))
+                    if expected == 0:
+                        track.assert_called_once_with(worker._day_query(key[0], grid), pending=False)
+                        source.assert_not_called()
+                    else:
+                        source.assert_called_once_with(worker._day_query(key[0], grid), grid)
+                        self.assertEqual(worker.rows[key]['state'], 'recovered')
 
     def test_missing_today_priority_window_allows_other_maintenance_work(self):
         calls = []
