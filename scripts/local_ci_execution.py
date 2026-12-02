@@ -74,7 +74,7 @@ def main():
         print('execution CI: ' + label, flush=True)
         with contextlib.redirect_stdout(io.StringIO()):
             native.run(argv, cwd=ROOT, env=env if environment is None else environment, timeout=seconds,
-                       log=output / (label + '.log'), private_console=True)
+                       log=output / (label + '.log'), private_console=True, require_full_output=False)
 
     run([cmake, '-S', owned / recipe['source_cmake'], '-B', build, '-G', 'Ninja',
          '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_CXX_COMPILER=' + str(compiler),

@@ -142,7 +142,7 @@ def run_check(root, output, settings):
                 print('CI: ' + stage['name'], flush=True)
                 with contextlib.redirect_stdout(io.StringIO()):
                     native.run(argv, cwd=root, env=env, timeout=stage['seconds'],
-                               log=output / record['log'], private_console=True)
+                               log=output / record['log'], private_console=True, require_full_output=False)
                 record['status'] = 'passed'
                 completed.add(stage['name'])
         if snapshot(root) != before:

@@ -41,11 +41,11 @@ def display(message: str, *, file=None):
 
 
 def run(argv, *, env=None, cwd=None, log=None, timeout=1200, private_console=False,
-        max_output_bytes=8 * 1024 * 1024):
+        max_output_bytes=8 * 1024 * 1024, require_full_output=True):
     """在单一总D内收集第一层合流输出；额度按解码前raw bytes计算。
 
-    成功仍返回完整文本与秒数。工作D预留min(5s,timeout/5)给同一次收尾；
-    溢出/未知关闭均失败，不把有限前缀当作完整成功输出。
+    默认完整输出是调用方输入，溢出即失败。仅作日志的命令可以允许截断，
+    并继续排空管道，按真实退出码和关闭证据返回。工作D仍预留原收尾时间。
     """
     started = time.monotonic()
     try:
@@ -98,15 +98,15 @@ def run(argv, *, env=None, cwd=None, log=None, timeout=1200, private_console=Fal
                     with lock:
                         state["eof"] = True
                     return
-                overflow = False
                 with lock:
                     available = max_output_bytes - len(state["raw"])
                     state["raw"].extend(block[:available])
-                    if len(block) > available and not state["overflow"]:
-                        state["overflow"] = overflow = True
-                if overflow:
+                    overflow = len(block) > available and not state["overflow"]
+                    if overflow:
+                        state["overflow"] = True
+                if overflow and require_full_output:
                     remember(RuntimeError(f"command output limit exceeded ({max_output_bytes} raw bytes); log={log}"))
-                # 超额后仍只读固定scratch并丢弃；owner终止Job，EOF后真实join。
+                # 命令继续写时仍用固定scratch排空，避免日志预算填满管道导致命令阻塞。
         except BaseException as error:
             remember(error)
         finally:
@@ -280,7 +280,7 @@ def run(argv, *, env=None, cwd=None, log=None, timeout=1200, private_console=Fal
         except BaseException:
             pass
         raise error.with_traceback(error.__traceback__)
-    return output, round(time.monotonic() - started, 3)
+    return output + marker, round(time.monotonic() - started, 3)
 
 
 def environment(work: Path):
@@ -502,7 +502,8 @@ def main():
         receipt["stages"][name] = {"status": "running", "argv": [str(arg) for arg in argv]}
         save()
         try:
-            _, elapsed = run(argv, env=env, cwd=cwd, log=logs / (name + ".log"), timeout=timeout)
+            _, elapsed = run(argv, env=env, cwd=cwd, log=logs / (name + ".log"), timeout=timeout,
+                             require_full_output=False)
             if owner_identity != calendar_owner_identity(env.get("GH_CALENDAR_OWNER_SOURCE", "")):
                 raise ValueError("calendar producer inputs changed during qualification")
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

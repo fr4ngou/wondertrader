@@ -102,6 +102,87 @@ class PriceFirstOwnerTests(unittest.TestCase):
             self.assertEqual(index['error_type'],'SourceFailure')
             self.assertEqual(Path(index['request']).parent,Path(config['directory'])/'2026-11-05')
 
+    def test_display_write_failure_does_not_stop_daily_price_or_cycle_commit(self):
+        from errno import ENOSPC
+        from integrations.guanheng import daily_data_service as service
+        from integrations.guanheng.daily_data_update import _descriptor
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            descriptor, config = self.fixture(root)
+            control = str(uuid4())
+            attempts = []
+            save = service._save
+
+            def publish(path, value):
+                if path == root / control / 'status.json':
+                    attempts.append(value['state'])
+                    if value['state'] == 'updating':
+                        # 更新前及价格阶段的展示都写失败，原轮次继续提交正式账目。
+                        raise OSError(ENOSPC, 'synthetic status write failure')
+                return save(path, value)
+
+            price = dict(current_sha256='a'*64, price_result={'path':'synthetic-price-result','sha256':'b'*64},
+                         continuation_required=False, auxiliary_observation_date='2026-11-04')
+            request = root / 'prepared.json'
+            request.write_text('{}', encoding='ascii')
+            prepared = _descriptor(request)
+            with patch.object(service, '_save', side_effect=publish), \
+                 patch('integrations.guanheng.daily_price_refresh.price_refresh', return_value=price) as prices, \
+                 patch.object(service, 'prepare_update', return_value=prepared), \
+                 patch.object(service, 'run_update', return_value=dict(current_sha256='d'*64, continuation_required=False)):
+                serve(descriptor, root / control, control, once=True, as_of='2026-11-05')
+
+            prices.assert_called_once()
+            self.assertGreaterEqual(attempts.count('updating'), 2)
+            self.assertEqual(attempts[-1], 'waiting')
+            index = json.loads((Path(config['directory']) / 'INDEX.json').read_bytes())['2026-11-05']
+            self.assertEqual(index['state'], 'published')
+            self.assertEqual(index['price_state'], 'published')
+            self.assertTrue((root / control / 'closed.json').is_file())
+
+    def test_retained_capacity_waits_for_explicit_stop_and_keeps_original_index(self):
+        from integrations.guanheng import daily_data_service as service
+
+        for reason in ('daily_retained_task_capacity', 'daily_continuation_capacity'):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                descriptor, config = self.fixture(root, scope=False)
+                control = str(uuid4())
+                target = root / control
+                day = '2026-11-05'
+                state = Path(config['directory'])
+                if reason == 'daily_retained_task_capacity':
+                    first = datetime.fromisoformat('2025-01-01')
+                    index = {(first + timedelta(days=offset)).date().isoformat(): {'state': 'preparing'}
+                             for offset in range(366)}
+                else:
+                    request = state / day / 'REQUEST.json'
+                    request.parent.mkdir()
+                    request.write_text('{}', encoding='ascii')
+                    index = {day: dict(state='published', request=str(request), revision=366,
+                                       continuation_required=True)}
+                index_file = state / 'INDEX.json'
+                service._save(index_file, index)
+                original = index_file.read_bytes()
+
+                def poll(_seconds):
+                    # 触顶以后常驻入口仍读取真实停止收据，旧索引保持原字节。
+                    status = json.loads((target / 'status.json').read_bytes())
+                    self.assertEqual((status['state'], status['error_code']), ('update_failed', reason))
+                    self.assertEqual(index_file.read_bytes(), original)
+                    service._save(target / 'stop.json', dict(schema='guanheng.daily-data-stop.v1',
+                                  control_id=control, deadline=service.time.monotonic() + 5))
+
+                now = datetime.fromisoformat('2026-11-05T16:00:00+08:00')
+                with patch.object(service, 'observe_input_reads', return_value={}), \
+                        patch.object(service, 'prepare_update') as prepare, \
+                        patch.object(service.time, 'sleep', side_effect=poll):
+                    serve(descriptor, target, control, as_of=day, clock=lambda: now)
+                prepare.assert_not_called()
+                self.assertEqual(index_file.read_bytes(), original)
+                self.assertTrue((target / 'closed.json').is_file())
+
     def test_baostock_daily_timeout_keeps_frozen_inputs_and_price_scope(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

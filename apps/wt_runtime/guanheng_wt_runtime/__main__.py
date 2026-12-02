@@ -99,7 +99,8 @@ def run(config, configuration_sha256, directory, control_id, *, lease_root=None)
                 snapshot = runtime.status()
                 diagnostic.phase = 'initial_status_publish'
                 initial_status = {**snapshot, **identity}
-                initial_published = snapshots.publish(initial_status)
+                # 展示可在下一轮补发；启动身份仍由独立 ready 收据确认。
+                initial_published = diagnostic.publish_live_status(snapshots.publish, initial_status)
                 diagnostic.phase = 'ready_publish'
                 _publish(directory, 'ready.json', {'schema': 'guanheng.wt-runtime-ready.v1', **identity})
                 background = BackgroundSnapshotPublisher(
@@ -157,9 +158,9 @@ def run(config, configuration_sha256, directory, control_id, *, lease_root=None)
                             failed = failed or 'component_runtime'
                         diagnostic.phase = 'final_status_publish'
                         final_status = {**snapshot, **identity}
-                        if not snapshots.publish(final_status):
+                        if not diagnostic.publish_live_status(snapshots.publish, final_status):
                             # 普通快照已经停写，给瞬时共享冲突一次最终可见机会。
-                            snapshots.publish(final_status)
+                            diagnostic.publish_live_status(snapshots.publish, final_status)
                 diagnostic.phase = 'signal_restore'
                 for sig, handler in previous_handlers.items():
                     signal.signal(sig, handler)

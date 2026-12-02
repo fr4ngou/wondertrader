@@ -90,8 +90,9 @@ def test_refresh_accounts_isolates_per_strategy_failure_and_recovers(tmp_path):
     assert publisher.reports['strat_a']['capital']['refreshed'] == 3
 
 
-def test_shutdown_cleanup_continues_past_worker_and_receipt_errors(tmp_path):
-    from guanheng_wt_runtime.execution_configured import _shutdown_runtime_resources
+@pytest.mark.parametrize('diagnostic_unavailable', [False, True])
+def test_shutdown_cleanup_continues_past_worker_and_receipt_errors(tmp_path, monkeypatch, diagnostic_unavailable):
+    from guanheng_wt_runtime import execution_configured as execution
 
     control = tmp_path / 'control'
     control.mkdir()
@@ -124,9 +125,17 @@ def test_shutdown_cleanup_continues_past_worker_and_receipt_errors(tmp_path):
 
     # Pre-create signal-workers-closed.json so open('x') raises FileExistsError (OSError).
     (control / 'signal-workers-closed.json').write_text('{}', encoding='ascii')
+    if diagnostic_unavailable:
+        # 诊断文件占用且备用 stderr 已关闭，继续核对原 worker 和分账回收。
+        (control / 'callback-failure.json').write_text('{}', encoding='ascii')
+
+        def broken_output(*args, **kwargs):
+            raise BrokenPipeError('synthetic stderr closed')
+
+        monkeypatch.setattr(execution, 'print', broken_output, raising=False)
 
     with pytest.raises(CtaBridgeError, match='signal_worker_close_unconfirmed'):
-        _shutdown_runtime_resources(
+        execution._shutdown_runtime_resources(
             control,
             refresh_stop=refresh_stop,
             workers=(BadWorker(),),

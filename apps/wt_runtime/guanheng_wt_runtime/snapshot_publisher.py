@@ -17,11 +17,13 @@ STATUS_HEARTBEAT_SECONDS = 1.0
 
 
 def _encode(value):
-    raw = json.dumps(value, ensure_ascii=True, allow_nan=False,
-                     sort_keys=True, separators=(',', ':')).encode('ascii')
-    if not 0 < len(raw) <= MAX_SNAPSHOT_BYTES:
-        raise ValueError('runtime snapshot exceeds read capacity')
-    return raw
+    # 读端只认完整合规的快照。坏数据或超额只舍弃本轮，保留原状态和发布时间。
+    try:
+        raw = json.dumps(value, ensure_ascii=True, allow_nan=False,
+                         sort_keys=True, separators=(',', ':')).encode('ascii')
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return None
+    return raw if len(raw) <= MAX_SNAPSHOT_BYTES else None
 
 
 class SnapshotPublisher:
@@ -43,8 +45,9 @@ class SnapshotPublisher:
         return self._candidate if self._pending else None
 
     def publish(self, value):
-        """一次提交最新值；True表示可见，False仅表示本轮32/33共享冲突。"""
-        return self.publish_bytes(_encode(value))
+        """尝试发布完整状态；坏数据、超额或共享冲突时保留上次可读快照。"""
+        raw = _encode(value)
+        return raw is not None and self.publish_bytes(raw)
 
     def publish_bytes(self, raw):
         """发布由本模块验证过的不可变快照字节。"""
@@ -92,6 +95,8 @@ class BackgroundSnapshotPublisher:
         with self._condition:
             if self._failure is not None:
                 raise self._failure
+            if raw is None:
+                return
             self._pending = raw
             self._condition.notify()
 

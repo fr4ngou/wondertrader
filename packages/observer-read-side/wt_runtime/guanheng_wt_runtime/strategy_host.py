@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 import ctypes as C
 from functools import lru_cache
@@ -492,23 +493,29 @@ class StrategyHost:
                     "--binding-sha", self.binding.sha256, "--deadline", repr(deadline))
             job.start(argv, str(directory), deadline=work_deadline)
             _check(work_deadline)
-            overflow = Event(); drain_errors = []
+            pipe_failed = Event()
+
             def drain(label, pipe, maximum):
-                size = 0
+                stream = None
                 try:
-                    with (directory / (label + ".log")).open("xb") as stream:
-                        while True:
-                            data = pipe.read(4096)
-                            if not data:
-                                return
-                            take = min(len(data), max(0, maximum - size))
-                            if take:
+                    # stdout/stderr 只作日志。超限或写失败后继续排空；业务结果仍验独立文件。
+                    with suppress(OSError):
+                        stream = (directory / (label + ".log")).open("xb")
+                    while data := pipe.read(4096):
+                        if stream is not None and maximum:
+                            take = min(len(data), maximum)
+                            try:
                                 stream.write(data[:take])
-                            size += len(data)
-                            if size > maximum:
-                                overflow.set()
-                except BaseException as exc:
-                    drain_errors.append(_reason(exc)); overflow.set()
+                            except OSError:
+                                maximum = 0
+                            else:
+                                maximum -= take
+                except BaseException:
+                    pipe_failed.set()
+                finally:
+                    if stream is not None:
+                        with suppress(OSError):
+                            stream.close()
             for label, pipe, maximum in (("stdout", job.stdout, self.budgets.stdout_bytes), ("stderr", job.stderr, self.budgets.stderr_bytes)):
                 owner = ThreadOwner(target=drain, args=(label, pipe, maximum),
                                     name="strategy-host-" + label, daemon=True, thread_factory=Thread)
@@ -519,8 +526,8 @@ class StrategyHost:
                 code = job.poll()
                 if code is not None and code != 0:
                     raise HostError("策略runner以异常退出码结束")
-                if overflow.is_set():
-                    raise HostError("子进程管道超过预算或排空失败")
+                if pipe_failed.is_set():
+                    raise HostError("子进程管道排空失败")
                 if cancel is not None and cancel.is_set():
                     raise HostError("owner主动取消，本轮中断")
                 _check(work_deadline)
@@ -535,7 +542,7 @@ class StrategyHost:
             code = job.wait(max(0, work_deadline - time.monotonic())); reaped = True
             join_results = [owner.join_until(work_deadline, clock=time.monotonic) for owner in threads]
             joined = all(join_results)
-            if forced or not joined or overflow.is_set() or drain_errors or code != 0:
+            if forced or not joined or pipe_failed.is_set() or code != 0:
                 raise HostError("子退出/管道结束条件未满足")
             _tree(directory, self.budgets.input_bytes + self.budgets.native_bytes + self.budgets.result_bytes
                   + self.budgets.stdout_bytes + self.budgets.stderr_bytes + 16 * 1048576,

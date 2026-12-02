@@ -426,7 +426,7 @@
       "source": "integrations/guanheng/daily_data_inputs.py"
     },
     "integrations/guanheng/daily_data_service.py": {
-      "sha256": "03010c1f2f6e3cff35db412d3941bbec1e08a8fd3b351e3f02707fafe46b98b4",
+      "sha256": "8e4a89290d5729a998156f29d91f4757f9c48b0b6703d1a925e9cc5271698cfb",
       "source": "integrations/guanheng/daily_data_service.py"
     },
     "integrations/guanheng/daily_data_stages.py": {
