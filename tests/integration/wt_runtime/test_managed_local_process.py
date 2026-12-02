@@ -95,10 +95,13 @@ def test_stderr_overflow_keeps_job_ready_and_drains_to_graceful_close(supervisor
         log.output_truncated = truncated
     try:
         assert owner.start(time.monotonic() + 10)
+        assert 'warning_codes' not in owner.status()
         (owner._directory / 'write').touch()
         _wait_for((owner._directory / 'written').exists)
-        assert owner.status()['state'] == 'ready'
-        assert owner.status()['error_code'] is None
+        status = owner.status()
+        assert status['state'] == 'ready'
+        assert status['error_code'] is None
+        assert status['warning_codes'] == ['output_truncated']
         assert owner._job.poll() is None
         assert not (owner._directory / 'stop.json').exists()
         assert owner._buffers[1] == b'x' * _LIMIT
@@ -130,8 +133,10 @@ def test_pipe_read_error_only_degrades_output(supervisor, tmp_path, crash):
         assert owner.start(time.monotonic() + 10)
         _wait_for(lambda: owner._eof[1])
         assert owner._pipe_read_degraded == [False, True]
-        assert owner.status()['state'] == 'ready'
-        assert owner.status()['error_code'] is None
+        status = owner.status()
+        assert status['state'] == 'ready'
+        assert status['error_code'] is None
+        assert status['warning_codes'] == ['pipe_read_degraded']
         assert owner._job.poll() is None
         assert not (owner._directory / 'stop.json').exists()
         if log is not None:
@@ -174,3 +179,14 @@ def test_diagnostic_parser_failure_does_not_interrupt_pipe_drain(tmp_path):
     assert stream.tell() == 3 * 4096
     assert len(owner._buffers[1]) == 32
     assert owner._eof[1] and not owner._pipe_read_degraded[1]
+
+
+def test_status_exposes_unrecognized_structured_line_warning(tmp_path):
+    owner = ManagedLocalProcess(SimpleNamespace(control_root=tmp_path, startup_seconds=5, stop_seconds=5,
+                                                max_output_bytes=1024, pythonw=sys._base_executable))
+    try:
+        assert 'warning_codes' not in owner.status()
+        owner._diagnostic.feed(1, b'GH_MINUTE_TIMING bad PRIVATE\n')
+        assert owner.status()['warning_codes'] == ['unrecognized_structured_line']
+    finally:
+        assert owner._diagnostic.drain(5)

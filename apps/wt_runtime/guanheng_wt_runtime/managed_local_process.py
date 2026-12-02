@@ -180,10 +180,27 @@ class ManagedLocalProcess:
         with self._condition:
             pending = self._constructing or (self._monitor is not None and self._monitor.pending)
             pending = pending or self._job is not None and not self._reaped or self._host_handle is not None
-            return {'schema': self._status_schema, 'state': self._state,
-                    'ready': self._state == 'ready' and not self._stop.is_set(),
-                    'qmt_connection': 'not_checked', 'pending': bool(pending),
-                    'error_code': self._error, 'forced': self._forced, 'pid': self._host_pid}
+            # 仅在存在非致命诊断降级或拒收帧时公开告警码，正常状态保持原字段集合。
+            warnings = []
+            if any(self._output_truncated):
+                warnings.append('output_truncated')
+            if any(self._pipe_read_degraded):
+                warnings.append('pipe_read_degraded')
+            diagnostic = self._diagnostic
+            if diagnostic is not None:
+                try:
+                    snap = diagnostic.snapshot()
+                    if isinstance(snap, dict) and snap.get('unrecognized_structured_count', 0) > 0:
+                        warnings.append('unrecognized_structured_line')
+                except Exception:
+                    pass
+            result = {'schema': self._status_schema, 'state': self._state,
+                      'ready': self._state == 'ready' and not self._stop.is_set(),
+                      'qmt_connection': 'not_checked', 'pending': bool(pending),
+                      'error_code': self._error, 'forced': self._forced, 'pid': self._host_pid}
+            if warnings:
+                result['warning_codes'] = warnings
+            return result
 
     def _failure(self, code):
         first = False

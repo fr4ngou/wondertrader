@@ -26,11 +26,15 @@ _DATA_PHASES = {'constructed': '数据更新尚未开始', 'waiting_source': '�
 _NOTE = '以下为WT最近发布的状态；当前存活、来源连接、行情时效和策略执行结果需分别核实。'
 
 
+_GROUP_SERVICE_NAMES = ('账户WT', '行情WT', '策略WT', '交易WT',
+                       '历史补齐', '证券资料', '行情采集', '报价查询', '日更批读', '日线与资料', '交易与策略')
+
+
 def public_service_name(label, position):
     """受控标签可能误填路径或凭据；未知名称按清单位置显示。"""
     if type(label) is str and label in _COMPONENTS:
         return _COMPONENTS[label]
-    if label in _COMPONENTS.values() or label in ('账户WT', '行情WT', '策略WT', '交易WT'):
+    if label in _COMPONENTS.values() or label in _GROUP_SERVICE_NAMES:
         return label
     return f'WT 服务 {position}'
 
@@ -256,9 +260,10 @@ def _component_issue(name, value, first):
 def read_runtime_snapshot(configuration, deadline, *, check_health=False):
     """内部共享读取边界：核固定运行身份及已声明组件，返回同句柄SDK快照。"""
     _require(configuration is not None)
-    # 多服务健康轮询遇到共享冲突时先读其余成员；下轮再核本项。原单实例读取保持续读。
-    configuration = resolve_runtime_configuration(configuration, deadline, retry_pending=not check_health)
-    snapshot = _read_snapshot(configuration.path, deadline, retry_pending=not check_health)
+    # 多服务健康轮询遇到 Windows 原子替换共享冲突时做短暂有界重试，避免单毫秒替换瞬间误报失活。
+    snapshot_deadline = min(deadline, monotonic() + 0.15) if check_health else deadline
+    configuration = resolve_runtime_configuration(configuration, snapshot_deadline)
+    snapshot = _read_snapshot(configuration.path, snapshot_deadline)
     value = snapshot.value
     _require(value.get('schema') == 'guanheng.wt-runtime-status.v1'
              and value.get('control_id') == configuration.control_id

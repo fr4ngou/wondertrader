@@ -183,3 +183,92 @@ def test_missing_runtime_pid_and_bad_member_leave_other_service_visible(tmp_path
     assert group['services'][0]['pid_alive'] is None
     assert group['services'][2]['ready']
     assert group['counts'] == dict(total=3, ready=1, degraded=0, faulted=2)
+
+
+def test_formal_seven_service_names_preserved_and_private_labels_redacted(tmp_path):
+    formal = ('历史补齐', '证券资料', '行情采集', '报价查询', '日更批读', '日线与资料', '交易与策略')
+    rows = []
+    for name in formal:
+        row, _, _ = member(tmp_path, 'host')
+        row['label'] = name
+        rows.append(row)
+    with TestClient(create_app(ConsoleSettings(wt_instance_catalog=str(catalog(tmp_path, rows))))) as client:
+        group = get(client)['service_group']
+    assert [svc['name'] for svc in group['services']] == list(formal)
+    assert group['counts'] == dict(total=7, ready=7, degraded=0, faulted=0)
+
+    bad_row, _, _ = member(tmp_path, 'host')
+    bad_row['label'] = str(tmp_path / 'secret-token')
+    group2 = observe_service_group(str(catalog(tmp_path, [bad_row])), monotonic() + 2)
+    assert [svc['name'] for svc in group2['services']] == ['WT 服务 1']
+    assert 'secret-token' not in repr(group2)
+
+
+def test_transient_pending_retries_within_budget_and_isolated_timeout(tmp_path, monkeypatch):
+    from guanheng_app import wt_runtime_observation as obs
+    from guanheng_market_client.runtime_status import CollectionStatusPending
+
+    row1, _, _ = member(tmp_path, 'collection')
+    row1['label'] = '行情采集'
+    row2, _, _ = member(tmp_path, 'host')
+    row2['label'] = '报价查询'
+    real_read = obs.read_status_snapshot
+    calls = {'transient': 0}
+
+    def flaky_read(path, max_bytes=65536):
+        if Path(path) == Path(row1['wt_current_file']) and calls['transient'] == 0:
+            calls['transient'] += 1
+            raise CollectionStatusPending('transient sharing violation')
+        return real_read(path, max_bytes)
+
+    monkeypatch.setattr(obs, 'read_status_snapshot', flaky_read)
+    group = observe_service_group(str(catalog(tmp_path, [row1, row2])), monotonic() + 2)
+    assert calls['transient'] == 1
+    assert group['counts'] == dict(total=2, ready=2, degraded=0, faulted=0)
+
+    def stuck_first(path, max_bytes=65536):
+        if Path(path) == Path(row1['wt_current_file']):
+            raise CollectionStatusPending('persistent pending')
+        return real_read(path, max_bytes)
+
+    monkeypatch.setattr(obs, 'read_status_snapshot', stuck_first)
+    started = monotonic()
+    degraded_group = observe_service_group(str(catalog(tmp_path, [row1, row2])), started + 2)
+    assert monotonic() - started < 0.8
+    assert degraded_group['faulted_services'] == ['行情采集']
+    assert degraded_group['counts'] == dict(total=2, ready=1, degraded=0, faulted=1)
+
+
+def test_wt_supervisor_warning_flows_to_observer_service_group(tmp_path, monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+    monkeypatch.syspath_prepend(str(ROOT / 'apps/wt_runtime'))
+    from guanheng_wt_runtime.managed_local_process import ManagedLocalProcess
+
+    wt_ctrl = tmp_path / 'wt-ctrl'
+    wt_ctrl.mkdir()
+    owner = ManagedLocalProcess(SimpleNamespace(control_root=wt_ctrl, startup_seconds=5, stop_seconds=5,
+                                                max_output_bytes=32, pythonw=sys._base_executable))
+    try:
+        owner._state, owner._host_pid = 'ready', os.getpid()
+        owner._reader(1, BytesIO(b'GH_MINUTE_TIMING bad PRIVATE\n' + b'x' * 64))
+        comp_status = owner.status()
+        assert comp_status['warning_codes'] == ['output_truncated', 'unrecognized_structured_line']
+        comp_status.update(pending=False, forced=False)
+
+        row, status_path, raw = member(tmp_path, 'collection')
+        row['label'] = '行情采集'
+        raw['components']['collection'] = comp_status
+        write(status_path, raw)
+
+        with TestClient(create_app(ConsoleSettings(wt_instance_catalog=str(catalog(tmp_path, [row]))))) as client:
+            group = get(client)['service_group']
+        assert group['state'] == 'degraded'
+        assert group['degraded_services'] == ['行情采集']
+        assert group['faulted_services'] == []
+        svc = group['services'][0]
+        assert svc['ready'] is True
+        labels = [issue['label'] for issue in svc['components'][0]['issues']]
+        assert labels == ['进程输出已截断', '发现未识别的结构化诊断行']
+    finally:
+        assert owner._diagnostic.drain(5)
