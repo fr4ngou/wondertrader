@@ -144,7 +144,10 @@ class ManagedLocalProcess:
         self._stop_deadline = None
         self._monitor = self._job = self._host_handle = None
         self._readers, self._buffers = [], [bytearray(), bytearray()]
-        self._eof = [False, False]
+        # 每流仅其读取线程写入，监督者在 join 后核对读取是否结束。
+        self._eof = [False, False]  # 读取已结束，包括管道降级。
+        self._output_truncated = [False, False]  # 原始输出首次超过内存前缀上限。
+        self._pipe_read_degraded = [False, False]  # 管道因读取异常结束。
         self._attempted = self._constructing = self._reaping = False
         self._job_start_claimed = self._job_start_finished = False
         self._reaped = self._graceful = self._graceful_confirmed = self._forced = False
@@ -235,22 +238,23 @@ class ManagedLocalProcess:
         self._host_pid = pid
 
     def _reader(self, index, pipe):
-        try:
-            while True:
+        """保留有限前缀并持续排空，由 Job 退出状态决定进程健康。"""
+        limit, prefix = self.config.max_output_bytes, self._buffers[index]
+        while True:
+            try:
                 chunk = pipe.read(4096)
-                if not chunk:
-                    self._eof[index] = True
-                    self._wake.set()
-                    return
-                prefix = self._buffers[index]
-                remaining = self.config.max_output_bytes - len(prefix)
-                if remaining:
-                    prefix.extend(chunk[:remaining])
-                if len(chunk) > remaining:
-                    self._failure('output_limit')
-                # 超额后仍排空；原始字节只留有限私有内存，status从不暴露它。
-        except BaseException:
-            self._failure('pipe_read')
+            except Exception:
+                self._pipe_read_degraded[index] = True
+                break
+            if not chunk:
+                break
+            remaining = limit - len(prefix)
+            if remaining:
+                prefix.extend(chunk[:remaining])
+            if not self._output_truncated[index] and len(chunk) > remaining:
+                self._output_truncated[index] = True
+        self._eof[index] = True
+        self._wake.set()
 
     def _start_readers(self):
         for index, pipe in enumerate((self._job.stdout, self._job.stderr)):

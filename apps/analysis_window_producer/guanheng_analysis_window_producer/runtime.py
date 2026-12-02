@@ -22,6 +22,7 @@ from .pipeline import NATIVE_TOOL_TIMEOUT, load, need, validate_snapshot
 from guanheng_wt_runtime.thread_owner import ThreadOwner
 
 _LOG = logging.getLogger(__name__)
+_NATIVE_OUTPUT_LIMIT = 1024 * 1024  # 每流保留的诊断前缀上限，单位为字节。
 
 
 class NativeRefreshDeadline(TimeoutError):
@@ -31,7 +32,8 @@ class NativeRefreshDeadline(TimeoutError):
 class NativeRefreshJob:
     """单轮原生工作进程树；监督线程独占 Job，关闭方只设置取消信号。
 
-    两个有界 reader 持续排空管道；整树退出、双 EOF 和标准 join 完成后释放句柄。
+    两个 reader 保留有界前缀并持续排空管道。每流读到 EOF 或读取降级后结束，
+    释放句柄前确认两个 reader 已 join 且 Job 整树退出。
     超期会终止本 Job，仍保留真实退出与回收状态，失败不会发布候选。
     """
 
@@ -43,25 +45,30 @@ class NativeRefreshJob:
         self._receipt_path = None
 
     def run(self, request_path, *, deadline, closing_deadline):
+        """沿最早截止等待本轮 Job，独立记录输出观测与执行结果。"""
         from guanheng_wt_runtime.strategy_job import ProcessJob
         job = self._job = ProcessJob()
         self._receipt_path = request_path.with_suffix('.JOB.json')
+        # 每个读取线程只写自己的流，监督者在 join 后核对结束状态。
         eof, sizes, buffers = [False, False], [0, 0], [bytearray(), bytearray()]
-        failed, forced, exit_code = [], False, None
+        pipe_degraded = [False, False]  # 对应 stdout、stderr，读取报错时置位。
+        forced, exit_code = False, None
 
         def drain(index, stream):
-            try:
-                while True:
+            """读取异常只结束本流，Job 执行结果交由监督者确认。"""
+            while True:
+                try:
                     block = stream.read(4096)
-                    if not block:
-                        eof[index] = True
-                        return
-                    sizes[index] += len(block)
-                    buffers[index].extend(block[:max(0, 1048576-len(buffers[index]))])
-                    if sizes[index] > 1048576:
-                        failed.append('native_output_capacity')
-            except BaseException:
-                failed.append('native_pipe_read')
+                except Exception:
+                    pipe_degraded[index] = True
+                    return
+                if not block:
+                    eof[index] = True
+                    return
+                sizes[index] += len(block)
+                remaining = _NATIVE_OUTPUT_LIMIT - len(buffers[index])
+                if remaining:
+                    buffers[index].extend(block[:remaining])
 
         def end():
             close = closing_deadline()
@@ -77,8 +84,8 @@ class NativeRefreshJob:
                 self._readers.append(reader)
                 reader.start()
             while job.poll() is None:
-                if self.cancel.is_set() or time.monotonic() >= end() or failed:
-                    expired = not self.cancel.is_set() and not failed and time.monotonic() >= deadline
+                if self.cancel.is_set() or time.monotonic() >= end():
+                    expired = not self.cancel.is_set() and time.monotonic() >= deadline
                     forced = True
                     job.close_job()
                     break
@@ -104,17 +111,28 @@ class NativeRefreshJob:
                     reaped = True
             except BaseException:
                 pass
+            # Job 可能在轮询看到取消前退出，收口时再核对本轮资格。
+            finished_at = time.monotonic()
+            cancelled = self.cancel.is_set()
+            interrupted = cancelled or finished_at >= end()
+            expired = expired or (failure is None and not cancelled and finished_at >= deadline)
+            observed_sizes = sizes.copy()
             self.receipt = dict(schema='guanheng.qna-native-job.v1', exit_code=exit_code, forced=forced,
-                tree_zero=reaped, pipe_eof=eof, readers_joined=all(joined), resources_closed=reaped,
-                output_bytes=sizes, output_limit=bool(failed))
+                tree_zero=reaped, readers_joined=all(joined), resources_closed=reaped,
+                pipe_eof=eof.copy(),  # 每流实际读到 EOF 时为真。
+                pipe_read_degraded=pipe_degraded.copy(),  # 两流各自是否因读异常结束。
+                output_bytes=observed_sizes,  # 各流成功读取的累计字节，包含丢弃的尾部。
+                output_limit=any(size > _NATIVE_OUTPUT_LIMIT for size in observed_sizes))  # 任一流曾超额。
             for index, suffix in enumerate(('stdout', 'stderr')):
-                request_path.with_suffix('.'+suffix).write_bytes(buffers[index])
+                # 若 join 超期，先复制前缀再写盘，避免占用读取线程正在扩展的缓冲区。
+                request_path.with_suffix('.'+suffix).write_bytes(buffers[index][:observed_sizes[index]])
             write_json(self._receipt_path, self.receipt)
-        if expired or (failure is None and not forced and not failed and exit_code == NATIVE_TOOL_TIMEOUT):
+        if expired or (failure is None and not forced and not interrupted and exit_code == NATIVE_TOOL_TIMEOUT):
             raise NativeRefreshDeadline('analysis_native_refresh_deadline')
         if failure is not None:
             raise RuntimeError('analysis_native_job_failed') from failure
-        need(exit_code == 0 and not forced and not failed and reaped and len(joined) == 2 and all(eof),
+        need(exit_code == 0 and not forced and not interrupted and reaped and len(joined) == 2
+            and all(ended or degraded for ended, degraded in zip(eof, pipe_degraded)),
             'analysis_native_job_failed')
 
     def reap(self, deadline):
