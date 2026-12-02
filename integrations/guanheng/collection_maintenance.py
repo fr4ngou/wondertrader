@@ -1,6 +1,7 @@
 """原采集管理循环的分钟覆盖/闭合日恢复；行情接收线程继续仅交付原Writer。"""
 from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
+from functools import cached_property
 from pathlib import Path
 import threading
 import logging
@@ -126,6 +127,10 @@ class MinuteCollectionMaintenance:
             self.close()
             raise
 
+    @cached_property
+    def local_incomplete_counts(self):
+        return {}  # 本地未齐窗口的上次有效分钟数，覆盖扫描重建行时保留。
+
     def _refresh_metadata(self):
         try:
             reference, calendar, reference_descriptor, calendar_descriptor = metadata(self.c['metadata'])
@@ -227,6 +232,8 @@ class MinuteCollectionMaintenance:
                          if key[1] in dates or key in self.queued or key in self.retry_at}
             self.recovery_proofs = {key: proof for key, proof in self.recovery_proofs.items()
                                     if key[1] in dates}
+            self.local_incomplete_counts = {key: count for key, count in self.local_incomplete_counts.items()
+                                            if key[1] == today and today in dates}
             self.cursor = 0
         # 有已发现的当日重点缺口时先用本地原件推进；队列排空后继续原扫描。
         symbols = [] if local_priority and self.priority_jobs else self.symbols[self.cursor:self.cursor + self.c['batch_size']]
@@ -247,12 +254,13 @@ class MinuteCollectionMaintenance:
         # 本地覆盖扫描照常进行；Source尚未连接时保留队首，避免启动失败项排到全市场队尾。
         with timing.phase('schedule'):
             ready_retries = [(due, key) for key, due in self.retry_at.items() if due <= self.clock()]
-            local_retries = [item for item in ready_retries
-                             if self.rows[item[1]].get('recovery_status') == 'source_local_incomplete']
+            local_retries = [(due, key) for due, key in ready_retries
+                             if key[1] == today and key in self.local_incomplete_counts]
             window_work = bool(self.queued or ready_retries)
+            retry_turn = not self.queued or getattr(self, 'prefer_retry', True)
         local_priority = bool(local_cache is not None and self.priority_jobs and self.priority_jobs[0][1] == today)
         waiting = self.completion is not None and self.completion.future is not None and not self.completion.future.done()
-        if (source_ready and not (local_priority or local_retries) and self.notified_key is None and not waiting
+        if (source_ready and not local_priority and self.notified_key is None and not waiting
                 and (self.prefer_retained_resume or not window_work)):
             try:
                 with timing.phase('resume_requests'):
@@ -270,8 +278,8 @@ class MinuteCollectionMaintenance:
                 self.next_step = self.clock() + self.c['interval_seconds']
                 return
         if (source_ready or local_cache is not None) and window_work:
-            notified = self.notified_key if self.prefer_retry or not self.queued or local_retries else None
-            if local_retries or notified is not None or (ready_retries and not local_priority and (self.prefer_retry or not self.queued)):
+            notified = self.notified_key
+            if notified is not None or (retry_turn and (local_retries or (ready_retries and not local_priority))):
                 if notified is not None:
                     ready_at, key = self.retry_at[notified], notified
                 else:
@@ -310,6 +318,7 @@ class MinuteCollectionMaintenance:
                         if row['state'] == 'observed_complete' or self.producer.native_day_complete(query, grid):
                             self.producer.track_maintenance_day(query, pending=False)
                             self.rows[key] = dict(row, state='observed_complete')
+                            self.local_incomplete_counts.pop(key, None)
                             self.restored_days.discard(key)
                             self.next_step = self.clock()
                             timing.outcome = 'native_already_complete'
@@ -323,9 +332,16 @@ class MinuteCollectionMaintenance:
                         row = self.rows[key] = dict(row, local_source_count=count)
                         if complete or day == today:
                             timing.outcome = 'source_local_complete' if complete else 'source_local_incomplete'
-                            retry_seconds = (self.c['interval_seconds'] if symbol in self.priority_symbols
-                                             else self.c['retry_seconds'])
-                            if not complete:
+                            retry_seconds = self.c['retry_seconds']
+                            if complete:
+                                self.local_incomplete_counts.pop(key, None)
+                            else:
+                                # 当日重点缺口初查或发现新增分钟后，按采集节拍复查。
+                                previous_count = self.local_incomplete_counts.get(key)
+                                self.local_incomplete_counts[key] = count
+                                if (symbol in self.priority_symbols
+                                        and (previous_count is None or count > previous_count)):
+                                    retry_seconds = self.c['interval_seconds']
                                 timing.retry_ms = round(retry_seconds * 1000)
                             self.rows[key] = dict(row, state='recovered' if complete else 'recovery_pending',
                                        recovered_count=count if complete else None,
@@ -356,7 +372,9 @@ class MinuteCollectionMaintenance:
                 self.rows[key] = dict(row, state='recovered' if count else 'recovery_pending',
                            recovered_count=count or None,
                            recovery_status=recovery_status, recovery_observed_at=self.wall_clock())
-                if not count:
+                if count:
+                    self.local_incomplete_counts.pop(key, None)
+                else:
                     timing.retry_ms = round(self.c['retry_seconds'] * 1000)
                     self.retry_at[key] = self.clock() + self.c['retry_seconds']
                     if (self.notified_key is not None or (self.queued and self.completion is not None
@@ -431,6 +449,8 @@ class MinuteCollectionMaintenance:
                         observed_at=self.wall_clock(),  # 原Reader查询完成的本机epoch秒。
                         recovered_count=old.get('recovered_count') if restored else None,
                         local_source_count=old.get('local_source_count') if old else None)  # 本地实际有效数，独立于整日恢复。
+                    if state in ('recovered', 'observed_complete'):
+                        self.local_incomplete_counts.pop(key, None)
                     if state in ('missing', 'invalid_counters') and key not in self.queued and key not in self.retry_at:
                         if symbol in self.priority_symbols:
                             queue = current_recovery if local_cache is not None and day == today else self.priority_jobs

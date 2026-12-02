@@ -717,6 +717,125 @@ class RetainedResumeTests(unittest.TestCase):
         worker.step()
         self.assertEqual(worker.rows[key]['state'], 'recovered')
 
+    def test_local_priority_cache_backs_off_until_dat_grows(self):
+        worker, key = self.maintenance(lambda deadline: dict(state='idle'))
+        now = 100.
+        worker.clock = lambda: now
+        worker.wall_clock = lambda: datetime(
+            2026, 10, 22, 16, tzinfo=collection_maintenance.ZONE).timestamp()
+        worker.symbols = []
+        worker.c['local_qmt_dat_root'] = 'fixture'
+        worker.priority_symbols = {key[0]}
+        minute = 202610220931
+        worker.producer.base = SimpleNamespace(expected_minutes=lambda *args: list(range(minute, minute + 6)))
+        counts = iter((0, 0, 5, 6))
+        worker.producer.recover_local_day = lambda *args: next(counts)
+
+        for now, count, delay in ((100., 0, 1.), (101., 0, 60.), (161., 5, 1.)):
+            self.assertTrue(worker.step())
+            self.assertEqual(worker.rows[key]['local_source_count'], count)
+            self.assertEqual(worker.retry_at[key], now + delay)
+        now = 162.
+        self.assertTrue(worker.step())
+        self.assertEqual(worker.rows[key]['state'], 'recovered')
+        self.assertNotIn(key, worker.local_incomplete_counts)
+
+    def test_missing_today_priority_window_allows_other_maintenance_work(self):
+        calls = []
+
+        def resume(deadline):
+            calls.append('resume')
+            return dict(state='pending')
+
+        worker, routine = self.maintenance(resume)
+        now = 100.
+        worker.clock = lambda: now
+        worker.wall_clock = lambda: datetime(
+            2026, 10, 23, 16, tzinfo=collection_maintenance.ZONE).timestamp()
+        today = '2026-10-23'
+        stalled, other = ('SZSE.159780', today), ('SSE.510300', today)
+        worker.dates = (routine[1], today)
+        worker._days = lambda unused: worker.dates
+        worker.c['local_qmt_dat_root'] = 'fixture'
+        worker.c['batch_size'] = 1
+        worker.symbols = [stalled[0], other[0]]
+        worker.codes = {symbol: symbol for symbol in worker.symbols}
+        worker.priority_symbols = frozenset(worker.symbols)
+        worker.profile = {}
+        worker.reader = None
+        worker.cycle = 0
+        worker.priority_jobs.extend((stalled, other))
+        worker.queued.update((stalled, other))
+        worker.rows.update({key: dict(state='missing') for key in (stalled, other)})
+
+        def expected_minutes(symbol, day):
+            return [int(day.replace('-', '')) * 10000 + 931]
+
+        worker.producer.base = SimpleNamespace(expected_minutes=expected_minutes)
+        worker.producer.recover_local_day = lambda query, grid, root: int(
+            query['from'] == 202610230931 and query['exchange'] + '.' + query['code'] == other[0])
+
+        def recover_source(query, grid):
+            calls.append(query['from'])
+            return len(grid)
+
+        worker.producer.recover_source_day = recover_source
+        scans = []
+
+        class Reader:
+            def __init__(self, profile, selected):
+                scans.extend(selected.values())
+
+            def read_day(self, symbol, day, cutoff):
+                grid = expected_minutes(symbol, day)
+                return dict(expected_minutes=grid, missing_minutes=grid if (symbol, day) == stalled else [],
+                            unexpected_minutes=[], bars=[])
+
+            def close(self):
+                pass
+
+        with patch.object(collection_maintenance, 'CollectionMinuteReader', Reader):
+            for now in (100., 101., 102., 103., 104.):
+                self.assertTrue(worker.step())
+            self.assertEqual(worker.retry_at, {stalled: 161.})
+            now = 161.
+            self.assertTrue(worker.step(source_ready=False))
+        self.assertEqual(worker.retry_at, {stalled: 221.})
+        self.assertFalse(worker.queued)
+        self.assertEqual(worker.rows[other]['state'], 'recovered')
+        self.assertEqual(worker.rows[routine]['state'], 'recovered')
+        self.assertEqual(calls, ['resume', expected_minutes(*routine)[0]])
+        self.assertEqual(scans, [*worker.symbols, stalled[0]])
+
+    def test_due_local_retry_alternates_with_queued_windows(self):
+        worker, stalled = self.maintenance(lambda deadline: dict(state='idle'))
+        now = 100.
+        worker.clock = lambda: now
+        worker.wall_clock = lambda: datetime(
+            2026, 10, 22, 16, tzinfo=collection_maintenance.ZONE).timestamp()
+        worker.symbols = []
+        worker.c['local_qmt_dat_root'] = 'fixture'
+        worker.priority_symbols = {stalled[0]}
+        minute = 202610220931
+        worker.producer.base = SimpleNamespace(expected_minutes=lambda *args: list(range(minute, minute + 6)))
+        calls = []
+
+        def recover_local(query, grid, root):
+            symbol = query['exchange'] + '.' + query['code']
+            calls.append(symbol)
+            return calls.count(symbol) - 1 if symbol == stalled[0] else len(grid)
+
+        worker.producer.recover_local_day = recover_local
+        self.assertTrue(worker.step(source_ready=False))
+        queued = [('SSE.510300', stalled[1]), ('SSE.510500', stalled[1])]
+        worker.jobs.extend(queued)
+        worker.queued.update(queued)
+        worker.rows.update({key: dict(state='missing') for key in queued})
+        for now in (101., 102., 103., 104.):
+            self.assertTrue(worker.step(source_ready=False))
+        self.assertEqual(calls, [stalled[0], stalled[0], queued[0][0], stalled[0], queued[1][0]])
+        self.assertFalse(worker.queued)
+
     def test_lost_completion_reply_is_recovered_on_first_original_retry(self):
         def interrupted(*args):
             raise SourcePending('notification connection ended')
