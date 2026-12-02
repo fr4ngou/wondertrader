@@ -273,13 +273,26 @@ def _stop(path, control_id):
     return float(deadline)
 
 
+def _diagnostic_error(error):
+    """采集协议使用固定异常类别和 0–99999 的错误号，缺失值编码为 -。"""
+    kind = next(kind.__name__ for kind in (
+        PermissionError, FileNotFoundError, FileExistsError, TimeoutError, BrokenPipeError,
+        ConnectionError, OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError,
+        KeyError, TypeError, RuntimeError, Exception) if isinstance(error, kind))
+    try:
+        codes = (getattr(error, 'errno', None), getattr(error, 'winerror', None))
+    except Exception:
+        codes = (None, None)
+    errno, winerror = (str(code) if type(code) is int and 0 <= code <= 99999 else '-' for code in codes)
+    return kind, errno, winerror
+
+
 def _maintenance_diagnostic(stage, error=None):
     try:
         reason = ''
         if error is not None:
-            codes = (getattr(error, 'errno', None), getattr(error, 'winerror', None))
-            errno, winerror = (str(code) if type(code) is int and 0 <= code <= 99999 else '-' for code in codes)
-            reason = f' {type(error).__name__} {errno} {winerror}'
+            kind, errno, winerror = _diagnostic_error(error)
+            reason = f' {kind} {errno} {winerror}'
         print(f'GH_MINUTE_MAINTENANCE {stage}{reason}', file=sys.stderr, flush=True)
     except (OSError, ValueError):
         pass
@@ -339,15 +352,12 @@ def serve(configuration, configuration_sha256, control_directory, control_id):
             if content is not None:
                 last_maintenance_content = content
         except Exception as exception:
-            kind = next(kind.__name__ for kind in (PermissionError, FileNotFoundError, TimeoutError, OSError,
-                        ValueError, TypeError, RuntimeError, Exception) if isinstance(exception, kind))
-            failure = (kind, getattr(exception, 'winerror', None), getattr(exception, 'errno', None))
+            failure = _diagnostic_error(exception)
             if projection_errors.get(name) == failure:
                 return
             projection_errors[name] = failure
-            kind, winerror, errno = failure
-            numbers = (str(code) if type(code) is int and 0 <= code <= 99999 else '-' for code in (winerror, errno))
-            message = ' '.join((name, 'failed', kind, *numbers))
+            kind, errno, winerror = failure
+            message = f'{name} failed {kind} {winerror} {errno}'
         else:
             if projection_errors.pop(name, None) is None:
                 return
