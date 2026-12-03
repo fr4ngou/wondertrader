@@ -6,6 +6,8 @@ import re
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
+import httpx
+
 from .. import etf_flow
 from .common import closes, number, read_rows, task, window
 
@@ -73,11 +75,36 @@ def szse_shares(http, first, last):
     return result
 
 
+def fetch_pdf(http, url, chunk_size=262_144):
+    """获取中证日报 PDF，完整读取超时时改用 HTTP Range 分片续传。"""
+    headers = {'Referer': 'https://www.csindex.com.cn/'}
+    try:
+        return http.get_bytes(url, headers=headers)
+    except httpx.TimeoutException:
+        buf = bytearray()
+        start = 0
+        total = None
+        while total is None or start < total:
+            response = http.get_response(
+                url, headers={**headers, 'Range': f'bytes={start}-{start + chunk_size - 1}'})
+            if response.status_code == 200 and start == 0:
+                return response.content
+            if response.status_code != 206 or not response.content:
+                raise ValueError(f'中证日报分片下载失败 HTTP {response.status_code}')
+            match = re.search(r'bytes\s+\d+-\d+/(\d+)', response.headers.get('Content-Range', ''))
+            if not match:
+                raise ValueError('中证日报分片响应缺少总长度')
+            total = int(match[1])
+            buf.extend(response.content)
+            start += len(response.content)
+        return bytes(buf)
+
+
 def free_float_cap(http, day):
     """从同一交易日的中证日报读取沪深300自由流通市值，转换为元。"""
     from pypdf import PdfReader
 
-    raw = http.get_bytes(CSI_REPORT.format(day.replace('-', '')), headers={'Referer': 'https://www.csindex.com.cn/'})
+    raw = fetch_pdf(http, CSI_REPORT.format(day.replace('-', '')))
     report = PdfReader(BytesIO(raw))
     summary, matrix = (report.pages[index].extract_text(extraction_mode='layout') for index in (0, 1))
     year, month, dom = map(int, day.split('-'))

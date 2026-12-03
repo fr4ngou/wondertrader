@@ -299,3 +299,33 @@ def test_eastmoney_quote_has_public_referer():
     with SimpleHttpClient(transport=httpx.MockTransport(respond)) as client:
         rows = common.eastmoney_quotes(client, 'sh512880', '2026-12-03', '2026-12-03', adjusted=True)
     assert rows[0]['close'] == 1.29
+
+
+def test_csindex_pdf_falls_back_to_range_chunks_on_timeout():
+    """完整读取中证日报超时时自动切换 HTTP Range 分片下载。"""
+    from guanheng_app.observation.tasks.etf_and_cap import CSI_REPORT, fetch_pdf
+
+    payload = b'%PDF-1.4\n' + (b'0123456789abcdef' * 3)
+    range_headers = []
+
+    def respond(request):
+        rng = request.headers.get('Range')
+        if rng is None:
+            raise httpx.ReadTimeout('read timed out', request=request)
+        range_headers.append(rng)
+        assert rng.startswith('bytes=')
+        start_str, end_str = rng[6:].split('-')
+        start = int(start_str)
+        end = min(int(end_str), len(payload) - 1)
+        chunk = payload[start:end + 1]
+        return httpx.Response(
+            206,
+            content=chunk,
+            headers={'Content-Range': f'bytes {start}-{start + len(chunk) - 1}/{len(payload)}'},
+        )
+
+    url = CSI_REPORT.format('20261202')
+    with SimpleHttpClient(transport=httpx.MockTransport(respond)) as client:
+        got = fetch_pdf(client, url, chunk_size=16)
+    assert got == payload
+    assert range_headers == ['bytes=0-15', 'bytes=16-31', 'bytes=32-47', 'bytes=48-63']

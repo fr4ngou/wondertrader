@@ -43,6 +43,10 @@ class SimpleHttpClient:
                     raise
             sleep(0.25 * 2 ** attempt)
 
+    def get_response(self, url, **kwargs):
+        """返回完整响应对象，供分片下载读取状态码和范围头。"""
+        return self._request("GET", url, **kwargs)
+
     def get_bytes(self, url, **kwargs):
         """返回本次响应的原始字节供任务解析。"""
         return self._request("GET", url, **kwargs).content
