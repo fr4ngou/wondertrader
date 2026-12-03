@@ -1,7 +1,7 @@
 """全 A 日线支持本地日分区和独立公开采集。"""
 
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import suppress
 from datetime import date, datetime, timezone
 import json
@@ -199,27 +199,36 @@ def _ensure_cached_days(http, config, store, days, *, require_bse=True, errors=N
             except Exception as error:
                 local_errors.append(f'北交所历史日线 {error}')
 
-    timeout = max(120, config.request_timeout_sec * 4)
+    timeout = max(180, config.request_timeout_sec * 6)
     if need_shsz:
         with ThreadPoolExecutor(max_workers=min(3, len(need_shsz))) as pool:
-            futures = {day: pool.submit(_fetch_one_day, day, timeout) for day in need_shsz}
-            for day, future in futures.items():
+            futures = {pool.submit(_fetch_one_day, day, timeout): day for day in need_shsz}
+            for future in as_completed(futures):
+                day = futures[future]
                 try:
-                    ready[day] = future.result()
+                    rows = future.result()
                 except Exception as error:
                     local_errors.append(f'{day} BaoStock {error}')
+                    continue
+                with _day_lock(day):
+                    if require_bse and bse:
+                        present = {row['code'] for row in rows}
+                        extra = bse_quotes.get(day, {})
+                        if extra:
+                            rows = [*rows, *(row for code, row in extra.items() if code not in present)]
+                    ready[day] = rows
+                    _write_cached_day(store, day, rows)
 
-    for day in sorted(set(need_shsz) | set(need_bse)):
+    for day in sorted(set(need_bse) - set(need_shsz)):
         rows = ready.get(day)
         if not rows:
             continue
         with _day_lock(day):
-            if require_bse and bse:
-                present = {row['code'] for row in rows}
-                extra = bse_quotes.get(day, {})
-                if extra:
-                    rows = [*rows, *(row for code, row in extra.items() if code not in present)]
-                    ready[day] = rows
+            present = {row['code'] for row in rows}
+            extra = bse_quotes.get(day, {})
+            if extra:
+                rows = [*rows, *(row for code, row in extra.items() if code not in present)]
+                ready[day] = rows
             _write_cached_day(store, day, rows)
 
     return shsz, bse, ready

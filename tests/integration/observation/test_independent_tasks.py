@@ -374,3 +374,22 @@ def test_reconstruct_qfq_and_shared_daily_cache(tmp_path, monkeypatch):
                                  store=store)
     assert errors == []
     assert seen == [(day, 3, 3, 'BaoStock')]
+
+
+def test_closes_falls_back_to_sina_when_tencent_501_and_eastmoney_disconnect():
+    """腾讯返回 501 且东财断连时，未复权收盘价自动回退新浪日线。"""
+    def respond(request):
+        url = str(request.url).split('?')[0]
+        if url == common.TENCENT:
+            return httpx.Response(501)
+        if url == common.EASTMONEY_KLINE:
+            raise httpx.RemoteProtocolError('Server disconnected without sending a response.', request=request)
+        assert url == common.SINA_KLINE
+        return httpx.Response(200, json=[
+            {'day': '2026-12-02', 'open': '4.1', 'high': '4.2', 'low': '4.0', 'close': '4.151', 'volume': '100'},
+            {'day': '2026-12-03', 'open': '4.1', 'high': '4.2', 'low': '4.0', 'close': '4.129', 'volume': '120'},
+        ])
+
+    with SimpleHttpClient(transport=httpx.MockTransport(respond)) as client:
+        prices = common.closes(client, 'sh510300', '2026-12-02', '2026-12-03', adjusted=False)
+    assert prices == {'2026-12-02': 4.151, '2026-12-03': 4.129}

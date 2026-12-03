@@ -11,6 +11,7 @@ from ..task_runner import TaskResult, TaskSpec
 
 TENCENT = 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get'
 EASTMONEY_KLINE = 'https://push2his.eastmoney.com/api/qt/stock/kline/get'
+SINA_KLINE = 'https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData'
 
 
 def read_rows(store, identity):
@@ -107,15 +108,41 @@ def eastmoney_quotes(http, symbol, first, last, *, adjusted=False):
     return result
 
 
+def sina_quotes(http, symbol, first, last):
+    """读取新浪普通日线作为未复权行情的第三通道兜底。"""
+    packet = http.get_json(SINA_KLINE, params=dict(symbol=symbol, scale='240', ma='no', datalen='320'))
+    rows = []
+    if isinstance(packet, list):
+        for item in packet:
+            day = str(item.get('day') or '')
+            if first <= day <= last:
+                rows.append(dict(
+                    date=day,
+                    open=number(item.get('open')),
+                    close=number(item.get('close')),
+                    high=number(item.get('high')),
+                    low=number(item.get('low')),
+                    provider_volume=number(item.get('volume')),
+                ))
+    if not rows:
+        raise ValueError(f'新浪日线 {symbol} 缺少 {first} 至 {last} 数据')
+    return rows
+
+
 def closes(http, symbol, first, last, *, adjusted=False):
-    """提取可用于估值或收益计算的公开收盘价。"""
+    """提取可用于估值或收益计算的公开收盘价，腾讯与东财均异常时回退新浪未复权日线。"""
     try:
         rows = quotes(http, symbol, first, last, adjusted=adjusted)
     except (ValueError, KeyError, httpx.HTTPError) as primary:
         try:
             rows = eastmoney_quotes(http, symbol, first, last, adjusted=adjusted)
         except Exception as backup:
-            raise ValueError(f'{primary}；备用源 {backup}') from backup
+            if adjusted or not symbol.startswith(('sh', 'sz', 'bj')):
+                raise ValueError(f'{primary}；备用源 {backup}') from backup
+            try:
+                rows = sina_quotes(http, symbol, first, last)
+            except Exception as third:
+                raise ValueError(f'{primary}；东财 {backup}；新浪 {third}') from third
     return {row['date']: row['close'] for row in rows if row['close'] and row['close'] > 0}
 
 
