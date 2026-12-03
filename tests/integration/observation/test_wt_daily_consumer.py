@@ -14,7 +14,7 @@ from guanheng_app.observation.contracts import ObservationError
 from guanheng_app.observation.data_repair import _coverage
 from guanheng_app.observation.publication import adopt_snapshot
 from guanheng_app.observation.refresh_models import source_window
-from guanheng_app.observation.runtime import build_reader
+from guanheng_app.observation.runtime import build_legacy_reader as build_reader
 from guanheng_app.observation.schedule_policy import source_as_of
 from guanheng_app.observation.source_fetch import CollectionBudget,SourceFailure
 from guanheng_app.observation.storage import digest,encode

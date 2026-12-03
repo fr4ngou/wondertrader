@@ -16,8 +16,8 @@ for relative in ('apps/guanheng','connectors/qmt_shm/host','connectors/qmt_shm/a
     path=str(ROOT/relative)
     if path not in sys.path:sys.path.insert(0,path)
 
-from guanheng_app.observation.source_fetch import CollectionBudget,SourceFailure
-from guanheng_app.observation.storage import ContentStore
+from integrations.guanheng.obs_compat.source_fetch import CollectionBudget,SourceFailure
+from integrations.guanheng.obs_compat.storage import ContentStore
 from guanheng_qmt_shm import bound
 from guanheng_qmt_shm_agent.control_messages import host_binding
 from guanheng_qmt_shm_agent.protocol import canonical,decode

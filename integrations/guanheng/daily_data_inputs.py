@@ -130,9 +130,9 @@ def _prepared_update_descriptor(path):
 
 def prepare_report_inputs(configuration, day, directory, *, deadline, cancelled):
     """独立报表线程写原任务的准备日志，不接触行情连接、INDEX 或 CURRENT。"""
-    from guanheng_app.observation.calendars import official_calendar
-    from guanheng_app.observation.source_fetch import BoundedContentStore, CollectionBudget, Fetcher
-    from guanheng_app.observation.storage import ContentStore
+    from integrations.guanheng.obs_compat.calendars import official_calendar
+    from integrations.guanheng.obs_compat.source_fetch import BoundedContentStore, CollectionBudget, Fetcher
+    from integrations.guanheng.obs_compat.storage import ContentStore
     from .market_supplement_capture import collect_supplement, prior_supplement_catalogs
 
     root = Path(directory).absolute()
@@ -201,8 +201,8 @@ def prepare_update(configuration, day, directory, *, deadline, cancelled=lambda:
     from .day_facts_prepare import extend_facts_catalog
     from .source_history_transport import BoundHistorySource
     from .daily_data_stages import prepare_directory
-    from guanheng_app.observation.storage import ContentStore, SnapshotRepository
-    from guanheng_app.observation.source_fetch import Fetcher, CollectionBudget, BoundedContentStore
+    from integrations.guanheng.obs_compat.storage import ContentStore, SnapshotRepository
+    from integrations.guanheng.obs_compat.source_fetch import Fetcher, CollectionBudget, BoundedContentStore
     from .daily_batch_source import DailyBatchAnalysisSource
     from guanheng_qmt_shm.market_daily_preparation import MarketDailyPreparation
 
@@ -372,7 +372,7 @@ def prepare_update(configuration, day, directory, *, deadline, cancelled=lambda:
             identity_report_url=identity_report_url)
         if 'supplement_facts' in inputs:
             from .market_supplement_capture import collect_supplement, prior_supplement_catalogs
-            from guanheng_app.observation.calendars import official_calendar
+            from integrations.guanheng.obs_compat.calendars import official_calendar
             calendar = _load(template['calendar'])
             calendar_rows, _ = official_calendar(calendar)
             supplement_previous = prior_supplement_catalogs(supplement_previous, configuration['directory'],
@@ -409,7 +409,7 @@ def prepare_update(configuration, day, directory, *, deadline, cancelled=lambda:
     adopted = None
     seed = None
     if not capture_request.exists():
-        from guanheng_app.observation.calendars import official_calendar
+        from integrations.guanheng.obs_compat.calendars import official_calendar
         calendar = _load(template['calendar'])
         calendar_rows, _ = official_calendar(calendar)
         first = datetime.strptime(inputs['cache_from'], '%Y%m%d').date().isoformat()

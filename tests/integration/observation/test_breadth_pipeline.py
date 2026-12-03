@@ -15,7 +15,8 @@ from guanheng_app.observation.collection_config import validate_configuration
 from guanheng_app.observation.contracts import ObservationError,SeriesQuery
 from guanheng_app.observation.metadata import asset_contract
 from guanheng_app.observation.publication import adopt_snapshot
-from guanheng_app.observation.runtime import build_reader
+from guanheng_app.observation.simple_store import migrate_legacy_root
+from guanheng_app.observation.runtime import build_legacy_reader as build_reader
 from guanheng_app.observation.source_fetch import CollectionBudget,SourceFailure
 from guanheng_app.observation.stock_partitions import extend_daily_partitions
 from guanheng_app.observation.storage import digest,encode
@@ -105,12 +106,14 @@ class RecordedClient:
 def test_recorded_provider_first_publish_actual_http_and_legacy_mode(tmp_path,monkeypatch):
     from guanheng_app.observation import providers
     monkeypatch.setattr(providers,'BaostockClient',RecordedClient)
-    reader=reader_at(tmp_path);publish(reader,empty())
+    reader=reader_at(tmp_path/'legacy');publish(reader,empty())
     config=configuration();validate_configuration(config)
     result=refresh(reader,config,as_of=DAY,deadline=monotonic()+15,fetcher_factory=RecordedFetcher)
     assert result['status']=='success' and result['sdk_requests']==3
     catalog=reader.catalog();assert {row['id'] for row in catalog['datasets']}==set(METRICS)|{'msi.shsz','breadth.thrust.shsz'}
-    app=create_app(ConsoleSettings(observation_root=str(tmp_path)))
+    destination=tmp_path/'simple'
+    migrate_legacy_root(tmp_path/'legacy',destination)
+    app=create_app(ConsoleSettings(observation_root=str(destination)))
     with TestClient(app) as client:
         page=client.get('/v1/ui/market-observation/series',params=dict(metric_id='turnover.gt5.shsz')).json()
         assert page['rows'][0]['turnover_gt5_pct']==40
@@ -154,14 +157,13 @@ def test_archive_preserves_original_capture_times_across_roots_and_http(tmp_path
         assert adopted['assets'][key]==asset
         assert target.objects.get(asset['capture_id'])==source.objects.get(asset['capture_id'])
         assert asset['capture_id'] in adopted['datasets']['trin.shsz']['parents']
-    app=create_app(ConsoleSettings(observation_root=str(tmp_path/'target')))
+    destination=tmp_path/'simple'
+    migrate_legacy_root(tmp_path/'target',destination)
+    app=create_app(ConsoleSettings(observation_root=str(destination)))
     with TestClient(app) as client:
-        response=client.get('/v1/market-observation/lineage/capture-0-stock_daily_batch')
+        response=client.get('/v1/market-observation/series',params=dict(metric_id='trin.shsz'))
         assert response.status_code==200
-        provenance=response.json()
-        assert provenance['retrieved_at']=='2026-10-29T08:02:00+00:00'
-        assert provenance['ingested_at']=='2026-10-29T08:03:00+00:00'
-        assert provenance['available_at'] is None
+        assert response.json()['rows'][0]['trin']==2
     assert app.state.shutdown_complete and app.state.reader.live_threads==0
 
 

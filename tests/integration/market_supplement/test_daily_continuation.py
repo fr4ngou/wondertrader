@@ -68,7 +68,7 @@ def test_pending_day_rolls_to_next_day_with_successful_facts_preserved(tmp_path,
     fetches=[];published=[];clocks=0
     objects=ContentStore(config['raw_store'])
     def calendar(value):return [dict(date=d,is_open=1) for d in DAYS],None
-    monkeypatch.setattr('guanheng_app.observation.calendars.official_calendar',calendar)
+    monkeypatch.setattr('integrations.guanheng.obs_compat.calendars.official_calendar',calendar)
     def prepare(configuration,day,directory,**kwargs):
         work=Path(directory);work.mkdir(exist_ok=True)
         _save(work/'INPUTS.json',dict(configuration=configuration,day=day,previous_requests=kwargs['previous_requests']))
@@ -105,7 +105,7 @@ def test_pending_day_rolls_to_next_day_with_successful_facts_preserved(tmp_path,
 
 
 def test_source_date_at_1530_is_shared_with_daily_owner(monkeypatch):
-    monkeypatch.setattr('guanheng_app.observation.calendars.official_calendar',
+    monkeypatch.setattr('integrations.guanheng.obs_compat.calendars.official_calendar',
         lambda config:([dict(date=d,is_open=1) for d in DAYS],None))
     calendar=dict(coverage_start=DAYS[0],coverage_end=DAYS[-1])
     assert service.target_date(calendar,datetime.fromisoformat(DAYS[1]+'T15:29:59+08:00'))==DAYS[0]
@@ -178,14 +178,11 @@ def test_observation_request_wakes_published_daily_service_and_reuses_index(tmp_
 
 
 @pytest.mark.parametrize('input_stage', ['fresh', 'started', 'request_frozen'])
-def test_manual_http_request_during_price_phase_gets_a_single_qualified_receipt(tmp_path, monkeypatch, input_stage):
+def test_manual_legacy_request_during_price_phase_gets_a_single_qualified_receipt(tmp_path, monkeypatch, input_stage):
     from concurrent.futures import ThreadPoolExecutor
     from datetime import timezone
-    from fastapi.testclient import TestClient
-    from guanheng_app.app import create_app
     from guanheng_app.observation import data_repair
-    from guanheng_app.observation.runtime import build_reader
-    from guanheng_app.settings import ConsoleSettings
+    from guanheng_app.observation.runtime import build_legacy_reader as build_reader
 
     config, *_ = owner_fixture(tmp_path)
     config['inputs'].pop('supplement_facts')
@@ -230,59 +227,54 @@ def test_manual_http_request_during_price_phase_gets_a_single_qualified_receipt(
                 deadline=time.monotonic()+10,cancelled=lambda:False,
                 refresh=lambda *args, **kwargs:dict(status='success'),market_client_factory=None)
 
-    app = create_app(settings=ConsoleSettings(observation_root=str(repo.root)))
-    with TestClient(app,client=('127.0.0.1',1234),base_url='http://127.0.0.1') as client:
-        path = '/v1/ui/market-observation'
-        headers = {'origin':'http://127.0.0.1','sec-fetch-site':'same-origin'}
-        manual = []
+    manual = []
 
-        def prices(*args, **kwargs):
-            assert client.get(path+'/updates').json()['data_repair']['state'] == 'complete'
-            response = client.post(path+'/data-repair',headers=headers)
-            assert response.status_code == 202
-            job = response.json()
-            assert job['trigger'] == 'manual' and job['id'] != previous['id']
-            manual.append(job['id'])
-            assert client.post(path+'/data-repair',headers=headers).json()['id'] == job['id']
-            repair_once()
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                assert pool.submit(kwargs['cancelled']).result(timeout=5) is False
-            assert 'wt_receipt' not in repo.data_repair()
-            assert kwargs['cancelled']() is False
-            receipt = client.get(path+'/updates').json()['data_repair'].get('wt_receipt')
-            if attach:
-                assert receipt['state'] == 'running' and receipt['phase'] == 'price_first'
-            else:
-                assert receipt is None
-            return dict(current_sha256='a'*64,price_result=dict(path='synthetic',sha256='b'*64),
-                        continuation_required=False,auxiliary_observation_date=DAYS[0])
-
-        def prepare(_configuration, date, directory, **kwargs):
-            assert input_stage != 'request_frozen'
-            assert repo.data_repair().get('wt_receipt',{}).get('phase') == ('inputs' if attach else None)
-            return write(Path(directory)/'UPDATE.json',dict(day=date))
-
-        def publish(*args, **kwargs):
-            kwargs['on_stage']('snapshot')
-            assert repo.data_repair().get('wt_receipt',{}).get('phase') == ('snapshot' if attach else None)
-            if attach:
-                rows['market'].append(dict(date=day))
-            return dict(current_sha256='e'*64)
-
-        monkeypatch.setattr('integrations.guanheng.daily_price_refresh.price_refresh', prices)
-        monkeypatch.setattr(service, 'prepare_update', prepare)
-        monkeypatch.setattr(service, 'run_update', publish)
-        control = str(uuid4())
-        service.serve(descriptor,tmp_path/control,control,once=True,as_of=day,clock=lambda:now)
+    def prices(*args, **kwargs):
+        assert repo.data_repair()['state'] == 'complete'
+        # WT 和旧观察调度器继续通过同一个目录交换补齐命令。
+        job = repo.request_data_repair('manual')
+        assert job['trigger'] == 'manual' and job['id'] != previous['id']
+        manual.append(job['id'])
+        assert repo.request_data_repair('manual')['id'] == job['id']
+        repair_once()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(kwargs['cancelled']).result(timeout=5) is False
+        assert 'wt_receipt' not in repo.data_repair()
+        assert kwargs['cancelled']() is False
+        receipt = repo.data_repair().get('wt_receipt')
         if attach:
-            repair_once()
-        settled = client.get(path+'/updates').json()['data_repair']
-        assert settled['id'] == manual[0]
-        if attach:
-            assert settled['state'] == 'complete' and settled['items'][0]['missing_count'] == 0
-            assert settled['wt_receipt']['state'] == 'published' and 'phase' not in settled['wt_receipt']
+            assert receipt['state'] == 'running' and receipt['phase'] == 'price_first'
         else:
-            assert settled['state'] == 'running' and 'wt_receipt' not in settled
+            assert receipt is None
+        return dict(current_sha256='a'*64,price_result=dict(path='synthetic',sha256='b'*64),
+                    continuation_required=False,auxiliary_observation_date=DAYS[0])
+
+    def prepare(_configuration, date, directory, **kwargs):
+        assert input_stage != 'request_frozen'
+        assert repo.data_repair().get('wt_receipt',{}).get('phase') == ('inputs' if attach else None)
+        return write(Path(directory)/'UPDATE.json',dict(day=date))
+
+    def publish(*args, **kwargs):
+        kwargs['on_stage']('snapshot')
+        assert repo.data_repair().get('wt_receipt',{}).get('phase') == ('snapshot' if attach else None)
+        if attach:
+            rows['market'].append(dict(date=day))
+        return dict(current_sha256='e'*64)
+
+    monkeypatch.setattr('integrations.guanheng.daily_price_refresh.price_refresh', prices)
+    monkeypatch.setattr(service, 'prepare_update', prepare)
+    monkeypatch.setattr(service, 'run_update', publish)
+    control = str(uuid4())
+    service.serve(descriptor,tmp_path/control,control,once=True,as_of=day,clock=lambda:now)
+    if attach:
+        repair_once()
+    settled = repo.data_repair()
+    assert settled['id'] == manual[0]
+    if attach:
+        assert settled['state'] == 'complete' and settled['items'][0]['missing_count'] == 0
+        assert settled['wt_receipt']['state'] == 'published' and 'phase' not in settled['wt_receipt']
+    else:
+        assert settled['state'] == 'running' and 'wt_receipt' not in settled
 
 
 def test_new_observation_request_waits_through_failed_frozen_update(tmp_path, monkeypatch):
@@ -387,11 +379,8 @@ def test_overtaken_observation_receipt_retires_its_running_phase(tmp_path, monke
 
 
 def test_manual_observation_request_revises_partial_wt_snapshot_and_fills_gap(tmp_path,monkeypatch):
-    from fastapi.testclient import TestClient
-    from guanheng_app.app import create_app
     from guanheng_app.observation import data_repair, etf_flow
-    from guanheng_app.observation.runtime import build_reader
-    from guanheng_app.settings import ConsoleSettings
+    from guanheng_app.observation.runtime import build_legacy_reader as build_reader
     from integrations.guanheng.market_generation import read_generation
     from integrations.guanheng_market_client.exchange_calendar import digest, encode
     from test_daily_owner import patch_owner_dependencies
@@ -435,13 +424,8 @@ def test_manual_observation_request_revises_partial_wt_snapshot_and_fills_gap(tm
         startup = repository.request_data_repair('startup')
         startup.update(state='complete')
         repository.record_data_repair(startup,lease=lease)
-        app = create_app(settings=ConsoleSettings(observation_root=str(repository.root)))
-        with TestClient(app,client=('127.0.0.1',1234),base_url='http://127.0.0.1') as client:
-            response = client.post('/v1/ui/market-observation/data-repair',
-                                   headers={'origin':'http://127.0.0.1','sec-fetch-site':'same-origin'})
-        assert response.status_code==202,response.json()
-        job = repository.data_repair()
-        assert job['trigger']=='manual' and job['id']==response.json()['id']
+        job = repository.request_data_repair('manual')
+        assert job['trigger']=='manual' and job['id']!=startup['id']
         data_repair.repair(reader,observation_config,job,now,lease=lease,deadline=time.monotonic()+10,
             cancelled=lambda:False,market_client_factory=None,
             refresh=lambda *args,**kwargs:dict(sources=[dict(requested_end=day,status='partial')]))
@@ -527,7 +511,7 @@ def test_partial_refresh_once_after_0900_next_civil_day(tmp_path,monkeypatch):
     descriptor=write(tmp_path/'daily.json',config)
     control_id=str(uuid4());(tmp_path/'controls').mkdir();control=tmp_path/'controls'/control_id
     objects=ContentStore(config['raw_store']);published=[];clocks=0;attempts=[]
-    monkeypatch.setattr('guanheng_app.observation.calendars.official_calendar',
+    monkeypatch.setattr('integrations.guanheng.obs_compat.calendars.official_calendar',
         lambda value:([dict(date=d,is_open=1) for d in DAYS],None))
     def prepare(configuration,day,directory,**kwargs):
         attempts.append(day);root=Path(directory);root.mkdir(exist_ok=True)
@@ -569,7 +553,7 @@ def test_supplement_pending_read_slots_join_original_discovery(tmp_path):
 @pytest.mark.parametrize('report_queue', [False, True])
 def test_price_first_current_survives_public_source_timeout(tmp_path,monkeypatch,report_queue):
     """原价格发布边界先成功，随后公共预算超时只使完整任务失败，价格CURRENT保持。"""
-    from guanheng_app.observation.source_fetch import SourceFailure
+    from integrations.guanheng.obs_compat.source_fetch import SourceFailure
     config,*_=owner_fixture(tmp_path)
     config['inputs']['supplement_facts']['required']=False
     if report_queue:

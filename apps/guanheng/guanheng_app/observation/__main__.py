@@ -8,7 +8,7 @@ from time import monotonic
 
 from .contracts import ObservationError
 from .publication import adopt_snapshot, validate_manifest
-from .runtime import build_reader
+from .runtime import build_legacy_reader as build_reader
 from .storage import MANIFEST_BYTES
 
 

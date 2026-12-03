@@ -123,7 +123,7 @@ def _index_amounts(records, first, last):
 def _collect_index_turnover(days, policy, fetch, objects, record_batch, *, deadline, cancelled, environ):
     """当前交易日和历史共用此原件批次，按年度上限分片。"""
     from .stock_cross_section import query_bigquant
-    from guanheng_app.observation.source_fetch import SourceFailure
+    from integrations.guanheng.obs_compat.source_fetch import SourceFailure
 
     reasons = {}
     for part in reversed(_proxy_partitions(days, dict(max_rows=366, max_calendar_days=366))):
@@ -384,7 +384,7 @@ def _collect_supplement(plan, day, calendar_dates, directory, *, objects, fetch,
     返回固定目录descriptor；required缺项抛SupplementPending，UPDATE尚不冻结。
     """
     from guanheng_qmt_shm.read_retention_client import RetainedReadClient
-    from guanheng_app.observation.source_fetch import SourceFailure
+    from integrations.guanheng.obs_compat.source_fetch import SourceFailure
     from ..guanheng_market_client.supplement_facts import validate_supplement_catalog, validate_source_proof
     from .market_supplement_sources import (
         collect_external, gov10y_history, ipo_proceeds_history, margin_purchase_history, margin_summary_history,

@@ -12,7 +12,7 @@ from guanheng_app.managed_local_process import _require,_path,_sha,_read,_json,_
 from guanheng_app.thread_owner import ThreadOwner
 from guanheng_app.observation_process import load_service_configuration
 from guanheng_app.observation.collection_config import load_configuration
-from guanheng_app.observation.runtime import build_reader,market_client_factory
+from guanheng_app.observation.runtime import build_legacy_reader as build_reader,market_client_factory
 from guanheng_app.observation.scheduler import run
 from guanheng_app.observation.storage import encode
 from guanheng_app.observation.contracts import ObservationError

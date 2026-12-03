@@ -85,10 +85,10 @@ def patch_owner_dependencies(monkeypatch,config,pool,facts,original_request):
         value=QmtTransport();transports.append(value);return value
     def public_packet(reader,fetch,source,day,**kwargs):
         sha=reader.objects.put(encode(pool));return dict(universe=dict(sha256=sha)),deepcopy(facts)
-    monkeypatch.setattr('guanheng_app.observation.source_fetch.Fetcher',make_fetch)
+    monkeypatch.setattr('integrations.guanheng.obs_compat.source_fetch.Fetcher',make_fetch)
     monkeypatch.setattr('integrations.guanheng.source_history_transport.BoundHistorySource',make_transport)
     monkeypatch.setattr('integrations.guanheng.day_facts_capture.capture_day_facts',public_packet)
-    monkeypatch.setattr('guanheng_app.observation.calendars.official_calendar',lambda c:([dict(date=d,is_open=1) for d in DAYS],None))
+    monkeypatch.setattr('integrations.guanheng.obs_compat.calendars.official_calendar',lambda c:([dict(date=d,is_open=1) for d in DAYS],None))
     monkeypatch.setattr('guanheng_qmt_shm.analysis_batch_source.read_capture',lambda p:dict(request=original_request))
     monkeypatch.setattr('integrations.guanheng.security_reference.SecurityReference',ReferenceStub)
     monkeypatch.setattr('guanheng_qmt_shm.market_daily_cache.assess',lambda p:dict(full_coverage=True))
@@ -337,8 +337,8 @@ def test_required_pending_then_real_owner_publish_and_http_sdk(tmp_path,monkeypa
                                                  include_shsz_valuation=True)['data']
         assert 'shsz_valuation' not in previous
         from guanheng_app.observation import wt_shsz_pb
-        from guanheng_app.observation.source_fetch import CollectionBudget
-        from guanheng_app.observation.runtime import build_reader
+        from integrations.guanheng.obs_compat.source_fetch import CollectionBudget
+        from guanheng_app.observation.runtime import build_legacy_reader as build_reader
         from types import SimpleNamespace
         monkeypatch.setattr('guanheng_app.observation.wt_shsz_pb.official_calendar',
                             lambda *_args, **_kwargs: ([dict(date=d, is_open=1) for d in DAYS], None))
@@ -410,7 +410,7 @@ def test_input_owner_closes_sources_when_qmt_binding_unresolved(tmp_path,monkeyp
 
 def test_optional_supplement_public_budget_timeout_keeps_latest_and_publishes(tmp_path,monkeypatch):
     """旧缺口耗尽公共预算后仍发布已得最新事实；原owner总D继续有效。"""
-    from guanheng_app.observation.source_fetch import SourceFailure
+    from integrations.guanheng.obs_compat.source_fetch import SourceFailure
     config,pool,facts,original_request=owner_fixture(tmp_path)
     config['inputs']['supplement_facts']=plan(('etf_total_shares','SSE.510300'),
         ('margin_balance','CN.MARGIN_REPORT'),required=False)
@@ -424,7 +424,7 @@ def test_optional_supplement_public_budget_timeout_keeps_latest_and_publishes(tm
     created=[]
     def make_fetch(*args,**kwargs):
         result=TimeoutOld();created.append(result);return result
-    monkeypatch.setattr('guanheng_app.observation.source_fetch.Fetcher',make_fetch)
+    monkeypatch.setattr('integrations.guanheng.obs_compat.source_fetch.Fetcher',make_fetch)
     descriptor=inputs.prepare_update(config,DAYS[-1],tmp_path/'inputs',deadline=time.monotonic()+20)
     request=json.loads(Path(descriptor['path']).read_bytes())
     result=update.run_update(request,tmp_path/'update',deadline=time.monotonic()+20)

@@ -9,158 +9,6 @@
     "tools/native_support/process_startup.py": "scripts/native_support/process_startup.py"
   },
   "members": {
-    "guanheng_app/__init__.py": {
-      "sha256": "31b6215d4101eee3d6722669a294007a2d891453a2bb6df269de96d8ad680f20",
-      "source": "apps/guanheng/guanheng_app/__init__.py"
-    },
-    "guanheng_app/managed_local_process.py": {
-      "sha256": "a6d26ecc0a4d956331a3bf5ace500ab1d445f26d1978978e70e1c8f370413fd3",
-      "source": "apps/guanheng/guanheng_app/managed_local_process.py"
-    },
-    "guanheng_app/observation/__init__.py": {
-      "sha256": "1d474cdabad79d1f2228f3619e8b6a529816ac2879eac534ddbbfc9253b91ea5",
-      "source": "apps/guanheng/guanheng_app/observation/__init__.py"
-    },
-    "guanheng_app/observation/admission.py": {
-      "sha256": "896f0c882046b53c1efdcfef13cd5aaf59d3eef3f97f6cc4c6f409f2e2f739d3",
-      "source": "apps/guanheng/guanheng_app/observation/admission.py"
-    },
-    "guanheng_app/observation/ashare_pool.py": {
-      "sha256": "b88f76696d1dbd44023adb32582f4db1554e79c66bbdedcbce5726a93f6696ab",
-      "source": "apps/guanheng/guanheng_app/observation/ashare_pool.py"
-    },
-    "guanheng_app/observation/ashare_public.py": {
-      "sha256": "b2f06f3f4ca3c2f66db5ecb2a583d78a666c54c4ecbf62cb686597db12ebb43d",
-      "source": "apps/guanheng/guanheng_app/observation/ashare_public.py"
-    },
-    "guanheng_app/observation/ashare_source.py": {
-      "sha256": "5c64f2b19c3babb0964afbaeabca51ff3207cb52c8518a919083a2e2313192b4",
-      "source": "apps/guanheng/guanheng_app/observation/ashare_source.py"
-    },
-    "guanheng_app/observation/baostock_source.py": {
-      "sha256": "f0d91a91441b2db8accce19ebe9ad132176fa22c5b8ab3040ff45b5d5bd32f6b",
-      "source": "apps/guanheng/guanheng_app/observation/baostock_source.py"
-    },
-    "guanheng_app/observation/breadth_models.py": {
-      "sha256": "8de0d12cc8a05e38294e06e38f8359fefa5095fe40259c86d4e6ddefc3906055",
-      "source": "apps/guanheng/guanheng_app/observation/breadth_models.py"
-    },
-    "guanheng_app/observation/breadth_provenance.py": {
-      "sha256": "56e42ca0a195a4d38dda2701f3311e672ff09deff191962223978a29f4e3893c",
-      "source": "apps/guanheng/guanheng_app/observation/breadth_provenance.py"
-    },
-    "guanheng_app/observation/bse_history_verification.py": {
-      "sha256": "0845485dcc73bd8adca56e4876d1eb1ba178c7b22430e293715d0a9e6321c4ff",
-      "source": "apps/guanheng/guanheng_app/observation/bse_history_verification.py"
-    },
-    "guanheng_app/observation/bse_universe.py": {
-      "sha256": "9e35945cf46d32e88273587f05df03b36064bd59abe46f6aa28ee46c61786609",
-      "source": "apps/guanheng/guanheng_app/observation/bse_universe.py"
-    },
-    "guanheng_app/observation/calculations.py": {
-      "sha256": "87bf290b7c83a5eeab7eabf43cd2dd230b14dca0e11845aafc5a30630522c7be",
-      "source": "apps/guanheng/guanheng_app/observation/calculations.py"
-    },
-    "guanheng_app/observation/calendars.py": {
-      "sha256": "704202db4a22fef18954c70f676149b0c52e1d2d475c3fa13bcc8437720d75da",
-      "source": "apps/guanheng/guanheng_app/observation/calendars.py"
-    },
-    "guanheng_app/observation/contracts.py": {
-      "sha256": "b451e5d5d6f7e090f53298cb48a777515cda3e0478a4d56772f002b300aef8a2",
-      "source": "apps/guanheng/guanheng_app/observation/contracts.py"
-    },
-    "guanheng_app/observation/executive_models.py": {
-      "sha256": "2915ea777d415f46ff1e7babc312aaf80da2c52b079a1ef00394eca5f5668205",
-      "source": "apps/guanheng/guanheng_app/observation/executive_models.py"
-    },
-    "guanheng_app/observation/executive_source.py": {
-      "sha256": "eb2c8a8d8442fde48f6c08961423e3af0c93c08be83ac587c5077e6dac51f451",
-      "source": "apps/guanheng/guanheng_app/observation/executive_source.py"
-    },
-    "guanheng_app/observation/financial_models.py": {
-      "sha256": "8b720d9727f0c6cc0d2c1a07adbaf61a26b7bd913825977dc45b9a48a316ab13",
-      "source": "apps/guanheng/guanheng_app/observation/financial_models.py"
-    },
-    "guanheng_app/observation/financial_source.py": {
-      "sha256": "e78d606f02bbd9dedabc475ea915c52ba9ec9376aadbdf8ac98c4be8bdb3caed",
-      "source": "apps/guanheng/guanheng_app/observation/financial_source.py"
-    },
-    "guanheng_app/observation/financial_universe.py": {
-      "sha256": "e36c83c67a25d4549f77580875c08111bc12756d419a7ac3ba073cd95f6d2cbf",
-      "source": "apps/guanheng/guanheng_app/observation/financial_universe.py"
-    },
-    "guanheng_app/observation/gov10y_source.py": {
-      "sha256": "2cbe76956a76c2a5f14b8ef66d93f9854748e38f938bf7d8714d01f5072fabe1",
-      "source": "apps/guanheng/guanheng_app/observation/gov10y_source.py"
-    },
-    "guanheng_app/observation/http_transport.py": {
-      "sha256": "b1d3f2d243a6bcb2785dd787f7a886e3cbc028e25e98e2a96700d3e57eb60c70",
-      "source": "apps/guanheng/guanheng_app/observation/http_transport.py"
-    },
-    "guanheng_app/observation/market_breadth.py": {
-      "sha256": "c72f8907c03ebebadb29f7a591445a18ae1d49fd24b18d65e6cb96a79322758d",
-      "source": "apps/guanheng/guanheng_app/observation/market_breadth.py"
-    },
-    "guanheng_app/observation/metadata.py": {
-      "sha256": "479ff55fc1eb8db8c30a0ca3e3a3b750bd208c9315132edbfbaaf523a5e36ca9",
-      "source": "apps/guanheng/guanheng_app/observation/metadata.py"
-    },
-    "guanheng_app/observation/pcr_daily.py": {
-      "sha256": "f36d72d5dec65a036f112ea51fd12538ab5f0cf574c6187b2c67255c2d52e9ce",
-      "source": "apps/guanheng/guanheng_app/observation/pcr_daily.py"
-    },
-    "guanheng_app/observation/pcr_quantities.py": {
-      "sha256": "c11f0a69c4acdc93f5a4d717a750ec3c946b8d6b0e2c660980e25c9c707f97ed",
-      "source": "apps/guanheng/guanheng_app/observation/pcr_quantities.py"
-    },
-    "guanheng_app/observation/provider_reports.py": {
-      "sha256": "6590033ec8e110b96b2f61884c98628a5d4935cfa0a3a47d96573cd3fd672986",
-      "source": "apps/guanheng/guanheng_app/observation/provider_reports.py"
-    },
-    "guanheng_app/observation/provider_tables.py": {
-      "sha256": "0da9c8ce16e1e0306f4e443dff78d97303fcd9d75d4559a2c1f187e0b68b7eee",
-      "source": "apps/guanheng/guanheng_app/observation/provider_tables.py"
-    },
-    "guanheng_app/observation/providers.py": {
-      "sha256": "bb2b440c3271e8e55cb9ff8e8132794323f22d1041b339d76707efb15fb63f6d",
-      "source": "apps/guanheng/guanheng_app/observation/providers.py"
-    },
-    "guanheng_app/observation/query.py": {
-      "sha256": "277558632eefc49c3c783df786715668f55bc5663c8de7a35960d584cfb585d2",
-      "source": "apps/guanheng/guanheng_app/observation/query.py"
-    },
-    "guanheng_app/observation/schedule_policy.py": {
-      "sha256": "f6152a78dd1de70b3307837b9001c60064e444e0519d66b2c2bd0f7cbeed39bc",
-      "source": "apps/guanheng/guanheng_app/observation/schedule_policy.py"
-    },
-    "guanheng_app/observation/security_identity.py": {
-      "sha256": "646ca05111ceb836d9fa08ff0cb1adda2eb564ed437f8dce8266eb4e56bedb88",
-      "source": "apps/guanheng/guanheng_app/observation/security_identity.py"
-    },
-    "guanheng_app/observation/sgx_reports.py": {
-      "sha256": "cfcc0576ad73f3726348b22bbd7a722cba66b84b31373f5d73770fd54367ab97",
-      "source": "apps/guanheng/guanheng_app/observation/sgx_reports.py"
-    },
-    "guanheng_app/observation/source_fetch.py": {
-      "sha256": "adb846a5aa678de118242123fd75d15c3396a6326273116a172f1f5a9addb9eb",
-      "source": "apps/guanheng/guanheng_app/observation/source_fetch.py"
-    },
-    "guanheng_app/observation/stock_universe.py": {
-      "sha256": "b0e4f05ef3af28f629420aec8a35d45a6626e4584d9bdd01cc1ecd53e77d6008",
-      "source": "apps/guanheng/guanheng_app/observation/stock_universe.py"
-    },
-    "guanheng_app/observation/storage.py": {
-      "sha256": "7dffe9ac451017d530c174403a02c4a649c0e5e7b7e792459526ed4a4cf1ab8f",
-      "source": "apps/guanheng/guanheng_app/observation/storage.py"
-    },
-    "guanheng_app/strategy_job.py": {
-      "sha256": "91cc52596b09d9042d298c8a3c8ed2134fe8fe0c8354b34366fc90fc1689c133",
-      "source": "apps/guanheng/guanheng_app/strategy_job.py"
-    },
-    "guanheng_app/thread_owner.py": {
-      "sha256": "c04d7653add7f55c20eb6db122c10c296b0f6adce08cc26ec54aa3f5514af0d7",
-      "source": "apps/guanheng/guanheng_app/thread_owner.py"
-    },
     "guanheng_qmt_shm/__init__.py": {
       "sha256": "7a9cc86e413dd78a0ff1c05f1c583a976574e1d4d4e783a0c43331e85d002aa3",
       "source": "connectors/qmt_shm/host/guanheng_qmt_shm/__init__.py"
@@ -182,7 +30,7 @@
       "source": "connectors/qmt_shm/host/guanheng_qmt_shm/market_daily_cache.py"
     },
     "guanheng_qmt_shm/market_daily_preparation.py": {
-      "sha256": "9f083fa4b20dabef74609d0339345588be3753b6a7f08ef74638db0972a9ba87",
+      "sha256": "8e0d1cbf5c2259a4a04409b6d4c67dde17e2874331517f32628ea753953d6656",
       "source": "connectors/qmt_shm/host/guanheng_qmt_shm/market_daily_preparation.py"
     },
     "guanheng_qmt_shm/market_daily_preparation_cli.py": {
@@ -190,15 +38,15 @@
       "source": "connectors/qmt_shm/host/guanheng_qmt_shm/market_daily_preparation_cli.py"
     },
     "guanheng_qmt_shm/private_files.py": {
-      "sha256": "12bd7e99ae67390290043bfd266635bd0518199a29fb70e4148649f8fa2eb0e8",
+      "sha256": "07447f25eabb2a3604e676cddf44c0751d152eb3450bcee1946352ba2d9be778",
       "source": "connectors/qmt_shm/host/guanheng_qmt_shm/private_files.py"
     },
     "guanheng_qmt_shm/quote_stream.py": {
-      "sha256": "e8c5a2160e6d3768acffa563ed7990d0ffc1857b683296be5916b4049e02e7f9",
+      "sha256": "002f1c7eed07483e31d48e0b83b76a327607d3a4cb316a44fe8b8d7a1b9c9cec",
       "source": "connectors/qmt_shm/host/guanheng_qmt_shm/quote_stream.py"
     },
     "guanheng_qmt_shm/read_retention_client.py": {
-      "sha256": "7c81c04f419c9800cdbaf7a86ff027c221cfac2d28d7ab8462d6d154424ab17c",
+      "sha256": "af0d08a36736be8369010587d5583e4331e6aa7d4fb9ca6fc395194344685807",
       "source": "connectors/qmt_shm/host/guanheng_qmt_shm/read_retention_client.py"
     },
     "guanheng_qmt_shm/security_reference_source.py": {
@@ -226,7 +74,7 @@
       "source": "connectors/qmt_shm/agent/guanheng_qmt_shm_agent/analysis_reads.py"
     },
     "guanheng_qmt_shm_agent/builtin_shm.py": {
-      "sha256": "9a456751db8eaaa46eb712898f0183475a0a6e663b9466a944b95ba3f175ce04",
+      "sha256": "e4147b34973f6ebe2ae3e4dc2c0f575345bd2eb954a72415fd3e09411f08df5c",
       "source": "connectors/qmt_shm/agent/guanheng_qmt_shm_agent/builtin_shm.py"
     },
     "guanheng_qmt_shm_agent/builtin_shm_native.py": {
@@ -294,7 +142,7 @@
       "source": "connectors/qmt_shm/agent/guanheng_qmt_shm_agent/protocol.py"
     },
     "guanheng_qmt_shm_agent/quote_stream_contract.py": {
-      "sha256": "554a070f973dcc4b774185e687a83887d3c3dff8b4e6a5440adf4f0944e85e35",
+      "sha256": "22831c5e9ad15ea0ee8b0d2dd383149789b76ce9b4c892233deae0a24a0a4a53",
       "source": "connectors/qmt_shm/agent/guanheng_qmt_shm_agent/quote_stream_contract.py"
     },
     "guanheng_qmt_shm_agent/read_capabilities.py": {
@@ -373,6 +221,10 @@
       "sha256": "ceff49ebf16b589dbe971fbed5189c02429dc58d0cc20ed13456532b2d5450e5",
       "source": "integrations/guanheng/__init__.py"
     },
+    "integrations/guanheng/_process_job.py": {
+      "sha256": "a6236e03ac1b284ac02e03df796cd9e74601d59b3d80430f6137c932344526f5",
+      "source": "scripts/native_support/process_job.py"
+    },
     "integrations/guanheng/analysis_price_capture.py": {
       "sha256": "d9f45486171c6352895ebbbebbf4cfdf01a209478ae46cafc17fce7811e7d7f9",
       "source": "integrations/guanheng/analysis_price_capture.py"
@@ -390,7 +242,7 @@
       "source": "integrations/guanheng/collection_coverage.py"
     },
     "integrations/guanheng/collection_maintenance.py": {
-      "sha256": "79520ad6041ac221bfa61dc4d546db5744d044626df36b042cefbf335a0de822",
+      "sha256": "a85f807ac1577d7ec220fd8baae770d63f97a937d33fa9829f292a9cf782f651",
       "source": "integrations/guanheng/collection_maintenance.py"
     },
     "integrations/guanheng/collection_minute_reader.py": {
@@ -422,11 +274,11 @@
       "source": "integrations/guanheng/daily_batch_source.py"
     },
     "integrations/guanheng/daily_data_inputs.py": {
-      "sha256": "b58c4dc71a73765e8d0552974cfb073aafba8fc9c7c4052f1205240e08e17e51",
+      "sha256": "b18fb8b3a18c667cea8fec4d2d8b6ec7eced5a24cc560f5da0ca4f85eddcef89",
       "source": "integrations/guanheng/daily_data_inputs.py"
     },
     "integrations/guanheng/daily_data_service.py": {
-      "sha256": "8e4a89290d5729a998156f29d91f4757f9c48b0b6703d1a925e9cc5271698cfb",
+      "sha256": "2945b8fbbed7350646c8b4e167f94a48331b272912bdf729c4aeae813a2d9679",
       "source": "integrations/guanheng/daily_data_service.py"
     },
     "integrations/guanheng/daily_data_stages.py": {
@@ -478,7 +330,7 @@
       "source": "integrations/guanheng/daily_price_continuation.py"
     },
     "integrations/guanheng/daily_price_inputs.py": {
-      "sha256": "8d3a55e440dc28ddbfed63f6b396795dbdc5f94da119193d68b6264d3b9174f9",
+      "sha256": "3b5a6112eaf7ea33973ad0ccd085dc81e5921dcfc02799a90416facd3f3cafbb",
       "source": "integrations/guanheng/daily_price_inputs.py"
     },
     "integrations/guanheng/daily_price_refresh.py": {
@@ -494,7 +346,7 @@
       "source": "integrations/guanheng/daily_price_update.py"
     },
     "integrations/guanheng/daily_strategy_history.py": {
-      "sha256": "9bbf721433d146a1ff76fb34e12c5557cde1aeb972205b3c029086a022459454",
+      "sha256": "e7208a918ac519c69e0998dad603e839d3214201e1b0ae2498824667bc362860",
       "source": "integrations/guanheng/daily_strategy_history.py"
     },
     "integrations/guanheng/data_process_diagnostics.py": {
@@ -510,7 +362,7 @@
       "source": "integrations/guanheng/day_facts.py"
     },
     "integrations/guanheng/day_facts_capture.py": {
-      "sha256": "6d759a9301d9e7b186d93cea621d1e939cd56777c58ad964bb4a36a9eddef6ef",
+      "sha256": "fff368623ffcd490676b5eef5c759a776c297226bd6a0e772fd6b77af7aecf49",
       "source": "integrations/guanheng/day_facts_capture.py"
     },
     "integrations/guanheng/day_facts_prepare.py": {
@@ -520,6 +372,10 @@
     "integrations/guanheng/dependencies.py": {
       "sha256": "8de074ad4a551ad1fc5afced2f1daee5413ced5290860fb47cd3e40a82941ea1",
       "source": "integrations/guanheng/dependencies.py"
+    },
+    "integrations/guanheng/market_buyback_disclosures.py": {
+      "sha256": "d8f72e7c2d84a2d51c554b5fd2df18b5a3b1518b43ec9fc6b6407ef0bb4c389f",
+      "source": "integrations/guanheng/market_buyback_disclosures.py"
     },
     "integrations/guanheng/market_current.py": {
       "sha256": "41774f511d9b2db79e41b7adf506005b923ab705f4f2da68b6cd307b29fdbec0",
@@ -546,27 +402,15 @@
       "source": "integrations/guanheng/market_snapshot_prepare.py"
     },
     "integrations/guanheng/market_supplement_capture.py": {
-      "sha256": "70c597506f1b03113d9337c67092ae9e850e23fcdbc1131b9003e268d2ab9151",
+      "sha256": "f08bbda4e39e01dca8b43c821e12c3025ff8e6507e7fc18f9c7b35375ae7e43a",
       "source": "integrations/guanheng/market_supplement_capture.py"
     },
-    "integrations/guanheng/market_buyback_disclosures.py": {
-      "sha256": "d8f72e7c2d84a2d51c554b5fd2df18b5a3b1518b43ec9fc6b6407ef0bb4c389f",
-      "source": "integrations/guanheng/market_buyback_disclosures.py"
-    },
     "integrations/guanheng/market_supplement_sources.py": {
-      "sha256": "f539c0864fa3e5ef599fd306343fbec84d4e01cb5c85d55f5c13bc8401fa25bb",
+      "sha256": "28c236a46db16b500861cf9df19fca22c97aa4bd2d799e2c6a6535e14d333662",
       "source": "integrations/guanheng/market_supplement_sources.py"
     },
-    "integrations/guanheng/_process_job.py": {
-      "sha256": "a6236e03ac1b284ac02e03df796cd9e74601d59b3d80430f6137c932344526f5",
-      "source": "scripts/native_support/process_job.py"
-    },
-    "integrations/guanheng/stock_cross_section.py": {
-      "sha256": "4b7b0b4d7dcae7362fed10f4fea511be4512e33349d46b43fa5eb3551df9c27f",
-      "source": "integrations/guanheng/stock_cross_section.py"
-    },
     "integrations/guanheng/market_supplement_store.py": {
-      "sha256": "bd07c4e6b5ef86d2a182600334e4f6ab2168bc378a4b8303f35448e787367ef6",
+      "sha256": "a4ecc259d8829ac9d1a2cddc896e98a598bc30d662e5a2398f807eda0ca341ac",
       "source": "integrations/guanheng/market_supplement_store.py"
     },
     "integrations/guanheng/minute_counter_quality.py": {
@@ -580,6 +424,126 @@
     "integrations/guanheng/native_history.py": {
       "sha256": "692c14084a3a4959c1570c92571a1e42211dbe181b463382fd7bb318aaea0ffb",
       "source": "integrations/guanheng/native_history.py"
+    },
+    "integrations/guanheng/obs_compat/__init__.py": {
+      "sha256": "1d474cdabad79d1f2228f3619e8b6a529816ac2879eac534ddbbfc9253b91ea5",
+      "source": "integrations/guanheng/obs_compat/__init__.py"
+    },
+    "integrations/guanheng/obs_compat/admission.py": {
+      "sha256": "896f0c882046b53c1efdcfef13cd5aaf59d3eef3f97f6cc4c6f409f2e2f739d3",
+      "source": "integrations/guanheng/obs_compat/admission.py"
+    },
+    "integrations/guanheng/obs_compat/ant_bse_pb.py": {
+      "sha256": "11786297e693f9b78cae99e50ea3e7843c6fb13c1bb2c838c02fc920b56ead81",
+      "source": "integrations/guanheng/obs_compat/ant_bse_pb.py"
+    },
+    "integrations/guanheng/obs_compat/ashare_pool.py": {
+      "sha256": "69a0401a609863c309dd0d482c3f18277d8c4d58e72aa0599f35f5238e0b5788",
+      "source": "integrations/guanheng/obs_compat/ashare_pool.py"
+    },
+    "integrations/guanheng/obs_compat/ashare_public.py": {
+      "sha256": "fc9f77ddbaa29fcd74c316188ab7bcab34ae01b7fcb26e91d6568dbb01913771",
+      "source": "integrations/guanheng/obs_compat/ashare_public.py"
+    },
+    "integrations/guanheng/obs_compat/ashare_source.py": {
+      "sha256": "5c64f2b19c3babb0964afbaeabca51ff3207cb52c8518a919083a2e2313192b4",
+      "source": "integrations/guanheng/obs_compat/ashare_source.py"
+    },
+    "integrations/guanheng/obs_compat/baostock_source.py": {
+      "sha256": "f0d91a91441b2db8accce19ebe9ad132176fa22c5b8ab3040ff45b5d5bd32f6b",
+      "source": "integrations/guanheng/obs_compat/baostock_source.py"
+    },
+    "integrations/guanheng/obs_compat/breadth_models.py": {
+      "sha256": "8de0d12cc8a05e38294e06e38f8359fefa5095fe40259c86d4e6ddefc3906055",
+      "source": "integrations/guanheng/obs_compat/breadth_models.py"
+    },
+    "integrations/guanheng/obs_compat/breadth_provenance.py": {
+      "sha256": "56e42ca0a195a4d38dda2701f3311e672ff09deff191962223978a29f4e3893c",
+      "source": "integrations/guanheng/obs_compat/breadth_provenance.py"
+    },
+    "integrations/guanheng/obs_compat/breaknet.py": {
+      "sha256": "b75c045bafab837e68e845d98ba8b3ee00f95565ad7675ef9ff0c2d99a689786",
+      "source": "integrations/guanheng/obs_compat/breaknet.py"
+    },
+    "integrations/guanheng/obs_compat/bse_history_verification.py": {
+      "sha256": "8868cf4460a1bf768857d3c6337a520c342038453657d5d161e8794f0a6951bd",
+      "source": "integrations/guanheng/obs_compat/bse_history_verification.py"
+    },
+    "integrations/guanheng/obs_compat/bse_universe.py": {
+      "sha256": "904110ba3f6dfdd2425a3a99a8f0177ffe06852c2a112ee27d546d94120c63d0",
+      "source": "integrations/guanheng/obs_compat/bse_universe.py"
+    },
+    "integrations/guanheng/obs_compat/calculations.py": {
+      "sha256": "87bf290b7c83a5eeab7eabf43cd2dd230b14dca0e11845aafc5a30630522c7be",
+      "source": "integrations/guanheng/obs_compat/calculations.py"
+    },
+    "integrations/guanheng/obs_compat/calendars.py": {
+      "sha256": "704202db4a22fef18954c70f676149b0c52e1d2d475c3fa13bcc8437720d75da",
+      "source": "integrations/guanheng/obs_compat/calendars.py"
+    },
+    "integrations/guanheng/obs_compat/contracts.py": {
+      "sha256": "b451e5d5d6f7e090f53298cb48a777515cda3e0478a4d56772f002b300aef8a2",
+      "source": "integrations/guanheng/obs_compat/contracts.py"
+    },
+    "integrations/guanheng/obs_compat/gov10y_source.py": {
+      "sha256": "2cbe76956a76c2a5f14b8ef66d93f9854748e38f938bf7d8714d01f5072fabe1",
+      "source": "integrations/guanheng/obs_compat/gov10y_source.py"
+    },
+    "integrations/guanheng/obs_compat/http_transport.py": {
+      "sha256": "b1d3f2d243a6bcb2785dd787f7a886e3cbc028e25e98e2a96700d3e57eb60c70",
+      "source": "integrations/guanheng/obs_compat/http_transport.py"
+    },
+    "integrations/guanheng/obs_compat/market_breadth.py": {
+      "sha256": "c72f8907c03ebebadb29f7a591445a18ae1d49fd24b18d65e6cb96a79322758d",
+      "source": "integrations/guanheng/obs_compat/market_breadth.py"
+    },
+    "integrations/guanheng/obs_compat/metadata.py": {
+      "sha256": "479ff55fc1eb8db8c30a0ca3e3a3b750bd208c9315132edbfbaaf523a5e36ca9",
+      "source": "integrations/guanheng/obs_compat/metadata.py"
+    },
+    "integrations/guanheng/obs_compat/pcr_daily.py": {
+      "sha256": "f36d72d5dec65a036f112ea51fd12538ab5f0cf574c6187b2c67255c2d52e9ce",
+      "source": "integrations/guanheng/obs_compat/pcr_daily.py"
+    },
+    "integrations/guanheng/obs_compat/pcr_quantities.py": {
+      "sha256": "c11f0a69c4acdc93f5a4d717a750ec3c946b8d6b0e2c660980e25c9c707f97ed",
+      "source": "integrations/guanheng/obs_compat/pcr_quantities.py"
+    },
+    "integrations/guanheng/obs_compat/provider_reports.py": {
+      "sha256": "6590033ec8e110b96b2f61884c98628a5d4935cfa0a3a47d96573cd3fd672986",
+      "source": "integrations/guanheng/obs_compat/provider_reports.py"
+    },
+    "integrations/guanheng/obs_compat/provider_tables.py": {
+      "sha256": "0da9c8ce16e1e0306f4e443dff78d97303fcd9d75d4559a2c1f187e0b68b7eee",
+      "source": "integrations/guanheng/obs_compat/provider_tables.py"
+    },
+    "integrations/guanheng/obs_compat/providers.py": {
+      "sha256": "bb2b440c3271e8e55cb9ff8e8132794323f22d1041b339d76707efb15fb63f6d",
+      "source": "integrations/guanheng/obs_compat/providers.py"
+    },
+    "integrations/guanheng/obs_compat/query.py": {
+      "sha256": "277558632eefc49c3c783df786715668f55bc5663c8de7a35960d584cfb585d2",
+      "source": "integrations/guanheng/obs_compat/query.py"
+    },
+    "integrations/guanheng/obs_compat/schedule_policy.py": {
+      "sha256": "f6152a78dd1de70b3307837b9001c60064e444e0519d66b2c2bd0f7cbeed39bc",
+      "source": "integrations/guanheng/obs_compat/schedule_policy.py"
+    },
+    "integrations/guanheng/obs_compat/sgx_reports.py": {
+      "sha256": "cfcc0576ad73f3726348b22bbd7a722cba66b84b31373f5d73770fd54367ab97",
+      "source": "integrations/guanheng/obs_compat/sgx_reports.py"
+    },
+    "integrations/guanheng/obs_compat/source_fetch.py": {
+      "sha256": "aaa8edabca9b5483315877f30f9bd7615a1295236e4a0fb2465b9ed7080ae5d1",
+      "source": "integrations/guanheng/obs_compat/source_fetch.py"
+    },
+    "integrations/guanheng/obs_compat/stock_universe.py": {
+      "sha256": "b0e4f05ef3af28f629420aec8a35d45a6626e4584d9bdd01cc1ecd53e77d6008",
+      "source": "integrations/guanheng/obs_compat/stock_universe.py"
+    },
+    "integrations/guanheng/obs_compat/storage.py": {
+      "sha256": "3b45949690acd34539113487e31bcefa684987ff08f7640b938589b2905fe1c0",
+      "source": "integrations/guanheng/obs_compat/storage.py"
     },
     "integrations/guanheng/official_index_prices.py": {
       "sha256": "5a57e2907f7121c3e32cca0ae1cbac94c50ce9edc80f3a02fae0190a6da2c07c",
@@ -602,7 +566,7 @@
       "source": "integrations/guanheng/qmt_dat_layout.py"
     },
     "integrations/guanheng/qmt_local_dat.py": {
-      "sha256": "f3f1b5ee674b380f1517a9921764b7d3e11e1cc72c78de5964869a3a167dbc8f",
+      "sha256": "dfb8e90c5e0acf926e0e0474637f3b3c56e8244dec718f2199442906917f866c",
       "source": "integrations/guanheng/qmt_local_dat.py"
     },
     "integrations/guanheng/qmt_minute_daily.py": {
@@ -618,7 +582,7 @@
       "source": "integrations/guanheng/quote_collection.py"
     },
     "integrations/guanheng/quote_collection_service.py": {
-      "sha256": "3cb39e3eb4bc1f92a9d39ef0c0c4c4992e6038ac3365f22b10a923934959402b",
+      "sha256": "d35c8d71fb28a36cac30f85fe889aa8f56579ea95cb36ba7a2fb46fa225658ad",
       "source": "integrations/guanheng/quote_collection_service.py"
     },
     "integrations/guanheng/quote_counter_observation.py": {
@@ -626,7 +590,7 @@
       "source": "integrations/guanheng/quote_counter_observation.py"
     },
     "integrations/guanheng/recovered_history.py": {
-      "sha256": "6dcf3c762b76adc2dfbcf011b35ecf28c2c591a4bc1b9cff76ed4bb6e4b681a8",
+      "sha256": "0d0f774479e981737f656e798857413341c02b7e69dedb9b4a969d9597f98559",
       "source": "integrations/guanheng/recovered_history.py"
     },
     "integrations/guanheng/security_reference.py": {
@@ -646,23 +610,23 @@
       "source": "integrations/guanheng/source_daily_batch.py"
     },
     "integrations/guanheng/source_history_followup.py": {
-      "sha256": "710ca151343c2cf977e37770df94a887bcb10f7076d6286ea9abbd322c71240f",
+      "sha256": "ccc31cb958d674d0f1c9ec19416f0e96f8665a1a08bf95c6f0543e175b1e8129",
       "source": "integrations/guanheng/source_history_followup.py"
     },
     "integrations/guanheng/source_history_preparation.py": {
-      "sha256": "d6932bb49fd41d22bcfa84612197d9ac2d3cd83dc4590878314ff3517800fbcb",
+      "sha256": "9d5c85dd083b8f48e23d019a495b0cf6778b66a987d487ad599507f6674799f4",
       "source": "integrations/guanheng/source_history_preparation.py"
     },
     "integrations/guanheng/source_history_reads.py": {
-      "sha256": "d3adf799fa9e4577a3a9cc8bb2020066dec53562a1f15ea213283818897e58d1",
+      "sha256": "9eaf3e14c901aa790967ba5a31fec67eba66d32f5b67165263725e505ebbafb0",
       "source": "integrations/guanheng/source_history_reads.py"
     },
     "integrations/guanheng/source_history_repository.py": {
-      "sha256": "8f4077dcfe7e84bdd0fc946c1588a0189b8b64bdbf9bccca7f7c66e30118dbb2",
+      "sha256": "3dcf455f7d9a68dcb4ee413c57dca288243797d70ab12cf1d7b2a30f3a628533",
       "source": "integrations/guanheng/source_history_repository.py"
     },
     "integrations/guanheng/source_history_selection.py": {
-      "sha256": "0bdc06b5104994db34f475219008fa7d4b7ee70a159a6624a60775afba4957f8",
+      "sha256": "c9ea2a5e160b50f543ab497faa0453723d101f7eb1aec04075b2a5fa5a730453",
       "source": "integrations/guanheng/source_history_selection.py"
     },
     "integrations/guanheng/source_history_transport.py": {
@@ -681,8 +645,12 @@
       "sha256": "2784f8f088333102c85689868da0f4baaca37b09a1499b9a1c0483c54e533de0",
       "source": "integrations/guanheng/source_reference_capture.py"
     },
+    "integrations/guanheng/stock_cross_section.py": {
+      "sha256": "4b7b0b4d7dcae7362fed10f4fea511be4512e33349d46b43fa5eb3551df9c27f",
+      "source": "integrations/guanheng/stock_cross_section.py"
+    },
     "integrations/guanheng_market_client/__init__.py": {
-      "sha256": "79d1d0a2d78eab94460b0a40928f84f50bad1015b746080908f2b61d2f2cedc3",
+      "sha256": "d4eb5166c410e1324f054eae320bd4a232a120e6506f212fd757507f191750eb",
       "source": "integrations/guanheng_market_client/__init__.py"
     },
     "integrations/guanheng_market_client/daily_batch.py": {
@@ -718,7 +686,7 @@
       "source": "integrations/guanheng_market_client/history_worker.py"
     },
     "integrations/guanheng_market_client/market_snapshot.py": {
-      "sha256": "443f475197015f74b81c26f7041421d4feb624c6cefec0f694ef41d3fc78f602",
+      "sha256": "b6678c40b3ab19596791a118d92338541e56e910097459f64b723dd6c42ee938",
       "source": "integrations/guanheng_market_client/market_snapshot.py"
     },
     "integrations/guanheng_market_client/minute_factory.py": {

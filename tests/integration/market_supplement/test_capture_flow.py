@@ -16,8 +16,8 @@ from integrations.guanheng.market_supplement_store import MarketSupplementStore
 from integrations.guanheng_market_client import MarketProtocolError
 from integrations.guanheng_market_client.supplement_facts import GOV10Y_SCOPE,GOV10Y_YIELD
 from guanheng_qmt_shm.read_retention_client import RetainedReadPending
-from guanheng_app.observation.source_fetch import SourceFailure
-from guanheng_app.observation.gov10y_source import TABLE,URL
+from integrations.guanheng.obs_compat.source_fetch import SourceFailure
+from integrations.guanheng.obs_compat.gov10y_source import TABLE,URL
 from guanheng_app.observation.wt_gov10y_source import TABLE as WT_GOV10Y_TABLE, history as read_gov10y
 from guanheng_app.observation.refresh_models import spread_and_bond
 from types import SimpleNamespace

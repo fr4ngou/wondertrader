@@ -86,12 +86,12 @@ export function MarketObservationGroup({catalog,metric,board,range,parameters,on
   const scope=metric.endsWith('.shsz')?'shsz':'ashare'
   const ids=useMemo(()=>board==='breadth'?[benchmarkMetric,'rana.'+scope,'msi.'+scope,'t2108.ashare',
     'breadth.thrust.'+scope,'breadth.'+scope,'trin.'+scope]:[benchmarkMetric,metric],[board,scope,metric])
-  const registered=new Set(catalog.datasets.map(item=>item.id))
+  const registered=new Map(catalog.datasets.map(item=>[item.id,item.dataset_version]))
   const queries=useQueries({queries:ids.map(id=>({retry:false,enabled:registered.has(id),
-    queryKey:['observation','series',id,catalog.snapshot_id,range,parameters],
+    queryKey:['observation','series',id,catalog.snapshot_id,registered.get(id),range,parameters],
     queryFn:({signal}:{signal:AbortSignal})=>getSeries(id,catalog.snapshot_id,{...range,...parameters},signal)}))})
   const history=useQuery({retry:false,enabled:registered.has(benchmarkMetric),
-    queryKey:['observation','history',benchmarkMetric,catalog.snapshot_id],
+    queryKey:['observation','history',benchmarkMetric,catalog.snapshot_id,registered.get(benchmarkMetric)],
     queryFn:({signal})=>getHistory(benchmarkMetric,catalog.snapshot_id,signal)})
   const data=new Map<string,Series>()
   queries.forEach((query,index)=>{if(query.data)data.set(ids[index],query.data)})

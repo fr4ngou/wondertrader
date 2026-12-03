@@ -62,6 +62,22 @@ it('同指标重读失败保留原说明及成功时间，并通过用户重读�
   await screen.findByText(definition.reading)
 })
 
+it('目录版本相同时，仅所选数据集版本发生变化才重新读取指标说明', async () => {
+  const view = open()
+  await screen.findByText(definition.reading)
+  const api = await import('./api')
+  const refresh = (index: number) => view.rerender(
+    <QueryClientProvider client={query}><MemoryRouter><DataAssets catalog={{ ...catalog,
+      datasets: catalog.datasets.map((item, i) => i === index ? { ...item, dataset_version: 'next' } : item),
+    }} /></MemoryRouter></QueryClientProvider>,
+  )
+  refresh(1)
+  expect(api.getDefinition).toHaveBeenCalledTimes(1)
+  refresh(0)
+  expect(await screen.findByText(definition.reading)).toBeVisible()
+  expect(api.getDefinition).toHaveBeenCalledTimes(2)
+})
+
 it('导出固定同一快照、指标和日期，切换指标恢复其覆盖，错误范围阻止下载', async () => {
   const view = open(<ObservationExports catalog={catalog} />)
   const api = await import('./api')

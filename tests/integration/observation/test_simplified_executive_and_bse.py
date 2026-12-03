@@ -3,7 +3,7 @@ from time import monotonic
 from types import SimpleNamespace
 
 from guanheng_app.observation import bse_universe, executive_source
-from guanheng_app.observation.runtime import build_reader
+from guanheng_app.observation.runtime import build_legacy_reader as build_reader
 from guanheng_app.observation.source_fetch import CollectionBudget
 from guanheng_app.observation.storage import encode
 

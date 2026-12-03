@@ -92,7 +92,7 @@ class RecoveryTests(unittest.TestCase):
     def test_daily_window_advances_to_today_after_shared_close(self):
         rows = [dict(date=day, is_open=1) for day in ('2026-11-02', '2026-11-03', '2026-11-04')]
         calendar = dict(coverage_start='2026-01-01', coverage_end='2026-12-31')
-        with patch('guanheng_app.observation.calendars.official_calendar', return_value=(rows, None)):
+        with patch('integrations.guanheng.obs_compat.calendars.official_calendar', return_value=(rows, None)):
             morning = target_date(calendar, datetime.fromisoformat('2026-11-04T09:00:00+08:00'))
             afternoon = target_date(calendar, datetime.fromisoformat('2026-11-04T16:00:00+08:00'))
             next_day = target_date(calendar, datetime.fromisoformat('2026-11-05T09:00:00+08:00'))

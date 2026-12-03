@@ -11,7 +11,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from integrations.guanheng.daily_data_service import serve
-from guanheng_app.observation.source_fetch import SourceFailure
+from integrations.guanheng.obs_compat.source_fetch import SourceFailure
 
 
 class PriceFirstOwnerTests(unittest.TestCase):
@@ -215,9 +215,9 @@ class PriceFirstOwnerTests(unittest.TestCase):
             self.assertEqual(json.loads(durable.read_bytes()), config)
 
     def test_identity_report_url_override_keeps_frozen_inputs_and_archive_policy(self):
-        from guanheng_app.observation import ashare_public
-        from guanheng_app.observation.ashare_public import Archive
-        from guanheng_app.observation.source_fetch import CollectionBudget
+        from integrations.guanheng.obs_compat import ashare_public
+        from integrations.guanheng.obs_compat.ashare_public import Archive
+        from integrations.guanheng.obs_compat.source_fetch import CollectionBudget
         from integrations.guanheng.daily_data_service import validate_configuration
 
         override_url = 'https://datacenter.eastmoney.com/securities/api/data/v1/get'
@@ -295,8 +295,8 @@ class PriceFirstOwnerTests(unittest.TestCase):
             self.assertEqual(security_result['aliases'], {})
 
     def test_baostock_daily_timeout_is_clamped_by_original_collection_budget(self):
-        from guanheng_app.observation.baostock_source import BaostockClient
-        from guanheng_app.observation.source_fetch import CollectionBudget
+        from integrations.guanheng.obs_compat.baostock_source import BaostockClient
+        from integrations.guanheng.obs_compat.source_fetch import CollectionBudget
 
         client = BaostockClient.__new__(BaostockClient)
         client.timeout = 20
@@ -306,7 +306,7 @@ class PriceFirstOwnerTests(unittest.TestCase):
         client.budget = CollectionBudget(132, max_requests=4, max_bytes=1000, response_bytes=1000)
         observed = []
         client.socket = SimpleNamespace(settimeout=observed.append, sendall=lambda _: None, recv=lambda _: b'')
-        with patch('guanheng_app.observation.source_fetch.time.monotonic', return_value=100):
+        with patch('integrations.guanheng.obs_compat.source_fetch.time.monotonic', return_value=100):
             with self.assertRaisesRegex(SourceFailure, 'pb_incomplete_response'):
                 client._message('00', 'login', ['anonymous'])
             self.assertEqual(observed, [20, 20])
@@ -449,7 +449,7 @@ class PriceFirstOwnerTests(unittest.TestCase):
 
 class ContinuousFactsRetryTests(unittest.TestCase):
     def test_old_failures_do_not_exhaust_continuous_owner_forever(self):
-        from guanheng_app.observation.ashare_public import Archive
+        from integrations.guanheng.obs_compat.ashare_public import Archive
         archive=Archive.__new__(Archive);archive.now=datetime(2026,11,5,8,tzinfo=timezone.utc)
         archive.retry_seconds=60;archive.max_attempts=8;archive.retry_window_seconds=480
         rows=[dict(started_at=(archive.now-timedelta(minutes=20+i)).isoformat())for i in range(8)]

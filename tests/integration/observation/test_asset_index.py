@@ -13,7 +13,7 @@ from guanheng_app.observation.asset_index import compact_assets, references
 from guanheng_app.observation.contracts import ObservationError, USAGE
 from guanheng_app.observation.metadata import asset_contract
 from guanheng_app.observation.publication import adopt_snapshot, validate_manifest
-from guanheng_app.observation.runtime import build_reader
+from guanheng_app.observation.runtime import build_legacy_reader as build_reader
 from guanheng_app.observation.storage import digest, encode
 
 

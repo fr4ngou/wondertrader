@@ -9,7 +9,8 @@ from datetime import date, datetime, timezone
 from threading import RLock
 from concurrent.futures import Future,TimeoutError as FutureTimeout
 from time import monotonic
-from .contracts import ObservationError, SeriesQuery, USAGE,ObservationAsset,ObservationField
+from .contracts import ObservationError, SeriesQuery, USAGE,ObservationField
+from .legacy_contracts import ObservationAsset
 from .calculations import derive, quantile
 from .storage import digest, encode
 from .pcr_daily import definition_view

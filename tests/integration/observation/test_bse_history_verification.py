@@ -11,7 +11,7 @@ from guanheng_app.observation.collection import refresh
 from guanheng_app.observation.collection_config import validate_configuration
 from guanheng_app.observation.contracts import ObservationError
 from guanheng_app.observation.publication import adopt_snapshot
-from guanheng_app.observation.runtime import build_reader
+from guanheng_app.observation.runtime import build_legacy_reader as build_reader
 from guanheng_app.observation.source_fetch import CollectionBudget,SourceFailure
 from guanheng_app.observation.storage import encode,digest
 from test_bse_executive import Basic,Capture,config

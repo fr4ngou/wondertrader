@@ -16,7 +16,7 @@ import pytest
 from integrations.guanheng.market_supplement_sources import collect_external,SourceUnavailable
 from integrations.guanheng.market_supplement_capture import collect_supplement,SupplementPending
 from integrations.guanheng.market_supplement_store import MarketSupplementStore
-from guanheng_app.observation.source_fetch import CollectionBudget,Fetcher
+from integrations.guanheng.obs_compat.source_fetch import CollectionBudget,Fetcher
 
 RECEIVED='2026-11-06T09:37:57.219933+00:00'
 

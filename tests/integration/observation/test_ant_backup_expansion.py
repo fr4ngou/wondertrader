@@ -21,7 +21,7 @@ from guanheng_app.observation import (
 )
 from guanheng_app.observation.admission import admit_dataset
 from guanheng_app.observation.contracts import ObservationError
-from guanheng_app.observation.runtime import build_reader
+from guanheng_app.observation.runtime import build_legacy_reader as build_reader
 from guanheng_app.observation.source_fetch import CollectionBudget, Fetcher, SourceFailure
 from guanheng_app.observation.storage import encode
 

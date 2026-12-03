@@ -13,7 +13,7 @@ from msf_fixture import ContentStore, DAYS, FrozenFetch, QmtTransport, plan
 from test_capture_flow import collect
 
 from guanheng_app.observation import wt_shenwan_source
-from guanheng_app.observation.source_fetch import SourceFailure
+from integrations.guanheng.obs_compat.source_fetch import SourceFailure
 from guanheng_app.observation import refresh_models
 from guanheng_app.observation.refresh_models import spread_and_bond
 from integrations.guanheng.market_supplement_capture import SupplementPending

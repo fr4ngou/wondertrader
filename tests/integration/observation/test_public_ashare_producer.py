@@ -10,7 +10,7 @@ from guanheng_app.observation.ashare_source import bse_numbers,validate_daily
 from guanheng_app.observation.ashare_pool import current_pool
 from guanheng_app.observation.breadth_models import admit_definition,definition
 from guanheng_app.observation.contracts import ObservationError
-from guanheng_app.observation.runtime import build_reader
+from guanheng_app.observation.runtime import build_legacy_reader as build_reader
 from guanheng_app.observation.source_fetch import CollectionBudget,SourceFailure
 from guanheng_app.observation.storage import encode
 

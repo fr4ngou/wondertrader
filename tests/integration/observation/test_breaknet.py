@@ -54,7 +54,7 @@ def test_query_normalizes_and_rejects_empty_duplicate_or_unknown_segments():
 
 
 def test_reader_cache_and_pagination_keep_selected_denominator_and_warmup(tmp_path):
-    from guanheng_app.observation.runtime import build_reader
+    from guanheng_app.observation.runtime import build_legacy_reader as build_reader
     from guanheng_app.observation.query import parquet_bytes
     reader = build_reader(str(tmp_path))
     rows = [dict(breaknet.empty_day((date(2026,11,1)+timedelta(days=i)).isoformat()),
@@ -76,7 +76,7 @@ def test_archive_and_daily_share_listing_dates_and_keep_gap_audit(tmp_path, monk
     from types import SimpleNamespace
     from time import monotonic
     from guanheng_app.observation import breaknet_archive
-    from guanheng_app.observation.runtime import build_reader
+    from guanheng_app.observation.runtime import build_legacy_reader as build_reader
     from guanheng_app.observation.query import parquet_bytes
     from guanheng_app.observation.stock_universe import shsz_listings, listed_codes
     reader = build_reader(str(tmp_path))

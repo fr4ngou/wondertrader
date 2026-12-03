@@ -442,8 +442,8 @@ def margin_summary_regional(day, get):
 
 def gov10y_history(first, last, get):
     """把中债原日表的年化百分数和返回的同一原件绑定。"""
-    from guanheng_app.observation.gov10y_source import REFERER, URL, parse_yields, query_params
-    from guanheng_app.observation.source_fetch import SourceFailure
+    from integrations.guanheng.obs_compat.gov10y_source import REFERER, URL, parse_yields, query_params
+    from integrations.guanheng.obs_compat.source_fetch import SourceFailure
 
     receipt = get(URL, query_params(first, last), REFERER)
     try:
@@ -566,7 +566,7 @@ def ipo_proceeds_history(days, get):
 
 
 def _shareholder_report(first, last, get):
-    from guanheng_app.observation.provider_reports import SHAREHOLDER_REPORT_KEY, SHAREHOLDER_REPORT_MARKETS
+    from integrations.guanheng.obs_compat.provider_reports import SHAREHOLDER_REPORT_KEY, SHAREHOLDER_REPORT_MARKETS
 
     markets = ','.join(f'"{market}"' for market in sorted(SHAREHOLDER_REPORT_MARKETS))
     params = dict(reportName='RPT_SHARE_HOLDER_INCREASE', columns='ALL', pageSize='500',
@@ -600,7 +600,7 @@ def _shareholder_report(first, last, get):
 
 def shareholder_reduction_history(days, calendar, get, *, reference_close=None, reference_receipts=()):
     """可计价减持毛额复用原股东图的计价资格，未知明细单列；非交易日向后归属。"""
-    from guanheng_app.observation.provider_reports import SHAREHOLDER_REPORT_KEY, SHAREHOLDER_REPORT_MARKETS
+    from integrations.guanheng.obs_compat.provider_reports import SHAREHOLDER_REPORT_KEY, SHAREHOLDER_REPORT_MARKETS
 
     first_index = bisect_left(calendar, days[0])
     if first_index == 0:

@@ -131,7 +131,7 @@ def _unfinished(work,deadline=None,cancelled=lambda:False):
 
 
 def _coverage(cache,reference,calendar,policy,day,exceptions,deadline,cancelled):
-    from guanheng_app.observation.calendars import official_calendar
+    from integrations.guanheng.obs_compat.calendars import official_calendar
     opens={r['date'].replace('-','')for r in official_calendar(calendar)[0]
         if r['is_open']==1 and policy['from']<=r['date'].replace('-','')<=day.replace('-','')}
     manifest=load_price_capture(cache);data={}
@@ -218,7 +218,7 @@ def prepare_strategy_history(request,directory,*,deadline,cancelled,environ=None
         if not calendar['coverage_start'].replace('-','')<=original_policy['from']<=context['day'].replace('-','')<=calendar['coverage_end'].replace('-',''):
             state='calendar_pending';reason='official_calendar_outside_strategy_window'
         else:
-            from guanheng_app.observation.calendars import official_calendar
+            from integrations.guanheng.obs_compat.calendars import official_calendar
             needed=sum(r['is_open']==1 and original_policy['from']<=r['date'].replace('-','')<=context['day'].replace('-','')
                 for r in official_calendar(calendar)[0])
             if needed<1:raise ValueError('strategy history no calendar dates')

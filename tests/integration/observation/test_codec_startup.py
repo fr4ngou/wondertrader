@@ -5,8 +5,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from guanheng_app.app import create_app
+from guanheng_app.backtest_archive import BacktestArchive
 from guanheng_app.settings import ConsoleSettings
-from guanheng_app.observation import query
+from guanheng_app.observation import runtime
 
 
 def test_configured_observation_codec_ready_before_first_request(tmp_path):
@@ -19,10 +20,10 @@ def test_configured_observation_codec_ready_before_first_request(tmp_path):
 
 @pytest.mark.parametrize('failure', [RuntimeError, ImportError, ValueError, TypeError])
 def test_codec_failure_is_local_to_observation_and_closes_readers(tmp_path, monkeypatch, failure):
-    def failed(_body):
+    def failed(_root):
         raise failure('codec unavailable')
 
-    monkeypatch.setattr(query, 'read_parquet', failed)
+    monkeypatch.setattr(runtime, 'SimpleStore', failed)
     app = create_app(ConsoleSettings(observation_root=str(tmp_path)))
     with TestClient(app) as client:
         response = client.get('/v1/ui/market-observation/catalog')
@@ -40,10 +41,10 @@ def test_codec_failure_is_local_to_observation_and_closes_readers(tmp_path, monk
 
 
 def test_unconfigured_app_stays_independent_of_observation_codec(monkeypatch):
-    def failed(_body):
+    def failed(_root):
         pytest.fail('Unconfigured observation must not initialize its codec')
 
-    monkeypatch.setattr(query, 'read_parquet', failed)
+    monkeypatch.setattr(runtime, 'SimpleStore', failed)
     with TestClient(create_app(ConsoleSettings())) as client:
         assert client.get('/v1/ui/market-observation/catalog').json()['code'] == 'not_configured'
 
@@ -52,16 +53,16 @@ def test_unconfigured_app_stays_independent_of_observation_codec(monkeypatch):
 def test_codec_failure_keeps_completed_report_readable(tmp_path, monkeypatch, failure):
     from pathlib import Path
     import importlib.util
-    test_folder = Path(__file__).resolve().parents[3] / 'tests/integration/backtest_workspace'
+    test_folder = Path(__file__).resolve().parents[3] / 'tests/integration/backtest_visuals'
     sys.path.insert(0, str(test_folder))
-    spec = importlib.util.spec_from_file_location('codec_report_fixture', test_folder / 'test_archive.py')
+    spec = importlib.util.spec_from_file_location('codec_report_fixture', test_folder / 'backtest_archive_fixture.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     root, run, fact, config, report = module.example(tmp_path)
-    receipt = module.publish(module.BacktestArchive(root), fact, config, report)
-    def failed(_body):
+    receipt = module.publish(BacktestArchive(root), fact, config, report)
+    def failed(_root):
         raise failure('synthetic missing codec')
-    monkeypatch.setattr(query, 'read_parquet', failed)
+    monkeypatch.setattr(runtime, 'SimpleStore', failed)
     app = create_app(ConsoleSettings(observation_root=str(tmp_path / 'observation'), backtest_archive_root=str(root)))
     with TestClient(app) as client:
         assert client.get('/v1/ui/market-observation/catalog').status_code == 503

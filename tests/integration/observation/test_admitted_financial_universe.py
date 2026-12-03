@@ -9,7 +9,7 @@ from guanheng_app.observation import financial_source
 from guanheng_app.observation.collection import refresh
 from guanheng_app.observation.financial_universe import universes_for_reports
 from guanheng_app.observation.publication import adopt_snapshot
-from guanheng_app.observation.runtime import build_reader
+from guanheng_app.observation.runtime import build_legacy_reader as build_reader
 from guanheng_app.observation.source_fetch import CollectionBudget,SourceFailure
 from guanheng_app.observation.storage import digest,encode
 from test_financial_annual import CapturedClient,CapturedFetcher,configuration

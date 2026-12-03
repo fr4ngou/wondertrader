@@ -14,7 +14,8 @@ export function DataAssets({ catalog }: { catalog: Catalog }) {
   const [frequency, setFrequency] = useState('')
   const [selection, setSelection] = useState(catalog.datasets[0]?.id || '')
   const selected = catalog.datasets.some(item => item.id === selection) ? selection : catalog.datasets[0]?.id || ''
-  const definition = useQuery({ retry: false, queryKey: ['observation', 'definition', selected, catalog.snapshot_id],
+  const datasetVersion = catalog.datasets.find(item => item.id === selected)?.dataset_version
+  const definition = useQuery({ retry: false, queryKey: ['observation', 'definition', selected, catalog.snapshot_id, datasetVersion],
     queryFn: ({ signal }) => getDefinition(selected, catalog.snapshot_id, signal), enabled: !!selected })
   const visible = catalog.datasets.filter(item => (!frequency || item.frequency === frequency)
     && item.label.toLocaleLowerCase().includes(term))

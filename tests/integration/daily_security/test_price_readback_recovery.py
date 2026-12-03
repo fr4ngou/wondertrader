@@ -53,7 +53,7 @@ class PriceReadbackRecoveryTests(unittest.TestCase):
             return [(None,{'510300.SH':dict(status='empty',data={})})]
         patches={
          'integrations.guanheng.daily_price_inputs.create_native_source_market':lambda *a:Market(),
-         'guanheng_app.observation.calendars.official_calendar':lambda *a:([dict(date='2026-11-03',is_open=1)],{}),
+         'integrations.guanheng.obs_compat.calendars.official_calendar':lambda *a:([dict(date='2026-11-03',is_open=1)],{}),
          'integrations.guanheng.daily_price_capture.DailyBatchAnalysisSource':Batch,
          'guanheng_qmt_shm.market_daily_preparation.MarketDailyPreparation':Closed,
          'integrations.guanheng.daily_price_capture.BoundHistorySource':Closed,

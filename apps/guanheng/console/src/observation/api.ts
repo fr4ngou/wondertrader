@@ -114,7 +114,7 @@ export async function getSeries(id: string, version: string, params: Record<stri
   let dataset: string | undefined; let total: number | undefined
   do {
     result = await read<Series>('series', { ...params, metric_id: id, snapshot_id: version, cursor, limit: 1000 }, signal, deadline)
-    if (result.snapshot_id !== version || !/^[a-f0-9]{64}$/.test(result.dataset_version) || result.definition?.id !== id ||
+    if (result.snapshot_id !== version || (typeof result.dataset_version !== 'string' || !result.dataset_version) || result.definition?.id !== id ||
       !Array.isArray(result.rows) || !Number.isInteger(result.total) || result.total < 0 || result.rows.length > 1000 ||
       dataset && dataset !== result.dataset_version || total !== undefined && total !== result.total ||
       result.next_cursor !== null && (typeof result.next_cursor !== 'string' || !result.next_cursor || cursors.has(result.next_cursor))) {

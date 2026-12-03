@@ -22,7 +22,7 @@ def setup_owner(tmp_path,monkeypatch):
     request=dict(policy={'symbols':['SSE.510300'],'from':'20261105','seconds':2},day='2026-11-06',
         calendar=calendar,reference=reference,connections={'batch':{},'hpr':{}},protected_slots=[],
         source_kind='sdk-synthetic',snapshot_id='a'*64,previous_requests=[])
-    monkeypatch.setattr('guanheng_app.observation.calendars.official_calendar',
+    monkeypatch.setattr('integrations.guanheng.obs_compat.calendars.official_calendar',
         lambda c:([dict(date='2026-11-05',is_open=1),dict(date='2026-11-06',is_open=1)],None))
     class Reference:
         def __init__(self,*args):pass

@@ -23,7 +23,7 @@ assert sys.path==before, 'package import changed host search paths'
 import integrations.guanheng.source_market_service
 import guanheng_market_client
 from guanheng_market_client.exchange_calendar import official_calendar
-from guanheng_app.observation.calendars import closed_day_cutoff
+from integrations.guanheng.obs_compat.calendars import closed_day_cutoff
 assert str(root/'integrations')not in sys.path
 assert Path(guanheng_market_client.__file__).parent.name=='guanheng_market_client'
 print('fresh SMP import and shared calendar available')

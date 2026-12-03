@@ -82,7 +82,7 @@ def prepare_price_inputs(request,directory,*,deadline,cancelled=lambda:False,env
             bounds[qmt]=first.strftime('%Y%m%d');previous[symbol]=archive
     finally:source.close()
     calendar=_load(request['calendar'])
-    from guanheng_app.observation.calendars import official_calendar
+    from integrations.guanheng.obs_compat.calendars import official_calendar
     from .daily_batch_source import seed_local_analysis_batches, seed_unaffected_readback_batches
     from guanheng_qmt_shm.market_daily_preparation import MarketDailyPreparation
     from .source_history_transport import BoundHistorySource

@@ -97,7 +97,7 @@ class NativeGap(unittest.TestCase):
                     calls.append(sorted(securities));return write(root/'official.json',dict(securities={}))
                 patches={
                     'integrations.guanheng.daily_price_inputs.create_native_source_market':lambda *args:Market(),
-                    'guanheng_app.observation.calendars.official_calendar':lambda *args:(
+                    'integrations.guanheng.obs_compat.calendars.official_calendar':lambda *args:(
                         [dict(date=f'2026-11-{day:02}',is_open=1) for day in (3,4,5,6,9)],{}),
                     'guanheng_qmt_shm.analysis_batch_source.read_capture':read_capture,
                     'guanheng_qmt_shm.market_daily_preparation.MarketDailyPreparation':Closed,

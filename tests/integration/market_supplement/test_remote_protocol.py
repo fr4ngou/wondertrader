@@ -12,7 +12,7 @@ from msf_fixture import ContentStore,DAYS,QmtTransport,encode,plan
 import httpx
 import pytest
 
-from guanheng_app.observation.source_fetch import CollectionBudget,Fetcher,SourceFailure
+from integrations.guanheng.obs_compat.source_fetch import CollectionBudget,Fetcher,SourceFailure
 from integrations.guanheng.market_supplement_capture import collect_supplement,SupplementPending
 from integrations.guanheng.market_supplement_store import MarketSupplementStore
 

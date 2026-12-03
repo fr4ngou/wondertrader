@@ -29,7 +29,16 @@
 
 WT 控制结果中的 `runtime_pid` 来自 status 根字段 `pid`。观衡只公开 `pid_alive`，为 `false` 表示已核实退出，为 `null` 表示缺 PID 或存活未知。宿主内分析窗口沿宿主 PID 核验。组件发布的 `warning_codes` 接受 `output_truncated`、`pipe_read_degraded`、`unrecognized_structured_line`，组内 `issues` 仅返回安全的 `code` 和中文 `label`。只有旧 `error_code` 的发布继续显示原故障。清单中的未知名称显示为“WT 服务”及其序号，状态页按既有 15 秒刷新周期重读，也可手动刷新。
 
-## 市场观察蚂蚁备用源扩展
+## 市场观察 Phase 1 存储与运行契约
+
+WT 日线及补充输入在 `integrations/guanheng/obs_compat` 内保留原采集和读取行为。日线轮包直接打包该闭包。观衡读取入口使用新目录，旧采集服务与离线命令在来源迁移前继续使用旧目录。
+
+- **目录配置**。观衡使用 `GUANHENG_OBSERVATION_ROOT` 指定新根目录。任务宿主用 `simple_config.load_config` 读取明文 JSON。`data_root` 是新目录，`wt_daily_root` 可选，指向 WT 日线读取目录。相对路径以配置文件父目录为准。`max_workers` 默认 6，`request_timeout_sec` 默认 20 秒。`tasks` 按任务 ID 提供 `enabled`、`interval_sec`、`timeout_sec`，缺省启用并沿用任务声明的间隔和采集时限。
+- **一次性迁移**。向 `simple_store.migrate_legacy_root(old_root, new_root)` 提供旧目录和独立的新目录。在旧目录读取当前发布的登记资料，将数据集和源表 Parquet 原样写入 `datasets/`，保存 `catalog_meta.json` 与 `state.sqlite3`。迁移成功后把观衡读取配置指向新目录。
+- **读取契约**。目录修订随目录元数据更新，数据集版本随该表发布更新，两者都是客户端应原样传回的不透明字符串。分页游标绑定查询条件、数据集版本和位置。同表版本过期返回 409，其他表更新期间可继续翻页。导出与图表共享字段和日期筛选。旧目录的历史发布、原始对象下载和原件链路留在过渡引擎。新目录中的参考图使用数据 URL 或根目录内的相对文件。
+- **任务运行**。任务返回自己负责的数据集完整结果，成功后逐表原子替换。采集异常或超时保存独立回执。超时后已运行的 Python 线程会在采集函数返回时退出，本轮迟到结果丢弃，线程名额届时释放。同源本机补齐在挂载已启用任务后返回 202。观衡默认读侧尚无任务挂载，此时返回 503。
+
+## 旧采集引擎的市场观察蚂蚁备用源扩展
 
 市场观察（`guanheng_app/observation`）支持以**主源优先、只读叠加**原则配置蚂蚁金融数据备用源（`ant.bse.pb`、`ant.indices`、`ant.macro`）：
 

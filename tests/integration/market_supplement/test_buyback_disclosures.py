@@ -573,7 +573,7 @@ def test_buyback_backfill_progresses_past_latest_ambiguous_date(tmp_path,monkeyp
 
 @pytest.mark.parametrize('reason', ['capture_budget_exceeded', 'collection_timeout'])
 def test_buyback_backfill_advances_when_latest_day_exhausts_budget(tmp_path, monkeypatch, reason):
-    from guanheng_app.observation.source_fetch import SourceFailure
+    from integrations.guanheng.obs_compat.source_fetch import SourceFailure
     from integrations.guanheng import market_buyback_disclosures as buybacks
     from integrations.guanheng.market_supplement_capture import collect_supplement
     from msf_fixture import ContentStore, FrozenFetch, QmtTransport, plan

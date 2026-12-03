@@ -31,7 +31,7 @@ ZONE = timezone(timedelta(hours=8))
 
 def target_date(calendar, now):
     """按原输入闭合窗口和官方日历选最近交易日；显式as-of独立准入。"""
-    from guanheng_app.observation.calendars import closed_day_cutoff, official_calendar
+    from integrations.guanheng.obs_compat.calendars import closed_day_cutoff, official_calendar
     cutoff = closed_day_cutoff(now)
     rows, _ = official_calendar(calendar)
     if not calendar['coverage_start'] <= cutoff <= calendar['coverage_end']:
@@ -143,7 +143,7 @@ def validate_configuration(value):
 
 def pending_observation_repair(repository, index, day, now, *, deadline=None, cancelled=None):
     """只接当前活动任务和日更覆盖范围。从 INDEX 重发同一发布回执。"""
-    from guanheng_app.observation.contracts import ObservationError
+    from integrations.guanheng.obs_compat.contracts import ObservationError
     try:
         job = repository.data_repair(deadline=deadline, cancelled=cancelled)
         if not job or job.get('state') != 'running' or not job.get('wt_request'):
@@ -181,7 +181,7 @@ def pending_observation_repair(repository, index, day, now, *, deadline=None, ca
 
 def report_observation_repair(repository, repair, day, *, deadline=None, cancelled=None):
     """观察目录暂不可写时由下次轮询沿 INDEX 原回执继续。"""
-    from guanheng_app.observation.contracts import ObservationError
+    from integrations.guanheng.obs_compat.contracts import ObservationError
     state = repair['state']
     try:
         repository.record_wt_repair_receipt(repair['id'], state, observation_date=day,
@@ -236,7 +236,7 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
     config = validate_configuration(_load(configuration))
     observation_repository = None
     if config.get('observation_repair_root'):
-        from guanheng_app.observation.storage import SnapshotRepository
+        from integrations.guanheng.obs_compat.storage import SnapshotRepository
         observation_repository = SnapshotRepository(config['observation_repair_root'])
     # 本代单请求覆盖项仅作用于传输与重试耗时，原数据源、输入槽与输出身份沿既有配置固定。
     daily_timeout = config['inputs']['public_facts'].pop('baostock_daily_timeout_seconds', None)

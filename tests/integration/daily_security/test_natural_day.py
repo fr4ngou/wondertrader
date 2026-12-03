@@ -12,7 +12,7 @@ import uuid
 
 from integrations.guanheng import daily_data_service as service
 from integrations.guanheng.market_generation import encode
-from guanheng_app.observation.ashare_public import Archive
+from integrations.guanheng.obs_compat.ashare_public import Archive
 
 
 class NaturalDayTests(unittest.TestCase):
@@ -28,7 +28,7 @@ class NaturalDayTests(unittest.TestCase):
         archive.fetch = SimpleNamespace(objects=SimpleNamespace(get=lambda identity: encode(table)),
                                         budget=SimpleNamespace(remaining=lambda: None))
         calendar = dict(coverage_start=dates[0], coverage_end=dates[-1])
-        with patch('guanheng_app.observation.calendars.official_calendar', return_value=(rows, None)):
+        with patch('integrations.guanheng.obs_compat.calendars.official_calendar', return_value=(rows, None)):
             for stamp, expected in [('2026-11-04T15:29:59+08:00', '2026-11-03'),
                                     ('2026-11-04T15:30:00+08:00', '2026-11-04')]:
                 archive.now = datetime.fromisoformat(stamp)
@@ -49,7 +49,7 @@ class NaturalDayTests(unittest.TestCase):
             '2026-11-09T09:00:00+08:00': '2026-11-06',
             '2026-11-10T16:00:00+08:00': '2026-11-09',
         }
-        with patch('guanheng_app.observation.calendars.official_calendar', return_value=(rows, None)):
+        with patch('integrations.guanheng.obs_compat.calendars.official_calendar', return_value=(rows, None)):
             for stamp, expected in cases.items():
                 with self.subTest(stamp=stamp):
                     self.assertEqual(service.target_date(calendar, datetime.fromisoformat(stamp)), expected)
@@ -57,7 +57,7 @@ class NaturalDayTests(unittest.TestCase):
     def test_unknown_calendar_coverage_and_naive_clock_are_rejected(self):
         calendar = dict(coverage_start='2026-11-01', coverage_end='2026-11-04')
         rows = [dict(date='2026-11-04', is_open=1)]
-        with patch('guanheng_app.observation.calendars.official_calendar', return_value=(rows, None)):
+        with patch('integrations.guanheng.obs_compat.calendars.official_calendar', return_value=(rows, None)):
             for stamp in ('2026-11-04T16:00:00', '2026-11-05T16:00:00+08:00'):
                 with self.subTest(stamp=stamp), self.assertRaises(ValueError):
                     service.target_date(calendar, datetime.fromisoformat(stamp))
@@ -107,7 +107,7 @@ class NaturalDayTests(unittest.TestCase):
                         control_id=control, deadline=time.monotonic()+5))
                     return datetime.fromisoformat('2026-11-04T19:00:00+08:00')
 
-            with patch('guanheng_app.observation.calendars.official_calendar', return_value=(rows, None)), \
+            with patch('integrations.guanheng.obs_compat.calendars.official_calendar', return_value=(rows, None)), \
                     patch.object(service, 'prepare_update', prepare), patch.object(service, 'run_update', run), \
                     patch.object(service.time, 'sleep', return_value=None):
                 service.serve(descriptor, root/control, control, clock=clock)

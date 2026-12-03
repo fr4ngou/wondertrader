@@ -6,7 +6,7 @@ import threading
 import pytest
 from guanheng_app.observation.collection import refresh
 from guanheng_app.observation.contracts import ObservationError
-from guanheng_app.observation.runtime import build_reader
+from guanheng_app.observation.runtime import build_legacy_reader as build_reader
 from guanheng_app.observation.schedule_policy import due_windows,window_as_of
 from guanheng_app.observation.source_fetch import BoundedContentStore,CollectionBudget,SourceFailure
 from guanheng_app.observation_service import StopController

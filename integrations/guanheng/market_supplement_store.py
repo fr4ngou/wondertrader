@@ -29,7 +29,7 @@ class MarketSupplementStore:
             _day(observation_date)
             if any(day > observation_date for day in self._catalog['dates']):
                 raise ValueError('supplement dates exceed snapshot observation')
-        from guanheng_app.observation.storage import ContentStore
+        from integrations.guanheng.obs_compat.storage import ContentStore
         self._objects = ContentStore(self._catalog['raw_store'])  # 复用原对象库，仅get，不创建数据库或写对象。
         self._entries = sorted(
             [(False, row) for row in self._catalog['rows']]
@@ -85,7 +85,7 @@ class MarketSupplementStore:
 
     def _verify_sources(self, page, *, check=lambda: None):
         """复核QMT证据、行proof和一层父原件；同批去重，每行/原件前核原owner截止。"""
-        from guanheng_app.observation.contracts import ObservationError
+        from integrations.guanheng.obs_compat.contracts import ObservationError
         from ..guanheng_market_client.supplement_facts import BUYBACK_EXECUTION,SHAREHOLDER_REDUCTION
         import re
         seen = set()

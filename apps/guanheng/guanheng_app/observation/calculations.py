@@ -1,5 +1,6 @@
 """Pure versioned calculations; full history first, selected window afterwards."""
 import math
+from datetime import timedelta, timezone
 from statistics import fmean, median, pstdev
 
 def quantile(values, probability):
@@ -7,6 +8,21 @@ def quantile(values, probability):
     if not values: return None
     h = (len(values)-1)*probability; lo, hi = math.floor(h), math.ceil(h)
     return values[lo] + (values[hi]-values[lo])*(h-lo)
+
+def closed_day_cutoff(now):
+    """返回原日线输入15:30闭合窗口的北京时间日期上界（YYYY-MM-DD）。
+
+    调用方提供有时区的实际时钟；这里只判断来源闭合窗口，开市日仍由
+    对应日历核实，已过窗口也不授予来源价格完整或已发布资格。
+    """
+    if now.utcoffset() is None:
+        raise ValueError('daily closed-day clock requires timezone')
+    local = now.astimezone(timezone(timedelta(hours=8)))
+    cutoff = local.date()
+    if (local.hour, local.minute) < (15, 30):
+        cutoff -= timedelta(days=1)
+    return cutoff.isoformat()
+
 
 def derive(rows, definition, query, *, check=lambda: None):
     if definition['id'] == 'valuation.breaknet':

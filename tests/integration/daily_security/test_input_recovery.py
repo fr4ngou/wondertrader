@@ -82,7 +82,7 @@ class InputRecoveryTests(unittest.TestCase):
                 return write(output/'UPDATE.json', dict(synthetic_scheduler_fixture=True))
             p1, p2, p3 = self.patches()
             rows = [dict(date=day, is_open=1) for day in ('2026-11-03', '2026-11-04')]
-            with p1, p2, p3, patch('guanheng_app.observation.calendars.official_calendar', return_value=(rows, None)), \
+            with p1, p2, p3, patch('integrations.guanheng.obs_compat.calendars.official_calendar', return_value=(rows, None)), \
                     patch.object(service, 'prepare_update', prepare), \
                     patch.object(service, 'run_update', return_value=dict(current_sha256='b'*64, continuation_required=False)):
                 for _ in range(2):
@@ -176,7 +176,7 @@ class InputRecoveryTests(unittest.TestCase):
                 schedule=dict(timezone='Asia/Shanghai', at='09:00', poll_seconds=.1), cycle_seconds=60, retry_seconds=1)
             descriptor = write(root/'config.json', config)
             rows = [dict(date=day, is_open=1) for day in ('2026-11-03', '2026-11-04')]
-            with patch('guanheng_app.observation.calendars.official_calendar', return_value=(rows, None)), \
+            with patch('integrations.guanheng.obs_compat.calendars.official_calendar', return_value=(rows, None)), \
                     patch.object(service, 'observe_input_reads', side_effect=AssertionError('no source recovery allowed')) as observe, \
                     patch.object(service, 'run_update', side_effect=AssertionError('no publish allowed')) as update:
                 control = str(uuid.uuid4())

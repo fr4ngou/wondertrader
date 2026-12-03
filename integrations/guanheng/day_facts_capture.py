@@ -9,7 +9,7 @@ from .market_generation import encode
 
 def restore_shsz_facts(objects, facts, check):
     """在 WT 目录发布时补齐沪深专用事实，只接受该日的原件。"""
-    from guanheng_app.observation.contracts import ObservationError
+    from integrations.guanheng.obs_compat.contracts import ObservationError
 
     if (all(key in facts for key in SHSZ_PROJECTIONS)
             or facts.get('qualification', {}).get('membership_method') != 'same_day_public'):
@@ -33,13 +33,13 @@ def restore_shsz_facts(objects, facts, check):
 
 def shsz_facts(objects, manifest, check):
     """从 WT 市场原件库取出同一 BaoStock 证券表和日线，保留可追溯来源。"""
-    from guanheng_app.observation.ashare_source import validate_daily
-    from guanheng_app.observation.contracts import ObservationError
-    from guanheng_app.observation.breadth_models import universe_row
-    from guanheng_app.observation.market_breadth import stock_day_counts
-    from guanheng_app.observation.providers import shsz_daily_pb
-    from guanheng_app.observation.source_fetch import SourceFailure
-    from guanheng_app.observation.stock_universe import listed_codes, shsz_listings
+    from integrations.guanheng.obs_compat.ashare_source import validate_daily
+    from integrations.guanheng.obs_compat.contracts import ObservationError
+    from integrations.guanheng.obs_compat.breadth_models import universe_row
+    from integrations.guanheng.obs_compat.market_breadth import stock_day_counts
+    from integrations.guanheng.obs_compat.providers import shsz_daily_pb
+    from integrations.guanheng.obs_compat.source_fetch import SourceFailure
+    from integrations.guanheng.obs_compat.stock_universe import listed_codes, shsz_listings
 
     try:
         check()
@@ -83,7 +83,7 @@ def shsz_facts(objects, manifest, check):
 
 def normalize_day_facts(capture, manifest, start, end):
     """同一原件解析函数输出字段/单位/资格；返回纯事实，不调用指标公式。"""
-    from guanheng_app.observation.ashare_source import normalize_inputs
+    from integrations.guanheng.obs_compat.ashare_source import normalize_inputs
     inputs = normalize_inputs(capture, manifest, start, end)
     convert = lambda symbol: {'sh': 'SSE', 'sz': 'SZSE', 'bj': 'BSE'}[symbol[:2]] + '.' + symbol[3:]
     rows = []
@@ -122,7 +122,7 @@ def capture_day_facts(reader, fetch, source, day, *, now=None, retry_seconds=60,
     reader及fetch归调用线程，调用者持写锁并负责close。已有同日部件/原件复用，
     未完成输入保持可恢复；返回(packet,facts)，不修改观察current或指标结果。
     """
-    from guanheng_app.observation.ashare_public import Archive
+    from integrations.guanheng.obs_compat.ashare_public import Archive
     archive = Archive(reader, fetch, source, now=now or datetime.now(timezone.utc),
                       retry_seconds=retry_seconds, max_attempts=max_attempts,
                       admitted_records=admitted_records, normalizer=normalize_day_facts, published_inputs=False,

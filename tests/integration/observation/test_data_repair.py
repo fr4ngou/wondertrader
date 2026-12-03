@@ -12,7 +12,7 @@ from guanheng_app.observation import collection, data_repair, etf_flow, wt_gov10
 from guanheng_app.observation.gov10y_source import TABLE as LEGACY_GOV10Y, WT_KIND as WT_GOV10Y
 from guanheng_app.observation.metadata import validate_fields
 from guanheng_app.observation.query import ObservationReader
-from guanheng_app.observation.runtime import build_reader
+from guanheng_app.observation.runtime import build_legacy_reader as build_reader
 from guanheng_app.observation.storage import ContentStore, encode
 from guanheng_app.observation.source_fetch import CollectionBudget, SourceFailure
 from guanheng_app.app import create_app
@@ -530,14 +530,7 @@ def test_csi300_etf_cap_keeps_index_line_when_fund_or_denominator_is_missing():
     assert [row['ratio'] for row in rows]==[2,None,None]
 
 
-def test_repair_post_is_local_same_origin_and_deduplicated(tmp_path):
-    reader = build_reader(tmp_path)
-    reader.repository.initialize()
-    with reader.repository.scheduler_lease() as lease:
-        reader.repository.record_scheduler(dict(enabled=True, state='running', phase='waiting',
-            last_heartbeat=datetime.now(timezone.utc).isoformat(), heartbeat_max_age_seconds=60,
-            schedule=dict(timezone='Asia/Shanghai', times=['09:00']), error_code=None), lease=lease)
-        first = reader.repository.request_data_repair('startup')
+def test_repair_post_retains_local_same_origin_boundary_without_tasks(tmp_path):
     app = create_app(settings=ConsoleSettings(observation_root=str(tmp_path)))
     with TestClient(app, client=('127.0.0.1', 1234), base_url='http://127.0.0.1') as client:
         path = '/v1/ui/market-observation/data-repair'
@@ -545,10 +538,8 @@ def test_repair_post_is_local_same_origin_and_deduplicated(tmp_path):
         assert client.post(path, headers={'origin': 'https://example.test', 'sec-fetch-site': 'cross-site'}).status_code == 403
         headers = {'origin': 'http://127.0.0.1', 'sec-fetch-site': 'same-origin'}
         assert client.post(path, headers=headers | {'x-forwarded-host': 'example.test'}).status_code == 403
-        response = client.post(path, headers=headers)
-        assert response.status_code == 202
-        assert response.json()['id'] == first['id']
-        assert client.post('/v1/market-observation/data-repair', headers=headers).status_code == 405
+        assert client.post(path, headers=headers).status_code == 503
+        assert client.post('/v1/market-observation/data-repair', headers=headers).status_code == 503
 
 
 def test_bigquant_projection_uses_the_wt_trading_universe():

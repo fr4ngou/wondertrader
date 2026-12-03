@@ -240,9 +240,9 @@ function BoardPanel({ catalog, boardId, linkedRange, onPanelRange }: {
   if (!segments.length) segments.push('main')
   const multipleSegments = settings.get('segment_mode')==='multiple' || !settings.has('segment_mode') && segments.length>1
   const parameters = { window: settings.get('window') || (dataset.board === 'spread' ? '756' : '20'), k: settings.get('k') || '2', method: settings.get('method') || 'sma', pcr_type: settings.get('pcr_type') || 'oi', ...(dataset.board==='breaknet'?{segments:segments.join(',')}:{}) }
-  const definition = useQuery({ retry: false, queryKey: ['observation', 'definition', dataset.id, catalog.snapshot_id], queryFn: ({ signal }) => getDefinition(dataset.id, catalog.snapshot_id, signal) })
-  const history = useQuery({ retry: false, queryKey: ['observation', 'history', dataset.id, catalog.snapshot_id], queryFn: ({ signal }) => getHistory(dataset.id, catalog.snapshot_id, signal) })
-  const series = useQuery({ retry: false, queryKey: ['observation', 'series', dataset.id, catalog.snapshot_id, range, parameters], queryFn: ({ signal }) => getSeries(dataset.id, catalog.snapshot_id, { ...range, ...parameters }, signal) })
+  const definition = useQuery({ retry: false, queryKey: ['observation', 'definition', dataset.id, catalog.snapshot_id, dataset.dataset_version], queryFn: ({ signal }) => getDefinition(dataset.id, catalog.snapshot_id, signal) })
+  const history = useQuery({ retry: false, queryKey: ['observation', 'history', dataset.id, catalog.snapshot_id, dataset.dataset_version], queryFn: ({ signal }) => getHistory(dataset.id, catalog.snapshot_id, signal) })
+  const series = useQuery({ retry: false, queryKey: ['observation', 'series', dataset.id, catalog.snapshot_id, dataset.dataset_version, range, parameters], queryFn: ({ signal }) => getSeries(dataset.id, catalog.snapshot_id, { ...range, ...parameters }, signal) })
   const updateRange = (next: Range, preset = '') => {
     if (onPanelRange) { onPanelRange(next, preset); return }
     const nextSearch = new URLSearchParams(search); nextSearch.set('metric', dataset.id); nextSearch.set('start', next.start); nextSearch.set('end', next.end); nextSearch.set('preset', preset)
@@ -350,7 +350,7 @@ function BoardPanel({ catalog, boardId, linkedRange, onPanelRange }: {
         {dataset.board === 'cffex' && dataset.id.startsWith('cffex_') && <button onClick={() => setFuturesMatrix(!futuresMatrix)}>{futuresMatrix ? '切换单项详细' : '四品种2×2'}</button>}
       </div>}
       <ReadNotice label="指标数据" query={series} /><ReadNotice label="历史导航" query={history} /><ReadNotice label="指标说明" query={definition} />
-      {weeklyExecutive ? (series.data ? <><ExecutiveWeeklyChart catalog={catalog} data={series.data} range={range} navigationCoverage={dateDomain} onRange={updateRange} /><ChartHistoryTrack coverage={coverage} range={range} /></> : series.isPending ? <Message>正在读取周度净减持…</Message> : null) : groupedBoard(dataset.board) ? <MarketObservationGroup catalog={catalog} metric={dataset.id} board={dataset.board} range={range} parameters={parameters} onRange={updateRange}/> : dataset.board === 'cffex' && dataset.id.startsWith('cffex_') && futuresMatrix ? <div className="observation-matrix">{['if', 'ih', 'ic', 'im'].map(product => <FuturesCard key={product} product={product} version={catalog.snapshot_id} range={range} onRange={updateRange} />)}</div> : !series.data || !d ? series.isPending ? <Message>正在读取所选窗口…</Message> : null : !series.data.rows.length ? <><Message>所选日期没有已发布观察。休市和未披露日期保持空值。</Message><ChartHistoryTrack coverage={coverage} range={range} /></> : <>
+      {weeklyExecutive ? (series.data ? <><ExecutiveWeeklyChart catalog={catalog} data={series.data} range={range} navigationCoverage={dateDomain} onRange={updateRange} /><ChartHistoryTrack coverage={coverage} range={range} /></> : series.isPending ? <Message>正在读取周度净减持…</Message> : null) : groupedBoard(dataset.board) ? <MarketObservationGroup catalog={catalog} metric={dataset.id} board={dataset.board} range={range} parameters={parameters} onRange={updateRange}/> : dataset.board === 'cffex' && dataset.id.startsWith('cffex_') && futuresMatrix ? <div className="observation-matrix">{['if', 'ih', 'ic', 'im'].map(product => <FuturesCard key={product} product={product} catalog={catalog} range={range} onRange={updateRange} />)}</div> : !series.data || !d ? series.isPending ? <Message>正在读取所选窗口…</Message> : null : !series.data.rows.length ? <><Message>所选日期没有已发布观察。休市和未披露日期保持空值。</Message><ChartHistoryTrack coverage={coverage} range={range} /></> : <>
         {<ObservationChart definition={d} rows={series.data.rows} history={history.data} range={range} hidden={hidden} focus={focus} mode={mode} activity={activity} onRange={updateRange} onHidden={keys=>parameter('hidden',keys.join(','))} />}
         {eventRules && <div className="observation-line-toggles" aria-label="事件标记">{eventRules.values.map(event => <span key={event.code}><i style={{ background: event.color }} />{event.label}</span>)}</div>}
         {dataset.board === 'crossmarket' && <p className="observation-note">本窗口国企涨幅 {change(series.data.rows, 'hscei_close')}，上证涨幅 {change(series.data.rows, 'a_close')}。</p>}
@@ -361,7 +361,7 @@ function BoardPanel({ catalog, boardId, linkedRange, onPanelRange }: {
     </section>}
     secondary={d && <section className="observation-panel"><div className="observation-tabs">{[['rows', '原始数据'], ['reference', '原图对照']].map(([id, label]) => <button key={id} className={detail === id ? 'active' : ''} onClick={() => setDetail(id)}>{label}</button>)}</div>
       {detail === 'rows' && (!series.data ? series.isPending ? <Message>正在读取所选日期的数据表…</Message> : null : <><div className="observation-inline"><ObservationDownload params={{ metric_id: dataset.id, snapshot_id: catalog.snapshot_id, ...range, ...parameters, format: 'csv' }} filename={`${dataset.label}-${range.start}-${range.end}.csv`}>导出当前CSV</ObservationDownload><ObservationDownload params={{ metric_id: dataset.id, snapshot_id: catalog.snapshot_id, ...range, ...parameters, format: 'json' }} filename={`${dataset.label}-${range.start}-${range.end}.json`}>导出当前JSON</ObservationDownload><span>表格与图表固定同一版本</span></div><DataTable key={dataset.id + range.start + range.end} definition={d} rows={series.data.rows} /></>)}
-      {detail === 'reference' && <Reference definition={d} version={catalog.snapshot_id} range={range} />}
+      {detail === 'reference' && <Reference definition={d} version={catalog.snapshot_id} datasetVersion={dataset.dataset_version} range={range} />}
     </section>} />
   </>
 }
@@ -377,13 +377,16 @@ function DataTable({ definition, rows }: { definition: Definition; rows: Row[] }
   const fields = ['date', ...Object.keys(definition.field_schema).filter(key => key !== 'date')]
   return <><div className="observation-inline"><button disabled={selected === 0} onClick={() => setPage(selected - 1)}>上一页</button><span>第{selected + 1}/{pages}页 · 共{rows.length}条 · 每页100条</span><button disabled={selected + 1 >= pages} onClick={() => setPage(selected + 1)}>下一页</button><label><input type="checkbox" checked={exact} onChange={e=>setExact(e.target.checked)} />显示精确原值</label></div><div className="observation-table-scroll" tabIndex={0}><table><thead><tr>{fields.map(key => <th key={key}>{definition.field_schema[key]?.label || key}{definition.field_schema[key]?.unit ? `（${exact?definition.field_schema[key].unit:observationDisplayUnit(definition.field_schema[key].unit)}）` : ''}</th>)}</tr></thead><tbody>{rows.slice(selected * 100,(selected + 1) * 100).map((row, index) => <tr key={String(row.date) + '-' + index}>{fields.map(key => <td key={key} title={exactObservationValue(row[key],definition.field_schema[key]?.unit)}>{typeof row[key]==='number'?observationNumber(row[key],definition.field_schema[key]?.unit,exact):value(row[key],key)}</td>)}</tr>)}</tbody></table></div></>
 }
-function FuturesCard({ product, version, range, onRange }: { product: string; version: string; range: Range; onRange: (r: Range) => void }) {
+function FuturesCard({ product, catalog, range, onRange }: { product: string; catalog: Catalog; range: Range; onRange: (r: Range) => void }) {
   const id = 'cffex_' + product
-  const series = useQuery({ retry: false, queryKey: ['observation', id, version, range], queryFn: ({ signal }) => getSeries(id, version, range, signal) })
-  const history = useQuery({ retry: false, queryKey: ['observation', 'history', id, version], queryFn: ({ signal }) => getHistory(id, version, signal) })
+  const version = catalog.snapshot_id
+  const futuresVersion = catalog.datasets.find(item => item.id === id)?.dataset_version
+  const series = useQuery({ retry: false, queryKey: ['observation', id, version, futuresVersion, range], queryFn: ({ signal }) => getSeries(id, version, range, signal) })
+  const history = useQuery({ retry: false, queryKey: ['observation', 'history', id, version, futuresVersion], queryFn: ({ signal }) => getHistory(id, version, signal) })
   const optionsId = { if: 'pcr_io', ih: 'pcr_ho', im: 'pcr_mo', ic: 'pcr_510500' }[product]!
-  const options = useQuery({ retry: false, queryKey: ['observation', optionsId, version, range], queryFn: ({ signal }) => getSeries(optionsId, version, range, signal) })
-  const optionsHistory = useQuery({ retry: false, queryKey: ['observation', 'history', optionsId, version], queryFn: ({ signal }) => getHistory(optionsId, version, signal) })
+  const optionsVersion = catalog.datasets.find(item => item.id === optionsId)?.dataset_version
+  const options = useQuery({ retry: false, queryKey: ['observation', optionsId, version, optionsVersion, range], queryFn: ({ signal }) => getSeries(optionsId, version, range, signal) })
+  const optionsHistory = useQuery({ retry: false, queryKey: ['observation', 'history', optionsId, version, optionsVersion], queryFn: ({ signal }) => getHistory(optionsId, version, signal) })
   const definition = series.data && { ...series.data.definition, overlay: true, lines: series.data.definition.lines.filter(line => ['total_oi', 'sse_reference'].includes(line.key)) }
   const counts = options.data && {...options.data.definition, parameters:false, primary_field:'put_oi', reference_levels:[], lines:[
     {key:'put_oi',name:'认沽 Put 持仓',color:'#c65761',panel:'main'},
@@ -400,14 +403,14 @@ function FuturesCard({ product, version, range, onRange }: { product: string; ve
     </div></article>
 }
 
-function Reference({ definition, version, range }: { definition: Definition; version: string; range: Range }) {
+function Reference({ definition, version, datasetVersion, range }: { definition: Definition; version: string; datasetVersion: string; range: Range }) {
   type Profile = {start?:string;end?:string;crop?:number[];image_size?:number[];date_basis?:string;gaps?:string[];verdict?:string}
   const [original,setOriginal] = useState(true); const [zoom,setZoom] = useState<Range>()
   const query = useQuery({ retry: false, queryKey: ['observation', 'reference', definition.id, version], queryFn: ({ signal }) => read<{ image?: string; profile?:Profile; review?: { status?: string; summary?: string; limitations?: string[] } }>('reference/' + definition.id, { snapshot_id: version }, signal) })
   const profile = query.data?.profile
   const selected = zoom || (original && profile?.start && profile.end ? {start:profile.start,end:profile.end} : range)
-  const series = useQuery({ retry: false, queryKey: ['observation','reference-series',definition.id,version,selected],queryFn:({signal}) => getSeries(definition.id,version,selected,signal) })
-  const history = useQuery({ retry: false, queryKey:['observation','history',definition.id,version],queryFn:({signal})=>getHistory(definition.id,version,signal) })
+  const series = useQuery({ retry: false, queryKey: ['observation','reference-series',definition.id,version,datasetVersion,selected],queryFn:({signal}) => getSeries(definition.id,version,selected,signal) })
+  const history = useQuery({ retry: false, queryKey:['observation','history',definition.id,version,datasetVersion],queryFn:({signal})=>getHistory(definition.id,version,signal) })
   const current = series.data?.definition || definition
   const rows = series.data?.rows || []
   const crop = profile?.crop; const size = profile?.image_size

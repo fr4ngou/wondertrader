@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { downloadObservation, getSeries, read } from './api'
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
-const version = 'a'.repeat(64), partition = 'b'.repeat(64)
+const version = '17', partition = '2026-12-03T00:00:00.000000+00:00'
 function page(next: string | null, value = 1) {
   return { snapshot_id: version, dataset_version: partition, definition: { id: 'spread.test' },
     rows: [{ date: `2026-10-0${value}`, spread: value }], total: 2, next_cursor: next }

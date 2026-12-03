@@ -3,7 +3,7 @@ from time import monotonic
 import pytest
 
 from guanheng_app.observation.bse_history_verification import URL, verify_history
-from guanheng_app.observation.runtime import build_reader
+from guanheng_app.observation.runtime import build_legacy_reader as build_reader
 from guanheng_app.observation.source_fetch import CollectionBudget, SourceFailure
 from guanheng_app.observation.storage import digest, encode
 

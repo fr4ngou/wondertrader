@@ -158,7 +158,7 @@ def test_margin_regional_requires_every_market_and_retains_prior_exact_summary(t
 
 
 def test_margin_regional_rate_limit_keeps_national_fields_and_skips_other_days(tmp_path):
-    from guanheng_app.observation.source_fetch import SourceFailure
+    from integrations.guanheng.obs_compat.source_fetch import SourceFailure
 
     class LimitedMarket(FrozenFetch):
         allowed_hosts = (MARGIN_REGIONAL_HOST,)

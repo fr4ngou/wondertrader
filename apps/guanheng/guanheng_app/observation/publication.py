@@ -5,7 +5,8 @@ from datetime import datetime, timezone
 from time import monotonic
 from pydantic import ValidationError
 
-from .contracts import ObservationError, SnapshotManifest
+from .contracts import ObservationError
+from .legacy_contracts import SnapshotManifest
 from .metadata import validate_fields, field_contract
 from .query import ObservationReader, validate_rows
 from .storage import digest, encode, valid_sha

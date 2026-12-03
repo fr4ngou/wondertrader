@@ -97,10 +97,11 @@ export function ExecutiveWeeklyChart({ catalog, data, range, navigationCoverage,
 }) {
   const archived = isShareholderNet(data.definition.id)
   const local = import.meta.env.VITE_OBSERVATION_ONLY !== 'true'
-  const hasBenchmark = catalog.datasets.some(item => item.id === benchmark)
+  const benchmarkEntry = catalog.datasets.find(item => item.id === benchmark)
   const indexes = useQueries({ queries: WEEKLY_INDEXES.map(index => ({
-    queryKey: ['observation', 'executive-index-close', index.symbol, catalog.snapshot_id, range],
-    enabled: !archived && (index.symbol === '000001.SH' ? hasBenchmark : local),
+    queryKey: ['observation', 'executive-index-close', index.symbol, catalog.snapshot_id,
+      index.symbol === '000001.SH' ? benchmarkEntry?.dataset_version : undefined, range],
+    enabled: !archived && (index.symbol === '000001.SH' ? !!benchmarkEntry : local),
     retry: false,
     queryFn: async ({ signal }: { signal: AbortSignal }): Promise<DailyClose[]> => {
       if (index.symbol !== '000001.SH') return readWeeklyIndex(index.symbol, range, signal)
