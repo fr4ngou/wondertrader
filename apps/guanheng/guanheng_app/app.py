@@ -17,7 +17,7 @@ from .settings import ConsoleSettings
 from .watchlist import WatchlistOwner, WatchlistError, UNAVAILABLE, UNCONFIGURED
 from .watchlist_routes import router as watchlist_router, watchlist_error, REQUEST_SECONDS
 from .contracts.watchlist import MAX_ITEMS as WATCHLIST_MAX_ITEMS
-from .contracts.strategy_configuration import MAX_VERSIONS as CONFIGURATION_MAX_VERSIONS
+from .contracts import MAX_VERSIONS as CONFIGURATION_MAX_VERSIONS
 from .runtime_status_routes import router as status_router
 from .wt_runtime_observation import router as wt_runtime_router
 from .wt_business_observation import router as wt_business_router
@@ -114,7 +114,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
             if configured.watchlist_root:
                 await _initialize_document(application.state.reader, application.state.watchlist_owner)
             business = bool(configured.wt_current_file) or all((configured.wt_status_file, configured.wt_control_id,
-                configured.wt_instance_id, configured.wt_configuration_sha256))
+                configured.wt_instance_id))
             if configured.live_strategy_history_root and business:
                 await _live_observation_call(application, application.state.live_strategy_performance.initialize, 10)
                 application.state.live_observation_task = asyncio.create_task(_capture_live_observations(application))
@@ -215,7 +215,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
     @application.get("/v1/ui/capabilities")
     async def capabilities():
         available=bool(configured.wondertrader_market_url and configured.wondertrader_market_token.get_secret_value())
-        business=bool(configured.wt_current_file) or all((configured.wt_status_file,configured.wt_control_id,configured.wt_instance_id,configured.wt_configuration_sha256))
+        business=bool(configured.wt_current_file) or all((configured.wt_status_file,configured.wt_control_id,configured.wt_instance_id))
         return {"read_only":True,"features":{
             "minute_chart":{"available":available,"periods":["1m","1d","1w","1mo"] if configured.wondertrader_history_semantics=="source" else ["1m","5m"],"timeout_seconds":configured.wondertrader_market_timeout_seconds,"reason":None if available else "尚未配置WT行情读取连接"},
             "daily_chart":{"available":available and configured.wondertrader_history_semantics=="source","periods":["1d","1w","1mo"],"read_only":True,"reason":None if available else "尚未配置WT日线读取连接"},

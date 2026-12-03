@@ -3,7 +3,7 @@ from typing import Literal, NotRequired, TypedDict
 
 
 class TargetHistoryItem(TypedDict):
-    id: str  # 来源文件身份、原行序与原行摘要组成的稳定事件身份。
+    id: str  # 来源文件身份和原行序组成的事件身份。
     sequence: int  # 原生CSV完整数据行的序号，从1起，不由页面排序重编。
     changed_at: str  # WT行情actiondate/HHMM/SSmmm，上海时区ISO时间。
     symbol: str  # 原生ETF代码转换的六位证券代码及SH/SZ。
@@ -19,8 +19,8 @@ class TargetHistoryItem(TypedDict):
 
 class TargetHistorySource(TypedDict):
     kind: Literal['wt-native-signals']  # 复用WT逐笔目标设置CSV，保持唯一原始事实所有者。
-    source_id: str  # 逻辑实例、策略与原文件物理身份摘要，不公开本地路径。
-    snapshot_sha256: str  # 本次固定字节前缀的完整SHA；分页固定相同前缀。
+    source_id: str  # 逻辑实例、策略与原文件身份，不公开本地路径。
+    snapshot_id: str  # 打开时的文件身份、长度与修改时间，分页固定同一范围。
     raw_count: int  # 此前缀内的完整原生设置行数，包含重复提交。
     changed_count: int  # 同证券相邻目标不同的次数，A→B→A保留两次。
     initial_count: int  # 各证券首条原生记录数，前目标未知。
@@ -40,4 +40,4 @@ class TargetHistoryResponse(TypedDict):
     requested: dict[str, str]  # 本次选择的策略ID与版本，须同时匹配当前发布。
     source: TargetHistorySource | None  # 已验证的原日志覆盖；未读取时为空。
     items: list[TargetHistoryItem]  # 原日志顺序倒序的变动/首次记录。
-    next_cursor: str | None  # 固定源文件/前缀SHA及下一页行边界；无更早记录时为空。
+    next_cursor: str | None  # 固定源文件、长度及下一页行边界；无更早记录时为空。

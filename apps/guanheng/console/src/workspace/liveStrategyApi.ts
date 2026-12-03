@@ -79,7 +79,7 @@ export type LivePerformance = {
     /** 两字段均匹配。 */ key_matches: boolean
     /** 原运行状态。 */ runtime_state: string | null
     /** 同身份、组件和实际进程均确认后才为真。 */ is_current: boolean
-    /** 完整运行与基准身份摘要。 */ scope_id: string | null
+    /** WT运行与本金基准组成的展示身份。 */ scope_id: string | null
     /** 原进程实存核查。 */ process_state: 'alive' | 'exited' | 'unknown'
   }
   /** 净值实际覆盖，不表示交易日连续。 */ coverage: {
@@ -186,7 +186,7 @@ export function validateLivePerformance(value: unknown, id: string, version: str
       || d.valuation_state !== undefined && !['actual','reference-fee-pending'].includes(String(d.valuation_state))
       || d.provisional_fee_count !== undefined && !count(d.provisional_fee_count)
       || d.cash_observed_at !== undefined && (!text(d.cash_observed_at) || !Number.isFinite(Date.parse(String(d.cash_observed_at))))
-      || d.cash_runtime_scope_id !== undefined && (typeof d.cash_runtime_scope_id !== 'string' || !/^[a-f0-9]{64}$/.test(d.cash_runtime_scope_id))
+      || d.cash_runtime_scope_id !== undefined && (typeof d.cash_runtime_scope_id !== 'string' || !d.cash_runtime_scope_id)
       || d.deals.some(t => !deal(t) || !money(t.amount_cny) || t.fee_cny !== undefined && t.fee_cny !== null && !money(t.fee_cny))) return invalid()
     if (d.valuation_state === 'reference-fee-pending' && (d.nav_cny !== null || !money(d.reference_nav_cny) || !text(d.reference_observed_at))) return invalid()
     if (d.valuation_state === 'actual' && (!money(d.nav_cny) || d.reference_nav_cny != null)) return invalid()

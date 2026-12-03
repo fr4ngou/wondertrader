@@ -58,7 +58,8 @@ export function validateStrategyDetails(v: unknown): StrategyDetails {
   if (v.security_names !== undefined && (!object(v.security_names) || Object.entries(v.security_names).some(([symbol, name]) =>
     !/^\d{6}\.(SH|SZ)$/.test(symbol) || !text(name) || !name.trim()))) return invalid()
   if (v.runtime_scope_id !== undefined && v.runtime_scope_id !== null
-    && (typeof v.runtime_scope_id !== 'string' || !/^[a-f0-9]{64}$/.test(v.runtime_scope_id))) return invalid()
+    && (typeof v.runtime_scope_id !== 'string'
+      || !/^(?:[a-f0-9]{64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.test(v.runtime_scope_id))) return invalid()
   // 采用同一消费者的诊断独立降级结果；丢弃返回值会把坏附加信息继续交给页面。
   const calculation = v.calculation === null ? null : validateStrategyRuntime({schema_version:'guanheng.strategy-runtime.v1',read_only:true,
     observed_at:v.observed_at,state:'available',strategy:v.calculation}).strategy

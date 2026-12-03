@@ -5,6 +5,8 @@ from contextlib import closing
 from datetime import date
 import json
 import sqlite3
+import subprocess
+import sys
 from threading import Barrier, Event
 
 from fastapi import FastAPI
@@ -19,7 +21,7 @@ from guanheng_app.observation.contracts import API_PREFIX, UI_PREFIX, Observatio
 from guanheng_app.observation.routes import make_router, observation_error
 from guanheng_app.observation.runtime import build_prepared_reader
 from guanheng_app.observation.simple_config import ObservationConfig, load_config
-from guanheng_app.observation.simple_store import SimpleStore, migrate_legacy_root
+from guanheng_app.observation.simple_store import SimpleStore
 from guanheng_app.observation.task_runner import TaskRunner, TaskSpec
 from guanheng_app.reading import BoundedReader
 from guanheng_app.app import create_app
@@ -81,7 +83,11 @@ def test_migration_and_routes(tmp_path):
         db.execute('INSERT INTO snapshots VALUES(?, ?)', ('current-version', json.dumps(manifest).encode()))
         db.execute('INSERT INTO current VALUES(1, ?)', ('current-version',))
     original_db = (old / 'catalog.sqlite3').read_bytes()
-    store = migrate_legacy_root(old, new)
+    migration = subprocess.run(
+        [sys.executable, '-B', '-m', 'guanheng_app.observation.worker', '--migrate-from', str(old), '--to', str(new)],
+        check=True, capture_output=True, text=True, timeout=20)
+    assert json.loads(migration.stdout)['status'] == 'migrated'
+    store = SimpleStore(new)
     assert (old / 'catalog.sqlite3').read_bytes() == original_db
     assert (new / 'datasets' / 'sample.parquet').read_bytes() == bodies['aa' * 32]
     assert (new / 'datasets' / 'source.cn_official_calendar.parquet').read_bytes() == bodies['bb' * 32]
@@ -89,6 +95,8 @@ def test_migration_and_routes(tmp_path):
     assert json.loads((new / 'catalog_meta.json').read_text(encoding='utf-8'))['datasets']['sample'] == {
         'definition': definition}
     assert store.read_table('sample').equals(values)
+    with TestClient(create_app(ConsoleSettings(observation_root=str(new)))) as client:
+        assert client.get(UI_PREFIX + '/catalog').json()['snapshot_id'] == store.catalog_version()
 
     app = FastAPI()
     app.add_exception_handler(ObservationError, observation_error)

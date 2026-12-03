@@ -118,7 +118,7 @@ test('两种范围只显示有实际持仓的标的，同表保留持仓标的�
    kind: 'changed', reference_price_cny: '4.28', target_weight: null, strategy_version: null, reason: null }
  const targetOnly = { ...changed, id: 'd'.repeat(64), sequence: 2, symbol: '510500.SH', previous_target_quantity: null,
    target_quantity: 100, change_quantity: null, kind: 'initial' }
- const source = { kind: 'wt-native-signals', source_id: 'a'.repeat(64), snapshot_sha256: 'b'.repeat(64),
+ const source = { kind: 'wt-native-signals', source_id: 'a'.repeat(64), snapshot_id: 'b'.repeat(64),
    raw_count: 3, changed_count: 1, initial_count: 2, unchanged_count: 0, incomplete_tail: false,
    first_at: changed.changed_at, last_at: changed.changed_at, latest_targets: [targetOnly, changed] }
  const history = { schema_version: 'guanheng.strategy-target-history.v1', read_only: true,
@@ -201,6 +201,10 @@ test('WT切到新代而账户暂缺时清除旧代持仓，恢复只显示本代
 
 test.each([false, 4, 'A'.repeat(64), 'short'])('运行scope格式无效时拒绝详情：%s',scope=>{
  expect(()=>validateStrategyDetails({...fixture(),runtime_scope_id:scope})).toThrow('策略详情格式无效')
+})
+test('可读取 WT 原发布控制代作为详情范围', () => {
+ const scope = '04a61f16-ba01-40db-b8a0-65a6e332ef14'
+ expect(validateStrategyDetails({...fixture(), runtime_scope_id: scope}).runtime_scope_id).toBe(scope)
 })
 test('金额按中文单位显示且可查看精确值，持仓份额保持原数量',async()=>{
  const value=fixture()

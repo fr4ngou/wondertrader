@@ -9,7 +9,7 @@ SEARCH_SCHEMA = "guanheng.security-search.v1"
 
 
 class SecurityIdentity(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="ignore", frozen=True)
     symbol: str = Field(pattern=r"^[0-9]{6}\.(SH|SZ)$")
     code: str = Field(pattern=r"^[0-9]{6}$")
     exchange: Literal["SH", "SZ"]

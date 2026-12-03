@@ -1,126 +1,66 @@
-"""独立更新角色的真实子进程环境及凭据失效回归；不启动调度或交易。"""
-import hashlib
-import importlib.util
+"""观察 Worker 的单轮调度、落盘及前台退出。"""
+
 import json
-import os
-from pathlib import Path
-import subprocess
+import signal
 import sys
-import tempfile
-import unittest
-from unittest.mock import patch
+from pathlib import Path
+
+import pytest
+
+from guanheng_app.observation import worker
+from guanheng_app.observation.simple_store import SimpleStore
+from guanheng_app.observation.task_runner import TaskSpec
 
 
-ROOT = Path(__file__).resolve().parents[3]
-SPEC = importlib.util.spec_from_file_location(
-    'observation_update_owner', ROOT / 'scripts/runtime_templates/observation-update-owner.py')
-OWNER = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(OWNER)
+@pytest.mark.parametrize('task', [None, 'etf_flow'])
+def test_worker_once(tmp_path, monkeypatch, capsys, task):
+    """真实入口只调度所选任务，回执与 Parquet 写入配置指定的数据根。"""
+    config = tmp_path / 'observation.json'
+    config.write_text(json.dumps({'data_root': 'market'}), encoding='utf8')
+    tasks = [
+        TaskSpec('etf_flow', 'ETF 流向', ('flow',), 30, 5, lambda: {'flow': [{'value': 17}]}),
+        TaskSpec('other', '另一个来源', ('other',), 30, 5, lambda: {'other': [{'value': 21}]}),
+    ]
+    monkeypatch.setattr(worker, 'build_tasks', lambda _store, _config: tasks)
+    args = ['--config', str(config), '--once']
+    if task:
+        args.extend(['--task', task])
+    monkeypatch.setattr(sys, 'argv', ['worker', *args])
+    assert worker.main() == 0
+    runs = json.loads(capsys.readouterr().out)
+    assert [run['task_id'] for run in runs] == (['etf_flow'] if task else ['etf_flow', 'other'])
+    store = SimpleStore(tmp_path / 'market')
+    assert store.read_table('flow').to_pylist() == [{'value': 17}]
+    assert {run['status'] for run in store.task_runs()} == {'ok'}
 
 
-class UpdateEnvironmentTests(unittest.TestCase):
-    def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix='oar-update-env-')
-        self.addCleanup(self.temporary.cleanup)
-        self.directory = Path(self.temporary.name)
+@pytest.mark.parametrize('signum', [signal.SIGINT, signal.SIGTERM])
+def test_worker_daemon_drains_started_task(tmp_path, monkeypatch, signum):
+    """通过 Worker 注册的信号处理器停止调度，已开始的采集收尾并释放写入权。"""
+    config = tmp_path / 'observation.json'
+    config.write_text(json.dumps({'data_root': 'market'}), encoding='utf8')
 
-    def prepared(self, values=None, *, raw=None):
-        path = self.directory / 'market.private.json'
-        path.write_bytes(raw if raw is not None else json.dumps(values).encode())
-        return {'profiles': {'live': {'market_environment': {
-            'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
-        }}}}
+    def collect():
+        signal.raise_signal(signum)
+        return {'flow': [{'value': 17}]}
 
-    def test_default_still_removes_inherited_business_and_market_environment(self):
-        with patch.dict(os.environ, {'GUANHENG_MARKET_TOKEN': 'inherited-test',
-                                    'guanheng_execution_config': 'inherited-test'}, clear=False):
-            environment = OWNER.launch_environment({'profiles': {'live': {}}}, 'live')
-        self.assertFalse(any(key.upper().startswith('GUANHENG_') for key in environment))
-        self.assertEqual(environment.get('SYSTEMROOT'), os.environ.get('SYSTEMROOT'))
-
-    def test_explicit_connection_reaches_a_real_hidden_child_without_account_environment(self):
-        prepared = self.prepared({'GUANHENG_MARKET_URL': 'http://127.0.0.1:18136',
-                                  'GUANHENG_MARKET_TOKEN': 'synthetic-test-token',
-                                  'GUANHENG_MARKET_TIMEOUT_SECONDS': '30'})
-        with patch.dict(os.environ, {'GUANHENG_ACCOUNT_SOURCE': 'inherited-test',
-                                    'GUANHENG_MARKET_TOKEN': 'wrong-inherited-test'}, clear=False):
-            environment = OWNER.launch_environment(prepared, 'live')
-        result = subprocess.run([sys.executable, '-I', '-B', '-c',
-            "import os,json;print(json.dumps({'url':os.environ.get('GUANHENG_MARKET_URL'),"
-            "'token_matches':os.environ.get('GUANHENG_MARKET_TOKEN')=='synthetic-test-token',"
-            "'account_present':'GUANHENG_ACCOUNT_SOURCE' in os.environ}))"],
-            env=environment, capture_output=True, check=True, timeout=10,
-            creationflags=subprocess.CREATE_NO_WINDOW)
-        self.assertEqual(json.loads(result.stdout), {
-            'url': 'http://127.0.0.1:18136', 'token_matches': True, 'account_present': False})
-
-    def test_explicit_direct_hosts_preserve_proxy_for_other_sources(self):
-        # 直连例外属于本角色配置；其余来源仍使用继承代理，调用者环境保持原值。
-        prepared = self.prepared({'GUANHENG_MARKET_URL': 'http://127.0.0.1:18136',
-                                  'GUANHENG_MARKET_TOKEN': 'synthetic-test-token',
-                                  'NO_PROXY': 'localhost,127.0.0.1,investor.szse.cn,www.szse.cn'})
-        with patch.dict(os.environ, {'HTTP_PROXY': 'http://proxy.invalid:8080', 'NO_PROXY': 'localhost'}, clear=False):
-            environment = OWNER.launch_environment(prepared, 'live')
-            self.assertEqual(os.environ['NO_PROXY'], 'localhost')
-        self.assertEqual(environment['HTTP_PROXY'], 'http://proxy.invalid:8080')
-        self.assertEqual(environment['NO_PROXY'], 'localhost,127.0.0.1,investor.szse.cn,www.szse.cn')
-
-    def test_changed_or_oversized_private_file_is_rejected(self):
-        prepared = self.prepared({'GUANHENG_MARKET_URL': 'http://127.0.0.1',
-                                  'GUANHENG_MARKET_TOKEN': 'synthetic-test-token'})
-        path = Path(prepared['profiles']['live']['market_environment']['path'])
-        path.write_bytes(b'changed')
-        with self.assertRaisesRegex(RuntimeError, 'market_environment_identity'):
-            OWNER.launch_environment(prepared, 'live')
-        path.write_bytes(b' ' * 16385)
-        prepared['profiles']['live']['market_environment']['sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
-        with self.assertRaisesRegex(RuntimeError, 'market_environment_identity'):
-            OWNER.launch_environment(prepared, 'live')
-
-    def test_only_market_connection_fields_are_consumed(self):
-        for values in ({'GUANHENG_MARKET_URL': 'http://127.0.0.1'},
-                       {'GUANHENG_MARKET_URL': 'http://127.0.0.1', 'GUANHENG_MARKET_TOKEN': ''},
-                       {'GUANHENG_MARKET_URL': 'http://127.0.0.1', 'GUANHENG_MARKET_TOKEN': 42},
-                       {'GUANHENG_MARKET_URL': 'http://127.0.0.1', 'GUANHENG_MARKET_TOKEN': 'test',
-                        'GUANHENG_ACCOUNT_SOURCE': 'inherited-test'}):
-            with self.subTest(values=list(values)):
-                with self.assertRaises(RuntimeError):
-                    OWNER.launch_environment(self.prepared(values), 'live')
-        with self.assertRaisesRegex(RuntimeError, 'market_environment_invalid'):
-            OWNER.launch_environment(self.prepared(raw=b'{'), 'live')
-
-    def test_invalid_credentials_leave_no_run_identity_or_launched_process(self):
-        # 原故障在启动时发生；先核凭据，避免产生无法归因的待定运行身份。
-        state = {'alive': False, 'launcher_alive': False, 'child_alive': False, 'instance': None}
-        cases = [({'GUANHENG_MARKET_TOKEN': 'synthetic-test-token'}, 'market_environment_connection_required'),
-                 ({'GUANHENG_MARKET_URL': 'http://127.0.0.1',
-                   'GUANHENG_MARKET_TOKEN': 'synthetic-test-token\x00'}, 'market_environment_fields')]
-        for values, code in cases:
-            with self.subTest(code=code):
-                prepared = self.prepared(values)
-                prepared['expected_current'] = 'baseline'
-                profile = prepared['profiles']['live']
-                for name in ('sources', 'service', 'deployment'):
-                    path = self.directory / (name + '.json')
-                    path.write_bytes(b'{}')
-                    profile.update({name: str(path), name + '_sha256': hashlib.sha256(b'{}').hexdigest()})
-                with patch.object(OWNER, 'control_status', return_value=state), \
-                     patch.object(OWNER, 'business_status', return_value={'current': 'baseline'}), \
-                     patch.object(OWNER, 'write') as write, \
-                     patch.object(OWNER.subprocess, 'Popen') as popen:
-                    with self.assertRaisesRegex(RuntimeError, code):
-                        OWNER.start(prepared, 'live', None)
-                    write.assert_not_called()
-                    popen.assert_not_called()
-
-    def test_stop_can_still_operate_when_connection_file_is_missing(self):
-        prepared = self.prepared({'GUANHENG_MARKET_TOKEN': 'synthetic-test-token'})
-        Path(prepared['profiles']['live']['market_environment']['path']).unlink()
-        state = {'alive': False, 'launcher_alive': False, 'child_alive': False, 'instance': None}
-        with patch.object(OWNER, 'control_status', return_value=state), \
-             patch.object(OWNER, 'launch_environment', side_effect=AssertionError('stop must not read credentials')):
-            self.assertTrue(OWNER.stop(prepared, 'live')['stop_deadline_met'])
+    spec = TaskSpec('etf_flow', 'ETF 流向', ('flow',), 30, 5, collect)
+    monkeypatch.setattr(worker, 'build_tasks', lambda _store, _config: [spec])
+    previous = signal.getsignal(signum)
+    assert worker.main(['--config', str(config), '--daemon']) == 0
+    assert signal.getsignal(signum) == previous
+    store = SimpleStore(tmp_path / 'market')
+    with store.refresh_owner():
+        assert store.task_runs()[0]['status'] == 'ok'
 
 
-if __name__ == '__main__':
-    unittest.main()
+def test_update_template_uses_same_process(tmp_path, monkeypatch):
+    """部署模板把配置交给 Worker main。"""
+    import runpy
+
+    template = Path(__file__).resolve().parents[3] / 'scripts/runtime_templates/observation-update-owner.py'
+    config = tmp_path / 'observation.json'
+    seen = []
+    monkeypatch.setattr(worker, 'main', lambda args: seen.append(args) or 0)
+    assert runpy.run_path(str(template))['main'](['--config', str(config)]) == 0
+    assert seen == [['--config', str(config), '--daemon']]

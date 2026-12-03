@@ -2,10 +2,8 @@
 from datetime import datetime, timezone
 import math
 
-from guanheng_market_client.runtime_status import (
-    CollectionStatusPending, read_status_snapshot,
-)
-from .managed_local_process import _inspect
+from guanheng_market_client.runtime_status import CollectionStatusPending
+from .published_json import contained_path, read_status_snapshot
 
 # 子服务协议允许最多60秒发布一次；额外5秒仅为采样/墙钟容差。
 MAX_SNAPSHOT_AGE_SECONDS = 65.0
@@ -50,20 +48,19 @@ def empty_observation(code):
         receiver_heartbeats=None, error=None, failure=None)
 
 
-def _need(value):
-    if not value:
-        raise ValueError('invalid collection observation')
 
 
 def _count(value):
-    _need(type(value) is int and 0 <= value <= 9007199254740991)
+    if not (type(value) is int and 0 <= value <= 9007199254740991):
+        raise ValueError('采集状态发布字段无效')
     return value
 
 
 def _epoch(value, *, nullable=False):
     if nullable and value is None:
         return None
-    _need(type(value) in (int, float) and 0 < value < 253402300800 and math.isfinite(value))
+    if not (type(value) in (int, float) and 0 < value < 253402300800 and math.isfinite(value)):
+        raise ValueError('采集状态发布字段无效')
     return float(value)
 
 
@@ -72,21 +69,22 @@ def _iso(seconds):
 
 
 def _identity(value, identity, schema):
-    control_id, pid, digest = identity
-    _need(value.get('schema') == schema and value.get('control_id') == control_id
-          and type(value.get('pid')) is int and value['pid'] == pid
-          and value.get('configuration_sha256') == digest)
+    control_id, pid, _digest = identity
+    if not (value.get('schema') == schema and value.get('control_id') == control_id
+            and type(value.get('pid')) is int and value['pid'] == pid):
+        raise ValueError('采集状态发布字段无效')
 
 
 def _failure(directory, identity, check):
     """同实例失败收据只公开有限诊断；诊断读取失败不遮蔽主快照。"""
     try:
         check()
-        value = read_status_snapshot(directory/'failure.json', 4096).value
+        value = read_status_snapshot(directory/'failure.json').value
         check()
         _identity(value, identity, 'qmt.quote-collector-failure.v1')
         stage = value.get('stage')
-        _need(type(stage) is str and stage in FAILURE_STAGES)
+        if not (type(stage) is str and stage in FAILURE_STAGES):
+            raise ValueError('采集状态发布字段无效')
         kind = value.get('exception_kind')
         kind = kind if kind in ('PermissionError', 'FileNotFoundError', 'TimeoutError',
             'ValueError', 'RuntimeError', 'OSError', 'MemoryError', 'other') else None
@@ -98,7 +96,7 @@ def _failure(directory, identity, check):
 
 
 def read_observation(directory, identity, deadline, *, clock, wall_clock):
-    """一次至多64KiB状态与4KiB失败收据；调用者读池拥有OS等待及HTTP取消。
+    """读取采集状态和失败收据；调用者读池拥有OS等待及HTTP取消。
 
     截止在每次读取前后检查，不重试、不扫描其他目录；当前进程状态另由父owner核实。
     数据时效只检查发布墙钟，原始报价时钟留给来源模块解释。
@@ -109,7 +107,7 @@ def read_observation(directory, identity, deadline, *, clock, wall_clock):
     result = empty_observation('unavailable')
     try:
         check()
-        _inspect(directory, directory=True)
+        directory = contained_path(directory.parent, directory)
         snapshot = read_status_snapshot(directory/'status.json')
         check()
         value = snapshot.value
@@ -123,25 +121,33 @@ def read_observation(directory, identity, deadline, *, clock, wall_clock):
             result = empty_observation('future')
         else:
             current = value.get('collection')
-            _need(type(current) is dict)
-            _need(type(current.get('connected')) is bool and current.get('phase') in PHASES)
+            if not (type(current) is dict):
+                raise ValueError('采集状态发布字段无效')
+            if not (type(current.get('connected')) is bool and current.get('phase') in PHASES):
+                raise ValueError('采集状态发布字段无效')
             source = current.get('latest_source_time_ms')
             if source is not None:
-                _need(type(source) is int and 0 < source <= 8640000000000000)
+                if not (type(source) is int and 0 < source <= 8640000000000000):
+                    raise ValueError('采集状态发布字段无效')
             received = _epoch(current.get('observed_wall_time'), nullable=True)
             native = current.get('native_counts')
-            _need(type(native) is dict)
+            if not (type(native) is dict):
+                raise ValueError('采集状态发布字段无效')
             counts = {name: _count(native.get(name)) for name in ('subscribed', 'delivered', 'writer_processed')}
             heartbeat = current.get('source_heartbeat')
-            _need(heartbeat is None or type(heartbeat) is dict)
+            if not (heartbeat is None or type(heartbeat) is dict):
+                raise ValueError('采集状态发布字段无效')
             heartbeat = None if heartbeat is None else {key: _count(heartbeat.get(key)) for key in COUNTERS}
             error = current.get('error')
-            _need(error is None or type(error) is str)
+            if not (error is None or type(error) is str):
+                raise ValueError('采集状态发布字段无效')
             error = ERRORS.get(error, '采集模块报告未分类故障') if error else None
             receiver_failure = current.get('receiver_failure')
-            _need(receiver_failure in (None, 'connection_ended', 'consumer_failed', 'receiver_failed'))
+            if not (receiver_failure in (None, 'connection_ended', 'consumer_failed', 'receiver_failed')):
+                raise ValueError('采集状态发布字段无效')
             cleanup = current.get('receiver_cleanup_failure')
-            _need(cleanup in (None, 'transport_close_unconfirmed'))
+            if not (cleanup in (None, 'transport_close_unconfirmed')):
+                raise ValueError('采集状态发布字段无效')
             if cleanup:
                 error = error or '行情运输关闭尚未确认'
             if receiver_failure in ('consumer_failed', 'receiver_failed'):

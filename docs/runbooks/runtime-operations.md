@@ -37,7 +37,7 @@ python -B <解压目录>/tools/scripts/system-runtime.py resolve --root <新安�
 ## 日常启停与工作台入口
 
 - **服务解耦**：WonderTrader 执行与行情服务、市场观察更新调度器、观衡 Web 各自独立进程运行；重启或升级观衡不影响底层行情采集与实盘/模拟策略运行。
-- **观衡默认入口**：`http://127.0.0.1:18143`（运行态与版本信息通过对应配置中的 `DEPLOYMENT.json` / `web-profile.json` 管理）。
+- **观衡 Web**。用安装环境的 Python 执行 `observer-web.py run --config <Web 配置>`。前台默认监听 `http://127.0.0.1:18143`，由 Ctrl+C 或外部服务管理器停止。独立部署使用一份 JSON，`host`、`port` 设置监听，`observation_root`、`wt_current_file`、`backtest_archive_root`、`watchlist_root`、`live_strategy_history_root` 分别连接对应数据，`static_directory` 指定前端目录，`log_file` 指定可选追加日志。相对路径以 JSON 文件所在目录为准。未写入 JSON 的设置沿用 `GUANHENG_*` 环境变量，监听可用 `GUANHENG_WEB_HOST` 和 `GUANHENG_WEB_PORT` 指定。
 - **页面检查重点**：
   - **总览 / 账户**：核总资产、可用/冻结资金、持仓及委托/成交观察时间戳。
   - **行情 / 市场观察**：核数据来源末期、实际 K 线/记录条数、单位及空/过期降级提示。

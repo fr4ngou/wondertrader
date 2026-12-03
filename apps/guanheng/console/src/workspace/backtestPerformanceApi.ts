@@ -14,8 +14,8 @@ export type BacktestPerformance = {
   report_sha256: string; installation_sha256: string; session_sha256: string; session_id: string
   report_schema: 'nsb-report-v2' | 'nsb-v2-report-v1' | 'nsb-historical-report-v1' | typeof RETAINED_REPORT_SCHEMA | typeof PER_DATE_REPORT_SCHEMA | typeof ORIGINAL_NATIVE_REPORT_SCHEMA; configuration: ArchiveEntry['configuration']
   strategy: { id: string; version: string; algorithm_id: string | null }
-  input: { history_sha256: string; market_manifest_source: string; capital_source: string; fee_reserve_cny: string | null
-    fee_source: string | null; policy_sha256: string; configuration_sha256: string }
+  input: { history_sha256: string | null; market_manifest_source: string; capital_source: string; fee_reserve_cny: string | null
+    fee_source: string | null; policy_sha256: string | null; configuration_sha256: string | null }
   metrics: { initial_capital_cny: string; last_nav_cny: string | null; total_return_pct: number | null
     observed_max_drawdown_pct: number | null; native_cumulative_fees_cny: string | null }
   observations: { total: number; available: number; missing: number; last_trading_date: number | null }
@@ -54,7 +54,7 @@ export function validatePerformance(value: unknown, entry: ArchiveEntry): Backte
     && (!entry.summary || value.strategy.algorithm_id !== ORIGINAL_SIGNAL_ALGORITHM)) invalidBacktest()
   keys(value.input, 'history_sha256 market_manifest_source capital_source fee_reserve_cny fee_source policy_sha256 configuration_sha256')
   const input = value.input
-  if (['history_sha256', 'policy_sha256', 'configuration_sha256'].some(k => !validDigest(input[k]))
+  if (['history_sha256', 'policy_sha256', 'configuration_sha256'].some(k => input[k] !== null && !validDigest(input[k]))
     || !text(value.input.market_manifest_source) || !text(value.input.capital_source)
     || !nullableDecimal(value.input.fee_reserve_cny) || value.input.fee_source !== null && !text(value.input.fee_source)) invalidBacktest()
   keys(value.metrics, 'initial_capital_cny last_nav_cny total_return_pct observed_max_drawdown_pct native_cumulative_fees_cny')

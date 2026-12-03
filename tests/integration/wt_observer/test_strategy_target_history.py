@@ -1,6 +1,5 @@
 """原生目标设置记录的行为回归；合成日志及运行身份，不接触交易账户。"""
 import base64
-import hashlib
 import json
 from pathlib import Path
 from time import monotonic
@@ -54,7 +53,7 @@ def test_paging_is_fixed_during_native_append_and_initial_rows_are_not_lost(tmp_
     p=tmp_path/'signals.csv';p.write_bytes(HEADER+b''.join(line(i*100,f'{i+1:02}')for i in range(5)))
     source,items,cursor=read(p,2);p.write_bytes(p.read_bytes()+line(1000,'09'))
     source2,items2,cursor2=read(p,2,cursor);_,items3,last=read(p,2,cursor2)
-    assert source['snapshot_sha256']==source2['snapshot_sha256']
+    assert source['snapshot_id']==source2['snapshot_id']
     assert [x['sequence']for x in items+items2+items3]==[5,4,3,2,1]
     assert last is None and read(p)[0]['raw_count']==6
 
@@ -79,7 +78,7 @@ def test_incomplete_append_is_explicit_and_completed_on_refresh(tmp_path):
     assert read(p)[0]['changed_count']==1 and not read(p)[0]['incomplete_tail']
 
 
-@pytest.mark.parametrize('raw',(b'bad,header\n',HEADER+line('-1'),HEADER+line('NaN'),HEADER+b'x'*2050))
+@pytest.mark.parametrize('raw',(b'bad,header\n',HEADER+line('-1'),HEADER+line('NaN'),HEADER+b'bad,row\n'))
 def test_invalid_native_rows_fail_without_fabricating_records(tmp_path,raw):
     p=tmp_path/'signals.csv';p.write_bytes(raw)
     with pytest.raises(ValueError):read(p)
@@ -90,6 +89,12 @@ def test_native_scientific_price_has_bounded_expansion(tmp_path):
     assert _number('1e-6')=='0.000001' and _number('1e+6',quantity=True)==1000000
     for value in ('1e-1000000','0e+1000000','0e-1000000'):
         with pytest.raises(ValueError):_number(value)
+
+
+def test_long_native_tag_keeps_target_readable(tmp_path):
+    path = tmp_path / 'signals.csv'
+    path.write_bytes(HEADER + line(100).replace(b'gh_rt', b'x' * 5000))
+    assert read(path)[1][0]['target_quantity'] == 100
 
 
 def test_cursor_changed_during_parsing_has_conflict_precedence(tmp_path):
@@ -103,13 +108,13 @@ def test_cursor_changed_during_parsing_has_conflict_precedence(tmp_path):
         read(p,1,cursor)
 
 
-def test_exact_selected_strategy_and_native_configuration_sha(tmp_path):
+def test_exact_selected_strategy_and_unchecked_native_digest(tmp_path):
     import guanheng_app.strategy_target_history as module
     output=tmp_path/'financial';folder=output/'outputs/selected';folder.mkdir(parents=True)
     (folder/'signals.csv').write_bytes(HEADER+line(100))
     control=tmp_path/'control';control.mkdir();raw=json.dumps(dict(output_directory=str(output),strategies=[dict(id='selected')])).encode()
     (control/'execution.json').write_bytes(raw)
-    reference=dict(path=str(control/'strategies.json'),config_sha256=hashlib.sha256(raw).hexdigest())
+    reference=dict(path=str(control/'strategies.json'),config_sha256='b'*64)
     config=RuntimeObservationConfig(tmp_path/'status.json','control','instance','a'*64)
     runtime=SimpleNamespace(value=dict(components=dict(execution=dict(business_observation=reference))))
     with patch.object(module.RuntimeObservationConfig,'from_settings',return_value=config),patch.object(module,'read_business',return_value=({'selected':{}},reference,'ready')),patch.object(module,'published_identity',return_value=(dict(strategy_version='1.2.2'),())),patch.object(module,'read_runtime_snapshot',return_value=runtime):
@@ -118,7 +123,7 @@ def test_exact_selected_strategy_and_native_configuration_sha(tmp_path):
         wrong=read_target_history(SimpleNamespace(),'selected','different',deadline=monotonic()+3)
         assert wrong['state']=='not_current' and wrong['items']==[] and wrong['source'] is None
         (control/'execution.json').write_bytes(raw+b' ')
-        with pytest.raises(ValueError):read_target_history(SimpleNamespace(),'selected','1.2.2',deadline=monotonic()+3)
+        assert read_target_history(SimpleNamespace(),'selected','1.2.2',deadline=monotonic()+3)['items'] == result['items']
 
 
 def test_http_uses_original_reader_strict_query_and_no_mutations():

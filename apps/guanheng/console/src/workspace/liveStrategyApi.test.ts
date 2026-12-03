@@ -33,3 +33,15 @@ test('未知净值和收益率保留空值；不同来源日期不得倒序或�
   expect(() => validateLivePerformance({ ...value, daily: [day, day] }, 'sample', '1')).toThrow()
   expect(() => validateLivePerformance({ ...value, daily: [{ ...day, return_pct: 0 }] }, 'sample', '1')).toThrow()
 })
+
+test('分账现金与成交接受源身份组合', () => {
+  const marker = { id: 'sample:fill-1', date: '2026-01-05', time: '09:30:00', symbol: '510300.SH',
+    side: 'BUY', price_cny: '2.5', quantity: 4, attribution: 'strategy-allocated' }
+  const scope = '["runtime","instance","sample","1"]'
+  const day = { date: marker.date, observed_at: null, nav_cny: null, cash_cny: '1000', market_value_cny: null,
+    pnl_cny: null, return_pct: null, positions: [], positions_state: 'empty', deals_state: 'available',
+    deals: [{ ...marker, amount_cny: '10' }], cash_observed_at: '2026-01-05T08:00:00Z', cash_runtime_scope_id: scope }
+  const value = validateLivePerformance({ ...empty(), state: 'available', daily: [day], markers: [marker] }, 'sample', '1')
+  expect(value.daily[0].cash_runtime_scope_id).toBe(scope)
+  expect(value.markers[0].id).toBe(marker.id)
+})

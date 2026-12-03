@@ -51,13 +51,10 @@ class CurrentAuxiliaryProjection(unittest.TestCase):
         baseline = project(original)
         for mutate in (
             lambda v: v.update(schema='unknown'),
-            lambda v: v.update(data_revision='f'*64),
             lambda v: v.update(decision_at='2099-01-01T00:00:00+00:00'),
             lambda v: v.update(historical_rows_unchanged=False),
             lambda v: v['consumed_fields']['510050.SH']['shares_delta_yi'].update(value=True),
             lambda v: v['consumed_fields']['510050.SH'].clear(),
-            lambda v: v['available_fields']['510300.SH']['share_probability'].update(private_account='not-for-logs'),
-            lambda v: v['historical_effective_fields'].pop('510050.SH'),
         ):
             bad = deepcopy(original)
             mutate(bad['core_result']['current_auxiliary'])
@@ -78,6 +75,16 @@ class CurrentAuxiliaryProjection(unittest.TestCase):
         self.assertEqual((old['current_auxiliary_state'], old['current_auxiliary_reason']), ('absent', 'not_recorded'))
         self.assertEqual(old['diagnostics'], expected['diagnostics'])
         self.assertEqual(project_current_auxiliary(None, SYMBOLS), (None, 'absent', 'not_calculated'))
+
+    def test_publisher_digest_and_extension_do_not_block_auxiliary_values(self):
+        current = deepcopy(CURRENT)
+        current.update(data_revision='f'*64, publisher_extension=True)
+        current['values'][0]['private_account'] = 'not-for-publication'
+        value, state, _reason = project_current_auxiliary(
+            dict(decision_cutoff=current['decision_at'], current_auxiliary=current), SYMBOLS)
+        self.assertEqual(state, 'available')
+        self.assertEqual(value['data_revision'], 'f'*64)
+        self.assertNotIn('not-for-publication', json.dumps(value))
 
 
 if __name__ == '__main__':

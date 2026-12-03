@@ -40,7 +40,7 @@ class ConsoleSettings(BaseModel):
     wt_control_id: str = ""
     # 固定模式逻辑实例UUID，与控制UUID分别校验。
     wt_instance_id: str = ""
-    # 固定模式配置原字节SHA256，64位小写十六进制。
+    # 固定模式转接的 WT 发布摘要，允许缺省。
     wt_configuration_sha256: str = ""
     account_source: Literal['wt_strategy','wt_account_publication'] = 'wt_strategy'
     # 仅读已发布归档，不加载回测运行绑定或会话执行配置。
@@ -54,9 +54,10 @@ class ConsoleSettings(BaseModel):
     security_catalog_file: str = ""
 
     @classmethod
-    def from_environment(cls):
+    def from_environment(cls, overrides=None):
+        """环境提供缺省值，启动文件显式配置优先。"""
         # 旧环境可能继承WT部署参数；观衡不消费这些值，读取功能继续独立工作。
-        return cls(
+        values = dict(
             wondertrader_market_url=os.environ.get("GUANHENG_MARKET_URL", ""),
             wondertrader_market_token=os.environ.get("GUANHENG_MARKET_TOKEN", ""),
             wondertrader_market_connect_ip=os.environ.get("GUANHENG_MARKET_CONNECT_IP", ""),
@@ -77,3 +78,4 @@ class ConsoleSettings(BaseModel):
             observation_root=os.environ.get("GUANHENG_OBSERVATION_ROOT", ""),
             security_catalog_file=os.environ.get("GUANHENG_SECURITY_CATALOG_FILE", ""),
         )
+        return cls(**(values | (overrides or {})))

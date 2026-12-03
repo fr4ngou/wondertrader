@@ -11,7 +11,7 @@ class LiveCurrent(LiveSelection):
     key_matches: bool  # 两个身份字段同时与本轮WT发布一致。
     runtime_state: str | None  # 原Runtime状态；非匹配选择保持None。
     is_current: bool  # 同key、组件ready且原生命周期/OS进程核实才为True。
-    scope_id: str | None  # 完整WT/执行/策略/本金基准的摘要；缓存和观察历史共同隔离。
+    scope_id: str | None  # WT控制代、执行、策略和本金基准组成的展示身份。
     process_state: Literal['alive','exited','unknown']  # 只读OS核查；未知不授当前标记。
 
 
@@ -23,7 +23,7 @@ class LivePosition(TypedDict):
 
 
 class LiveMarker(TypedDict):
-    id: str  # 来源scope及原成交身份的摘要，不公开原账户/订单号。
+    id: str  # 策略分配成交用策略内身份，账户成交用本地展示编号。
     date: str  # 原成交日，ISO日期；不由页面刷新日期生成。
     time: str  # 原成交上海本地时间，HH:MM:SS。
     symbol: str  # 原ASA分配或旧账户范围成交证券，归属见attribution。
@@ -38,7 +38,7 @@ class LiveDeal(LiveMarker):
     amount_cny: str  # 原已归属分配或账户范围成交金额，人民币元，不重算费用或成交额。
     observed_at: str | None  # 原完整deal分组查询完成/接收时间，缺少时保持None。
     source_time: str  # QMT原成交时间文本；time仅对5位HHMMSS明确补小时十位0。
-    runtime_scope_id: str | None  # 此实际成交观察对应的完整WT运行摘要，正常跨代归并仍保留。
+    runtime_scope_id: str | None  # 此实际成交观察的WT运行身份，跨代归并保留来源。
 
 
 class LiveDay(TypedDict):
@@ -68,7 +68,7 @@ class LiveDay(TypedDict):
     positions_state: Literal['available','empty','unavailable']  # 完整空持仓与来源缺失分别表达。
     deals_state: Literal['available','empty','partial','unavailable']  # 部分字段无效或缺来源分别表达。
     positions_observed_at: NotRequired[str]  # 本日持仓最后原接收时间，与NAV估值时钟独立。
-    positions_runtime_scope_id: NotRequired[str]  # 本日实际持仓副本的完整原运行摘要。
+    positions_runtime_scope_id: NotRequired[str]  # 本日持仓副本的原运行身份。
     price_observed_at: NotRequired[str | None]  # 此NAV点的原报价时间，与现金/持仓时钟分别解释。
     pnl_source: NotRequired[str]  # 此NAV点原损益口径，历史摘要复用同点事实。
 
@@ -76,7 +76,7 @@ class LiveDay(TypedDict):
 class LiveBaseline(TypedDict):
     total_cny: str  # 原WT明确当前总本金，元；不当作旧历史本金。
     baseline_at: str  # 原基准初始化时刻，不由App生成。
-    scope_id: str  # 原基准完整正文摘要，基准变化切分观察历史。
+    scope_id: str  # 原基准字段组成的展示身份，基准变化切分观察历史。
 
 
 class CapitalFlowItem(TypedDict):

@@ -9,6 +9,7 @@ import re
 from guanheng_strategy_core import ConfiguredStrategyConfig, KernelValidationError, validate_configuration
 from guanheng_strategy_core.contracts import canonical_bytes
 from guanheng_strategy_v1 import RetainedConfig, STRATEGY_ID, STRATEGY_VERSION, validate_retained_configuration
+from . import MAX_VERSIONS
 
 PREFIX = "guanheng.strategy-configuration-"
 WORKSPACE_SCHEMA = PREFIX + "workspace.v1"
@@ -17,7 +18,6 @@ SAVE_SCHEMA = PREFIX + "save.v1"
 VALIDATE_SCHEMA = PREFIX + "validation-request.v1"
 MAX_REQUEST_BYTES = 16 * 1024
 MAX_STATE_BYTES = 512 * 1024
-MAX_VERSIONS = 32
 IDENTITY = re.compile(r"[a-f0-9]{32}\Z")
 SHA = re.compile(r"[a-f0-9]{64}\Z")
 

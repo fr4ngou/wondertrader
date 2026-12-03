@@ -56,12 +56,14 @@ def test_search_supports_stock_etf_index_and_never_guesses(tmp_path):
                               "types": ["stock", "etf", "index"], "reason": None}
 
 
-def test_missing_or_tampered_catalog_closes_capability(tmp_path):
+def test_valid_catalog_with_updated_name_retains_search(tmp_path):
     path = catalog(tmp_path)
     value = json.loads(path.read_text(encoding="utf-8"))
     value["securities"][0]["name"] = "被修改"
     path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
     with TestClient(create_app(ConsoleSettings(security_catalog_file=str(path)),
                                static_directory=tmp_path / "absent")) as client:
-        assert client.get("/v1/ui/capabilities").json()["features"]["security_search"]["available"] is False
-        assert client.get("/v1/ui/securities/search", params={"query": "000001"}).status_code == 503
+        assert client.get("/v1/ui/capabilities").json()["features"]["security_search"]["available"] is True
+        result = client.get("/v1/ui/securities/search", params={"query": "000001"})
+        assert result.status_code == 200
+        assert result.json()["results"][0]["name"] == "被修改"

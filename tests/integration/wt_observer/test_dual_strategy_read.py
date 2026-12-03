@@ -82,6 +82,9 @@ def test_actual_book_to_two_profiles_and_daily_read(tmp_path):
     assert next(p for p in new['positions']if p['symbol']=='510300.SH')['broker_quantity'] == 200
     assert old['ownership']['fills'][0]['quantity'] == 100
     assert new['ownership']['fills'][0]['quantity'] == 200
+    assert old['ownership']['fills'][0]['id'] == f'{OLD}:actual-shared-fill'
+    assert new['ownership']['fills'][0]['id'] == f'{NEW}:actual-shared-fill'
+    assert new['ownership']['fills'][0]['source_sha256'] == SHA
     assert old['ownership']['fills'][0]['amount_cny'] == '200.00'
     assert new['ownership']['fills'][0]['amount_cny'] == '400.00'
     assert new['ownership']['fills'][0]['fee_cny'] is None
@@ -114,6 +117,7 @@ def test_actual_book_to_two_profiles_and_daily_read(tmp_path):
         known = owner.read(NEW, '0.2.0a1', deadline=deadline())
         assert known['daily'][-1]['cash_cny'] == '999596.67'
         assert known['daily'][0]['deals'][0]['fee_cny'] == '3.33'
+        assert known['markers'][0]['id'] == b['markers'][0]['id']
         assert known['summary'] is None and known['coverage']['point_count'] == 0
         assert owner.read(NEW, 'wrong', deadline=deadline())['state'] == 'not_current'
         assert owner.read('missing', '1', deadline=deadline())['daily'] == []

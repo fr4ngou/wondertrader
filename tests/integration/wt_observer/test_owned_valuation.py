@@ -106,6 +106,13 @@ def test_current_fee_precision_and_status_reach_actual_valuation_and_history(tmp
         assert result['summary']['nav_cny']=='1000197.33'
         assert result['summary']['provisional_fee_count']==1
         assert result['daily'][-1]['provisional_fee_count']==1
+        assert result['daily'][-1]['valuation_source_sha256'] == rows[NEW]['owned_valuation']['source_sha256']
+        for field in ('baseline_sha256', 'source_sha256'):
+            del rows[NEW]['owned_valuation'][field]
+        without_digests = live.read(NEW, '0.2.0a1', deadline=deadline())
+        assert without_digests['coverage']['history_scope_id'] == result['coverage']['history_scope_id']
+        assert without_digests['summary']['nav_cny'] == '1000197.33'
+        assert without_digests['daily'][-1]['provisional_fee_count'] == 1
     finally:
         live.close();store.close(deadline())
 
@@ -247,7 +254,7 @@ def test_quote_failure_rounding_and_read_only_fingerprint(tmp_path):
     assert before==after  # 报价/展示clock变化未进入原金融五字段，更未改账。
 
 
-def test_valuation_proof_failure_does_not_hide_ownership(tmp_path):
+def test_valuation_digest_is_forwarded_and_invalid_amount_does_not_hide_ownership(tmp_path):
     from test_dual_strategy_read import reports
     store=make_book(tmp_path/'asa');rows=reports(store);ctx=Context();ctx.prices[CODES[0]]=3.
     own=store.strategy_observation(NEW,deadline=deadline())
@@ -255,6 +262,9 @@ def test_valuation_proof_failure_does_not_hide_ownership(tmp_path):
         baseline_source='original-profile.initial_capital_cny',max_age=60,deadline=deadline())
     rows[NEW]['owned_valuation']=val;rows[NEW]['allocation_observation']=json.loads(json.dumps(allocation_projection(own,include_read_projection=True)))
     rows[NEW]['owned_valuation']['source_sha256']='0'*64
+    unchanged = project_strategy(dict(schema='guanheng.configured-cta-observation.v1',strategies=rows), strategy_id=NEW)
+    assert unchanged['owned_valuation']['source_sha256'] == '0'*64
+    rows[NEW]['owned_valuation']['market_value_cny'] = 'bad amount'
     projected=project_strategy(wrapper(rows),strategy_id=NEW)
     assert projected['valuation_state']=='unavailable' and projected['valuation_reason']=='invalid_owned_valuation'
     assert next(p for p in projected['positions']if p['symbol']=='510300.SH')['broker_quantity']==200

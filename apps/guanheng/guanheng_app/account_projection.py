@@ -43,12 +43,22 @@ def integer(value, minimum=0, maximum=2**53 - 1):
     return type(value) is int and minimum <= value <= maximum
 
 
+def account_completion(frame, scan_id):
+    """读取 WT 账户发布中的单轮完成状态。"""
+    require(isinstance(frame, dict) and frame.get('schema') == 'guanheng.account-scan.v2'
+            and frame.get('scan_id') == scan_id and frame.get('kind') == 'completion')
+    require(all(type(frame.get(key)) is bool for key in ('closed', 'joined', 'worker_live')))
+    require(integer(frame.get('queued')) and integer(frame.get('elapsed_ms'))
+            and frame.get('error_code') in ('ok', 'configuration', 'source', 'close', 'internal'))
+    return frame
+
+
 def text(value, maximum=512):
     return isinstance(value, str) and 0 < len(value) <= maximum and all(ord(c) >= 32 and ord(c) != 127 for c in value)
 
 
 def field(raw):
-    require(isinstance(raw, dict) and set(raw) == {"availability", "value", "reason"})
+    require(isinstance(raw, dict))
     availability, value = raw["availability"], raw["value"]
     require(availability in {"present", "unknown", "invalid", "not_applicable"} and isinstance(raw["reason"], str))
     if availability == "present":
@@ -130,7 +140,7 @@ def _route_text(value):
 
 
 def _shm_source(source, binding):
-    require(type(source) is dict and set(source) == {"kind", "account_id", "account_environment", "transport_binding", "binding_sha256", "broker_session"})
+    require(isinstance(source, dict))
     require(source["kind"] == "qmt_shm_bound" and source["account_id"] == binding.account
             and source["account_environment"] == binding.environment and binding.environment in {"simulation", "live"})
     account = source["account_id"]
@@ -140,12 +150,12 @@ def _shm_source(source, binding):
     except UnicodeError:
         raise AccountProtocolError("invalid_protocol") from None
     transport = source["transport_binding"]
-    require(type(transport) is dict and set(transport) == {"schema_version", "route", "transport_generation", "host_instance_id", "journal_generation", "observation_identity", "capability_sha256"})
+    require(isinstance(transport, dict))
     require(transport["schema_version"] == "1.0" and _hex(transport["host_instance_id"], 32)
             and _hex(transport["transport_generation"], 32) and _hex(transport["capability_sha256"], 64)
             and transport["journal_generation"] is None and transport["observation_identity"] is None)
     route = transport["route"]
-    require(type(route) is dict and set(route) == {"route_id", "executor_id", "route_epoch"}
+    require(isinstance(route, dict)
             and _route_text(route["route_id"]) and _route_text(route["executor_id"])
             and integer(route["route_epoch"], 0, 2**53 - 1))
     # 原B字节摘要已由Core认证；IPC中的DOM无原词法bytes，不能重编码冒充同一摘要。
@@ -155,17 +165,18 @@ def _shm_source(source, binding):
     return ShmAccountSource(account_label=masked, environment=binding.environment,
                             transport=AccountTransport(host_instance_id=transport["host_instance_id"],
                                                        transport_generation=transport["transport_generation"],
-                                                       route=dict(route), capability_sha256=transport["capability_sha256"]),
+                                                       route={key: route[key] for key in ("route_id", "executor_id", "route_epoch")},
+                                                       capability_sha256=transport["capability_sha256"]),
                             broker_session=AccountBrokerSession())
 
 
 def validate_observation(frame, scan_id, binding):
     """整帧准入后才交付批次，跨批来源代际必须与首个交付批一致。"""
     shm, group_type = _profile(binding)
-    require(isinstance(frame, dict) and set(frame) == {"schema", "scan_id", "kind", "summary", "rows"})
+    require(isinstance(frame, dict))
     require(frame["schema"] == binding.ipc_schema and frame["scan_id"] == scan_id and frame["kind"] == "observation")
     summary, rows = frame["summary"], frame["rows"]
-    require(isinstance(summary, dict) and isinstance(rows, dict) and set(rows) == set(DATATYPES))
+    require(isinstance(summary, dict) and isinstance(rows, dict))
     require(type(summary.get("version")) is int and summary["version"] == binding.inspection_version and type(summary.get("view")) is int and summary["view"] == 0)
     require(summary.get("source_kind") == binding.source and summary.get("profile") == "cny_cash_shsz_v1" and summary.get("aggregate_only") is True)
     require(summary.get("currency_binding") == {"value": "CNY", "source": "configuration"})
@@ -180,13 +191,11 @@ def validate_observation(frame, scan_id, binding):
     require(isinstance(batches, list) and len(batches) == 4)
     if shm:
         require(_uuid(scan_id))
-        require(set(summary) == {"version", "view", "phase", "source_kind", "profile", "currency_binding", "observation_qualified", "aggregate_only", "trade_date", "batches", "close", "failure"})
         require(integer(summary["phase"], 0, 8))
         close_state = summary["close"]
-        require(type(close_state) is dict and set(close_state) == {"status", "drained", "joined"}
+        require(isinstance(close_state, dict)
                 and close_state["status"] in {"not_started", "waiting", "timeout", "complete"}
                 and type(close_state["drained"]) is bool and type(close_state["joined"]) is bool)
-        require(set(failure) == {"code", "reason", "transport_error", "source_error_code"})
         require(type(failure["reason"]) is str and (failure["transport_error"] is None or text(failure["transport_error"]))
                 and (failure["source_error_code"] is None or text(failure["source_error_code"])))
     groups, identity = {}, None
@@ -199,7 +208,6 @@ def validate_observation(frame, scan_id, binding):
         require(request_id is None or (_uuid(request_id) if shm else text(request_id)))
         public_source = None
         if shm:
-            require(set(batch) == {"datatype", "delivered", "source_row_count", "delivered_row_count", "request_id", "execution_started_at", "execution_finished_at", "result_sha256", "source"})
             if request_id is not None:
                 require(request_id not in request_ids)
                 request_ids.add(request_id)
@@ -209,8 +217,8 @@ def validate_observation(frame, scan_id, binding):
             require(batch["result_sha256"] is None or _hex(batch["result_sha256"], 64))
             if batch["source"] is not None:
                 public_source = _shm_source(batch["source"], binding)
-                require(identity is None or identity == batch["source"])
-                identity = batch["source"]
+                require(identity is None or identity == public_source)
+                identity = public_source
         if not batch["delivered"]:
             require(not batch_rows and batch.get("delivered_row_count") is None and batch.get("source_row_count") is None)
             groups[name] = group_type(datatype=name, status="unavailable", request_id=request_id, reason="本轮来源未完整交付该类数据，请稍后刷新核查")
@@ -235,14 +243,10 @@ def validate_observation(frame, scan_id, binding):
             require(isinstance(row, dict) and type(row.get("version")) is int and row["version"] == binding.inspection_version and type(row.get("view")) is int and row["view"] == index + 1)
             require(type(row.get("index")) is int and row["index"] == row_index and isinstance(row.get("identity"), dict) and isinstance(row.get("facts"), dict) and isinstance(row.get("abi"), dict))
             if shm:
-                expected_keys = {"version", "view", "index", "identity", "facts", "abi"}
-                if name == "order":
-                    expected_keys.add("price_type")
-                require(set(row) == expected_keys)
                 if name == "order":
                     # 原生mapper单列价格类型未知；ABI中性值不能转为业务已知值。
                     price_type = row["price_type"]
-                    require(type(price_type) is dict and set(price_type) == {"availability", "value", "reason"})
+                    require(isinstance(price_type, dict))
                     require(price_type["availability"] == "unknown" and price_type["value"] is None
                             and text(price_type["reason"]))
             facts = row["facts"]

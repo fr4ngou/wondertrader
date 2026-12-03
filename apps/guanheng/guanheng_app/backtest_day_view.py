@@ -4,8 +4,7 @@ from fractions import Fraction
 import json
 from types import MappingProxyType
 
-from .backtest_performance import _fraction
-from .strategy_replay_facts import _decimal
+from .backtest_performance import _fraction, _money
 
 POSITION_FIELDS=('date','symbol','quantity','realized_cny','floating_cny')
 TRADE_FIELDS=('index','date','time','symbol','side','direction','action','price','quantity','fee_cny')
@@ -59,7 +58,7 @@ def build_day_view(*,receipt,receipt_sha,report,trades,positions,proof,visuals,c
             if side in sides:sides[side][symbol]=sides[side].get(symbol,Fraction(0))+_fraction(quantity)
             else:other+=1
         # [交易日,持仓(code/份)或未知,当日买入(code/份)或未知,卖出或未知,其它成交笔数或未知]。
-        points.append([day,holdings,*([[symbol,_decimal(quantity)] for symbol,quantity in sorted(sides[side].items())]
+        points.append([day,holdings,*([[symbol,_money(quantity)] for symbol,quantity in sorted(sides[side].items())]
             if trades is not None else None for side in ('buy','sell')),other if trades is not None else None])
     summary=dict(schema='nbw-day-summaries-v1',run_id=identity[0],receipt_sha256=identity[1],report_sha256=identity[2],points=points)
     encode=lambda value:json.dumps(value,ensure_ascii=True,separators=(',',':'),allow_nan=False)

@@ -1,11 +1,10 @@
 """回测报告族的唯一选择入口，任务、归档和绩效共享相同准入/投影。"""
-from .retained_replay import REPORT_SCHEMA as RETAINED_REPORT_SCHEMA
+from .backtest_schemas import (
+    ORIGINAL_REPORT_SCHEMA, PER_DATE_REPORT_SCHEMA, RETAINED_REPORT_SCHEMA, RETAINED_REPORT_SCHEMAS,
+)
 
-PER_DATE_REPORT_SCHEMA = 'guanheng.retained-per-date-replay-report.v1'
-RETAINED_REPORT_SCHEMAS = (RETAINED_REPORT_SCHEMA, PER_DATE_REPORT_SCHEMA)
 PER_DATE_INPUT_SCHEMA = 'guanheng.retained-per-date-replay-input.v1'
 ORIGINAL_INPUT_SCHEMA = 'guanheng.original-native-replay-input.v1'
-ORIGINAL_REPORT_SCHEMA = 'guanheng.original-native-replay-report.v1'
 
 
 def _original_native(value, kind):

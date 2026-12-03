@@ -1,19 +1,19 @@
 """从WRI/NRT-R20公开定位读取原结果；消费者不持有执行进程或金融状态。"""
 from datetime import datetime,timezone
-import hashlib
 import math
 import re
 from time import monotonic
 
 from .contracts.account import AccountOverviewV3,AccountGroupV3,NativeAccountSource,AccountRow,AccountField
 from .account_projection import FIELD_MAP,unknown
-from .wt_runtime_observation import RuntimeObservationConfig,read_runtime_snapshot,resolve_runtime_configuration,read_execution_reference
+from .wt_runtime_observation import (
+    RuntimeObservationConfig, read_runtime_snapshot, resolve_runtime_configuration,
+    read_execution_reference, same_execution_reference,
+)
 from .strategy_runtime_projection import project_strategy, project_strategies
-from .managed_local_process import _read,_json
+from .published_json import read_published
 
 
-def _need(value):
-    if not value:raise ValueError('WT业务观察格式或身份无效')
 
 
 def _check(deadline):
@@ -31,29 +31,33 @@ def read_business(configuration,deadline):
     before=read_runtime_snapshot(configuration,deadline).value
     reference,path=read_execution_reference(before,deadline)
     if reference is None:return None,None,before['state']
-    control,digest,pid=reference['control_id'],reference['config_sha256'],reference['pid']
-    value=_json(_read(path,4*1024*1024,clock=monotonic,deadline=deadline));_check(deadline)
-    _need(set(value)=={'schema','control_id','config_sha256','pid','strategies'}
-          and value['schema']=='guanheng.configured-cta-observation.v2')
-    _need(value.get('control_id')==control and value.get('config_sha256')==digest
-          and type(value.get('pid')) is int and value['pid']==pid)
+    control,pid=reference['control_id'],reference['pid']
+    value=read_published(path,deadline)
+    if not (value.get('schema')=='guanheng.configured-cta-observation.v2'
+            and value.get('control_id')==control and type(value.get('pid')) is int and value['pid']==pid):
+        raise ValueError('WT 业务发布字段或控制代无效')
     strategies=value['strategies']
-    _need(type(strategies) is dict and len(strategies)<=32 and all(type(s)is str and re.fullmatch(r'[A-Za-z0-9_.+@-]{1,64}',s) for s in strategies))
+    if not (isinstance(strategies, dict)):
+        raise ValueError('WT 业务发布字段或控制代无效')
     after=read_runtime_snapshot(configuration,deadline).value
-    _need(after['pid']==before['pid'] and after['components'].get('execution',{}).get('business_observation')==reference
-          and after['components']['execution'].get('pid')==pid)
+    execution = after['components'].get('execution', {})
+    if (after['pid'] != before['pid'] or execution.get('pid') != pid
+            or not same_execution_reference(execution.get('business_observation'), reference)):
+        raise ValueError('WT 业务发布字段或控制代无效')
     _check(deadline)
     return strategies,reference,after['state']
 
 
 def _stamp(value):
-    _need(type(value) is int and 0<value<253402300800000)
+    if not (type(value) is int and 0<value<253402300800000):
+        raise ValueError('WT 业务发布字段或控制代无效')
     return datetime.fromtimestamp(value/1000,timezone.utc).isoformat()
 
 
 def _number(value,*,quantity=False):
-    _need(type(value) in (int,float) and math.isfinite(value) and abs(value)<=9007199254740991
-          and (not quantity or value>=0))
+    if not (type(value) in (int,float) and math.isfinite(value) and abs(value)<=9007199254740991
+            and (not quantity or value>=0)):
+        raise ValueError('WT 业务发布字段或控制代无效')
     return AccountField(availability='present',value=value)
 
 
@@ -61,21 +65,26 @@ def project_broker(strategies,configuration,reference,runtime_state):
     """原P/A逐组复制；不推导成本、成交、交易日、账号、环境或交易准入。"""
     source=None
     if configuration is not None:
-        identity=(configuration.instance_id,configuration.control_id,configuration.configuration_sha256,
-                  reference['control_id'] if reference else None)
-        source=NativeAccountSource(scope_id=hashlib.sha256(repr(identity).encode('utf8')).hexdigest())
+        scope = configuration.control_id
+        if reference:
+            scope = f"{scope}:{reference['control_id']}"
+        source=NativeAccountSource(scope_id=scope)
     groups={kind:AccountGroupV3(datatype=kind,status='unavailable',source=source,
         reason='WT现有观察未提供此类数据') for kind in ('position','order','deal','account')}
     report=(strategies or {}).get('resonance-regime-v1')
     broker=report.get('broker_observation') if type(report) is dict else None
     if broker is not None:
-        _need(type(broker) is dict)
+        if not (type(broker) is dict):
+            raise ValueError('WT 业务发布字段或控制代无效')
         for kind,flag,revision,received in (('position','positions_known','position_revision','position_received_ms'),
                                           ('account','account_known','account_revision','account_received_ms')):
             try:
-                _need(type(broker.get(flag)) is bool)
+                if not (type(broker.get(flag)) is bool):
+                    raise ValueError('WT 业务发布字段或控制代无效')
                 if not broker[flag]:continue
-                rev=broker.get(revision);_need(type(rev) is int and 0<rev<=9007199254740991)
+                rev=broker.get(revision)
+                if not (type(rev) is int and 0<rev<=9007199254740991):
+                    raise ValueError('WT 业务发布字段或控制代无效')
                 stamp,published=_stamp(broker.get(received)),_stamp(broker.get('published_epoch_ms'))
                 rows=[]
                 if kind=='account':
@@ -83,15 +92,22 @@ def project_broker(strategies,configuration,reference,runtime_state):
                     fields.update(total_asset=_number(broker.get('balance')),available=_number(broker.get('available')))
                     rows=[AccountRow(fields=fields)]
                 else:
-                    positions=broker.get('positions');_need(type(positions) is list and len(positions)<=4096)
+                    positions=broker.get('positions')
+                    if not (type(positions) is list and len(positions)<=4096):
+                        raise ValueError('WT 业务发布字段或控制代无效')
                     seen=set()
                     for p in positions:
-                        _need(type(p) is dict and type(p.get('symbol')) is str and 0<len(p['symbol'])<=64
-                              and re.fullmatch(r'[A-Z][A-Z0-9_]{0,15}\.[A-Z0-9_]{1,16}\.[A-Za-z0-9_]{1,16}',p['symbol']) is not None
-                              and type(p.get('is_long')) is bool)
-                        key=p['symbol'],p['is_long'];_need(key not in seen);seen.add(key)
+                        if not (type(p) is dict and type(p.get('symbol')) is str and 0<len(p['symbol'])<=64
+                                and re.fullmatch(r'[A-Z][A-Z0-9_]{0,15}\.[A-Z0-9_]{1,16}\.[A-Za-z0-9_]{1,16}',p['symbol']) is not None
+                                and type(p.get('is_long')) is bool):
+                            raise ValueError('WT 业务发布字段或控制代无效')
+                        key=p['symbol'],p['is_long']
+                        if not (key not in seen):
+                            raise ValueError('WT 业务发布字段或控制代无效')
+                        seen.add(key)
                         quantity,sellable=_number(p.get('quantity'),quantity=True),_number(p.get('sellable'),quantity=True)
-                        _need(sellable.value<=quantity.value)
+                        if not (sellable.value<=quantity.value):
+                            raise ValueError('WT 业务发布字段或控制代无效')
                         match=re.fullmatch(r'(SSE|SZSE)\.[A-Za-z0-9_]+\.([0-9]{6})',p['symbol'])
                         identity={'m_strInstrumentID':match[2],'m_strExchangeID':'SH' if match[1]=='SSE' else 'SZ'} if match else {'wt_symbol':p['symbol']}
                         fields={key:unknown() for key in FIELD_MAP[kind]}
@@ -142,7 +158,7 @@ def observe_strategy(configuration,deadline,strategy_id=None,*,include_activity=
                 lifecycle = _execution_lifecycle(reference, deadline)
                 runtime = read_runtime_snapshot(configuration, deadline).value
                 execution = runtime['components'].get('execution', {})
-                if execution.get('business_observation') == reference:
+                if same_execution_reference(execution.get('business_observation'), reference):
                     running, active = execution_process_state(runtime, reference, lifecycle)
                     if running:
                         result['running'] = all_strategies or None

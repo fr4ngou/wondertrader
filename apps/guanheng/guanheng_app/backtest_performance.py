@@ -1,49 +1,41 @@
 """已准入隔离BT的有限展示派生；WT资金事实与报告准入继续归原owner。"""
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from fractions import Fraction
-from hashlib import sha256
-import json
 import math
 import re
 
-from .strategy_session import _decimal, _unpack_record, MAX_EXPANDED_REPORT_BYTES
-from .backtest_reports import project_session_record, RETAINED_REPORT_SCHEMAS, PER_DATE_REPORT_SCHEMA
+from .backtest_schemas import RETAINED_REPORT_SCHEMAS
 
 
 SCHEMA = "nbw-performance-v1"
 COMPARISON_SCHEMA = "nbw-comparison-v1"
-MAX_POINTS = 4096
 MAX_RESPONSE = 512 * 1024
 _NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE]([+-]?[0-9]+))?\Z")
 _ERROR = "归档绩效超出有限展示范围，请保留原报告并核查"
 
 
-def _require(value):
-    if not value:
-        raise ValueError(_ERROR)
-
-
 def _fraction(value):
-    """仅解析有限有界十进制；不通过浮点参与金融计算。"""
-    if type(value) in (int, float):
-        _require(value.bit_length() <= 4096 if type(value) is int else math.isfinite(value))
-        value = repr(value)
-    _require(type(value) is str and 0 < len(value) <= 512)
+    """解析报告的有限十进制数，保留原金额精度。"""
+    if type(value) not in (str, int, float):
+        raise ValueError(_ERROR)
+    value = str(value)
     matched = _NUMBER.fullmatch(value)
-    _require(matched is not None and (matched.group(1) is None or abs(int(matched.group(1))) <= 512))
-    result = Fraction(Decimal(value))
-    _require(max(result.numerator.bit_length(), result.denominator.bit_length()) <= 4096)
-    return result
+    if matched is None or (matched.group(1) and abs(int(matched.group(1))) > 512):
+        raise ValueError(_ERROR)
+    return Fraction(Decimal(value))
 
 
 def _money(value):
-    result = _decimal(value)
-    _require(len(result) <= 512)
+    """格式化有限十进制金额；精度覆盖分子和分母的全部有效位。"""
+    with localcontext() as context:
+        context.prec = max(1, value.numerator.bit_length() + value.denominator.bit_length())
+        result = format(Decimal(value.numerator) / Decimal(value.denominator), 'f')
     number = float(result)
-    _require(math.isfinite(number) and (not value or number != 0))
-    return result
+    if not math.isfinite(number) or (value and number == 0):
+        raise ValueError(_ERROR)
+    return result.rstrip('0').rstrip('.') if '.' in result else result
 
 
 def _percentage(value):
@@ -52,13 +44,6 @@ def _percentage(value):
         return number if math.isfinite(number) and (not value or number != 0) else None
     except (ValueError, OverflowError):
         return None
-
-
-def _hash(value, check):
-    check()
-    raw = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
-    check()
-    return sha256(raw).hexdigest()
 
 
 def _position_point(day, nav, cash_value):
@@ -87,18 +72,14 @@ def _nav_metrics(initial, navs):
     }
 
 
-def build_performance_preview(report, initial, *, check, packed):
+def build_performance_preview(report, initial, *, check, packed, unpack):
     """只读完成证明绑定的日末值，保留分段极值和缺口；完整分析另行准入。"""
     records = report["records"]
-    _require(len(records) <= MAX_POINTS)
     navs = []
-    expanded = 0
     for record in records:
         check()
         if packed:
-            expanded += record["payload_bytes"]
-            _require(expanded <= MAX_EXPANDED_REPORT_BYTES)
-            record = _unpack_record(record, check=check)
+            record = unpack(record, check=check)
         capture = record["capture"]
         navs.append(None if capture is None else _fraction(capture["basis"]["nav_cny"]))
 
@@ -125,18 +106,19 @@ def build_performance_preview(report, initial, *, check, packed):
     return {**metrics, "points": [[index, returns[index]] for index in sorted(samples)]}
 
 
-def build_performance(*, receipt, receipt_sha256, request, session, report, admitted, check, position_points=None):
+def build_performance(*, receipt, receipt_sha256, request, session, report, admitted, check,
+                      project, position_points=None):
     """从已准入记录读取绩效；visuals 同轮收集日末仓位，保持原绩效响应契约。"""
     check()
-    _require(admitted.record_count <= MAX_POINTS)
     initial = _fraction(session["policy"]["initial_capital_cny"])
-    _require(initial > 0)
+    if initial <= 0:
+        raise ValueError('回测初始本金须为正')
     initial_text = _money(initial)
     last, fees, available, last_date = None, None, 0, None
     points, navs = [], []
     for index in range(admitted.record_count):
         check()
-        record = project_session_record(admitted, index, check=check)["record"]
+        record = project(admitted, index, check=check)["record"]
         day = record["trading_date"]
         capture = record["capture"]
         if capture is None:
@@ -148,7 +130,8 @@ def build_performance(*, receipt, receipt_sha256, request, session, report, admi
         basis = capture["basis"]
         nav = _fraction(basis["nav_cny"])
         fee = _fraction(capture["funds"]["fees"])
-        _require(fee >= 0)
+        if fee < 0:
+            raise ValueError('回测累计费用须为非负金额')
         points.append([day, _money(nav)])
         if position_points is not None:
             position_points.append(_position_point(day, nav, basis.get("cash_cny")))
@@ -162,21 +145,17 @@ def build_performance(*, receipt, receipt_sha256, request, session, report, admi
             for row in report['records']if (row.get('outcome')or{}).get('state')),None)
     strategy = ({'strategy_id':report['strategy_id'],'strategy_version':report['strategy_version'],
         'algorithm_id':algorithm,**session['request']['configuration']}if retained else session.get('strategy',session.get('config')))
-    _require(type(strategy) is dict)
     response = {"schema": SCHEMA, "run_id": receipt["run_id"], "request_id": receipt["request_id"],
         "receipt_sha256": receipt_sha256, "request_sha256": receipt["request_sha256"],
         "report_sha256": receipt["report_sha256"], "installation_sha256": receipt["installation_sha256"],
         "session_sha256": request["session_sha256"], "session_id": report["session_id"], "report_schema": report["schema"],
         "configuration": dict(receipt["configuration"]),
         "strategy": {"id": strategy["strategy_id"], "version": strategy["strategy_version"], "algorithm_id": strategy.get("algorithm_id")},
-        "input": {"history_sha256": _hash({'history': session['request']['history'],
-            'analysis': session['request']['analysis'], 'current_view': session['request']['current_view'],
-            'historical_model': session['model'],
-            **({'per_date_source': report['per_date_source']} if report['schema'] == PER_DATE_REPORT_SCHEMA else {})
-            } if retained else session["history"], check), "market_manifest_source": session["market_manifest_source"],
+        "input": {"history_sha256": report.get('source_snapshot_sha256'),
+            "market_manifest_source": session["market_manifest_source"],
             "capital_source": session["policy"]["capital_source"], "fee_reserve_cny": session["fee_reserve_cny"],
-            "fee_source": session["fee_source"], "policy_sha256": _hash(session["policy"], check),
-            "configuration_sha256": _hash(strategy, check)},
+            "fee_source": session["fee_source"], "policy_sha256": report.get('policy_sha256'),
+            "configuration_sha256": report.get('configuration_sha256')},
         "metrics": {"initial_capital_cny": initial_text, "last_nav_cny": None if last is None else _money(last),
             **_nav_metrics(initial, navs),
             "native_cumulative_fees_cny": None if fees is None else _money(fees)},
@@ -186,20 +165,38 @@ def build_performance(*, receipt, receipt_sha256, request, session, report, admi
     return response
 
 
-def build_comparison(left, right, scope):
+def comparison_inputs(session, report):
+    """比较同两份报告的实际输入值，完整输入留在服务端。"""
+    if report['schema'] in RETAINED_REPORT_SCHEMAS:
+        request = session['request']
+        history = (request['history'], request['analysis'], request['current_view'],
+                   session['model'], report.get('per_date_source'))
+        config = request['configuration']
+    else:
+        history = session['history']
+        config = session.get('strategy', session.get('config'))
+    return history, config, session['policy']
+
+
+def build_comparison(left, right, scope, left_inputs=None, right_inputs=None):
     """只比较可见输入身份和条件；收益差异本身不成为条件差异。"""
     differences = []
     if tuple(left["configuration"][key] for key in ("start", "end")) != tuple(right["configuration"][key] for key in ("start", "end")):
         differences.append("window")
     if _fraction(left["metrics"]["initial_capital_cny"]) != _fraction(right["metrics"]["initial_capital_cny"]):
         differences.append("initial_capital")
-    if any(left["input"][key] != right["input"][key] for key in ("history_sha256", "market_manifest_source", "capital_source")):
+    left_history, left_config, left_policy = left_inputs or (
+        left["input"]["history_sha256"], left["input"]["configuration_sha256"], left["input"]["policy_sha256"])
+    right_history, right_config, right_policy = right_inputs or (
+        right["input"]["history_sha256"], right["input"]["configuration_sha256"], right["input"]["policy_sha256"])
+    if left_history != right_history or any(left["input"][key] != right["input"][key]
+                                            for key in ("market_manifest_source", "capital_source")):
         differences.append("input")
     if left["strategy"] != right["strategy"]:
         differences.append("strategy")
-    if left["input"]["configuration_sha256"] != right["input"]["configuration_sha256"]:
+    if left_config != right_config:
         differences.append("configuration")
-    if (left["report_schema"], left["strategy"]["algorithm_id"], left["input"]["policy_sha256"]) != (right["report_schema"], right["strategy"]["algorithm_id"], right["input"]["policy_sha256"]):
+    if (left["report_schema"], left["strategy"]["algorithm_id"], left_policy) != (right["report_schema"], right["strategy"]["algorithm_id"], right_policy):
         differences.append("model")
     if any(left["input"][key] != right["input"][key] for key in ("fee_reserve_cny", "fee_source")):
         differences.append("fees")

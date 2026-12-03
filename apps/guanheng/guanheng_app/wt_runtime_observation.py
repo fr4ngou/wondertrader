@@ -1,15 +1,15 @@
 """独立WT发布状态的只读消费者；文件快照不承担进程存活或交易事实证明。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
-import hashlib
 import re
 from time import monotonic, sleep
 from types import SimpleNamespace
 from uuid import UUID
 
-from guanheng_market_client.runtime_status import CollectionStatusPending, read_status_snapshot
+from guanheng_market_client.runtime_status import CollectionStatusPending
 from .operations import _ERRORS
+from .published_json import contained_path, read_published, read_status_snapshot
 
 _STATES = {
     'disabled': '未配置', 'new': '待启动', 'starting': '启动中', 'ready': '已就绪',
@@ -39,9 +39,6 @@ def public_service_name(label, position):
     return f'WT 服务 {position}'
 
 
-def _require(value):
-    if not value:
-        raise ValueError('WT状态读取配置或协议无效')
 
 
 @dataclass(frozen=True)
@@ -53,25 +50,27 @@ class RuntimeObservationConfig:
     control_id: str
     # 逻辑实例UUID，允许正常重启后沿发布者原语义保持。
     instance_id: str
-    # 本代配置原字节SHA256，64位小写十六进制。
-    configuration_sha256: str
+    # 发布方配置摘要，仅保留原来源字段。
+    configuration_sha256: str = field(default='', compare=False)
 
     @classmethod
     def from_settings(cls, settings):
         current = getattr(settings, 'wt_current_file', '')
         if current:
-            _require(type(current) is str and Path(current).is_absolute())
+            if not (type(current) is str and Path(current).is_absolute()):
+                raise ValueError('WT 状态发布格式或控制代无效')
             return RuntimeCurrentFile(Path(current))
-        values = (settings.wt_status_file, settings.wt_control_id, settings.wt_instance_id,
-                  settings.wt_configuration_sha256)
+        values = (settings.wt_status_file, settings.wt_control_id, settings.wt_instance_id)
         if not any(values):
             return None
-        _require(all(type(value) is str and value for value in values))
-        path, control, instance, digest = values
-        _require(Path(path).is_absolute() and Path(path).name == 'status.json')
-        _require(str(UUID(control)) == control and str(UUID(instance)) == instance)
-        _require(re.fullmatch('[a-f0-9]{64}', digest) is not None)
-        return cls(Path(path), control, instance, digest)
+        if not (all(type(value) is str and value for value in values)):
+            raise ValueError('WT 状态发布格式或控制代无效')
+        path, control, instance = values
+        if not (Path(path).is_absolute() and Path(path).name == 'status.json'):
+            raise ValueError('WT 状态发布格式或控制代无效')
+        if not (str(UUID(control)) == control and str(UUID(instance)) == instance):
+            raise ValueError('WT 状态发布格式或控制代无效')
+        return cls(Path(path), control, instance, getattr(settings, 'wt_configuration_sha256', ''))
 
 
 @dataclass(frozen=True)
@@ -84,11 +83,14 @@ class RuntimeCurrentFile:
 def catalog_instances(filename, primary):
     """解析原只读实例清单；单行身份无效以空配置返回，供调用者按成员告警。"""
     path = Path(filename)
-    _require(path.is_absolute())
+    if not (path.is_absolute()):
+        raise ValueError('WT 状态发布格式或控制代无效')
     value = read_status_snapshot(path).value
-    _require(set(value) == {'schema', 'instances'} and value['schema'] == 'guanheng.wt-instance-catalog.v1')
+    if not (value.get('schema') == 'guanheng.wt-instance-catalog.v1'):
+        raise ValueError('WT 状态发布格式或控制代无效')
     items = value['instances']
-    _require(type(items) is list and len(items) <= 7)
+    if not (type(items) is list):
+        raise ValueError('WT 状态发布格式或控制代无效')
     fields = {'wt_status_file', 'wt_control_id', 'wt_instance_id', 'wt_configuration_sha256'}
     seen = set()
     if primary is not None:
@@ -100,13 +102,18 @@ def catalog_instances(filename, primary):
             name = f'WT 服务 {position}'
         names.add(name)
         try:
-            _require(isinstance(item, dict) and set(item) in (fields | {'label'}, {'label', 'wt_current_file'}))
+            if not (isinstance(item, dict)):
+                raise ValueError('WT 状态发布格式或控制代无效')
             if 'wt_current_file' in item:
-                _require(isinstance(item['wt_current_file'], str) and Path(item['wt_current_file']).is_absolute())
-            config = RuntimeObservationConfig.from_settings(SimpleNamespace(**item))
-            _require(config is not None)
+                if not (isinstance(item['wt_current_file'], str) and Path(item['wt_current_file']).is_absolute()):
+                    raise ValueError('WT 状态发布格式或控制代无效')
+            config = RuntimeObservationConfig.from_settings(SimpleNamespace(**(
+                dict.fromkeys(fields, '') | item)))
+            if not (config is not None):
+                raise ValueError('WT 状态发布格式或控制代无效')
             identity = config.path if isinstance(config, RuntimeCurrentFile) else config.instance_id
-            _require(identity not in seen)
+            if not (identity not in seen):
+                raise ValueError('WT 状态发布格式或控制代无效')
             seen.add(identity)
         except (ValueError, TypeError):
             config = None
@@ -140,25 +147,31 @@ def resolve_runtime_configuration(configuration, deadline, *, retry_pending=True
         return configuration
     value = _read_snapshot(configuration.path, deadline, 65536, retry_pending=retry_pending).value
     fields = {'wt_status_file', 'wt_control_id', 'wt_instance_id', 'wt_configuration_sha256'}
-    _require(type(value) is dict and set(value) == fields | {'schema'}
-             and value['schema'] == 'guanheng.wt-current.v1')
-    result = RuntimeObservationConfig.from_settings(SimpleNamespace(**{key: value[key] for key in fields}))
-    _require(isinstance(result, RuntimeObservationConfig))
+    if not (value.get('schema') == 'guanheng.wt-current.v1'):
+        raise ValueError('WT 状态发布格式或控制代无效')
+    result = RuntimeObservationConfig.from_settings(SimpleNamespace(**{key: value.get(key, '') for key in fields}))
+    if not (isinstance(result, RuntimeObservationConfig)):
+        raise ValueError('WT 状态发布格式或控制代无效')
     return result
 
 
 def _published_state(value, *, component=False):
     """只复制有限状态，不传播原错误码、诊断值和私有进程信息。"""
-    _require(type(value) is dict)
+    if not (type(value) is dict):
+        raise ValueError('WT 状态发布格式或控制代无效')
     state, ready = value.get('state'), value.get('ready')
-    _require(type(state) is str and state in _STATES and type(ready) is bool)
-    _require(component or state != 'disabled')
-    _require(not ready or state == 'ready')
+    if not (type(state) is str and state in _STATES and type(ready) is bool):
+        raise ValueError('WT 状态发布格式或控制代无效')
+    if not (component or state != 'disabled'):
+        raise ValueError('WT 状态发布格式或控制代无效')
+    if not (not ready or state == 'ready'):
+        raise ValueError('WT 状态发布格式或控制代无效')
     result = dict(state=state, label=_STATES[state], ready=ready)
     if component:
         for field in ('pending', 'forced'):
             flag = value.get(field)
-            _require(type(flag) is bool)
+            if not (type(flag) is bool):
+                raise ValueError('WT 状态发布格式或控制代无效')
             result[field] = flag
     return result
 
@@ -198,15 +211,21 @@ def _analysis_data(value):
                    basis_date=None, published_at=None)
     try:
         ready, phase, success = value.get('data_ready'), value.get('phase'), value.get('last_success')
-        _require(type(ready) is bool and type(phase) is str and bool(phase))
-        _require((success is not None) == ready)
-        _require(phase != 'published' or ready)
+        if not (type(ready) is bool and type(phase) is str and bool(phase)):
+            raise ValueError('WT 状态发布格式或控制代无效')
+        if not ((success is not None) == ready):
+            raise ValueError('WT 状态发布格式或控制代无效')
+        if not (phase != 'published' or ready):
+            raise ValueError('WT 状态发布格式或控制代无效')
         basis = published = None
         if ready:
-            _require(type(success) is dict)
+            if not (type(success) is dict):
+                raise ValueError('WT 状态发布格式或控制代无效')
             basis, published = success.get('basis_date'), success.get('published_at')
-            _require(type(basis) is str and date.fromisoformat(basis).isoformat() == basis)
-            _require(type(published) is str and datetime.fromisoformat(published).utcoffset() is not None)
+            if not (type(basis) is str and date.fromisoformat(basis).isoformat() == basis):
+                raise ValueError('WT 状态发布格式或控制代无效')
+            if not (type(published) is str and datetime.fromisoformat(published).utcoffset() is not None):
+                raise ValueError('WT 状态发布格式或控制代无效')
         return dict(state='available', label=_DATA_PHASES.get(phase, '策略数据更新阶段待确认'),
                     ready=ready, basis_date=basis, published_at=published)
     except (ValueError, TypeError, OverflowError):
@@ -259,21 +278,24 @@ def _component_issue(name, value, first):
 
 def read_runtime_snapshot(configuration, deadline, *, check_health=False):
     """内部共享读取边界：核固定运行身份及已声明组件，返回同句柄SDK快照。"""
-    _require(configuration is not None)
+    if not (configuration is not None):
+        raise ValueError('WT 状态发布格式或控制代无效')
     # 多服务健康轮询遇到 Windows 原子替换共享冲突时做短暂有界重试，避免单毫秒替换瞬间误报失活。
     snapshot_deadline = min(deadline, monotonic() + 0.15) if check_health else deadline
     configuration = resolve_runtime_configuration(configuration, snapshot_deadline)
     snapshot = _read_snapshot(configuration.path, snapshot_deadline)
     value = snapshot.value
-    _require(value.get('schema') == 'guanheng.wt-runtime-status.v1'
-             and value.get('control_id') == configuration.control_id
-             and value.get('instance_id') == configuration.instance_id
-             and value.get('configuration_sha256') == configuration.configuration_sha256
-             and (check_health or type(value.get('pid')) is int and 0 < value['pid'] < 2**32))
+    if not (value.get('schema') == 'guanheng.wt-runtime-status.v1'
+            and value.get('control_id') == configuration.control_id
+            and value.get('instance_id') == configuration.instance_id
+            and (check_health or type(value.get('pid')) is int and 0 < value['pid'] < 2**32)):
+        raise ValueError('WT 状态发布格式或控制代无效')
     _published_state(value)
     components = value.get('components')
-    _require(type(components) is dict and bool(components))
-    _require(all(type(name) is str and re.fullmatch('[a-z][a-z0-9_-]*', name) for name in components))
+    if not (type(components) is dict and bool(components)):
+        raise ValueError('WT 状态发布格式或控制代无效')
+    if not (all(type(name) is str and re.fullmatch('[a-z][a-z0-9_-]*', name) for name in components)):
+        raise ValueError('WT 状态发布格式或控制代无效')
     for component in components.values():
         _published_state(component,component=True)
     return snapshot
@@ -285,30 +307,37 @@ def read_execution_reference(runtime, deadline):
     只核公开引用和原ready，不读取策略、配置、账本或启动执行owner。
     调用方读取业务文件后须复核同一固定WRI的执行引用及PID。
     """
-    from .managed_local_process import _inspect
-
     execution = runtime['components'].get('execution')
     reference = execution.get('business_observation') if execution else None
     if reference is None:
         return None, None
-    _require(type(reference) is dict and set(reference) == {
-        'schema', 'control_id', 'config_sha256', 'pid', 'path', 'ready_path'}
-        and reference['schema'] == 'guanheng.execution-observation-reference.v1')
-    control, digest, pid = reference['control_id'], reference['config_sha256'], reference['pid']
-    _require(type(control) is str and str(UUID(control)) == control and type(digest) is str
-        and re.fullmatch('[a-f0-9]{64}', digest) is not None
-        and type(pid) is int and 0 < pid < 2**32 and execution.get('pid') == pid)
-    _require(type(reference['path']) is str and type(reference['ready_path']) is str)
+    if not (isinstance(reference, dict) and reference.get('schema') == 'guanheng.execution-observation-reference.v1'):
+        raise ValueError('WT 状态发布格式或控制代无效')
+    control, pid = reference['control_id'], reference['pid']
+    if not (type(control) is str and str(UUID(control)) == control
+            and type(pid) is int and 0 < pid < 2**32 and execution.get('pid') == pid):
+        raise ValueError('WT 状态发布格式或控制代无效')
+    if not (type(reference['path']) is str and type(reference['ready_path']) is str):
+        raise ValueError('WT 状态发布格式或控制代无效')
     path, ready_path = Path(reference['path']), Path(reference['ready_path'])
-    _require(path.is_absolute() and ready_path.is_absolute() and path.name == 'strategies.json'
-        and ready_path.name == 'ready.json' and path.parent == ready_path.parent and path.parent.name == control)
-    _inspect(path.parent, directory=True)
-    ready = _read_snapshot(ready_path, deadline, 4096).value
-    _require(type(ready) is dict and set(ready) == {'schema', 'control_id', 'config_sha256', 'pid', 'closed'}
-        and ready['schema'] == 'guanheng.execution.ready.v1' and ready['closed'] is False
-        and ready.get('control_id') == control and ready.get('config_sha256') == digest
-        and type(ready.get('pid')) is int and ready['pid'] == pid)
+    if not (path.is_absolute() and ready_path.is_absolute() and path.name == 'strategies.json'
+            and ready_path.name == 'ready.json' and path.parent == ready_path.parent and path.parent.name == control):
+        raise ValueError('WT 状态发布格式或控制代无效')
+    root = path.parent.parent
+    path = contained_path(root, path)
+    ready = _read_snapshot(contained_path(root, ready_path), deadline).value
+    if not (ready.get('schema') == 'guanheng.execution.ready.v1' and ready.get('closed') is False
+            and ready.get('control_id') == control
+            and type(ready.get('pid')) is int and ready['pid'] == pid):
+        raise ValueError('WT 状态发布格式或控制代无效')
     return reference, path
+
+
+def same_execution_reference(left, right):
+    """比较执行发布的定位与进程代，允许发布方扩展元数据。"""
+    keys = ('control_id', 'pid', 'path', 'ready_path')
+    return isinstance(left, dict) and isinstance(right, dict) and all(
+        left.get(key) == right.get(key) for key in keys)
 
 
 def _execution_control(configuration, before, deadline):
@@ -317,8 +346,6 @@ def _execution_control(configuration, before, deadline):
     该布尔值描述原执行配置，不代替生命周期、来源许可及交易风控。
     每轮最多读取一个256KiB不可变配置，工作量与成交历史无关。
     """
-    from .managed_local_process import _read, _json
-
     missing = dict(
         state='unavailable',  # 本代执行配置是否核实；缺失与配置关闭分开。
         writes_enabled=None,  # 原trader.writes_enabled，未知为null，不猜测默认值。
@@ -328,15 +355,15 @@ def _execution_control(configuration, before, deadline):
         reference, path = read_execution_reference(before, deadline)
         if reference is None:
             return missing
-        raw = _read(path.with_name('execution.json'), 256 * 1024, clock=monotonic, deadline=deadline)
-        _require(hashlib.sha256(raw).hexdigest() == reference['config_sha256'])
-        config = _json(raw)
-        _require(type(config) is dict and config.get('schema_version') == 'guanheng.cta-execution.v1'
-            and type(config.get('trader')) is dict and type(config['trader'].get('writes_enabled')) is bool)
+        config = read_published(path.with_name('execution.json'), deadline)
+        if not (type(config) is dict and config.get('schema_version') == 'guanheng.cta-execution.v1'
+                and type(config.get('trader')) is dict and type(config['trader'].get('writes_enabled')) is bool):
+            raise ValueError('WT 状态发布格式或控制代无效')
         after = read_runtime_snapshot(configuration, deadline).value
         execution = after['components'].get('execution', {})
-        _require(after['pid'] == before['pid'] and execution.get('business_observation') == reference
-            and execution.get('pid') == reference['pid'])
+        if not (after['pid'] == before['pid'] and same_execution_reference(execution.get('business_observation'), reference)
+                and execution.get('pid') == reference['pid']):
+            raise ValueError('WT 状态发布格式或控制代无效')
         enabled = config['trader']['writes_enabled']
         return dict(state='available', writes_enabled=enabled,
             label='WT下单开关已开启' if enabled else 'WT下单开关已关闭')

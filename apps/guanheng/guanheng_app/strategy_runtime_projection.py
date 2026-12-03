@@ -6,9 +6,6 @@ import math
 import re
 from .strategy_catalog import strategy_definition
 
-def _require(value):
-    if not value:
-        raise ValueError('策略业务结果格式无效')
 
 _LABELS = {
     'initializing': '正在准备目标', 'selling': '正在调整卖出目标', 'buying': '正在调整买入目标',
@@ -24,34 +21,41 @@ _LABELS = {
 
 def _time(value):
     """保留WT发布的时点，页面本机时钟只用于本次读取的观测。"""
-    _require(type(value) is str and len(value) <= 64)
+    if not (type(value) is str and len(value) <= 64):
+        raise ValueError('策略发布字段不符合当前业务状态')
     stamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
-    _require(stamp.utcoffset() is not None)
+    if not (stamp.utcoffset() is not None):
+        raise ValueError('策略发布字段不符合当前业务状态')
     return stamp.astimezone(timezone.utc).isoformat()
 
 
 def _quantity(value):
-    _require(type(value) in (int, float) and 0 <= value <= 9007199254740991
-             and math.isfinite(value) and int(value) == value)
+    if not (type(value) in (int, float) and 0 <= value <= 9007199254740991
+            and math.isfinite(value) and int(value) == value):
+        raise ValueError('策略发布字段不符合当前业务状态')
     return int(value)
 
 
 def _native_security(value):
     """等待期只转换明确的WT ETF交易所代码；未知来源保持读取失败，不猜交易所。"""
-    _require(type(value)is str)
+    if not (type(value)is str):
+        raise ValueError('策略发布字段不符合当前业务状态')
     match=re.fullmatch(r'(SSE|SZSE)\.ETF\.([0-9]{6})',value)
-    _require(match is not None)
+    if not (match is not None):
+        raise ValueError('策略发布字段不符合当前业务状态')
     return match[2]+{'SSE':'.SH','SZSE':'.SZ'}[match[1]]
 
 
 def _observation(value, symbols):
     """核同一原生观察合同；资格由发布者持有，消费者不重算执行结果。"""
     from guanheng_strategy_native import NativePosition, Observation
-    _require(type(value) is dict and type(value.get('positions')) is list and len(value['positions']) == len(symbols))
+    if not (type(value) is dict and type(value.get('positions')) is list and len(value['positions']) == len(symbols)):
+        raise ValueError('策略发布字段不符合当前业务状态')
     fields = dict(value)
     fields['positions'] = tuple(NativePosition(**p) for p in fields['positions'])
     observed = Observation(**fields)
-    _require(observed.verified and {p.symbol for p in observed.positions} == set(symbols))
+    if not (observed.verified and {p.symbol for p in observed.positions} == set(symbols)):
+        raise ValueError('策略发布字段不符合当前业务状态')
     _time(observed.observed_at)
     return observed
 
@@ -79,27 +83,32 @@ def _diagnostics(result, symbols, outcome):
 
 def published_identity(identity, report):
     """从本轮WT结果取版本/集合；等待计算时只保留实际发布的持仓/周期证券。"""
-    _require(type(report)is dict)
+    if not (type(report)is dict):
+        raise ValueError('策略发布字段不符合当前业务状态')
     from .strategy_allocation_projection import project_allocation
     allocation=project_allocation(identity,report)
     if allocation is not None:
-        _require(report.get('strategy_id',identity)==identity and report.get('strategy_version',allocation['strategy_version'])==allocation['strategy_version'])
+        if not (report.get('strategy_id',identity)==identity and report.get('strategy_version',allocation['strategy_version'])==allocation['strategy_version']):
+            raise ValueError('策略发布字段不符合当前业务状态')
         declaration=report.get('definition')
         if declaration is not None:
-            _require(type(declaration)is dict and declaration.get('strategy_id')==identity
-                and declaration.get('strategy_version')==allocation['strategy_version']
-                and type(declaration.get('symbols'))is list
-                and set(declaration['symbols'])=={p['symbol']for p in allocation['positions']})
+            if not (type(declaration)is dict and declaration.get('strategy_id')==identity
+                    and declaration.get('strategy_version')==allocation['strategy_version']
+                    and type(declaration.get('symbols'))is list
+                    and set(declaration['symbols'])=={p['symbol']for p in allocation['positions']}):
+                raise ValueError('策略发布字段不符合当前业务状态')
         return strategy_definition(identity,allocation['strategy_version']),tuple(sorted(p['symbol'] for p in allocation['positions']))
     if report.get('strategy_id')==identity and report.get('strategy_version') is not None:
         # 原版等待期可未取得ASA；仅复制原发布的声明/目标集合，不填账户P。
         declaration=report.get('definition')
         if declaration is not None:
-            _require(type(declaration)is dict and declaration.get('strategy_id')==identity
-                and declaration.get('strategy_version')==report['strategy_version'] and type(declaration.get('symbols'))is list)
+            if not (type(declaration)is dict and declaration.get('strategy_id')==identity
+                    and declaration.get('strategy_version')==report['strategy_version'] and type(declaration.get('symbols'))is list):
+                raise ValueError('策略发布字段不符合当前业务状态')
             symbols=tuple(sorted(declaration['symbols']))
-            _require(len(symbols)<=64 and len(set(symbols))==len(symbols)
-                and all(type(s)is str and re.fullmatch(r'[0-9]{6}\.(SH|SZ)',s)for s in symbols))
+            if not (len(symbols)<=64 and len(set(symbols))==len(symbols)
+                    and all(type(s)is str and re.fullmatch(r'[0-9]{6}\.(SH|SZ)',s)for s in symbols)):
+                raise ValueError('策略发布字段不符合当前业务状态')
         else:
             native=report.get('desired_targets') or {}
             symbols=tuple(sorted(_native_security(c) for c in native))
@@ -108,19 +117,23 @@ def published_identity(identity, report):
     version=None
     declaration=report.get('definition')
     if declaration is not None:
-        _require(type(declaration)is dict and {'strategy_id','strategy_version','symbols'}<=set(declaration)
-                 and declaration['strategy_id']==identity and declaration['strategy_version']is not None
-                 and type(declaration['symbols'])is list)
+        if not (type(declaration)is dict and {'strategy_id','strategy_version','symbols'}<=set(declaration)
+                and declaration['strategy_id']==identity and declaration['strategy_version']is not None
+                and type(declaration['symbols'])is list):
+            raise ValueError('策略发布字段不符合当前业务状态')
         version=declaration['strategy_version']
         symbols=tuple(sorted(declaration['symbols']))
         if result is not None:
-            _require(type(result)is dict and result.get('strategy_id')==identity
-                     and result.get('strategy_version')==version and type(result.get('targets'))is dict
-                     and set(result['targets'])==set(symbols))
+            if not (type(result)is dict and result.get('strategy_id')==identity
+                    and result.get('strategy_version')==version and type(result.get('targets'))is dict
+                    and set(result['targets'])==set(symbols)):
+                raise ValueError('策略发布字段不符合当前业务状态')
     elif result is not None:
-        _require(type(result)is dict and result.get('strategy_id')==identity)
+        if not (type(result)is dict and result.get('strategy_id')==identity):
+            raise ValueError('策略发布字段不符合当前业务状态')
         version=result.get('strategy_version')
-        _require(version is not None and type(result.get('targets'))is dict)
+        if not (version is not None and type(result.get('targets'))is dict):
+            raise ValueError('策略发布字段不符合当前业务状态')
         symbols=tuple(sorted(result['targets']))
     else:
         observed=report.get('execution_observation')or report.get('native_observation')
@@ -130,8 +143,9 @@ def published_identity(identity, report):
             native=report.get('broker_observation',{}).get('positions',[])
             symbols=tuple(sorted(set(report.get('cycle_metadata',{}))|{
                 _native_security(p['symbol'])for p in native}))
-    _require(len(symbols)<=8 and (result is None or len(symbols)==8) and len(set(symbols))==len(symbols)
-             and all(type(s)is str and re.fullmatch(r'[0-9]{6}\.(SH|SZ)',s)for s in symbols))
+    if not (len(symbols)<=8 and (result is None or len(symbols)==8) and len(set(symbols))==len(symbols)
+            and all(type(s)is str and re.fullmatch(r'[0-9]{6}\.(SH|SZ)',s)for s in symbols)):
+        raise ValueError('策略发布字段不符合当前业务状态')
     definition=strategy_definition(identity,version)
     return definition,symbols
 
@@ -142,27 +156,34 @@ def _published_targets(value, identity, version, configuration, symbols):
         return {}
     from guanheng_strategy_native import EconomicTarget, Quantity, Weight
 
-    _require(type(value) is dict and type(value.get('version')) is int and value['version'] == 1)
+    if not (type(value) is dict and type(value.get('version')) is int and value['version'] == 1):
+        raise ValueError('策略发布字段不符合当前业务状态')
     target = value.get('target')
-    _require(type(target) is dict and type(target.get('universe')) is list
-             and type(target.get('weights')) is list and len(target['weights']) == len(symbols))
+    if not (type(target) is dict and type(target.get('universe')) is list
+            and type(target.get('weights')) is list and len(target['weights']) == len(symbols)):
+        raise ValueError('策略发布字段不符合当前业务状态')
     target = EconomicTarget(**dict(target, universe=tuple(target['universe']),
         weights=tuple(Weight(**row) for row in target['weights'])))
-    _require(target.strategy_id == identity and set(target.universe) == set(symbols)
-             and target.config_id == configuration and target.algorithm_id.startswith(identity+'@'+version+'/'))
+    if not (target.strategy_id == identity and set(target.universe) == set(symbols)
+            and target.config_id == configuration and target.algorithm_id.startswith(identity+'@'+version+'/')):
+        raise ValueError('策略发布字段不符合当前业务状态')
     quantities = value.get('targets')
-    _require(type(quantities) is list and len(quantities) == len(symbols))
+    if not (type(quantities) is list and len(quantities) == len(symbols)):
+        raise ValueError('策略发布字段不符合当前业务状态')
     quantities = tuple(Quantity(**row) for row in quantities)
-    _require(tuple(row.symbol for row in quantities) == target.universe)
+    if not (tuple(row.symbol for row in quantities) == target.universe):
+        raise ValueError('策略发布字段不符合当前业务状态')
     return {row.symbol: row.shares for row in quantities}
 
 
 def project_strategy(value, *, runtime_state='ready', strategy_id=None):
     """仅复制业务白名单，不重算策略、数量、费用或券商资金。输入来自原发布边界。"""
-    _require(type(value) is dict and set(value) == {'schema', 'strategies'}
-             and value['schema'] == 'guanheng.configured-cta-observation.v1')
+    if not (isinstance(value, dict)
+            and value['schema'] == 'guanheng.configured-cta-observation.v1'):
+        raise ValueError('策略发布字段不符合当前业务状态')
     strategies = value['strategies']
-    _require(type(strategies) is dict and len(strategies) <= 32)
+    if not (type(strategies) is dict and len(strategies) <= 32):
+        raise ValueError('策略发布字段不符合当前业务状态')
     if not strategies: return None
     # 旧无参数单策略接口保留；多策略旧summary明确选择既有策略，绝不按map顺序选。
     if strategy_id is None:
@@ -175,77 +196,95 @@ def project_strategy(value, *, runtime_state='ready', strategy_id=None):
     if 'allocation_observation'in report or report.get('status')=='waiting_allocation' or report.get('strategy_id')==identity and report.get('strategy_version') is not None:
         return _allocated_strategy(identity,report,definition,symbols,allocation)
     codes={('SSE'if s.endswith('.SH')else'SZSE')+'.ETF.'+s[:6]:s for s in symbols}
-    _require(type(report) is dict and report.get('status') in _LABELS
-             and type(report.get('sequence')) is int and report['sequence'] > 0
-             and report.get('broker_position_qualified') is False)
+    if not (type(report) is dict and report.get('status') in _LABELS
+            and type(report.get('sequence')) is int and report['sequence'] > 0
+            and report.get('broker_position_qualified') is False):
+        raise ValueError('策略发布字段不符合当前业务状态')
     status = report['status']
     execution_qualified = report.get('execution_position_qualified', False)
-    _require(type(execution_qualified) is bool)
+    if not (type(execution_qualified) is bool):
+        raise ValueError('策略发布字段不符合当前业务状态')
     if execution_qualified:
         _observation(report.get('execution_observation'),symbols)
     result = report.get('core_result')
     outcome = report.get('outcome')
     calculated_wait = status == 'waiting_market_input' and result is not None
     if status == 'waiting_market_input':
-        _require(outcome is None)
+        if not (outcome is None):
+            raise ValueError('策略发布字段不符合当前业务状态')
         if calculated_wait:
             # 纯核给出的是分析结果，等待交易报价期间没有本轮可执行目标。
-            _require(report.get('target_readback') is None)
+            if not (report.get('target_readback') is None):
+                raise ValueError('策略发布字段不符合当前业务状态')
     rows = {s: dict(symbol=s, target_weight=None, theoretical_quantity=None, theoretical_sellable=None,
                    pending_target=None, stage_target=None, broker_quantity=None, broker_sellable=None) for s in symbols}
     decision_at = None
     diagnostics = None
     diagnostics_state, diagnostics_reason = 'absent', 'not_calculated'
     if result is not None:
-        _require(type(result) is dict and result.get('schema') == 'guanheng.retained-resonance-result.v1'
-                 and result.get('strategy_id') == identity and result.get('strategy_version') == definition['strategy_version'])
+        if not (type(result) is dict and result.get('schema') == 'guanheng.retained-resonance-result.v1'
+                and result.get('strategy_id') == identity and result.get('strategy_version') == definition['strategy_version']):
+            raise ValueError('策略发布字段不符合当前业务状态')
         decision_at = _time(result['decision_cutoff'])
         weights = result['targets']
-        _require(type(weights) is dict and set(weights) == set(symbols)
-                 and all(type(w) in (int, float) and math.isfinite(w) and 0 <= w <= 1 for w in weights.values()))
+        if not (type(weights) is dict and set(weights) == set(symbols)
+                and all(type(w) in (int, float) and math.isfinite(w) and 0 <= w <= 1 for w in weights.values())):
+            raise ValueError('策略发布字段不符合当前业务状态')
     if result is not None and not calculated_wait:
         observed = _observation(report['native_observation'],symbols)
-        _require(_time(observed.observed_at) == decision_at)
+        if not (_time(observed.observed_at) == decision_at):
+            raise ValueError('策略发布字段不符合当前业务状态')
         outcome = report['outcome']
         if status == 'observing':
-            _require(outcome is None and report.get('reason') == 'analysis_only'
-                     and report.get('target_readback') is None)
+            if not (outcome is None and report.get('reason') == 'analysis_only'
+                    and report.get('target_readback') is None):
+                raise ValueError('策略发布字段不符合当前业务状态')
             targets = {}
         else:
-            _require(type(outcome) is dict and outcome.get('status') == status)
+            if not (type(outcome) is dict and outcome.get('status') == status):
+                raise ValueError('策略发布字段不符合当前业务状态')
             targets = _published_targets(outcome['state'], identity, definition['strategy_version'],
                                          result['configuration_sha256'], symbols)
-        _require(not targets or set(targets) == set(symbols))
+        if not (not targets or set(targets) == set(symbols)):
+            raise ValueError('策略发布字段不符合当前业务状态')
         readback = report.get('target_readback')
         if readback is not None:
             submitted = {p['symbol']: _quantity(p['shares']) for p in outcome['submit_targets']}
-            _require(type(readback) is dict and set(readback) == set(codes)
-                     and {codes[c]: _quantity(q) for c, q in readback.items()} == submitted == targets)
+            if not (type(readback) is dict and set(readback) == set(codes)
+                    and {codes[c]: _quantity(q) for c, q in readback.items()} == submitted == targets):
+                raise ValueError('策略发布字段不符合当前业务状态')
         for p in observed.positions:
             rows[p.symbol].update(target_weight=weights[p.symbol], theoretical_quantity=p.actual,
                 theoretical_sellable=p.sellable, pending_target=p.pending_target, stage_target=targets.get(p.symbol))
     elif result is None:
-        _require(status in ('waiting_broker_position', 'waiting_actual_cycle', 'waiting_market_input'))
+        if not (status in ('waiting_broker_position', 'waiting_actual_cycle', 'waiting_market_input')):
+            raise ValueError('策略发布字段不符合当前业务状态')
     broker = report['broker_observation']
-    _require(type(broker) is dict and type(broker.get('positions_known')) is bool
-             and type(broker.get('positions')) is list and len(broker['positions']) <= 4096)
+    if not (type(broker) is dict and type(broker.get('positions_known')) is bool
+            and type(broker.get('positions')) is list and len(broker['positions']) <= 4096):
+        raise ValueError('策略发布字段不符合当前业务状态')
     received = broker.get('position_received_ms')
     broker_at = None
     if received is not None:
-        _require(type(received) is int and 0 <= received <= 253402300799999)
+        if not (type(received) is int and 0 <= received <= 253402300799999):
+            raise ValueError('策略发布字段不符合当前业务状态')
         broker_at = _time(datetime.fromtimestamp(received / 1000, timezone.utc).isoformat())
     if broker['positions_known']:
-        _require(broker_at is not None)
+        if not (broker_at is not None):
+            raise ValueError('策略发布字段不符合当前业务状态')
         for row in rows.values():
             row.update(broker_quantity=0, broker_sellable=0)
         seen = set()
         for p in broker['positions']:
-            _require(type(p) is dict and type(p.get('symbol')) is str and type(p.get('is_long')) is bool)
+            if not (type(p) is dict and type(p.get('symbol')) is str and type(p.get('is_long')) is bool):
+                raise ValueError('策略发布字段不符合当前业务状态')
             quantity, sellable = _quantity(p['quantity']), _quantity(p['sellable'])
-            _require(sellable <= quantity)
+            if not (sellable <= quantity):
+                raise ValueError('策略发布字段不符合当前业务状态')
             symbol = codes.get(p['symbol'])
             if symbol is not None:
-                _require(p['is_long'] and symbol not in seen)
+                if not (p['is_long'] and symbol not in seen):
+                    raise ValueError('策略发布字段不符合当前业务状态')
                 seen.add(symbol)
                 rows[symbol].update(broker_quantity=quantity, broker_sellable=sellable)
     from .strategy_capital_projection import project_baseline, project_capital, project_capital_return
@@ -280,17 +319,22 @@ def _consumed_signal(report, symbols):
     routes = report.get('consumed_routes')
     decision_date = report.get('signal_consumed_date')
     if 'consumed_routes' in report:
-        _require(type(routes) is dict)
+        if not (type(routes) is dict):
+            raise ValueError('策略发布字段不符合当前业务状态')
         if not routes:
             return None
-        _require(type(decision_date) is str
-                 and date.fromisoformat(decision_date).isoformat() == decision_date)
+        if not (type(decision_date) is str
+                and date.fromisoformat(decision_date).isoformat() == decision_date):
+            raise ValueError('策略发布字段不符合当前业务状态')
         current = {code: row for code, row in routes.items() if row['date'] == decision_date}
-        _require(bool(current))
+        if not (bool(current)):
+            raise ValueError('策略发布字段不符合当前业务状态')
         eligible_days = {row['eligible_date'] for row in current.values()}
-        _require(len(eligible_days) == 1)
+        if not (len(eligible_days) == 1):
+            raise ValueError('策略发布字段不符合当前业务状态')
         eligible_date = eligible_days.pop()
-        _require(date.fromisoformat(eligible_date).isoformat() == eligible_date and decision_date < eligible_date)
+        if not (date.fromisoformat(eligible_date).isoformat() == eligible_date and decision_date < eligible_date):
+            raise ValueError('策略发布字段不符合当前业务状态')
         decision_at = max(_time(row['decision_at']) for row in current.values())
         rows = []
         for symbol in symbols:
@@ -299,9 +343,10 @@ def _consumed_signal(report, symbols):
                 rows.append(dict(symbol=symbol, qualified=False, actions=[], model_held=None, auxiliary_missing=[]))
                 continue
             actions, model_held, missing = row['actions'], row['model_held'], row['auxiliary_missing']
-            _require(type(actions) is list and all(a in ('BUY', 'SELL') for a in actions)
-                     and (model_held is None or type(model_held) is bool)
-                     and type(missing) is list and all(type(r) is str and re.fullmatch('[a-z_]+', r) for r in missing))
+            if not (type(actions) is list and all(a in ('BUY', 'SELL') for a in actions)
+                    and (model_held is None or type(model_held) is bool)
+                    and type(missing) is list and all(type(r) is str and re.fullmatch('[a-z_]+', r) for r in missing)):
+                raise ValueError('策略发布字段不符合当前业务状态')
             rows.append(dict(symbol=symbol, qualified=True, actions=actions,
                              model_held=model_held, auxiliary_missing=missing))
         return dict(decision_at=decision_at, decision_date=decision_date,
@@ -313,17 +358,19 @@ def _consumed_signal(report, symbols):
         return None
     decision_date = signal['decision_date']
     eligible_date = signal['eligible_date']
-    _require(type(decision_date) is str and type(eligible_date) is str
-             and date.fromisoformat(decision_date).isoformat() == decision_date
-             and date.fromisoformat(eligible_date).isoformat() == eligible_date and decision_date < eligible_date)
+    if not (type(decision_date) is str and type(eligible_date) is str
+            and date.fromisoformat(decision_date).isoformat() == decision_date
+            and date.fromisoformat(eligible_date).isoformat() == eligible_date and decision_date < eligible_date):
+        raise ValueError('策略发布字段不符合当前业务状态')
     rows = []
     for symbol in symbols:
         code = symbol.split('.')[0]
         route = signal['route_qualification'][code]
         actions = [row['action'] for row in signal['signals_today'][code]]
         model_held = signal['model_state'][code]['held']
-        _require(type(route['qualified']) is bool and all(action in ('BUY', 'SELL') for action in actions)
-                 and (model_held is None or type(model_held) is bool))
+        if not (type(route['qualified']) is bool and all(action in ('BUY', 'SELL') for action in actions)
+                and (model_held is None or type(model_held) is bool)):
+            raise ValueError('策略发布字段不符合当前业务状态')
         missing = [value.partition(':')[0] for value in route.get('optional_diagnostics', ())
                    if value.partition(':')[2] in ('', code)]
         rows.append(dict(symbol=symbol, qualified=route['qualified'], actions=actions,
@@ -336,7 +383,8 @@ def _allocated_strategy(identity,report,definition,symbols,allocation):
     """新/旧profile共用ASA归属投影；执行目标与实际份额分列，账户资金不混入。"""
     labels=dict(_LABELS,initialized='策略已初始化',waiting='等待策略所需事实',holding='保持当前目标',targets_ready='目标已准备')
     status=report.get('status')
-    _require(status in labels)
+    if not (status in labels):
+        raise ValueError('策略发布字段不符合当前业务状态')
     legacy=None
     if report.get('core_result') is not None:
         retained=dict(report)
@@ -386,7 +434,7 @@ def _allocated_strategy(identity,report,definition,symbols,allocation):
     baseline = project_baseline(report.get('capital_baseline'))
     capital_return = None
     history_anchor = report.get('capital_history_anchor_sha256')
-    if baseline is None or type(history_anchor) is not str or not re.fullmatch(r'[0-9a-f]{64}', history_anchor):
+    if baseline is None or not isinstance(history_anchor, str) or not history_anchor:
         history_anchor = None
     reported_return = report.get('capital_return')
     if baseline is not None and valuation_state == 'actual':
@@ -417,5 +465,6 @@ def _allocated_strategy(identity,report,definition,symbols,allocation):
 
 def project_strategies(value, *, runtime_state='ready'):
     """同轮逐ID准入；任一策略格式失败明确报错，不退回其他身份。"""
-    _require(type(value)is dict and type(value.get('strategies'))is dict)
+    if not (type(value)is dict and type(value.get('strategies'))is dict):
+        raise ValueError('策略发布字段不符合当前业务状态')
     return [project_strategy(value,runtime_state=runtime_state,strategy_id=identity) for identity in value['strategies']]

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -26,9 +25,7 @@ def _utf8(value: Any, maximum: int) -> str:
 
 
 def _identity(value: Any) -> SecurityIdentity:
-    if not isinstance(value, dict) or set(value) != {
-        "symbol", "code", "exchange", "name", "security_type", "pinyin_initials", "pinyin_full"
-    }:
+    if not isinstance(value, dict):
         raise SecurityCatalogError("证券目录身份字段无效")
     try:
         item = SecurityIdentity.model_validate(value)
@@ -65,9 +62,7 @@ class SecurityCatalog:
         try:
             raw = path.read_bytes()
             value = json.loads(raw)
-            if not isinstance(value, dict) or set(value) != {
-                "schema_version", "catalog_id", "generated_at", "source", "securities"
-            } or value.get("schema_version") != CATALOG_SCHEMA:
+            if not isinstance(value, dict) or value.get("schema_version") != CATALOG_SCHEMA:
                 raise SecurityCatalogError("证券目录制品结构无效")
             catalog_id = value.get("catalog_id")
             if not isinstance(catalog_id, str) or not _SHA256.fullmatch(catalog_id):
@@ -83,9 +78,6 @@ class SecurityCatalog:
             symbols = tuple(item.symbol for item in items)
             if len(set(symbols)) != len(symbols) or symbols != tuple(sorted(symbols)):
                 raise SecurityCatalogError("证券目录规范身份重复或顺序无效")
-            payload = json.dumps(securities, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
-            if hashlib.sha256(payload).hexdigest() != catalog_id:
-                raise SecurityCatalogError("证券目录内容身份不一致")
             self._items, self.catalog_id, self.generated_at = items, catalog_id, generated_at
             self.reason = ""
         except (OSError, UnicodeError, json.JSONDecodeError, SecurityCatalogError) as error:

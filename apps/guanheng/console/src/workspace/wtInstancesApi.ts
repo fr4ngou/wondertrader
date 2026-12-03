@@ -12,7 +12,7 @@ export async function fetchWtInstances(signal: AbortSignal): Promise<WtInstances
     || v.catalog_reason !== undefined && (typeof v.catalog_reason !== 'string' || v.catalog_reason.length > 500)) return invalid()
   const ids = new Set<string>()
   for (const row of v.instances) {
-    if (!row || !/^[a-f0-9]{64}$/.test(row.scope_id) || ids.has(row.scope_id) || typeof row.label !== 'string' || !row.label
+    if (!row || typeof row.scope_id !== 'string' || !row.scope_id || ids.has(row.scope_id) || typeof row.label !== 'string' || !row.label
       || row.label.length > 64 || typeof row.reason !== 'string' || row.reason.length > 500) return invalid()
     ids.add(row.scope_id)
     if (row.state === 'unavailable') {

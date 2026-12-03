@@ -4,7 +4,7 @@ import { validateTargetHistory } from './strategyTargetHistoryApi'
 const selection = {strategy_id:'synthetic', strategy_version:'1.2.2'}
 function sample() {
   return {schema_version:'guanheng.strategy-target-history.v1',read_only:true,observed_at:'2026-11-05T07:00:00Z',state:'available',reason:'synthetic',requested:selection,
-    source:{kind:'wt-native-signals',source_id:'a'.repeat(64),snapshot_sha256:'b'.repeat(64),raw_count:4,changed_count:2,initial_count:1,unchanged_count:1,incomplete_tail:false,first_at:'2026-11-05T09:30:00+08:00',last_at:'2026-11-05T10:00:00+08:00'},next_cursor:null,
+    source:{kind:'wt-native-signals',source_id:'a'.repeat(64),snapshot_id:'b'.repeat(64),raw_count:4,changed_count:2,initial_count:1,unchanged_count:1,incomplete_tail:false,first_at:'2026-11-05T09:30:00+08:00',last_at:'2026-11-05T10:00:00+08:00'},next_cursor:null,
     items:[{id:'c'.repeat(64),sequence:4,changed_at:'2026-11-05T10:00:00+08:00',symbol:'510300.SH',previous_target_quantity:200,target_quantity:100,change_quantity:-100,kind:'changed',reference_price_cny:'4.25',target_weight:null,strategy_version:null,reason:null},
       {id:'d'.repeat(64),sequence:1,changed_at:'2026-11-05T09:30:00+08:00',symbol:'510300.SH',previous_target_quantity:null,target_quantity:0,change_quantity:null,kind:'initial',reference_price_cny:'4.25',target_weight:null,strategy_version:null,reason:null}]}
 }

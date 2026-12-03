@@ -127,7 +127,7 @@ export function validateAccountOverview(value: unknown): AccountOverview {
   if (published) {
     const publication=value.publication
     if (!keys(publication,['scope_id','state','revision','updated_at','last_success_at','runtime_state'])
-      || !(publication.scope_id===null || hex(publication.scope_id,64))
+      || !(publication.scope_id===null || typeof publication.scope_id === 'string' && publication.scope_id.length > 0)
       || !oneOf(publication.state,['waiting','refreshing','ready','degraded','stopped','unconfigured'])
       || !Number.isSafeInteger(publication.revision) || Number(publication.revision)<0
       || !oneOf(publication.runtime_state,['new','starting','ready','stopping','closed','faulted','unconfigured'])
@@ -157,7 +157,8 @@ export function validateAccountOverview(value: unknown): AccountOverview {
     if (group.status === 'complete') completeGroups += 1
     const source = group.source
     if (native) {
-      if (source !== null && !(keys(source,['kind','scope_id']) && source.kind==='wt_native_observation' && hex(source.scope_id,64))) return invalid()
+      if (source !== null && !(keys(source,['kind','scope_id']) && source.kind==='wt_native_observation'
+        && typeof source.scope_id === 'string' && source.scope_id.length > 0)) return invalid()
       if (['execution_started_at','execution_finished_at','request_id','result_sha256'].some(k=>group[k]!==null)) return invalid()
       if (group.status==='complete') {
         if (kind==='order' || kind==='deal' || source===null || !stamp(group.received_at) || !stamp(group.published_at)

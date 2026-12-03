@@ -119,7 +119,7 @@ class AccountOverviewV2(AccountOverview):
 class NativeAccountSource(AccountModel):
     """WT已发布券商副本；scope仅隔离展示缓存，不代表已知账号或券商登录。"""
     kind: Literal['wt_native_observation'] = 'wt_native_observation'
-    scope_id: str = Field(pattern=r'^[a-f0-9]{64}$')
+    scope_id: str  # WT 发布控制代，用于隔离账户观察。
 
 
 class AccountGroupV3(AccountGroup):
@@ -137,7 +137,7 @@ class AccountOverviewV3(AccountOverview):
 
 
 class AccountPublication(AccountModel):
-    scope_id: str | None = Field(pattern=r'^[a-f0-9]{64}$')
+    scope_id: str | None  # 账户观察发布控制代，未配置时为空。
     state: Literal['waiting','refreshing','ready','degraded','stopped','unconfigured']
     revision: int = Field(strict=True,ge=0,le=2**53-1)
     updated_at: str | None

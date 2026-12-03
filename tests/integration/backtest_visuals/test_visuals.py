@@ -4,7 +4,8 @@ from hashlib import sha256
 from pathlib import Path
 import pytest
 
-from guanheng_app.backtest_visuals import build_visuals, native_tables
+from guanheng_app.backtest_archive import native_tables
+from guanheng_app.backtest_visuals import build_visuals
 from guanheng_app.backtest_performance import _position_point
 
 

@@ -20,6 +20,7 @@ from .backtest_reports import (validate_report_dict, project_session_record,
                                verify_original_native_input)
 from .backtest_performance import (build_performance, build_performance_preview, build_comparison,
                                    MAX_RESPONSE, _fraction, _money)
+from .strategy_session import _unpack_record
 
 SCHEMA = "nbw-completed-archive-v1"
 SCOPE = "isolated-raw-BT; real-source/RT/broker/production-unqualified"
@@ -53,6 +54,24 @@ def _wire(value, *, sort_keys=True):
 
 def _sha(raw):
     return sha256(raw).hexdigest()
+
+
+def native_tables(read, directory, receipt, request):
+    """旧离线回测归档沿原发布校验读取成交和持仓。"""
+    from .backtest_visuals import project_native_tables
+
+    def raw(name):
+        """沿旧归档的原文件摘要核对 CSV。"""
+        relative = f"outputs/{receipt['configuration']['name']}/{name}.csv"
+        expected = request['native_outputs'].get(relative)
+        if expected is None:
+            return None
+        value = read.raw(directory / relative, 8 * 1024 * 1024)
+        if _sha(value) != expected:
+            raise ValueError('原件在读取期间改变')
+        return value
+
+    return project_native_tables(raw, read.check)
 
 
 def _id(value):
@@ -303,7 +322,8 @@ class BacktestArchive:
             summary['evaluation_start'] = first_day
         try:
             # 日末净值取报告原值；逐笔、模型与原生文件仍由详情核验。
-            summary['performance'] = build_performance_preview(report, amount, check=read.check, packed=packed)
+            summary['performance'] = build_performance_preview(report, amount, check=read.check,
+                                                               packed=packed, unpack=_unpack_record)
         except ArchiveError:
             raise
         except (KeyError, ValueError, TypeError, OverflowError) as error:
@@ -506,7 +526,7 @@ class BacktestArchive:
             if performance:
                 _require(configuration is False and index is None, "绩效读取参数无效", 422)
                 response = build_performance(receipt=value, receipt_sha256=digest, request=request, session=session,
-                    report=report, admitted=admitted, check=read.check)
+                    report=report, admitted=admitted, check=read.check, project=project_session_record)
             elif configuration:
                 response = self._configuration(read, run_id, value, digest, session, admitted, report)
             elif index is None:
@@ -584,7 +604,7 @@ class BacktestArchive:
 
     def visual(self, run_id, receipt_sha, deadline, *, ledger=False, summaries=False, day=None, offset=0, limit=50):
         """曲线辅助与日期明细复用完整原件校验、同一锁/预算；不写归档。"""
-        from .backtest_visuals import native_tables, build_visuals
+        from .backtest_visuals import build_visuals
         from .backtest_day_view import build_day_view
         read = _Read(deadline)
         _require(self._lock.acquire(blocking=False), '归档正在读取，请稍后重试', 429)
@@ -600,7 +620,8 @@ class BacktestArchive:
                 trades, positions = native_tables(read, directory, value, result)
                 position_points = []
                 performance = build_performance(receipt=value, receipt_sha256=digest, request=request, session=session,
-                    report=report, admitted=admitted, check=read.check, position_points=position_points)
+                    report=report, admitted=admitted, check=read.check, project=project_session_record,
+                    position_points=position_points)
                 visuals=build_visuals(performance,trades,check=read.check)
                 visuals['position_points'] = position_points
                 proof=[('request.json',value['request_sha256'],16*1024*1024),

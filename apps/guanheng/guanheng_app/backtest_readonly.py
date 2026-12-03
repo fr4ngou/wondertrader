@@ -6,7 +6,7 @@ from time import monotonic
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
-from .backtest_archive import BacktestArchive, ArchiveError
+from .backtest_observation import BacktestArchive, ArchiveError
 from .reading import ReadCapacityError
 
 # 排队、原件核验及两份报告比较共用一次截止，不按子步骤重新计时。
@@ -14,7 +14,7 @@ REQUEST_SECONDS = 30
 
 
 def router(root):
-    """原归档完整校验及有界读取；本入口没有运行、取消或归档写方法。"""
+    """从已完成的 WT 归档提供报告、绩效和成交查询。"""
     archive = BacktestArchive(root) if root else None
     routes = APIRouter(prefix='/v1/ui/backtest')
 
@@ -36,6 +36,8 @@ def router(root):
             raise HTTPException(error.code, str(error)) from None
         except (ReadCapacityError, TimeoutError):
             raise HTTPException(503, '历史报告读取繁忙或超时，请重新读取') from None
+        except (OSError, KeyError, ValueError, TypeError, ArithmeticError):
+            raise HTTPException(503, '历史报告格式无效或暂不可读取') from None
         finally:
             if future is not None:
                 future.cancel()
@@ -65,7 +67,7 @@ def router(root):
                 return 'invalid_path', '配置的回测归档目录不存在或路径类型错误，请核对读取配置。', None
             try:
                 value = archive.list(deadline)
-            except ArchiveError:
+            except (OSError, KeyError, ValueError, TypeError):
                 return 'invalid_archive', '归档目录读取或格式校验失败，请保留原目录并核对访问权限、原件和完成证明。', None
             state = 'available' if value['runs'] else 'invalid_archive' if value['invalid_receipts'] else 'empty'
             reason = {'available':'已连接WT保存的回测归档；WT停止后仍可读取原报告。',
@@ -107,7 +109,7 @@ def router(root):
     @routes.get('/archive/{run_id}/ledger')
     async def ledger(request: Request, run_id: str, receipt_sha256: str = Query(pattern=r'^[a-f0-9]{64}$'),
                      day: int | None = Query(default=None, ge=19000101, le=29991231),
-                     offset: int = Query(default=0, ge=0, le=65536), limit: int = Query(default=50, ge=1, le=50)):
+                     offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=50)):
         return await read(request, lambda deadline: archive.visual(run_id, receipt_sha256, deadline,
             ledger=True, day=day, offset=offset, limit=limit), ('receipt_sha256', 'day', 'offset', 'limit'))
 
@@ -116,7 +118,7 @@ def router(root):
     @routes.get('/archive/{run_id}/records/{index}')
     async def report(request: Request, run_id: str, receipt_sha256: str = Query(pattern=r'^[a-f0-9]{64}$'),
                      selection: str | None = None, index: int | None = None,
-                     offset: int = Query(default=0, ge=0, le=4096), limit: int = Query(default=50, ge=1, le=50)):
+                     offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=50)):
         if selection not in (None, 'performance', 'records'):
             raise HTTPException(404, '未知报告内容')
         keys = ('receipt_sha256', 'offset', 'limit') if selection == 'records' and index is None else ('receipt_sha256',)

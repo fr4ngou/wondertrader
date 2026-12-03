@@ -8,7 +8,7 @@ import pytest
 
 from guanheng_app.app import create_app
 from guanheng_app.settings import ConsoleSettings
-from guanheng_app.backtest_archive import ArchiveError
+from guanheng_app.backtest_observation import ArchiveError
 from guanheng_app import backtest_readonly
 
 LEFT, RIGHT, SHA = 'a'*32, 'b'*32, 'c'*64

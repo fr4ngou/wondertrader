@@ -2,7 +2,6 @@
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import re
-import hashlib
 from pathlib import Path
 from time import monotonic
 
@@ -10,7 +9,7 @@ from .strategy_catalog import strategy_definition
 from .wt_runtime_observation import (RuntimeObservationConfig, RuntimeCurrentFile, read_runtime_snapshot,
     observe_runtime, resolve_runtime_configuration, execution_startup_status, catalog_instances)
 from .reading import ReadCapacityError
-from guanheng_market_client.runtime_status import read_status_snapshot
+from .published_json import contained_path, read_status_snapshot
 
 
 def _missing(reason):
@@ -27,17 +26,15 @@ def _execution_lifecycle(reference, deadline):
             break
         path = Path(reference['path']).with_name('lifecycle-'+event+'.json')
         try:
-            value = read_status_snapshot(path, 4096).value
+            value = read_status_snapshot(contained_path(path.parent.parent, path)).value
         except FileNotFoundError:
             continue
         except (OSError, ValueError):
             result['execution_'+event+'_at'] = ''
             continue
-        expected = {'schema', 'control_id', 'config_sha256', 'pid', 'closed', 'event_at'}
-        if (not isinstance(value, dict) or set(value) != expected
-            or value['schema'] != 'guanheng.execution.'+event+'.v1'
-            or any(value[key] != reference[key] for key in ('control_id','config_sha256','pid'))
-            or value['closed'] is not closed):
+        if (value.get('schema') != 'guanheng.execution.'+event+'.v1'
+            or any(value.get(key) != reference[key] for key in ('control_id', 'pid'))
+            or value.get('closed') is not closed or not isinstance(value.get('event_at'), str)):
             result['execution_'+event+'_at'] = ''
             continue
         result['execution_'+event+'_at'] = value['event_at']
@@ -171,9 +168,8 @@ def observe_details(settings, configuration, deadline, strategy_id=None, securit
         project_latest_position_values(strategy, quote_owner)
     return dict(schema_version='guanheng.strategy-details.v1', read_only=True, security_names=names,
         observed_at=datetime.now(timezone.utc).isoformat(), strategy=strategy_definition(strategy['strategy_id'],strategy['strategy_version'])if strategy else strategy_definition(strategy_id or 'resonance-regime-v1',None),
-        # 本轮已解析的公开运行身份摘要；未配置为null，只用于隔离跨代展示缓存。
-        runtime_scope_id=hashlib.sha256(repr((str(configuration.path), configuration.control_id,
-            configuration.instance_id, configuration.configuration_sha256)).encode('utf8')).hexdigest()
+        # 本轮公开运行控制代，仅用于隔离跨代展示缓存。
+        runtime_scope_id=configuration.control_id
             if isinstance(configuration, RuntimeObservationConfig) else None,
         assignment=dict(scope='strategy-allocated'if strategy and strategy.get('position_basis')=='strategy-allocated'else'current-account-inventory', label=('ASA已确认策略归属'if strategy.get('ownership')is not None else'等待确认策略归属')if strategy and strategy.get('position_basis')=='strategy-allocated'else'账户聚合持仓',
             reason='策略持仓沿ASA自有账；账户聚合在券商账户页独立查看，市值与浮盈缺归属时保持未知。'if strategy and strategy.get('position_basis')=='strategy-allocated'else'以下账户聚合观察保留原范围；历史成交归属缺少证据时保持未知。'),
@@ -186,11 +182,9 @@ def observe_details(settings, configuration, deadline, strategy_id=None, securit
 
 def observe_instances(rows, deadline):
     result = []
-    for label, config in rows:
-        # 动态行的展示身份由稳定公开指针位置确定；账户金融scope仍由实际本代身份生成。
-        identity = (str(config.path) if isinstance(config, RuntimeCurrentFile) else config.instance_id if config
-                    else 'unconfigured' if label == '账户WT' else label)
-        scope = hashlib.sha256(identity.encode('utf8')).hexdigest()
+    for index, (label, config) in enumerate(rows):
+        # 行身份沿公开实例 ID 或配置顺序，避免向页面返回本地路径。
+        scope = config.instance_id if isinstance(config, RuntimeObservationConfig) else f'wt-instance-{index}'
         try:
             if config is None and label != '账户WT':
                 raise ValueError('invalid WT instance')

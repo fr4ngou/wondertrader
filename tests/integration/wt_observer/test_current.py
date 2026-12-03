@@ -222,9 +222,9 @@ def test_same_app_follows_nap_generation_without_fixed_fallback(account_publicat
 
 
 @pytest.mark.parametrize('change', [
-    lambda v: v.update(schema='wrong'), lambda v: v.update(extra='private'),
+    lambda v: v.update(schema='wrong'),
     lambda v: v.pop('wt_control_id'), lambda v: v.update(wt_control_id=str(uuid4()).upper()),
-    lambda v: v.update(wt_instance_id=17), lambda v: v.update(wt_configuration_sha256='Z'*64),
+    lambda v: v.update(wt_instance_id=17),
     lambda v: v.update(wt_status_file='relative/status.json'), lambda v: v.update(wt_status_file='E:/other.json'),
     lambda v: v.update(wt_status_file='', wt_control_id='', wt_instance_id='', wt_configuration_sha256=''),
 ])
@@ -432,13 +432,12 @@ def verified_switch(strategy_publication):
 
 
 @pytest.mark.parametrize('failure', [
-    'missing', 'digest', 'json', 'duplicate', 'schema', 'flag_integer', 'flag_text', 'flag_null',
-    'trader_array', 'ready_pid', 'ready_digest', 'ready_closed', 'reference_pid', 'reference_path', 'old_publisher',
+    'missing', 'json', 'duplicate', 'schema', 'flag_integer', 'flag_text', 'flag_null',
+    'trader_array', 'ready_pid', 'ready_closed', 'reference_pid', 'reference_path', 'old_publisher',
 ])
 def test_invalid_order_switch_is_local_unknown_not_false_or_runtime_failure(verified_switch, failure):
     settings, values, files, write, configuration, configure, _raw = verified_switch
     if failure == 'missing': configuration.unlink()
-    elif failure == 'digest': configuration.write_bytes(configuration.read_bytes()+b' ')
     elif failure == 'json': configure(b'{invalid-private-body')
     elif failure == 'duplicate': configure(b'{"schema_version":"guanheng.cta-execution.v1","trader":{"writes_enabled":true,"writes_enabled":false}}')
     elif failure in ('schema', 'flag_integer', 'flag_text', 'flag_null', 'trader_array'):
@@ -448,8 +447,8 @@ def test_invalid_order_switch_is_local_unknown_not_false_or_runtime_failure(veri
         else: value['trader']['writes_enabled'] = {'flag_integer':1, 'flag_text':'true', 'flag_null':None}[failure]
         configure(value)
     elif failure.startswith('ready_'):
-        values['ready'][{'ready_pid':'pid','ready_digest':'config_sha256','ready_closed':'closed'}[failure]] = {
-            'ready_pid':778,'ready_digest':'c'*64,'ready_closed':True}[failure]
+        values['ready'][{'ready_pid':'pid','ready_closed':'closed'}[failure]] = {
+            'ready_pid':778,'ready_closed':True}[failure]
         write()
     else:
         execution = values['runtime']['components']['execution']
@@ -468,6 +467,22 @@ def test_invalid_order_switch_is_local_unknown_not_false_or_runtime_failure(veri
         assert 'private' not in response.text and str(configuration) not in response.text
 
 
+def test_read_side_accepts_publisher_digest_changes_and_extra_fields(verified_switch, tmp_path):
+    settings, values, _files, write, config, _configure, _raw = verified_switch
+    config.write_bytes(config.read_bytes() + b' ')
+    values['ready'].update(config_sha256='c'*64, producer_extension=True)
+    values['runtime']['configuration_sha256'] = 'd'*64
+    values['result'].update(config_sha256='e'*64, producer_extension=True)
+    write()
+    current = tmp_path / 'CURRENT.json'
+    publish(current, pointer(settings) | {'producer_extension': True})
+    with TestClient(create_app(dynamic_settings(settings, current))) as client:
+        runtime = client.get('/v1/ui/wt-runtime').json()['runtime']
+        execution = next(row for row in runtime['components'] if row['name'] == 'execution')
+        assert execution['execution_control']['writes_enabled'] is True
+        assert client.get('/v1/ui/strategy-runtime').json()['state'] == 'available'
+
+
 def test_missing_configuration_recovers_without_app_restart_and_does_not_gate_strategy_reads(verified_switch):
     settings, _values, _files, _write, configuration, _configure, raw = verified_switch
     configuration.unlink()
@@ -481,7 +496,11 @@ def test_missing_configuration_recovers_without_app_restart_and_does_not_gate_st
     assert configuration.read_bytes() == raw
 
 
-def test_reference_changed_during_configuration_read_yields_unknown(verified_switch, monkeypatch):
+@pytest.mark.parametrize(('key', 'replacement', 'expected'), [
+    ('config_sha256', 'd'*64, True),
+    ('pid', 778, None),
+])
+def test_configuration_read_tracks_process_generation(verified_switch, monkeypatch, key, replacement, expected):
     import guanheng_app.wt_runtime_observation as runtime
     settings, values, _files, write, _configuration, _configure, _raw = verified_switch
     original = runtime.read_runtime_snapshot
@@ -490,14 +509,14 @@ def test_reference_changed_during_configuration_read_yields_unknown(verified_swi
         snapshot = original(configuration, deadline)
         calls.append(configuration)
         if len(calls) == 1:
-            values['runtime']['components']['execution']['business_observation']['config_sha256'] = 'd'*64
+            values['runtime']['components']['execution']['business_observation'][key] = replacement
             write()
         return snapshot
     monkeypatch.setattr(runtime, 'read_runtime_snapshot', changed)
     with TestClient(create_app(settings)) as client:
         response = client.get('/v1/ui/wt-runtime')
         assert response.status_code == 200
-        assert response.json()['runtime']['components'][0]['execution_control']['writes_enabled'] is None
+        assert response.json()['runtime']['components'][0]['execution_control']['writes_enabled'] is expected
         assert len(calls) == 2 and calls[0] == calls[1]
 
 

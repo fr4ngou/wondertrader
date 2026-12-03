@@ -2,7 +2,6 @@
 from contextlib import closing
 from datetime import date, datetime, timezone
 from decimal import Decimal
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +11,7 @@ from threading import RLock
 from time import monotonic
 from zoneinfo import ZoneInfo
 
-from .managed_local_process import _inspect
+from .published_json import contained_path
 from .watchlist_lock import WindowsLease
 from .wt_runtime_observation import (RuntimeObservationConfig, resolve_runtime_configuration,
     read_runtime_snapshot, execution_startup_status)
@@ -36,10 +35,6 @@ def _check(deadline):
 
 def _json(value):
     return json.dumps(value,ensure_ascii=True,sort_keys=True,separators=(',',':'),allow_nan=False)
-
-
-def _sha(value):
-    return hashlib.sha256(_json(value).encode('ascii')).hexdigest()
 
 
 def _stamp(value):
@@ -123,7 +118,7 @@ def _stored_day(raw):
             _amount(row[key])
     if row['observed_at'] is not None and _day(row['observed_at'])!=row['date']:raise ValueError('live stored nav day')
     if row.get('cash_observed_at')is not None and _day(row['cash_observed_at'])!=row['date']:raise ValueError('live stored cash day')
-    if 'cash_runtime_scope_id'in row and (type(row['cash_runtime_scope_id'])is not str or not re.fullmatch('[a-f0-9]{64}',row['cash_runtime_scope_id'])):raise ValueError('live stored cash scope')
+    if 'cash_runtime_scope_id'in row and (type(row['cash_runtime_scope_id'])is not str or not row['cash_runtime_scope_id']):raise ValueError('live stored cash scope')
     if row.get('reference_observed_at')is not None and _day(row['reference_observed_at'])!=row['date']:raise ValueError('live stored reference day')
     if row.get('valuation_state')not in (None,'actual','reference-fee-pending'):raise ValueError('live valuation state')
     if 'provisional_fee_count'in row and (type(row['provisional_fee_count'])is not int or row['provisional_fee_count']<0):raise ValueError('live fee state')
@@ -143,7 +138,7 @@ def _stored_deal(raw):
     if type(raw)is not str or len(raw.encode('utf8'))>DEAL_BYTES:raise ValueError('live deal capacity')
     deal=json.loads(raw)
     if (type(deal)is not dict or set(deal)-{'fee_cny'}!={'id','symbol','side','quantity','price_cny','amount_cny','date','time',
-            'source_time','observed_at','attribution','runtime_scope_id'} or not re.fullmatch('[a-f0-9]{64}',deal['id'])
+            'source_time','observed_at','attribution','runtime_scope_id'} or type(deal['id']) is not str or not deal['id']
             or not re.fullmatch(r'[0-9]{6}\.(SH|SZ)',deal['symbol']) or deal['side']not in ('BUY','SELL','UNKNOWN')
             or type(deal['quantity'])is not int or not 0<deal['quantity']<=9007199254740991
             or deal['attribution']not in ('account-universe-only','strategy-allocated') or date.fromisoformat(deal['date']).isoformat()!=deal['date']):
@@ -197,7 +192,8 @@ def _deal_rows(account,symbols,*,identity_scope=None,runtime_scope=None):
             identity=row.get('identity',{});trade_id=identity.get('m_strTradeID') or identity.get('derived_trade_id')
             if type(trade_id)is not str or not trade_id or len(trade_id)>256: raise ValueError('deal identity')
             side={48:'BUY',49:'SELL'}.get(_field(row,'side'),'UNKNOWN')
-            deal=dict(id=_sha([identity_scope or account.get('publication',{}).get('scope_id'),trade_id,symbol,day]),
+            # 原账户成交号只参与本地去重，HTTP 返回本地行号或当轮展示编号。
+            deal=dict(id=_json([identity_scope or account.get('publication',{}).get('scope_id'),trade_id,symbol,day]),
                 symbol=symbol,side=side,quantity=int(Decimal(quantity)),price_cny=price,amount_cny=amount,
                 date=day,time=clock,source_time=raw_time,observed_at=observed,runtime_scope_id=runtime_scope,attribution='account-universe-only')
             if deal['id'] in seen:
@@ -230,7 +226,7 @@ def _valuation_day(value,scope):
         reference_observed_at=None if actual else value['observed_at'],  # 参考估值原clock。
         valuation_state=value['state'],  # 本日最后合格估值资格。
         provisional_fee_count=value.get('provisional_fee_count',0),  # 此估值时刻按QMT当前费用暂记的笔数。
-        valuation_source_sha256=value['source_sha256'],  # 原组合估值输入/资格摘要。
+        valuation_source_sha256=value.get('source_sha256'),  # 原组合估值输入与资格摘要，旧发布可缺。
         valuation_baseline_cny=value['baseline_cny'],  # 原配置资本，仅作参考变化。
         reference_change_cny=value['reference_change_cny'],  # 原owner发布的配置资本变化额。
         reference_return_pct=value['reference_return_pct'],  # 原参考率%，不是投资收益。
@@ -259,7 +255,7 @@ def _owned_deal_rows(ownership,scope):
         if fill['source_time'] is None or stamp is None:
             partial=True;continue
         execution=datetime.fromisoformat(fill['source_time']).astimezone(SHANGHAI)
-        result.append(dict(id=_sha([ownership['book_scope_sha256'] or scope,fill['id']]),symbol=fill['symbol'],side=fill['side'],
+        result.append(dict(id=fill['id'],symbol=fill['symbol'],side=fill['side'],
             quantity=fill['quantity'],price_cny=fill['price_cny'],amount_cny=fill['amount_cny'],fee_cny=fill['fee_cny'],
             date=fill['date'],time=execution.time().isoformat(),source_time=fill['source_time'],observed_at=stamp,
             runtime_scope_id=scope,attribution='strategy-allocated'))
@@ -296,7 +292,8 @@ def _view(rows,events,limit):
         deals={d['id']:d for d in (old or {}).get('deals',[])}
         for deal in row['deals']:
             existing=deals.get(deal['id'])
-            if existing is None or (deal.get('observed_at')or'')>(existing.get('observed_at')or''):deals[deal['id']]=deal
+            if existing is None or (deal.get('observed_at')or'')>(existing.get('observed_at')or''):
+                deals[deal['id']] = dict(deal, public_id=existing['public_id']) if existing and 'public_id' in existing else deal
         merged['deals']=list(deals.values());selected[day]=merged
     result=[selected[d]for d in sorted(selected)[-limit:]]
     deals=sorted((d for r in result for d in r['deals']),key=lambda d:(d['date'],d['time'],d['id']),reverse=True)
@@ -306,6 +303,14 @@ def _view(rows,events,limit):
         if original and row['deals_state']in ('empty','unavailable'):row['deals_state']='available'
         if len(row['deals'])<len(original):row['deals_state']='partial'
     return result,truncated
+
+
+def _public_deals(rows):
+    """将本地去重键转为对外标识，避免回传原账户成交编号。"""
+    for row in rows:
+        for index, deal in enumerate(row['deals']):
+            if deal['attribution'] == 'account-universe-only':
+                deal['id'] = deal.pop('public_id', f"account:{row['date']}:{index}")
 
 
 class LiveStrategyPerformanceOwner:
@@ -330,10 +335,14 @@ class LiveStrategyPerformanceOwner:
         if not strategies: return dict(configuration=configuration,runtime=before,reference=reference,strategy=None,account=None,lifecycle={})
         projected=project_strategies(dict(schema='guanheng.configured-cta-observation.v1',strategies=strategies),runtime_state=state)
         selected={s['strategy_id']:s for s in projected}
+        for identity, strategy in selected.items():
+            basis = strategies[identity].get('native_cash_basis')
+            if isinstance(basis, dict) and basis.get('source') == 'broker-cash-delta':
+                strategy['cash_anchor_sha256'] = basis.get('cash_anchor_sha256')
         account=None;account_binding=[]
         if self.settings.account_source=='wt_account_publication' and any('ownership'not in s for s in selected.values()):
             try: account=observe_published_account(configuration,deadline,binding_observer=lambda binding:
-                account_binding.append(_sha(dict(account=binding.account,environment=binding.environment,currency='CNY')))).model_dump(mode='json')
+                account_binding.append(binding.account_binding_sha256)).model_dump(mode='json')
             except (ValueError,OSError,TimeoutError): pass  # 成交来源独立降级；原策略核心事实仍完整验证。
         lifecycle=_execution_lifecycle(reference,deadline)
         after=read_runtime_snapshot(configuration,deadline).value
@@ -350,8 +359,8 @@ class LiveStrategyPerformanceOwner:
         if self._root is None:
             root=Path(self.history_root)
             if not root.is_absolute(): raise ValueError('live observation root')
-            _inspect(root,directory=True)
             root = root.resolve(strict=True)
+            if not root.is_dir(): raise ValueError('live observation root')
             if self._watchlist_root:
                 preference = Path(self._watchlist_root).resolve()
                 if root.is_relative_to(preference) or preference.is_relative_to(root):
@@ -359,16 +368,16 @@ class LiveStrategyPerformanceOwner:
             if self._lease is None:self._lease=WindowsLease()
             lease=self._lease  # 先登记，部分open失败仍由close负责释放，后续不覆盖其资源引用。
             if not lease.closed:raise RuntimeError('live lease initialization incomplete')
-            lock=root/'.live-strategy-observations.lock'
-            if os.path.lexists(lock):_inspect(lock)
+            lock=contained_path(root, root/'.live-strategy-observations.lock')
             try: lease.open(lock,create=True,check=lambda:_check(deadline))
             except FileExistsError: lease.open(lock,create=False,check=lambda:_check(deadline))
             self._root=root
-            info=_inspect(root,directory=True);self._root_key=(info.st_dev,info.st_ino)
-        info=_inspect(self._root,directory=True)
+            info=root.stat();self._root_key=(info.st_dev,info.st_ino)
+        info=self._root.stat()
         if (info.st_dev,info.st_ino)!=self._root_key:raise ValueError('live observation root replaced')
-        path=self._root/'live-strategy-observations.sqlite3'
-        if path.exists(): _inspect(path)
+        path=contained_path(self._root, self._root/'live-strategy-observations.sqlite3')
+        for suffix in ('-journal', '-wal', '-shm'):
+            contained_path(self._root, path.with_name(path.name + suffix))
         database=sqlite3.connect(path,timeout=max(0,deadline-monotonic()))
         database.set_progress_handler(lambda: 1 if monotonic()>=deadline else 0,1000)
         try:
@@ -397,26 +406,31 @@ class LiveStrategyPerformanceOwner:
         if strategy is None:return None
         runtime=snapshot['runtime'];configuration=snapshot['configuration'];reference=snapshot['reference']
         baseline=strategy.get('capital_baseline');capital=strategy.get('capital')
-        scope=_sha([configuration.instance_id,configuration.control_id,configuration.configuration_sha256,
-            reference,strategy['strategy_id'],strategy['strategy_version'],baseline])
+        key = [configuration.instance_id, strategy['strategy_id'], strategy['strategy_version']]
+        execution = reference or {}
+        scope = _json(['runtime', *key, configuration.control_id, configuration.configuration_sha256,
+                       execution.get('control_id'), execution.get('pid'), execution.get('config_sha256'), baseline])
         anchor=(capital or {}).get('cash_anchor')
-        stable=(baseline is not None and type(anchor)is dict and anchor.get('schema')=='guanheng.broker-cash-anchor.v1'
-            and (capital or {}).get('pnl_source')=='broker-cash-delta' and anchor.get('baseline_sha256')==_sha(baseline)
-            and type(anchor.get('account_binding_sha256'))is str and re.fullmatch('[a-f0-9]{64}',anchor['account_binding_sha256']))
+        anchor_id = strategy.get('cash_anchor_sha256')
+        stable=(baseline is not None and isinstance(anchor_id, str) and bool(anchor_id)
+            and type(anchor)is dict and anchor.get('schema')=='guanheng.broker-cash-anchor.v1'
+            and (capital or {}).get('pnl_source')=='broker-cash-delta'
+            and isinstance(anchor.get('account_binding_sha256'), str) and bool(anchor['account_binding_sha256']))
         ownership=strategy.get('ownership')
         allocated='ownership'in strategy
         book=None if ownership is None else ownership.get('book_scope_sha256')
         valuation=strategy.get('owned_valuation')
-        history_scope=(_sha(['published-cash-anchor-history-v1',configuration.instance_id,strategy['strategy_id'],
-            strategy['strategy_version'],_sha(baseline),_sha(anchor)])if stable else scope)
-        if book is not None:history_scope=_sha(['asa-owned-history-v1',book,strategy['strategy_id'],strategy['strategy_version']])
-        if book is not None and valuation is not None and valuation['baseline_sha256'] is not None:
-            history_scope=_sha(['asa-owned-valuation-history-v1',book,strategy['strategy_id'],strategy['strategy_version'],valuation['baseline_sha256']])
+        history_scope = _json(['cash-anchor', *key, baseline, anchor_id]) if stable else scope
+        if book is not None:
+            history_scope = _json(['owned-book', book, *key[1:]])
+        if book is not None and valuation is not None and valuation['baseline_cny'] is not None:
+            # 以原资金基准的金额、来源和时刻分组，摘要字段缺失时仍接续同一基准。
+            history_scope = _json(['owned-valuation', book, *key[1:], valuation['baseline_cny'],
+                                   valuation['baseline_source'], valuation['baseline_at']])
         prior_anchor = strategy.get('capital_history_anchor_sha256')
         prior_nav_scope = None
         if allocated and baseline is not None and prior_anchor is not None:
-            prior_nav_scope = _sha(['published-cash-anchor-history-v1', configuration.instance_id,
-                                     strategy['strategy_id'], strategy['strategy_version'], _sha(baseline), prior_anchor])
+            prior_nav_scope = _json(['cash-anchor', *key, baseline, prior_anchor])
         is_current,active=execution_process_state(runtime,reference,snapshot['lifecycle'],self._probe)
         current=dict(strategy_id=strategy['strategy_id'],strategy_version=strategy['strategy_version'],key_matches=True,
             runtime_state=runtime['state'],is_current=is_current,scope_id=scope,process_state='alive' if active is True else 'exited' if active is False else 'unknown')
@@ -442,29 +456,36 @@ class LiveStrategyPerformanceOwner:
             stamp=_stamp(ownership['observed_at']);row=events.setdefault(_day(stamp),_blank(_day(stamp)))
             row.update(cash_cny=ownership['cash_cny'],cash_observed_at=stamp,cash_runtime_scope_id=scope)
         account=snapshot['account'];binding=snapshot.get('account_binding_sha256')
-        # 跨正常代历史只接受与现金原点一致的已核NAP账户；缺证明保留资金/持仓并单独缺成交。
-        if stable and binding!=anchor['account_binding_sha256']:account=None
+        # 旧发布缺同口径账户身份时，当轮成交仅供展示，跨代历史只接收已确认同账户的成交。
+        transient = {}
+        deal_events = transient if stable and binding is None else events
+        if stable and binding is not None and binding != anchor['account_binding_sha256']:
+            account = None
         if allocated:
             deals,empty_day,deals_state=_owned_deal_rows(ownership,scope)
         else:
             deals,empty_day,deals_state=_deal_rows(account,{p['symbol']for p in strategy['positions']},
                 identity_scope=history_scope if stable else None,runtime_scope=scope)
         for deal in deals:
-            row=events.setdefault(deal['date'],_blank(deal['date']));row['deals_state']=deals_state
+            row=deal_events.setdefault(deal['date'],_blank(deal['date']));row['deals_state']=deals_state
             row['deals'].append(deal)
         if empty_day:
-            events.setdefault(empty_day,_blank(empty_day))['deals_state']=deals_state
+            deal_events.setdefault(empty_day,_blank(empty_day))['deals_state']=deals_state
         _check(deadline)
         return dict(current=current,history_scope_id=history_scope,allocated=allocated,valuation_state=strategy.get('valuation_state'),valuation_reason=strategy.get('valuation_reason'),source_truncated=bool(ownership and ownership['fills_truncated']),continuity='asa-owned-book'if book else'stable-cash-anchor'if stable else'runtime-only-unproven-lineage',
             baseline=None if baseline is None else dict(total_cny=baseline['total_cny'],
-            baseline_at=baseline['baseline_at'],scope_id=_sha(baseline)),summary=summary,
-            capital_return=strategy.get('capital_return'), prior_nav_scope=prior_nav_scope, events=events)
+            baseline_at=baseline['baseline_at'],scope_id=_json(baseline)),summary=summary,
+            capital_return=strategy.get('capital_return'), prior_nav_scope=prior_nav_scope, events=events,
+            transient_deals=transient)
 
     def _record(self,projected,deadline,limit):
         events=projected['events'];scope=projected['history_scope_id']
         database=self._database(deadline)
         if database is None:
             rows,truncated=_view([],events,limit)
+            if projected['transient_deals']:
+                rows, preview_truncated = _view(rows, projected['transient_deals'], limit)
+                truncated |= preview_truncated
             return rows,'snapshot-only',truncated
         with closing(database):
             state='app-published-observation-history'
@@ -494,6 +515,11 @@ class LiveStrategyPerformanceOwner:
             if projected['prior_nav_scope'] is not None:
                 rows = self._join_prior_nav(database, projected['prior_nav_scope'], rows, limit, deadline)
             rows,truncated=_view(rows,events if state=='degraded-readonly-history'else{},limit)
+            if projected['transient_deals']:
+                verified_days = {row['date'] for row in rows if row['deals']}
+                preview = {day: row for day, row in projected['transient_deals'].items() if day not in verified_days}
+                rows, preview_truncated = _view(rows, preview, limit)
+                truncated |= preview_truncated
             _check(deadline)
             return rows,state,truncated
 
@@ -517,10 +543,12 @@ class LiveStrategyPerformanceOwner:
         _check(deadline)
         values=database.execute('SELECT CASE WHEN length(payload)<=? THEN payload ELSE NULL END FROM observations WHERE scope=? ORDER BY day DESC LIMIT ?',(DAY_BYTES,scope,limit)).fetchall()
         rows=[_stored_day(item[0])for item in reversed(values)];selected={r['date']:r for r in rows}
-        deals=database.execute('SELECT CASE WHEN length(payload)<=? THEN payload ELSE NULL END FROM deals WHERE scope=? AND day>=? ORDER BY day DESC,id LIMIT ?',
+        deals=database.execute('SELECT rowid, CASE WHEN length(payload)<=? THEN payload ELSE NULL END FROM deals WHERE scope=? AND day>=? ORDER BY day DESC,id LIMIT ?',
             (DEAL_BYTES,scope,rows[0]['date']if rows else'9999-12-31',MAX_DEALS+1)).fetchall()
-        for (raw,)in deals:
+        for row_id,raw in deals:
             deal=_stored_deal(raw)
+            if deal['attribution'] == 'account-universe-only':
+                deal['public_id'] = f'account:{row_id}'
             if deal['date']in selected:selected[deal['date']]['deals'].append(deal)
         _check(deadline);return rows
 
@@ -593,6 +621,7 @@ class LiveStrategyPerformanceOwner:
                     and _stamp(capital_return['valued_at']) <= summary['observed_at']):
                 summary.update(return_pct=capital_return['return_pct'], return_reason=capital_return['reason'],
                                capital_return=capital_return)
+            _public_deals(rows)
             body.update(state='available',reason=('ASA原账已归属持仓、现金与实际成交；缺少策略估值时净值及收益保持未知。'if projected['allocated']else'WT实际资金观察；成交属于账户及所选证券范围，策略归属未确认。'),
                 current=projected['current'],baseline=projected['baseline'],summary=summary,daily=rows,
                 markers=[{k:d[k]for k in ('id','date','time','symbol','side','price_cny','quantity','attribution')}for row in rows for d in row['deals']],
@@ -603,6 +632,7 @@ class LiveStrategyPerformanceOwner:
                     attribution='strategy-allocated'if projected['allocated']else'account-universe-only',
                     reason=('历史保存本轮失败，当前为已核旧历史与真实来源快照，尚未保存本轮。'if history=='degraded-readonly-history'else
                         '仅含App实际观察到的来源日期；缺日和过去净值保持缺失。')
+                        +(' 当轮账户成交缺少同口径绑定，仅本次展示。' if projected['transient_deals'] else '')
                         +(' 缺少稳定金融现金原点，历史限本运行代。'if projected['continuity']=='runtime-only-unproven-lineage'else''),
                     deals_truncated=truncated or projected['source_truncated']))
             return body

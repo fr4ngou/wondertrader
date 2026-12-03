@@ -90,12 +90,12 @@ class LiveTests(unittest.TestCase):
         return (owner or self.owner).read('resonance-regime-v1',version,limit,deadline=monotonic()+10)
 
     def stable_anchor(self):
-        from guanheng_app.live_strategy_performance import _sha
-        anchor=dict(schema='guanheng.broker-cash-anchor.v1',baseline_sha256=_sha(self.value['strategy']['capital_baseline']),
+        anchor=dict(schema='guanheng.broker-cash-anchor.v1',baseline_sha256='published-baseline',
             allocated_cash_cny='800',market_value_cny='200',account_cash_cny='5000',
             account_observed_at='2026-11-02T05:59:00+00:00',account_source_sha256='1'*64,
             account_binding_sha256='2'*64,position_source_sha256='3'*64,price_source_sha256='4'*64)
         self.value['strategy']['capital']['cash_anchor']=anchor
+        self.value['strategy']['cash_anchor_sha256']='published-anchor-a'
         self.value['account_binding_sha256']='2'*64
         return anchor
 
@@ -218,6 +218,23 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(self.read()['coverage']['point_count'],1)
         second.close()
 
+    def test_history_rejects_a_lock_path_outside_the_configured_root(self):
+        """目录联接不能把历史租约带到另一个目录。"""
+        from _winapi import CreateJunction
+        parent = Path(self.temp.name)
+        history, outside = parent/'history', parent/'outside'
+        history.mkdir();outside.mkdir()
+        link = history/'.live-strategy-observations.lock'
+        CreateJunction(str(outside), str(link))
+        owner = LiveStrategyPerformanceOwner(SimpleNamespace(), history_root=str(history))
+        try:
+            with self.assertRaises(ValueError):
+                owner.initialize(monotonic()+10)
+            self.assertEqual(list(outside.iterdir()), [])
+        finally:
+            owner.close()
+            link.rmdir()
+
     def test_empty_deal_query_and_missing_source_remain_distinct(self):
         self.value['account']['groups']['deal']['rows']=[]
         value=self.read();self.assertEqual(next(r for r in value['daily']if r['date']=='2026-11-03')['deals_state'],'empty')
@@ -301,13 +318,12 @@ class LiveTests(unittest.TestCase):
         self.assertNotEqual(after['current']['scope_id'],old_scope)
         self.assertEqual(after['coverage']['history_scope_id'],before['coverage']['history_scope_id'])
         self.assertEqual(after['coverage']['point_count'],2);self.assertEqual(len(after['markers']),1)
+        self.assertEqual(after['markers'][0]['id'],before['markers'][0]['id'])
         self.assertEqual(after['daily'][0]['runtime_scope_id'],old_scope)
         self.assertEqual(after['daily'][-1]['runtime_scope_id'],after['current']['scope_id'])
 
     def test_allocation_reads_old_nav_without_importing_broker_account_details(self):
-        from guanheng_app.live_strategy_performance import _sha
-
-        anchor = self.stable_anchor()
+        self.stable_anchor()
         before = self.read()
         self.assertEqual(len(before['markers']), 1)
         self.assertEqual(before['daily'][-1]['positions'][0]['quantity'], 100)
@@ -316,7 +332,7 @@ class LiveTests(unittest.TestCase):
         old_snapshot = deepcopy(self.value)
         strategy = self.value['strategy']
         strategy['capital'] = None
-        strategy['capital_history_anchor_sha256'] = _sha(anchor)
+        strategy['capital_history_anchor_sha256'] = strategy.pop('cash_anchor_sha256')
         strategy['positions'][0].update(broker_quantity=40, broker_sellable=30)
         strategy['broker_observed_at'] = '2026-11-05T07:00:00+00:00'
         strategy['ownership'] = dict(book_scope_sha256='d'*64, fills_truncated=False,
@@ -343,6 +359,7 @@ class LiveTests(unittest.TestCase):
     def test_anchor_account_and_strategy_version_change_split_history(self):
         anchor=self.stable_anchor();before=self.read()
         anchor['account_binding_sha256']='d'*64
+        self.value['strategy']['cash_anchor_sha256']='published-anchor-b'
         changed=self.read();self.assertNotEqual(changed['coverage']['history_scope_id'],before['coverage']['history_scope_id'])
         self.assertEqual(changed['markers'],[])
         self.value['account_binding_sha256']='d'*64
@@ -350,6 +367,21 @@ class LiveTests(unittest.TestCase):
         self.value['strategy']['strategy_version']='1.2.3'
         versioned=self.read(version='1.2.3')
         self.assertNotEqual(versioned['coverage']['history_scope_id'],changed['coverage']['history_scope_id'])
+
+    def test_unbound_account_deals_are_visible_without_persisting_into_anchor_history(self):
+        """旧发布缺少同口径身份时，当轮保留成交，后续沿原锚点继续读取净值。"""
+        import sqlite3
+        self.stable_anchor()
+        self.value.pop('account_binding_sha256')
+        current = self.read()
+        self.assertEqual(len(current['markers']), 1)
+        self.assertEqual(current['markers'][0]['attribution'], 'account-universe-only')
+        with closing(sqlite3.connect(Path(self.temp.name)/'live-strategy-observations.sqlite3')) as database:
+            self.assertEqual(database.execute('SELECT count(*) FROM deals').fetchone()[0], 0)
+        self.value['account'] = None
+        later = self.read()
+        self.assertEqual(later['markers'], [])
+        self.assertEqual(later['coverage']['point_count'], 1)
 
     def test_older_same_trade_observation_cannot_rewrite_saved_amount_or_provenance(self):
         self.stable_anchor();before=self.read();original=deepcopy(self.value)
@@ -361,7 +393,6 @@ class LiveTests(unittest.TestCase):
 
     def test_account_binding_callback_follows_original_admission_and_default_return(self):
         import guanheng_app.account_publication as consumer
-        from guanheng_app.live_strategy_performance import _sha
         from guanheng_app.wt_runtime_observation import RuntimeObservationConfig
         value=synthetic_account_publication()
         root=Path(self.temp.name);folder=root/value['control_id'];folder.mkdir()
@@ -377,15 +408,19 @@ class LiveTests(unittest.TestCase):
             path.write_text(json.dumps(body),encoding='utf8')
         configuration=RuntimeObservationConfig(status,runtime['control_id'],runtime['instance_id'],'a'*64)
         observed=[]
-        callback=lambda binding:observed.append(_sha(dict(account=binding.account,environment=binding.environment,currency='CNY')))
+        callback=lambda binding:observed.append(binding.account_binding_sha256)
         published=consumer.observe_published_account(configuration,monotonic()+5,binding_observer=callback)
         default=consumer.observe_published_account(configuration,monotonic()+5)
         self.assertEqual(published.model_dump(),default.model_dump());self.assertEqual(len(observed),1)
-        self.assertRegex(observed[0],r'^[a-f0-9]{64}$')
+        self.assertEqual(observed, [None])
+        value['account_binding_sha256'] = 'upstream-account-identity'
+        (folder/'observation.json').write_text(json.dumps(value),encoding='utf8')
+        consumer.observe_published_account(configuration,monotonic()+5,binding_observer=callback)
+        self.assertEqual(observed, [None, 'upstream-account-identity'])
         after=deepcopy(runtime);after['pid']+=1
         with patch.object(consumer,'read_runtime_snapshot',side_effect=[SimpleNamespace(value=runtime),SimpleNamespace(value=after)]),self.assertRaises(ValueError):
             consumer.observe_published_account(configuration,monotonic()+5,binding_observer=callback)
-        self.assertEqual(len(observed),1)
+        self.assertEqual(len(observed),2)
 
     def test_http_uses_existing_reader_enforces_key_query_and_readonly(self):
         self.owner.initialize(monotonic() + 30)

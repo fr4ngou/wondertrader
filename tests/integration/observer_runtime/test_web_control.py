@@ -1,55 +1,65 @@
-"""Web维护未知代保护；Windows本机控制契约，不启动App或外部进程。"""
-import importlib.util
+"""通过前台模板启动实际 Uvicorn 进程和只读 Web 路由。"""
+
+import json
+import os
 from pathlib import Path
+import socket
+import subprocess
 import sys
-import tempfile
-import unittest
-from unittest.mock import patch
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+TEMPLATE = ROOT / 'scripts/runtime_templates/observer-web.py'
 
 
-@unittest.skipUnless(sys.platform == 'win32', 'Windows local process control')
-class WebControlTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        root = Path(__file__).resolve().parents[3]
-        spec = importlib.util.spec_from_file_location('observer_web_control',
-            root / 'scripts/runtime_templates/observer-web.py')
-        cls.owner = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.owner)
+def test_web_foreground_serves_and_closes(tmp_path):
+    """配置指定监听地址与日志，退出沿应用生命周期回收线程。"""
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+    config = tmp_path / 'web.json'
+    config.write_text(json.dumps({'port': port, 'log_file': 'web.log'}), encoding='utf8')
+    command = """
+import runpy
+import signal
+import sys
+from threading import Thread
 
-    def test_unknown_dead_process_keeps_original_generation(self):
-        owner = self.owner
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            original = dict(control_id='SDK-original', pid=123, creation_time=1)
-            owner.write(root / 'instance.json', original)
-            before = (root / 'instance.json').read_bytes()
-            unknown = dict(outcome='unknown', alive=False, instance=original)
-            with patch.object(owner, 'observe', return_value=unknown), patch.object(owner, 'launch') as launch:
-                actual = owner.start(root / 'unused-profile.json', {}, root, 'a' * 64)
-            self.assertIs(actual, unknown)
-            launch.assert_not_called()
-            self.assertEqual((root / 'instance.json').read_bytes(), before)
+def stop():
+    sys.stdin.readline()
+    signal.raise_signal(signal.SIGINT)
 
-    def test_late_original_receipt_adopts_without_launch(self):
-        owner = self.owner
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            identifier = str(owner.uuid4())
-            directory = root / identifier
-            directory.mkdir()
-            state = dict(control_id=identifier, profile_sha256='a' * 64,
-                directory=str(directory), launcher_pid=123, launcher_creation_time=1)
-            owner.write(root / 'instance.json', state)
-            owner.write(directory / 'ready.json', dict(control_id=identifier,
-                profile_sha256='a' * 64, pid=124, parent_pid=123, creation_time=2))
-            with patch.object(owner, 'launch') as launch:
-                adopted = owner.adopt_body(root, state)
-            launch.assert_not_called()
-            self.assertEqual(adopted['pid'], 124)
-            self.assertEqual(adopted['control_id'], identifier)
-            self.assertEqual(owner.read(root / 'instance.json'), adopted)
-
-
-if __name__ == '__main__':
-    unittest.main()
+Thread(target=stop, daemon=True).start()
+sys.argv = [sys.argv[1], 'run', '--config', sys.argv[2]]
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+    env = os.environ | {'PYTHONPATH': str(ROOT / 'apps/guanheng')}
+    with subprocess.Popen([sys.executable, '-B', '-c', command, str(TEMPLATE), str(config)],
+                          stdin=subprocess.PIPE, env=env) as process:
+        url = f'http://127.0.0.1:{port}/v1/ui/wt-runtime'
+        try:
+            deadline = time.monotonic() + 15
+            while True:
+                try:
+                    with urlopen(url, timeout=1) as response:
+                        assert json.load(response)['read_only'] is True
+                    break
+                except (URLError, TimeoutError):
+                    if time.monotonic() >= deadline or process.poll() is not None:
+                        raise
+                    time.sleep(.05)
+            with pytest.raises(HTTPError) as error:
+                urlopen(Request(url, method='POST'), timeout=2)
+            assert error.value.code == 405
+            error.value.close()
+            process.stdin.write(b'\n')
+            process.stdin.flush()
+            assert process.wait(timeout=10) == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+    assert 'Application shutdown complete' in (tmp_path / 'web.log').read_text(encoding='utf8')
