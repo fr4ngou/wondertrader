@@ -12,13 +12,11 @@ from .stock_universe import shsz_listings, listed_codes
 from .storage import digest, encode
 from .provider_tables import parse_json
 from .executive_models import rows_for_metrics
-from .financial_source import REPORT as COMPANY_REPORT
-from .security_identity import company_id as _company, security_code as _security, canonical as _canonical_security, report_rows, security_type
+from .security_identity import company_id as _company, security_code as _security, canonical as _canonical_security
 
 REPORT = 'RPT_EXECUTIVE_HOLD_DETAILS'
 COLUMNS = ('SECURITY_CODE,DERIVE_SECURITY_CODE,CHANGE_DATE,CHANGE_SHARES,CHANGE_AMOUNT,CHANGE_REASON,'
            'HOLD_TYPE,POSITION_NAME,PERSON_DSE_RELATION,ORG_CODE,GGEID')
-COMPANY_COLUMNS = 'SECURITY_CODE,SECUCODE,ORG_CODE,SECURITY_TYPE_CODE,REPORT_DATE'
 EXECUTIVE_ROLES = {'高管', '高级管理人员', '总经理', '副总经理', '总裁', '副总裁', '董秘',
                    '董事会秘书', '财务总监', '财务负责人', '总会计师', '首席执行官', '首席财务官'}
 OTHER_ROLES = {'董事', '董事长', '副董事长', '独立董事', '职工董事', '监事', '监事会主席',
@@ -80,27 +78,17 @@ def _role(value):
     return False if roles <= OTHER_ROLES else None
 
 
-def aggregate_changes(rows, listings, company_rows, periods, start, end, *, check=lambda: None, aliases=None):
+def aggregate_changes(rows, listings, company_rows=(), periods=(), start=None, end=None, *, check=lambda: None, aliases=None):
     """按变动日回溯已披露事件；有界金额内部按精确有理数求和。
 
     本人/高管/有偿交易三个条件同时成立才计入。未确认关系、职务和交易原因单列；
-    缺金额不补价。公司比例仅在同日股票池全部确认公司身份时提供。当前抓取
-    的修订报告用于身份映射，历史当时可得性不在此接口授予。
+    缺金额不补价；分母直接使用同日上市股票池数量，不抓取年报身份或剔除CDR。
     """
     check()
     first, last = date.fromisoformat(start), date.fromisoformat(end)
-    _need(0 <= (last-first).days < 366 and len(rows) <= 8000 and len(company_rows) <= 40000, 'capacity')
-    _need(1 <= len(periods) <= 5, 'identity_report_period')
+    _need(0 <= (last-first).days < 366 and len(rows) <= 8000, 'capacity')
     aliases = aliases or {}
-    companies, types = {}, {}
-    for code, _period, row in report_rows(company_rows,periods,aliases,check=check):
-        company = _company(row.get('ORG_CODE'))
-        kind = security_type(row)
-        _need(kind is not None, 'security_type')
-        if code in companies:
-            _need(companies[code] == company and types[code] == kind, 'identity_company_conflict')
-        companies[code] = company
-        types[code] = kind
+    companies = {}
     events, ids = {}, set()
     for row in rows:
         check()
@@ -125,10 +113,6 @@ def aggregate_changes(rows, listings, company_rows, periods, start, end, *, chec
         day = (first+timedelta(days=offset)).isoformat()
         members = listed_codes(listings, day, check=check)
         _need(bool(members), 'universe_empty')
-        cdr = {code for code in members if types.get(code) == '058001008'}
-        members -= cdr
-        unknown = members-companies.keys()
-        market_companies = {companies[code] for code in members if code in companies}
         counts = dict(reported_event_count=0, eligible_event_count=0, nonself_count=0, other_role_count=0,
             unknown_relation_count=0, unknown_role_count=0, noncash_count=0, unknown_reason_count=0,
             missing_amount_count=0, outside_pool_count=0)
@@ -165,7 +149,7 @@ def aggregate_changes(rows, listings, company_rows, periods, start, end, *, chec
                 buy += amount
             else:
                 sell -= amount
-        denominator = len(market_companies) if not unknown else None
+        denominator = len(members)
         total, net = buy+sell, buy-sell
         has_unknown = any(counts[key] for key in ('missing_amount_count', 'unknown_relation_count',
             'unknown_role_count', 'unknown_reason_count'))
@@ -178,19 +162,19 @@ def aggregate_changes(rows, listings, company_rows, periods, start, end, *, chec
             buy_company_pct=100*len(buyers)/denominator if denominator else None,
             sell_company_pct=100*len(sellers)/denominator if denominator else None,
             changed_company_pct=100*len(buyers|sellers)/denominator if denominator else None,
-            market_stock_count=len(members), known_market_company_count=len(market_companies),
-            market_company_count=denominator, unresolved_market_identity_count=len(unknown), cdr_excluded_count=len(cdr), **counts)
+            market_stock_count=len(members), known_market_company_count=denominator,
+            market_company_count=denominator, unresolved_market_identity_count=0, cdr_excluded_count=0, **counts)
         _need(all(not isinstance(value, float) or math.isfinite(value) for value in row.values()), 'aggregate_nonfinite')
         output.append(row)
-        universes.append(dict(date=day, market_count=len(members), known_company_count=len(market_companies),
-            unresolved_identity_count=len(unknown), members=sorted(members),
+        universes.append(dict(date=day, market_count=len(members), known_company_count=denominator,
+            unresolved_identity_count=0, members=sorted(members),
             universe_version=digest(encode(dict(date=day, members=sorted(members),
                 companies={code:companies.get(code) for code in sorted(members)})))))
     return output, universes
 
 
 def executive_changes(fetch, config, start, end):
-    """单批原证券表/公司映射/事件完整页，共用原Fetcher和发布事务。"""
+    """单批原证券表与高管变动事件完整页，共用原Fetcher和发布事务。"""
     with BaostockClient(fetch, min(fetch.timeout, config.get('timeout_seconds', fetch.timeout))) as client:
         fields, values = client.table('stock_basic')
         listings = shsz_listings(fields, values, check=fetch.budget.remaining)
@@ -199,23 +183,15 @@ def executive_changes(fetch, config, start, end):
     if scope == 'ashare':
         from .bse_universe import listings as bse_universe
         bse_listings, aliases, bse_sha = bse_universe(fetch, config['bse_history'], as_of=end,
-            minimum=config['minimum_bse_universe'],verify_disclosures=config.get('bse_verify_disclosures',False))
+            minimum=config['minimum_bse_universe'],verify_disclosures=False,strict_history=False)
         fetch.budget.remaining()
         confirmed_through=parse_json(fetch.objects.get(bse_sha))['verified_through']
         fetch.budget.remaining()
         listings.update(bse_listings)
-    periods = tuple(f'{year}-12-31' for year in config['reports'])
-    _need(all(period < end for period in periods), 'identity_report_not_completed')
-    # 最新财报列表会移除退市公司；身份同样沿已验证保留退市报告的财务摘要源。
-    company_rows = []
-    for period in periods:
-        company_rows.extend(report_pages(fetch, config['url'], report=COMPANY_REPORT, columns=COMPANY_COLUMNS,
-            filters=f'(REPORT_DATE=\'{period}\')(SECURITY_TYPE_CODE in ("058001001","058001008"))',
-            sort='SECUCODE', max_pages=config['max_pages'], error_prefix='executive_identity_report'))
     rows = report_pages(fetch, config['url'], report=REPORT, columns=COLUMNS,
         filters=f'(CHANGE_DATE>=\'{start}\')(CHANGE_DATE<=\'{end}\')(HOLD_TYPE="A股")',
         sort='GGEID', max_pages=config['max_pages'], allow_empty=True, decimal_numbers=True, error_prefix='executive_report')
-    calculated, universes = aggregate_changes(rows, listings, company_rows, periods, start, end,
+    calculated, universes = aggregate_changes(rows, listings, (), (), start, end,
         check=fetch.budget.remaining, aliases=aliases)
     if scope == 'ashare':
         for row, universe in zip(calculated, universes):

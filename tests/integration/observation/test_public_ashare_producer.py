@@ -187,3 +187,68 @@ def test_dated_capture_failure_keeps_adapter_diagnostic_and_completed_part(tmp_p
     assert 'private endpoint' not in encode(receipt).decode('utf8')
     assert len(archive.receipts('ashare_part',DAY,status='success',part='bse_close'))==1
     assert reader.repository.current() is None
+
+
+def test_current_pool_and_archive_skip_f10_reports_and_bse_mapping(tmp_path,monkeypatch):
+    from guanheng_app.observation import ashare_public
+
+    basic=dict(fields=['code','type','ipoDate','outDate'],rows=[
+        ['sh.600001','1','2020-01-01',''],
+        ['sh.689009','1','2020-10-29',''],
+        ['sz.000001','1','2020-01-01','']])
+    daily=dict(fields=['code','date'],rows=[['sh.600001',DAY],['sh.689009',DAY],['sz.000001',DAY]])
+    bse_static={'920001':dict(xxzqjb='T',fxssrq='20211115',xxtpbz='F',xxzrzt='N')}
+    bse_quotes={'920001':dict(xxhbzl='人民币',hqcjsl=100,hqzjcj=10,hqzrsp=9,hqjsrq=DAY.replace('-',''),hqgxsj='150000')}
+    pool=current_pool(basic,daily,bse_static,bse_quotes,[],[],{},DAY,check=lambda:None)
+    assert pool['members']==['bj.920001','sh.600001','sh.689009','sz.000001']
+    assert pool['known_market_count']==4 and pool['unresolved_identity_count']==0
+    assert pool['excluded_members']=={}
+
+    archive,_reader=owner(tmp_path)
+    archive.published_inputs=False
+    archive.fetch.timeout=20
+    def unexpected_http(*_args,**_kwargs):
+        raise AssertionError('security_part/create should not fetch F10 reports or BSE mapping')
+    archive.fetch.get=unexpected_http
+
+    def build_table(kind):
+        if kind=='stock_basic':
+            return basic['fields'],basic['rows']
+        return (['date','code','close','preclose','volume','turn','tradestatus'],
+                [[DAY,'sh.600001','10','9','1000','1.5','1'],
+                 [DAY,'sh.689009','40','39','1000','1.5','1'],
+                 [DAY,'sz.000001','12','11','1000','1.5','1']])
+
+    class FakeClient:
+        def __init__(self,*_args,**_kwargs):pass
+        def __enter__(self):return self
+        def __exit__(self,*_args):return False
+        def table(self,kind,*_args,**_kwargs):
+            fields,rows=build_table(kind)
+            sha=archive.fetch.objects.put(encode(dict(fields=fields,rows=rows)))
+            archive.fetch.records.append(dict(kind=kind,sha256=sha,source_host='baostock',
+                retrieved_at='2026-10-30T08:00:00+00:00',media_type='application/json'))
+            return fields,rows
+
+    monkeypatch.setattr(ashare_public,'BaostockClient',FakeClient)
+    bse_quote_sha=archive.fetch.objects.put(encode([dict(number=0,size=20,totalElements=1,totalPages=1,
+        firstPage=True,lastPage=True,numberOfElements=1,content=[{'hqzqdm':'920001',**bse_quotes['920001']}])]))
+    bse_static_sha=archive.fetch.objects.put(encode([dict(number=0,size=20,totalElements=1,totalPages=1,
+        firstPage=True,lastPage=True,numberOfElements=1,content=[{'xxzqdm':'920001','xxjsrq':DAY.replace('-',''),
+            'xxhbzl':'00',**bse_static['920001']}])]))
+    monkeypatch.setattr(archive,'bse_part',lambda day:dict(date=day,
+        bse_quotes=[dict(path='q0.json',sha256=bse_quote_sha,received_at='2026-10-30T08:00:00+00:00')],
+        bse_static=[dict(path='s0.json',sha256=bse_static_sha,received_at='2026-10-30T08:00:00+00:00')]))
+    monkeypatch.setattr(archive,'normalizer',lambda _c,_m,_s,_e:{})
+
+    manifest,rows=archive.create(DAY)
+    assert rows=={}
+    assert manifest['date']==DAY
+    saved_universe=decode_obj(archive.fetch.objects.get(manifest['universe']['sha256']))
+    assert saved_universe['members']==['bj.920001','sh.600001','sh.689009','sz.000001']
+    assert saved_universe['source_identity_sha256'] is None
+
+
+def decode_obj(raw):
+    import json
+    return json.loads(raw.decode('utf-8'))

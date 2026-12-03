@@ -4,10 +4,8 @@ from datetime import date, datetime, time, timedelta, timezone
 from .ashare_source import _clock, _decode, _need, _pages, bse_numbers, normalize, validate_daily, FIELDS
 from .contracts import ObservationError
 from .baostock_source import BaostockClient
-from .bse_universe import LIST_API, LIST_PAGE, MAPPING, _Mapping, _day
-from .executive_source import COMPANY_COLUMNS, COMPANY_REPORT
+from .bse_universe import LIST_API, LIST_PAGE, _day
 from .ashare_pool import current_pool
-from .provider_reports import report_pages
 from .source_fetch import BoundedContentStore,CollectionBudget,Fetcher,SourceFailure
 from .storage import digest, encode
 from .calendars import closed_day_cutoff
@@ -232,23 +230,10 @@ class Archive:
                 fields,values=client.table('stock_basic')
             basic=dict(fields=fields,rows=values)
         basic_sha=next(row['sha256'] for row in reversed(fetch.records) if row['kind']=='stock_basic')
-        mapping=_Mapping(fetch.budget.remaining)
-        mapping.feed(fetch.get(MAPPING,referer=LIST_PAGE,session_handoff=True).decode('utf-8'))
-        aliases={old:new for old,new,_first in mapping.rows}
-        _need(len(aliases)==len(mapping.rows) and bool(aliases),'bse_mapping_duplicate')
-        year=date.fromisoformat(day).year
-        periods=tuple(f'{n}-12-31' for n in (year-2,year-1))
-        company_rows=[]
-        for period in periods:
-            company_rows.extend(report_pages(fetch,self.identity_report_url or self.source['url'],report=COMPANY_REPORT,
-                columns=COMPANY_COLUMNS,filters=f'(REPORT_DATE=\'{period}\')(SECURITY_TYPE_CODE in ("058001001","058001008"))',
-                sort='SECUCODE',max_pages=self.source['max_pages'],error_prefix='ashare_identity_report'))
-        company_sha=fetch.objects.put(encode(company_rows))
-        current_pool(basic,dict(fields=['code','date'],rows=[]),{},{},company_rows,periods,aliases,
+        current_pool(basic,dict(fields=['code','date'],rows=[]),{},{},[],[],{},
             day,check=fetch.budget.remaining)
-        fetch.records.append(dict(kind='stock_identity_reports',sha256=company_sha,media_type='application/json'))
-        return dict(date=day,basic_sha256=basic_sha,identity_sha256=company_sha,
-            periods=list(periods),aliases=aliases)
+        return dict(date=day,basic_sha256=basic_sha,identity_sha256=None,
+            periods=[],aliases={})
 
     def daily_part(self,day):
         fetch=self.fetch
@@ -277,10 +262,10 @@ class Archive:
             quoted=_pages(capture,bse['bse_quotes'],'bse_quote_original','hqzqdm',day)
             universe=current_pool(_decode(fetch.objects.get(securities['basic_sha256'])),
                 _decode(fetch.objects.get(daily['sha256'])),basics,quoted,
-                _decode(fetch.objects.get(securities['identity_sha256'])),securities['periods'],
-                securities['aliases'],day,check=fetch.budget.remaining)
+                [],securities.get('periods',[]),
+                securities.get('aliases',{}),day,check=fetch.budget.remaining)
             universe.update(source_basic_sha256=securities['basic_sha256'],
-                source_identity_sha256=securities['identity_sha256'])
+                source_identity_sha256=securities.get('identity_sha256'))
             manifest=dict(schema='guanheng.ashare-public-inputs.v1',date=day,
                 closed_at=datetime.combine(date.fromisoformat(day),time(15,30),ZONE).isoformat(),
                 universe=self.describe(encode(universe)),shsz_daily=daily,

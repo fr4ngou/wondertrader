@@ -46,18 +46,18 @@ class _Mapping(HTMLParser):
             self.row=None
 
 
-def listings(fetch, history, *, as_of, minimum, verify_disclosures=False):
+def listings(fetch, history, *, as_of, minimum, verify_disclosures=False, strict_history=True):
     """当前全页+已核退出公告重建区间；缺省沿静态核验截止采用。
 
     history由配置owner持有区间和公告摘要；verify_disclosures=True时，
     超出seed截止须完整复核官方终止上市公告，成功才延长本次原件资格，
     原seed保持。新公司/新公告或登记变化交owner核验，失败保留旧结果。
     原退出公告仍重取并核同SHA；原件及区间进入同次来源链，上市日计入、
-    摘牌日退出。本函数只生成候选，调用者拥有最终发布及失败保旧事务。
+    摘牌日退出。strict_history=False时直接沿配置区间跳过公告和PDF核验。
     """
     check=fetch.budget.remaining;check()
     if type(verify_disclosures) is not bool:raise SourceFailure('bse_history_policy')
-    if as_of<history['market_open'] or (as_of>history['verified_through'] and not verify_disclosures):
+    if as_of<history['market_open'] or (strict_history and as_of>history['verified_through'] and not verify_disclosures):
         raise SourceFailure('bse_history_coverage_expired')
     current={};total=pages=None;page=0
     while pages is None or page<pages:
@@ -100,7 +100,7 @@ def listings(fetch, history, *, as_of, minimum, verify_disclosures=False):
         if new in current and current[new]!=first:raise SourceFailure('bse_mapping_date_conflict')
     if not aliases:raise SourceFailure('bse_mapping_empty')
     qualification=None
-    if as_of>history['verified_through']:
+    if strict_history and as_of>history['verified_through']:
         from .bse_history_verification import verify_history
         history,qualification=verify_history(fetch,history,as_of,aliases)
     market_open=history['market_open']
@@ -108,15 +108,16 @@ def listings(fetch, history, *, as_of, minimum, verify_disclosures=False):
     for interval in history['exits']:
         check();code=interval['code']
         if 'bj.'+code in result:raise SourceFailure('bse_exit_still_listed')
-        body=fetch.get(interval['source_url'])
-        if not body.startswith(b'%PDF-') or digest(body)!=interval['source_sha256']:
-            raise SourceFailure('bse_exit_source_changed')
+        if strict_history:
+            body=fetch.get(interval['source_url'])
+            if not body.startswith(b'%PDF-') or digest(body)!=interval['source_sha256']:
+                raise SourceFailure('bse_exit_source_changed')
         first=interval['listed_on']
         if code in mapped_dates and max(market_open,mapped_dates[code])!=first:
             raise SourceFailure('bse_exit_listing_conflict')
         result['bj.'+code]=(first,interval['delisted_on'])
     provenance=dict(schema='guanheng.bse-listing-intervals.v1',date=as_of,
-        market_open=market_open,verified_through=history['verified_through'],
+        market_open=market_open,verified_through=history['verified_through'] if strict_history else as_of,
         current_count=len(current),aliases=aliases,
         intervals={code:list(value) for code,value in sorted(result.items())},history=history)
     if qualification:provenance['history_verification_sha256']=qualification

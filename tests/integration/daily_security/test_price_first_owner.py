@@ -263,10 +263,11 @@ class PriceFirstOwnerTests(unittest.TestCase):
             reader = SimpleNamespace()
             budget = CollectionBudget(10**9, max_requests=10, max_bytes=1024*1024, response_bytes=1024*1024)
             stored = {}
+            seen_gets = []
             fetch = SimpleNamespace(
                 timeout=20, budget=budget, records=[],
                 objects=SimpleNamespace(put=lambda raw: stored.setdefault('sha', hashlib.sha256(raw).hexdigest())),
-                get=lambda url, **_kw: b'2021-11-15,000001,830001\n' if 'code_mapping' in url else b'',
+                get=lambda url, **_kw: seen_gets.append(url) or b'',
             )
             base_archive = Archive(reader, fetch, source, published_inputs=False)
             overridden = Archive(reader, fetch, source, published_inputs=False,
@@ -276,7 +277,6 @@ class PriceFirstOwnerTests(unittest.TestCase):
             fetch.records.append(dict(kind='stock_basic', sha256='a'*64, retrieved_at='2026-11-05T08:00:00+00:00'))
 
             seen_timeouts = []
-            seen_urls = []
             class FakeClient:
                 def __init__(self, _fetch, timeout): seen_timeouts.append(timeout)
                 def __enter__(self): return self
@@ -285,17 +285,14 @@ class PriceFirstOwnerTests(unittest.TestCase):
                     self.kind = kind
                     return ['code', 'type', 'ipoDate', 'outDate'], [['sh.600000', '1', '2000-01-01', '']]
 
-            class FakeMap:
-                def __init__(self, _check): self.rows = [('830001', '920001', '2021-11-15')]
-                def feed(self, _text): pass
-
             with patch.object(ashare_public, 'BaostockClient', FakeClient), \
-                    patch.object(ashare_public, '_Mapping', FakeMap), \
-                    patch.object(ashare_public, 'current_pool'), \
-                    patch.object(ashare_public, 'report_pages', side_effect=lambda _f, u, **_kw: seen_urls.append(u) or []):
-                overridden.security_part('2026-11-05')
+                    patch.object(ashare_public, 'current_pool'):
+                security_result = overridden.security_part('2026-11-05')
             self.assertEqual(seen_timeouts, [60])
-            self.assertEqual(seen_urls, [override_url, override_url])
+            self.assertEqual(seen_gets, [])
+            self.assertIsNone(security_result['identity_sha256'])
+            self.assertEqual(security_result['periods'], [])
+            self.assertEqual(security_result['aliases'], {})
 
     def test_baostock_daily_timeout_is_clamped_by_original_collection_budget(self):
         from guanheng_app.observation.baostock_source import BaostockClient
