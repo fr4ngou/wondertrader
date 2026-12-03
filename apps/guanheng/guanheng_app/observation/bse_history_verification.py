@@ -26,7 +26,7 @@ def verify_history(fetch,history,as_of,aliases):
     check=fetch.budget.remaining;check()
     _need(as_of<=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat(),'bse_history_future_qualification')
     known={item['code']:item for item in history['exits']}
-    seen=set();paths={};companies=set();pages=None;total=None;query=[]
+    seen=set();seen_paths=set();paths={};companies=set();pages=None;total=None;query=[]
     try:
         page=0
         while pages is None or page<pages:
@@ -59,11 +59,15 @@ def verify_history(fetch,history,as_of,aliases):
                     and type(path) is str and len(path)<=1024 and path.startswith('/disclosure/')
                     and path.endswith('.pdf') and '?' not in path and '#' not in path and '..' not in path.split('/'))
                 _need(date.fromisoformat(day).isoformat()==day)
-                _need(identity not in seen and path not in paths)
+                _need(identity not in seen and path not in seen_paths)
+                seen.add(identity);seen_paths.add(path)
+                # 仅核验实际终止上市/摘牌决策公告，排除在市公司日常退市风险提示公告。
+                if '风险提示' in title:
+                    continue
                 code=aliases.get(code,code)
                 _need(code in known,'bse_history_registry_changed')
                 _need(day<=history['verified_through'],'bse_history_new_announcement')
-                seen.add(identity);paths[path]=code;companies.add(code)
+                paths[path]=code;companies.add(code)
             query.append(dict(page=page,sha256=digest(body),rows=len(rows),total=total))
             page+=1
         _need(len(seen)==total and companies==set(known),'bse_history_registry_changed')

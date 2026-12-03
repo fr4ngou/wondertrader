@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import time
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 import uuid
 
 from .daily_data_update import DAILY_UPDATE_REQUEST_BYTES, _save, _load, _descriptor, price_maintenance_with_slots
@@ -187,7 +188,7 @@ def _published_price_result(receipt, previous_publication, day, current, current
 
 def prepare_update(configuration, day, directory, *, deadline, cancelled=lambda: False,
                    environ=None, previous_requests=(), prior_price_requests=(), baostock_daily_timeout_seconds=None,
-                   published_price_receipt=None, previous_publication=None, gap_history=None):
+                   identity_report_url=None, published_price_receipt=None, previous_publication=None, gap_history=None):
     """调用方持publication锁；同目录输入请求及原slot固定，恢复不改capture_id。
 
     configuration.template为单轮更新静态配置，inputs为公开事实/原批读的有限预算。
@@ -353,16 +354,22 @@ def prepare_update(configuration, day, directory, *, deadline, cancelled=lambda:
         objects=ContentStore(configuration['raw_store']))  # 唯一原件对象库；该角色没有观察查询/指标发布接口。
     reader.repository.initialize()
     public = inputs['public_facts']
+    public_hosts = list(public['allowed_hosts'])
+    if identity_report_url:
+        host = urlsplit(identity_report_url).hostname
+        if host and host not in public_hosts:
+            public_hosts.append(host)
     budget = CollectionBudget(min(deadline, time.monotonic() + public['seconds']), max_requests=public['max_requests'],
         max_bytes=public['max_bytes'], response_bytes=public['response_bytes'], cancelled=cancelled)
-    fetch = Fetcher(BoundedContentStore(reader.objects, budget), public['allowed_hosts'],
+    fetch = Fetcher(BoundedContentStore(reader.objects, budget), public_hosts,
         timeout=public['timeout_seconds'], budget=budget)
     supplement = None  # 未配置时不改变原UPDATE/快照字段或身份。
     supplement_transport = None  # 由本输入owner在finally关闭，不创建第二个采集线程。
     try:
         packet, facts = capture_day_facts(reader, fetch, public['source'], day,
             retry_window_seconds=min(86400,max(60,configuration['retry_seconds']*8)),
-            baostock_daily_timeout_seconds=baostock_daily_timeout_seconds)
+            baostock_daily_timeout_seconds=baostock_daily_timeout_seconds,
+            identity_report_url=identity_report_url)
         if 'supplement_facts' in inputs:
             from .market_supplement_capture import collect_supplement, prior_supplement_catalogs
             from guanheng_app.observation.calendars import official_calendar

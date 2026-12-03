@@ -15,6 +15,7 @@ import os
 import re
 from threading import get_ident
 import time
+from urllib.parse import urlsplit
 from uuid import UUID,uuid4
 
 from integrations.guanheng.daily_data_update import run_update, _save, _load
@@ -39,6 +40,18 @@ def target_date(calendar, now):
     if not days:
         raise ValueError('daily service closed day unavailable')
     return max(days)
+
+
+def _valid_identity_report_url(value):
+    """校验仅用于公司身份摘要查询的可选 HTTPS 地址，拒绝查询串与非域名主机。"""
+    if type(value) is not str or not 1 <= len(value) <= 512 or any(ch.isspace() for ch in value):
+        return False
+    parsed = urlsplit(value)
+    host = parsed.hostname or ''
+    return (parsed.scheme == 'https' and parsed.username is None and parsed.password is None
+            and not parsed.query and not parsed.fragment and bool(parsed.path)
+            and re.fullmatch(r'[a-z0-9-]+(?:\.[a-z0-9-]+)+', host) is not None
+            and not host.replace('.', '').isdigit())
 
 
 def validate_configuration(value):
@@ -92,7 +105,7 @@ def validate_configuration(value):
     public = inputs['public_facts']
     public_fields = {'source', 'allowed_hosts', 'seconds', 'max_requests', 'max_bytes', 'response_bytes', 'timeout_seconds'}
     if (type(public) is not dict or not public_fields <= set(public)
-            or set(public) - public_fields - {'baostock_daily_timeout_seconds'}
+            or set(public) - public_fields - {'baostock_daily_timeout_seconds', 'identity_report_url'}
             or type(public['allowed_hosts']) is not list):
         raise ValueError('daily service public facts invalid')
     for key, lower, upper in (('seconds', 30, 600), ('max_requests', 1, 512), ('max_bytes', 1, 1073741824),
@@ -104,6 +117,8 @@ def validate_configuration(value):
         timeout = public['baostock_daily_timeout_seconds']
         if type(timeout) not in (int, float) or not 0 < timeout <= 60:
             raise ValueError('daily service BaoStock daily request budget invalid')
+    if 'identity_report_url' in public and not _valid_identity_report_url(public['identity_report_url']):
+        raise ValueError('daily service identity report URL invalid')
     if not isinstance(value['template'], dict) or value['template'].get('schema') != 'guanheng.daily-data-update.v1':
         raise ValueError('daily service update template invalid')
     scope=value.get('price_scope')
@@ -223,9 +238,14 @@ def serve(configuration, directory, control_id, *, once=False, as_of=None, clock
     if config.get('observation_repair_root'):
         from guanheng_app.observation.storage import SnapshotRepository
         observation_repository = SnapshotRepository(config['observation_repair_root'])
-    # 本代单请求传输截止只控制重试耗时，原数据源、输入槽与输出身份沿既有配置固定。
+    # 本代单请求覆盖项仅作用于传输与重试耗时，原数据源、输入槽与输出身份沿既有配置固定。
     daily_timeout = config['inputs']['public_facts'].pop('baostock_daily_timeout_seconds', None)
-    public_request_options = {} if daily_timeout is None else {'baostock_daily_timeout_seconds': daily_timeout}
+    identity_report_url = config['inputs']['public_facts'].pop('identity_report_url', None)
+    public_request_options = {}
+    if daily_timeout is not None:
+        public_request_options['baostock_daily_timeout_seconds'] = daily_timeout
+    if identity_report_url is not None:
+        public_request_options['identity_report_url'] = identity_report_url
     root = Path(config['directory'])
     owner_thread = get_ident()
     directory.mkdir(parents=False, exist_ok=False)
