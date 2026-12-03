@@ -334,3 +334,64 @@ def test_http_client_retries_timeout(monkeypatch):
             client.get_bytes('https://example.test/timeout')
     assert delays == [0.25, 0.5, 0.25, 0.5]
     assert len(calls) == 8
+
+
+def test_migration_prefers_datasets_extracts_refs_and_reads_heartbeat(tmp_path):
+    """迁移重名时数据集优先于来源表、参考图拆到文件、且更新界面读取守护心跳与主指标末期。"""
+    from guanheng_app.observation.simple_store import SimpleObservationReader, migrate_legacy_root, utc_now
+
+    old, new = tmp_path / 'old', tmp_path / 'new'
+    dataset_tbl = pa.table({'date': ['2026-12-02', '2026-12-03'], 'equal_pb': [3.71, 3.73]})
+    stale_src_tbl = pa.table({'date': ['2026-10-29'], 'equal_pb': [3.79]})
+    for tag, tbl in [('aa', dataset_tbl), ('bb', stale_src_tbl)]:
+        oid = tag * 32
+        p = old / 'objects' / 'sha256' / tag / oid
+        p.parent.mkdir(parents=True)
+        pq.write_table(tbl, p)
+    ref_oid = 'cc' * 32
+    ref_path = old / 'objects' / 'sha256' / 'cc' / ref_oid
+    ref_path.parent.mkdir(parents=True)
+    ref_bytes = b'\x89PNG\r\n\x1a\nFAKEPNG'
+    ref_path.write_bytes(ref_bytes)
+
+    definition = dict(
+        id='pb_shsz_daily', board='pb', label='沪深等权PB', frequency='daily', definition_version='pb/1',
+        primary_field='equal_pb', lines=[{'key': 'equal_pb'}], field_schema={'equal_pb': {}},
+        coverage={'start': '2026-12-02', 'end': '2026-12-02', 'observations': 1},
+        primary_coverage={'start': '2026-12-02', 'end': '2026-11-27', 'observations': 1},
+    )
+    manifest = dict(
+        schema_version='market-observation/1', published_at='2026-12-03T16:00:00+00:00',
+        boards=[{'id': 'pb', 'label': '等权 PB'}], preferences={'default_board': 'pb'},
+        datasets={'pb_shsz_daily': dict(partition='aa' * 32, definition=definition)},
+        source_tables={'pb_shsz_daily': 'bb' * 32},
+        references={'pb': {'object_sha256': ref_oid, 'media_type': 'image/png'}},
+        comparison={'profiles': {'pb': {'reference': 'pb'}}},
+    )
+    with closing(sqlite3.connect(old / 'catalog.sqlite3')) as db, db:
+        db.executescript('CREATE TABLE snapshots(version TEXT PRIMARY KEY, manifest BLOB);'
+                         'CREATE TABLE current(id INTEGER PRIMARY KEY, version TEXT);')
+        db.execute('INSERT INTO snapshots VALUES(?, ?)', ('v1', json.dumps(manifest).encode()))
+        db.execute('INSERT INTO current VALUES(1, ?)', ('v1',))
+
+    migrate_legacy_root(old, new)
+    meta = json.loads((new / 'catalog_meta.json').read_text(encoding='utf-8'))
+    assert meta['references']['pb'] == 'references/pb.png'
+    assert (new / 'references' / 'pb.png').read_bytes() == ref_bytes
+
+    reader_store = SimpleStore(new, read_only=True)
+    reader = SimpleObservationReader(reader_store)
+    assert reader_store.read_table('pb_shsz_daily').num_rows == 2
+    assert reader.reference('pb_shsz_daily')['image'].startswith('data:image/png;base64,')
+
+    series = reader.series(reader._calculation_query(definition, __import__(
+        'guanheng_app.observation.contracts', fromlist=['SeriesQuery']).SeriesQuery(metric_id='pb_shsz_daily')))
+    assert series['definition']['primary_coverage'] == {'start': '2026-12-02', 'end': '2026-12-03', 'observations': 2}
+
+    writer = SimpleStore(new)
+    writer.set_state('daemon_heartbeat', {'state': 'running', 'pid': 123, 'updated_at': utc_now()})
+    upd = reader.updates()
+    assert upd['scheduler']['enabled'] is True
+    assert upd['scheduler']['state'] == 'running'
+    writer.set_state('daemon_heartbeat', {'state': 'stopped', 'pid': 123, 'updated_at': utc_now()})
+    assert reader.updates()['scheduler']['state'] == 'stopped'

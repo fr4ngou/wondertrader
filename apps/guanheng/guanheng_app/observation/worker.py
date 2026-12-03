@@ -2,29 +2,51 @@
 
 import argparse
 import json
+import os
 import signal
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 
 from .contracts import ObservationError
 from .simple_config import load_config
-from .simple_store import SimpleStore, migrate_legacy_root
+from .simple_store import SimpleStore, migrate_legacy_root, utc_now
 from .task_runner import TaskRunner
 from .tasks import build_tasks
 
 
-def _serve(runner):
-    """收到停止信号后结束派发，由调用方等待正在运行的任务收尾。"""
+def _serve(store, runner):
+    """收到停止信号后结束派发，并定时写入供 Web 展示的独立守护心跳。"""
     stopped = Event()
+    started_at = utc_now()
 
     def stop(_signum, _frame):
         """信号处理只设置停止标记。"""
         stopped.set()
 
+    def pulse():
+        """定期更新常驻心跳；异常不影响任务调度。"""
+        while True:
+            try:
+                store.set_state('daemon_heartbeat', dict(
+                    state='running', pid=os.getpid(), started_at=started_at, updated_at=utc_now()))
+            except Exception:
+                pass
+            if stopped.wait(30):
+                break
+
     previous = {signum: signal.signal(signum, stop) for signum in (signal.SIGINT, signal.SIGTERM)}
+    beacon = Thread(target=pulse, name='observation-heartbeat', daemon=True)
+    beacon.start()
     try:
         runner.run_daemon(stopped)
     finally:
+        stopped.set()
+        beacon.join(timeout=2)
+        try:
+            store.set_state('daemon_heartbeat', dict(
+                state='stopped', pid=os.getpid(), started_at=started_at, updated_at=utc_now()))
+        except Exception:
+            pass
         runner.close(cancel_pending=True)
         for signum, handler in previous.items():
             signal.signal(signum, handler)
@@ -60,7 +82,7 @@ def main(argv=None):
             tasks = build_tasks(store, config)
             runner = TaskRunner(store, config, tasks)
             if args.daemon:
-                _serve(runner)
+                _serve(store, runner)
                 return 0
             try:
                 if args.task is not None:

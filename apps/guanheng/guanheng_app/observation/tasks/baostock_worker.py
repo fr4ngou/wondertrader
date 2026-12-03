@@ -33,7 +33,15 @@ def main():
         try:
             for identity, operation, args in plan:
                 try:
-                    results[identity] = read_table(actions[operation](*args))
+                    try:
+                        results[identity] = read_table(actions[operation](*args))
+                    except ValueError as error:
+                        if '10001001' not in str(error):
+                            raise
+                        relogin = baostock.login()
+                        if relogin.error_code != '0':
+                            raise ValueError(f'BaoStock {relogin.error_code} {relogin.error_msg}')
+                        results[identity] = read_table(actions[operation](*args))
                 except Exception as error:
                     errors[identity] = f'{type(error).__name__}: {error}'
         finally:

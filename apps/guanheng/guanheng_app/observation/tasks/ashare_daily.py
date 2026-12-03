@@ -1,17 +1,228 @@
 """全 A 日线支持本地日分区和独立公开采集。"""
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from datetime import date, datetime, timezone
+import json
 from math import fsum
+import os
+from pathlib import Path
 from statistics import median
+from threading import Lock
+from uuid import uuid4
 
 from .. import breadth_models, breadth_trends, breaknet, market_breadth, market_structure, t2108_models
-from ..calculations import equal_pb
+from ..calculations import closed_day_cutoff, equal_pb
 from ..stock_universe import listed_codes, shsz_listings
 from .common import merge_rows, number, read_rows, task, window
-from .stock_pool import bse_daily, bse_pool, bs_batch, shsz_pool
+from .stock_pool import bse_daily, bse_pool, bse_sina_history, bs_batch
 
 STOCK_TABLE = market_structure.STOCK_TABLE
 DAY_FIELDS = ('date', 'code', 'close', 'preclose', 'volume', 'turn', 'tradestatus', 'pbMRQ', 'peTTM', 'amount')
+_CACHE_GUARD = Lock()
+_DAY_LOCKS = {}
+
+
+def _day_lock(day):
+    """同一交易日的缓存读写共用一把锁，避免多个任务重复抓同一天全市场日线。"""
+    with _CACHE_GUARD:
+        lock = _DAY_LOCKS.get(day)
+        if lock is None:
+            lock = Lock()
+            _DAY_LOCKS[day] = lock
+        return lock
+
+
+def _cache_dir(store):
+    """返回可写的日线共享缓存目录；只读上下文不创建。"""
+    if store is None or getattr(store, '_read_only', False):
+        return None
+    directory = Path(store.root) / 'daily_cache'
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def _read_cached_day(store, day):
+    """读取已缓存的跨任务全市场日线 Parquet。"""
+    if store is None:
+        return []
+    candidate = Path(store.root) / 'daily_cache' / f'{day}.parquet'
+    if not candidate.is_file():
+        return []
+    import pyarrow.parquet as pq
+
+    with candidate.open('rb') as stream:
+        rows = pq.read_table(stream).to_pylist()
+    for row in rows:
+        if isinstance(row.get('date'), date):
+            row['date'] = row['date'].isoformat()
+    return rows
+
+
+def _write_cached_day(store, day, rows):
+    """原子替换单日全市场日线缓存文件，确保不会留下半截 Parquet。"""
+    directory = _cache_dir(store)
+    if directory is None or not rows:
+        return
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    target = directory / f'{day}.parquet'
+    tmp = directory / f'.{day}.{uuid4().hex}.tmp'
+    fields = dict.fromkeys(key for row in rows for key in row)
+    table = pa.Table.from_pylist([{key: row.get(key) for key in fields} for row in rows])
+    try:
+        pq.write_table(table, tmp)
+        os.replace(tmp, target)
+    finally:
+        with suppress(OSError):
+            tmp.unlink()
+
+
+def _load_pools(http, config, store, ref_day, *, require_bse=True, errors=None):
+    """加载沪深与北交所股票池并按最近截止日缓存在 daily_cache/pools.json。"""
+    directory = _cache_dir(store)
+    pools_file = directory / 'pools.json' if directory else None
+    today_tag = max(ref_day, closed_day_cutoff(datetime.now(timezone.utc)))
+    cached = {}
+    if pools_file and pools_file.is_file():
+        with suppress(Exception):
+            cached = json.loads(pools_file.read_text(encoding='utf-8'))
+    if cached.get('tag') == today_tag and cached.get('shsz'):
+        shsz = {k: tuple(v) for k, v in cached['shsz'].items()}
+        bse = {k: tuple(v) for k, v in cached.get('bse', {}).items()} if require_bse else {}
+        if not require_bse or bse:
+            return shsz, bse, cached.get('float_shares', {})
+
+    shsz = {}
+    if cached.get('tag') == today_tag and cached.get('shsz'):
+        shsz = {k: tuple(v) for k, v in cached['shsz'].items()}
+    else:
+        batch, failures = bs_batch([('pool', 'listed', [])], max(120, config.request_timeout_sec * 4))
+        if 'pool' in failures:
+            raise ValueError(failures['pool'])
+        shsz = shsz_listings(*batch['pool'])
+
+    bse = None
+    float_shares = {}
+    if require_bse:
+        try:
+            bse = bse_pool(http, float_shares=float_shares)
+        except Exception as error:
+            bse = None
+            if errors is not None:
+                errors.append(f'北交所上市股票池 {error}')
+
+    if pools_file and shsz:
+        payload = {
+            'tag': today_tag,
+            'shsz': {k: list(v) for k, v in shsz.items()},
+            'bse': {k: list(v) for k, v in (bse or {}).items()},
+            'float_shares': {k: [v[0], float(v[1])] for k, v in float_shares.items()},
+        }
+        tmp = pools_file.with_name(f'.pools.{uuid4().hex}.tmp')
+        try:
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+            os.replace(tmp, pools_file)
+        finally:
+            with suppress(OSError):
+                tmp.unlink()
+    return shsz, bse, float_shares
+
+
+def reconstruct_qfq(series_by_code):
+    """根据每日收盘与次日开盘前收的比值，从最近一日倒推前复权收盘价。"""
+    adjusted = {}
+    for code, bars in series_by_code.items():
+        factor = 1.0
+        result = {}
+        prev_preclose = None
+        for day in sorted(bars, reverse=True):
+            close, preclose = bars[day]
+            if not close or close <= 0:
+                continue
+            if prev_preclose is not None and prev_preclose > 0:
+                factor *= prev_preclose / close
+            result[day] = close * factor
+            prev_preclose = preclose
+        if result:
+            adjusted[code] = result
+    return adjusted
+
+
+def _fetch_one_day(day, timeout):
+    """独立拉取单个交易日全沪深日线，避免多天串在同一连接上触发整体超时。"""
+    batch, failures = bs_batch([(day, 'daily', [day])], timeout)
+    if day in failures:
+        raise ValueError(failures[day])
+    fields, bars = batch[day]
+    rows = [dict(zip(fields, row)) for row in bars]
+    if not rows:
+        raise ValueError('BaoStock 日批无观察')
+    return rows
+
+
+def _ensure_cached_days(http, config, store, days, *, require_bse=True, errors=None):
+    """确保待读日期进入共享日线缓存并返回 listings 及逐日行数据。"""
+    local_errors = [] if errors is None else errors
+    shsz, bse, float_shares = _load_pools(http, config, store, days[-1], require_bse=require_bse, errors=local_errors)
+
+    need_shsz = []
+    need_bse = []
+    ready = {}
+    for day in days:
+        with _day_lock(day):
+            cached = _read_cached_day(store, day)
+        if cached:
+            ready[day] = cached
+            if require_bse and bse and not any(row['code'].startswith('bj.') for row in cached):
+                need_bse.append(day)
+        else:
+            need_shsz.append(day)
+            if require_bse and bse:
+                need_bse.append(day)
+
+    bse_quotes = {}
+    if need_bse and bse:
+        try:
+            bse_quotes = bse_daily(http, {k: (v[0], v[1]) for k, v in float_shares.items()})
+        except Exception as error:
+            local_errors.append(f'北交所公开日线 {error}')
+        hist_days = [day for day in need_bse if not bse_quotes.get(day)]
+        if hist_days:
+            try:
+                sina_quotes = bse_sina_history(http, bse.keys(), hist_days[0], hist_days[-1])
+                for day in hist_days:
+                    if sina_quotes.get(day):
+                        bse_quotes[day] = sina_quotes[day]
+            except Exception as error:
+                local_errors.append(f'北交所历史日线 {error}')
+
+    timeout = max(120, config.request_timeout_sec * 4)
+    if need_shsz:
+        with ThreadPoolExecutor(max_workers=min(3, len(need_shsz))) as pool:
+            futures = {day: pool.submit(_fetch_one_day, day, timeout) for day in need_shsz}
+            for day, future in futures.items():
+                try:
+                    ready[day] = future.result()
+                except Exception as error:
+                    local_errors.append(f'{day} BaoStock {error}')
+
+    for day in sorted(set(need_shsz) | set(need_bse)):
+        rows = ready.get(day)
+        if not rows:
+            continue
+        with _day_lock(day):
+            if require_bse and bse:
+                present = {row['code'] for row in rows}
+                extra = bse_quotes.get(day, {})
+                if extra:
+                    rows = [*rows, *(row for code, row in extra.items() if code not in present)]
+                    ready[day] = rows
+            _write_cached_day(store, day, rows)
+
+    return shsz, bse, ready
 
 
 def local_daily(config, day):
@@ -31,7 +242,7 @@ def local_daily(config, day):
     return rows
 
 
-def ao_day(http, config, days, callback, *, require_bse=True):
+def ao_day(http, config, days, callback, *, require_bse=True, store=None):
     """按交易日读取日线并独立交给指标计算，单日异常保留其他日。"""
     local, gaps, errors = {}, [], []
     for day in days:
@@ -50,45 +261,26 @@ def ao_day(http, config, days, callback, *, require_bse=True):
         except Exception as error:
             errors.append(f'{day} 本地日线 {error}')
     if gaps:
-        bse = {}
-        bse_quotes = {}
-        if require_bse:
-            float_shares = {}
-            try:
-                bse = bse_pool(http, float_shares=float_shares)
-            except Exception as error:
-                bse = None
-                errors.append(f'北交所上市股票池 {error}')
-            if bse:
-                try:
-                    bse_quotes = bse_daily(http, float_shares)
-                except Exception as error:
-                    errors.append(f'北交所公开日线 {error}')
         try:
-            plan = [('pool', 'listed', []), *((day, 'daily', [day]) for day in gaps)]
-            batch, failures = bs_batch(plan, config.request_timeout_sec * (len(plan)+1))
-            listings = shsz_listings(*batch['pool'])
+            listings, bse, ready = _ensure_cached_days(http, config, store, gaps, require_bse=require_bse, errors=errors)
         except Exception as error:
             return [*errors, f'BaoStock 日线 {error}']
         for day in gaps:
+            rows = ready.get(day)
+            if not rows:
+                continue
             try:
-                if day in failures:
-                    raise ValueError(failures[day])
-                fields, bars = batch[day]
-                rows = [dict(zip(fields, row)) for row in bars]
-                if not rows:
-                    raise ValueError('BaoStock 日批无观察')
                 members = listed_codes(listings, day)
-                if bse:
+                present = {row['code'] for row in rows}
+                if require_bse and bse:
                     bse_members = listed_codes(bse, day)
                     members.update(bse_members)
-                    local_bse = bse_quotes.get(day, {})
-                    present = {row['code'] for row in rows}
-                    rows.extend(row for code, row in local_bse.items() if code not in present)
-                    missing = bse_members - (present | local_bse.keys())
-                    if missing:
+                    missing = bse_members - present
+                    if missing and any(row['code'].startswith('bj.') for row in rows):
                         errors.append(f'{day} 北交所日线缺 {len(missing)} 只股票')
-                provider = 'BaoStock' if bse is not None else 'BaoStock SHSZ'
+                    elif missing:
+                        errors.append(f'{day} 缺北交所日线')
+                provider = 'BaoStock' if (require_bse and bse is not None and any(r['code'].startswith('bj.') for r in rows)) else 'BaoStock SHSZ'
                 callback(day, rows, members, provider)
             except Exception as error:
                 errors.append(f'{day} BaoStock {error}')
@@ -134,7 +326,7 @@ def breadth_spec(store, config):
                     if pb['equal_pb'] is not None:
                         found['pb_shsz_daily'].append(dict(date=day, **pb))
 
-        errors = ao_day(http, config, days, calculate) if days else ['请求区间内无交易日']
+        errors = ao_day(http, config, days, calculate, store=store) if days else ['请求区间内无交易日']
         for scope in ('shsz', 'ashare'):
             broad, rana = ('breadth.' + scope, 'rana.' + scope)
             wide = merge_rows(read_rows(store, broad), found[broad])
@@ -163,7 +355,7 @@ def breaknet_spec(store, config):
                 raise ValueError('日线缺 PB 字段')
             collected.append(breaknet.stock_day(fields, as_strings(usable, fields), day, eligible=members))
 
-        errors = ao_day(http, config, days, calculate, require_bse=False) if days else ['请求区间内无交易日']
+        errors = ao_day(http, config, days, calculate, require_bse=False, store=store) if days else ['请求区间内无交易日']
         return {breaknet.METRIC: collected}, errors
 
     return task(store, config, 'valuation.breaknet', '沪深股票按板块破净统计', (breaknet.METRIC,), collect, timeout=600)
@@ -197,7 +389,7 @@ def structure_stock_spec(store, config):
                                   top5_pct=100*fsum(amounts[:size])/fsum(amounts),
                                   median_return_pct=median(change for _, change in pairs)))
 
-        errors = ao_day(http, config, days, calculate) if days else ['请求区间内无交易日']
+        errors = ao_day(http, config, days, calculate, store=store) if days else ['请求区间内无交易日']
         return {STOCK_TABLE: collected}, errors
 
     return task(store, config, 'structure_stock', '全 A 市场结构横截面', (STOCK_TABLE,), collect, timeout=600)
@@ -206,8 +398,8 @@ def structure_stock_spec(store, config):
 def t2108_spec(store, config):
     """独立统计 40 期前复权收盘与均线的关系。"""
     def collect(http):
-        """可读前复权本地分区优先，缺失时独立请求 BaoStock 日线。"""
-        days, first = window(store, config, (t2108_models.METRIC,), warmup=60)
+        """可读前复权本地分区优先，缺失时从共享日线缓存按前收比值倒推前复权价。"""
+        days, first = window(store, config, (t2108_models.METRIC,), warmup=45)
         if not days:
             return {}, ['请求区间内无交易日']
         local = {day: local_daily(config, day) for day in days}
@@ -221,26 +413,24 @@ def t2108_spec(store, config):
                 if price and price > 0:
                     series[row['code']][day] = price
         errors = []
-        if any(not local[day] for day in days) or not series:
+        gap_days = [day for day in days if not local[day] or not any(number(r.get('qfq_close')) for r in local[day])]
+        if gap_days:
             try:
-                bse = bse_pool(http)
-            except Exception as error:
-                return {}, [f'北交所上市股票池 {error}']
-            try:
-                listings = shsz_pool()
-                all_listings = listings | bse
+                listings, bse, ready = _ensure_cached_days(http, config, store, days, require_bse=True, errors=errors)
+                all_listings = listings | (bse or {})
                 for day in days:
                     if day >= first:
                         members_by_day[day] = listed_codes(all_listings, day)
-                active = set().union(*members_by_day.values())
-                plan = [(code, 'qfq', [code, 'date,close', days[0], days[-1], 'd', '2'])
-                        for code in sorted(active & listings.keys())]
-                settings = config.tasks.get('t2108')
-                timeout = (settings.timeout_sec if settings and settings.timeout_sec else 3600)
-                data, failures = bs_batch(plan, timeout - min(1, timeout / 10))
-                errors.extend(f'{code} {error}' for code, error in failures.items())
-                for code, (_, prices) in data.items():
-                    series[code].update((day, price) for day, raw in prices if (price := number(raw)) and price > 0)
+                bars_by_code = defaultdict(dict)
+                for day in days:
+                    day_rows = local[day] or ready.get(day, [])
+                    for row in day_rows:
+                        close = number(row.get('close'))
+                        preclose = number(row.get('preclose'))
+                        if close and close > 0:
+                            bars_by_code[row['code']][day] = (close, preclose)
+                for code, adjusted in reconstruct_qfq(bars_by_code).items():
+                    series[code].update(adjusted)
             except Exception as error:
                 errors.append(f'BaoStock 前复权日线 {error}')
         rows = []

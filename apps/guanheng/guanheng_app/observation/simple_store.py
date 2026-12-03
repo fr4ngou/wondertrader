@@ -61,6 +61,8 @@ class SimpleStore:
         self.metadata = self.root / 'catalog_meta.json'
         self._read_only = read_only
         self._writer = Lock()
+        self._meta_lock = Lock()
+        self._meta_cache = None
         if read_only:
             return
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -151,11 +153,24 @@ class SimpleStore:
             return str(revision or 0), updated, metadata, states
 
     def read_catalog_meta(self):
-        """读取页面登记资料，空目录可继续初始化。"""
+        """读取页面登记资料，文件未变化时复用内存缓存。"""
         try:
-            return json.loads(self.metadata.read_text(encoding='utf-8'))
+            stat = self.metadata.stat()
+        except FileNotFoundError:
+            with self._meta_lock:
+                self._meta_cache = None
+            return None
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        with self._meta_lock:
+            if self._meta_cache is not None and self._meta_cache[0] == stamp:
+                return self._meta_cache[1]
+        try:
+            data = json.loads(self.metadata.read_text(encoding='utf-8'))
         except FileNotFoundError:
             return None
+        with self._meta_lock:
+            self._meta_cache = (stamp, data)
+        return data
 
     def write_catalog_meta(self, metadata, *, initialize=False):
         """独立原子更新目录，保留正在读取的旧文件。"""
@@ -270,8 +285,8 @@ def migrate_legacy_root(old_root, new_root):
     if store.metadata.exists():
         raise FileExistsError(store.metadata)
     datasets = manifest['datasets']
-    partitions = {key: item['partition'] for key, item in datasets.items()}
-    partitions.update(manifest.get('source_tables', {}))
+    partitions = dict(manifest.get('source_tables', {}))
+    partitions.update({key: item['partition'] for key, item in datasets.items()})
     for identity, object_name in partitions.items():
         source = object_path(object_name)
         target = store.directory / _dataset_name(identity)
@@ -282,13 +297,17 @@ def migrate_legacy_root(old_root, new_root):
         finally:
             candidate.unlink(missing_ok=True)
     references = {}
+    ref_dir = new_root / 'references'
     for key, item in manifest.get('references', {}).items():
         value = item.get('data')
         if not value:
-            object_name = next((value for name, value in item.items() if name.startswith('object_')), None)
+            object_name = next((val for name, val in item.items() if name.startswith('object_')), None)
             if object_name:
-                body = base64.b64encode(object_path(object_name).read_bytes()).decode()
-                value = f"data:{item['media_type']};base64,{body}"
+                ref_dir.mkdir(parents=True, exist_ok=True)
+                ext = mimetypes.guess_extension(item.get('media_type', '')) or '.bin'
+                filename = re.sub(r'[^a-zA-Z0-9_.-]+', '_', key) + ext
+                shutil.copyfile(object_path(object_name), ref_dir / filename)
+                value = f'references/{filename}'
         if value:
             references[key] = value
     store.write_catalog_meta(dict(schema_version=manifest.get('schema_version', SCHEMA_VERSION),
@@ -342,13 +361,15 @@ class SimpleObservationReader:
 
     @staticmethod
     def _definition(item, state):
-        """复用展示口径，并按已发布数据更新覆盖末期。"""
+        """复用展示口径，并按已发布数据更新覆盖末期与主指标末期。"""
         from copy import deepcopy
 
         definition = definition_view(deepcopy(item['definition']))
         coverage = definition.setdefault('coverage', {'start': None, 'end': None, 'observations': 0})
         if state and state['latest_date']:
             coverage.update(end=state['latest_date'], observations=state['row_count'])
+            if isinstance(definition.get('primary_coverage'), dict):
+                definition['primary_coverage'].update(end=state['latest_date'], observations=state['row_count'])
         return definition
 
     def definition(self, metric, version=None):
@@ -413,6 +434,11 @@ class SimpleObservationReader:
                     suffix = f" {'+' if key == 'upper' else '−'} {query.k} × {sigma}" if key != 'middle' else ''
                     line['formula'] = ('日终PCR；' if definition['board'] == 'pcr' else '') + center + suffix
         rows = self.derived(item, definition, query, deadline)
+        if isinstance(definition.get('primary_coverage'), dict) and definition.get('primary_field'):
+            primary_field = definition['primary_field']
+            valid = [row['date'] for row in rows if row.get(primary_field) is not None]
+            if valid:
+                definition['primary_coverage'] = dict(start=valid[0], end=valid[-1], observations=len(valid))
         if definition.get('quantile_policy'):
             field = definition['quantile_policy']['field']
             sample = [row.get(field) for row in rows if not query.end or row['date'] <= str(query.end)]
@@ -516,19 +542,38 @@ class SimpleObservationReader:
         return dict(snapshot_id=current, review=definition.get('reference_review'), image=image, profile=profile, usage=USAGE)
 
     def updates(self):
-        """为前端提供每项任务最近状态和补齐进度。"""
+        """为前端提供每项任务最近状态、跨进程守护心跳与补齐进度。"""
         runner = self.task_runner
         available = bool(runner and runner.available)
-        scheduled = available and runner.daemon_running.is_set()
+        in_proc = available and runner.daemon_running.is_set()
+        heartbeat = self.store.get_state('daemon_heartbeat')
+        last_hb = heartbeat.get('updated_at') if isinstance(heartbeat, dict) else None
+        hb_state = heartbeat.get('state') if isinstance(heartbeat, dict) else None
+        fresh = False
+        if hb_state == 'running' and last_hb:
+            try:
+                age = (datetime.now(timezone.utc) - datetime.fromisoformat(last_hb)).total_seconds()
+                fresh = age <= 180
+            except ValueError:
+                fresh = False
+        scheduled = in_proc or fresh
+        if scheduled:
+            scheduler = dict(enabled=True, state='running', last_heartbeat=last_hb or utc_now())
+        elif hb_state == 'stopped':
+            scheduler = dict(enabled=False, state='stopped', last_heartbeat=last_hb)
+        elif last_hb:
+            scheduler = dict(enabled=False, state='not_running_or_stale', last_heartbeat=last_hb)
+        else:
+            scheduler = dict(enabled=False, state='disabled', last_heartbeat=None)
         runs = []
         for run in self.store.task_runs():
             status = {'ok': 'success', 'error': 'failed', 'timeout': 'failed'}.get(run['status'], run['status'])
             source = dict(source_id=run['task_id'], status=status, error_code=run['error_summary'])
             runs.append(dict(run, task_status=run['status'], status=status, completed_at=run['finished_at'],
                              execution_mode='scheduled', sources=[source], error_code=run['error_summary']))
-        return dict(runs=runs, scheduler=dict(enabled=scheduled, state='running' if scheduled else 'disabled'),
+        return dict(runs=runs, scheduler=scheduler,
                     schedule=None, data_repair=runner.repair_status() if runner else None, data_repair_available=available,
-                    process=dict(state='independent', label='独立观察任务', reason='按任务记录最近一次执行'))
+                    process=dict(state='independent', label='由独立观察服务更新', reason='按任务记录最近一次执行'))
 
     def trigger_repair(self):
         """异步受理已挂载任务；缺少调度器时说明当前不可用。"""

@@ -329,3 +329,48 @@ def test_csindex_pdf_falls_back_to_range_chunks_on_timeout():
         got = fetch_pdf(client, url, chunk_size=16)
     assert got == payload
     assert range_headers == ['bytes=0-15', 'bytes=16-31', 'bytes=32-47', 'bytes=48-63']
+
+
+def test_reconstruct_qfq_and_shared_daily_cache(tmp_path, monkeypatch):
+    """验证除权比值前复权推算与同目录共享日线缓存避免重复拉取 BaoStock。"""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from guanheng_app.observation.tasks import ashare_daily
+
+    # 2026-12-02 发生 2 拆 1：前日原始收 20.0，次日交易所前收 10.0、收 10.5
+    qfq = ashare_daily.reconstruct_qfq({
+        'sh.600000': {
+            '2026-12-01': (20.0, 20.0),
+            '2026-12-02': (10.5, 10.0),
+        }
+    })
+    assert qfq['sh.600000']['2026-12-02'] == pytest.approx(10.5)
+    assert qfq['sh.600000']['2026-12-01'] == pytest.approx(10.0)
+
+    store = SimpleStore(tmp_path)
+    day = '2026-12-03'
+    cache_dir = tmp_path / 'daily_cache'
+    cache_dir.mkdir(parents=True)
+    cached_rows = [dict(date=day, code=c, close=11.0, preclose=10.0, volume=100, amount=1100.0,
+                        turn=1.0, tradestatus='1', pbMRQ=1.2, peTTM=12.0)
+                   for c in ('sh.600000', 'sz.000002', 'bj.920000')]
+    pq.write_table(pa.Table.from_pylist(cached_rows), cache_dir / f'{day}.parquet')
+    (cache_dir / 'pools.json').write_text(
+        __import__('json').dumps({
+            'tag': day,
+            'shsz': {'sh.600000': ['2020-01-01', ''], 'sz.000002': ['2020-01-01', '']},
+            'bse': {'bj.920000': ['2020-01-01', '']},
+        }),
+        encoding='utf-8',
+    )
+
+    def fail_bs(*_args, **_kwargs):
+        pytest.fail('命中共享日线缓存后不应再次调用 BaoStock')
+
+    monkeypatch.setattr(ashare_daily, 'bs_batch', fail_bs)
+    seen = []
+    errors = ashare_daily.ao_day(None, ObservationConfig(tmp_path), [day],
+                                 lambda d, rows, members, prov: seen.append((d, len(rows), len(members), prov)),
+                                 store=store)
+    assert errors == []
+    assert seen == [(day, 3, 3, 'BaoStock')]
