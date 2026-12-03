@@ -1,13 +1,15 @@
 """采集端的实际协议字段和宿主日志准入保持一致。"""
 import ast
 import json
+import threading
 from itertools import cycle
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from guanheng_wt_runtime.runtime_diagnostics import ProcessEventLog
-from integrations.guanheng import collection_maintenance, quote_collection_service, source_history_preparation
+from integrations.guanheng import collection_maintenance, qmt_local_dat, quote_collection_service, source_history_preparation
 
 
 def _tree(module):
@@ -192,3 +194,66 @@ def test_unterminated_oversized_frame_keeps_its_full_byte_count(tmp_path):
     assert event['prefix'] == 'GH_MINUTE_TIMING'
     assert event['line_bytes'] == summary['bytes'] == len(tail)
     assert 'PRIVATE' not in json.dumps([event, summary])
+
+
+def test_local_dat_miss_does_not_mask_subsequent_timing_reason(tmp_path, capsys, monkeypatch):
+    stub = SimpleNamespace(
+        owner=threading.get_ident(),
+        closed=False,
+        clock=lambda: 1.,
+        c=dict(timeout_seconds=5, max_bytes=1024),
+        closed_day_recovery=True,
+        repository=SimpleNamespace(read_window=lambda *args, **kwargs: None),
+    )
+    stub._check = lambda: source_history_preparation.SourcePreparingMarket._check(stub)
+    query = dict(exchange='SSE', code='560434', **{'from': 202612020931, 'to': 202612020932}, limit=2)
+    grid = [202612020931, 202612020932]
+    empty_cache = tmp_path / 'empty_cache'
+    empty_cache.mkdir()
+
+    # 1. Missing local .DAT (OSError) followed by source_history reply_pending
+    log = ProcessEventLog(tmp_path / 'log1', 'test', 'qmt-quote-collector-process')
+    (tmp_path / 'log1').mkdir()
+    timing = quote_collection_service.MinuteRecoveryTiming(lambda: 1., lambda: 1796260655.)
+    timing.symbol, timing.day = 'SSE.560434', '2026-12-02'
+    with timing.active():
+        assert source_history_preparation.SourcePreparingMarket.recover_local_day(
+            stub, query, grid, empty_cache) == 0
+        assert timing.reason == '-'
+        assert any(stage.startswith('read_local_dat:') for stage in timing.stages)
+        with pytest.raises(collection_maintenance.SourcePending):
+            with timing.phase('source_history'):
+                raise collection_maintenance.SourcePending('retained original history observation pending')
+        assert timing.reason == 'reply_pending'
+    timing.outcome = 'source_query_pending'
+    timing.emit(always=True)
+    raw = capsys.readouterr().err.encode('ascii')
+    assert log.feed(1, raw) == 0
+    event, = _read_log(log, tmp_path / 'log1')
+    assert event['reason'] == 'reply_pending'
+
+    # 2. CacheExportError fallback keeps timing.reason clear
+    def raise_cache_error(*args, **kwargs):
+        raise qmt_local_dat.CacheExportError('layout')
+
+    monkeypatch.setattr(qmt_local_dat, 'read_stamped_minute_grid', raise_cache_error)
+    timing_cache_err = quote_collection_service.MinuteRecoveryTiming(lambda: 1., lambda: 1796260655.)
+    with timing_cache_err.active():
+        assert source_history_preparation.SourcePreparingMarket.recover_local_day(
+            stub, query, grid, empty_cache) == 0
+        assert timing_cache_err.reason == '-'
+        assert any(stage.startswith('read_local_dat:') for stage in timing_cache_err.stages)
+    capsys.readouterr()
+
+    # 3. SourcePending('local source deadline') still propagates and classifies as 'deadline'
+    def raise_deadline(*args, **kwargs):
+        raise collection_maintenance.SourcePending('local source deadline')
+
+    monkeypatch.setattr(qmt_local_dat, 'read_stamped_minute_grid', raise_deadline)
+    timing_deadline = quote_collection_service.MinuteRecoveryTiming(lambda: 1., lambda: 1796260655.)
+    with timing_deadline.active():
+        with pytest.raises(collection_maintenance.SourcePending, match='local source deadline'):
+            source_history_preparation.SourcePreparingMarket.recover_local_day(
+                stub, query, grid, empty_cache)
+        assert timing_deadline.reason == 'deadline'
+    capsys.readouterr()

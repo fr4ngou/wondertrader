@@ -544,11 +544,11 @@ class SourcePreparingMarket:
             if self.clock() >= deadline:
                 raise SourcePending('local source deadline')
 
-        try:
-            with MinuteRecoveryTiming.detail('read_local_dat'):
+        with MinuteRecoveryTiming.detail('read_local_dat'):
+            try:
                 rows, digest, dat_stamp = read_stamped_minute_grid(cache_root, symbol, grid, check=check)
-        except (OSError, CacheExportError):
-            return 0
+            except (OSError, CacheExportError):
+                return 0
         if not rows:
             return 0
         if existing is None:
