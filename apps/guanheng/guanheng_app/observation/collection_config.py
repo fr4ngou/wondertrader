@@ -8,22 +8,23 @@ import re
 from urllib.parse import urlsplit,parse_qsl
 from .contracts import ObservationError
 from .market_structure_source import CSI_KIND, CSI_URL, FIRST_DAY, INDEX_TABLES, STOCK_KIND, STOCK_TABLE, TUSHARE_URL, WT_INDEX_KIND, WT_STOCK_KIND
-from . import ant_bse_pb, broker_heat, etf_flow, ipo_supply, wt_margin_summary, wt_shenwan_source, wt_shsz_pb
+from . import ant_bse_pb, ant_indices, ant_macro, broker_heat, etf_flow, ipo_supply, wt_margin_summary, wt_shenwan_source, wt_shsz_pb
 from .gov10y_source import WT_KIND as WT_GOV10Y
 from .wt_gov10y_source import TABLE as WT_GOV10Y_TABLE
 
 WT_DERIVED = {broker_heat.KIND:broker_heat, ipo_supply.KIND:ipo_supply}
+ANT_BACKUP_KINDS = {ant_bse_pb.KIND, ant_indices.KIND, ant_macro.KIND}
 
 KINDS = {'tencent','wondertrader','baostock','cffex','sse','szse','sgx','eastmoney','shenwan','irs',
          'disclosure','gov10y','repo_fixing','northbound','marketcap_gdp','fund_allocation','pbc_bank','financial_annual','executive_changes','qmt_t2108','ashare_snapshot','ashare_public','legulegu_pb','nfra_insurance','legulegu_gdp',
          'pbc_custody','wealth_allocation','citic_broker','chinabond_wealth','wt_t2108','wt_breadth','shareholder_changes',
          CSI_KIND, STOCK_KIND, WT_INDEX_KIND, WT_STOCK_KIND, WT_GOV10Y, wt_margin_summary.KIND,
-         wt_shenwan_source.KIND, wt_shsz_pb.KIND, ant_bse_pb.KIND, *WT_DERIVED, *etf_flow.ETF_KINDS}
+         wt_shenwan_source.KIND, wt_shsz_pb.KIND, *ANT_BACKUP_KINDS, *WT_DERIVED, *etf_flow.ETF_KINDS}
 STRUCTURE_KINDS = {CSI_KIND, STOCK_KIND, WT_INDEX_KIND, WT_STOCK_KIND}
 WT_LOCAL_KINDS = {'wt_breadth', 'wt_t2108', WT_INDEX_KIND, WT_STOCK_KIND, WT_GOV10Y, wt_margin_summary.KIND,
                   wt_shenwan_source.KIND, wt_shsz_pb.KIND, *WT_DERIVED, *etf_flow.ETF_KINDS}
 SOURCE_FIELDS = {'id','kind','url','referer','tables','datasets','derived_metrics','window_mode',
-    'minimum_sample_count','symbols','minimum_universe','timeout_seconds','overlap_days','max_pages',
+    'minimum_sample_count','symbols','groups','minimum_universe','timeout_seconds','overlap_days','max_pages',
     'sql_id','products','reports','params','qualification','replace_tables','scope','bse_history','minimum_bse_universe',
     'input_manifest','input_sha256','input_directory','bse_verify_disclosures','date_policy','history_from'}
 
@@ -120,12 +121,14 @@ def validate_configuration(value):
     _need(type(budget) is dict and set(budget)=={'seconds','max_requests','max_bytes','response_bytes'})
     for key,maximum in [('seconds',600),('max_requests',1024),('max_bytes',256*1024*1024),('response_bytes',16*1024*1024)]:
         _need(type(budget[key]) is int and 1<=budget[key]<=maximum)
-    # 原观察来源保留32个名额。WT结构、ETF和复合图各使用已登记的独立回执。
-    _need(type(value['models']) is dict and type(value['sources']) is list and 1<=len(value['sources'])<=39)
+    # 原观察来源保留32个名额；蚂蚁备用源独立计额（每类至多1条）。WT结构、ETF和复合图各使用已登记的独立回执。
+    _need(type(value['models']) is dict and type(value['sources']) is list and 1<=len(value['sources'])<=41)
     _need(all(type(source) is dict and type(source.get('kind')) is str for source in value['sources']))
-    _need(sum(source['kind']!=ant_bse_pb.KIND for source in value['sources'])<=38)
-    _need(sum(source['kind'] not in STRUCTURE_KINDS | {*etf_flow.ETF_KINDS,*WT_DERIVED}
-              and source['kind']!=ant_bse_pb.KIND for source in value['sources'])<=32)
+    _need(sum(source['kind'] not in ANT_BACKUP_KINDS for source in value['sources'])<=38)
+    _need(sum(source['kind'] not in STRUCTURE_KINDS | {*etf_flow.ETF_KINDS,*WT_DERIVED} | ANT_BACKUP_KINDS
+              for source in value['sources'])<=32)
+    for backup_kind in ANT_BACKUP_KINDS:
+        _need(sum(source['kind']==backup_kind for source in value['sources'])<=1)
     _need(hosts or all(type(source) is dict and source.get('kind') in WT_LOCAL_KINDS | {'qmt_t2108','ashare_snapshot'}
                        for source in value['sources']))
     for alternatives in ((STOCK_KIND, WT_STOCK_KIND), (CSI_KIND, WT_INDEX_KIND)):
@@ -134,8 +137,8 @@ def validate_configuration(value):
     for source in value['sources']:
         _need(type(source) is dict and {'id','kind'}<=set(source) and not set(source)-SOURCE_FIELDS
             and type(source['kind']) is str and source['kind'] in KINDS)
-        _need('history_from' not in source or source['kind'] in STRUCTURE_KINDS | {
-            WT_GOV10Y,wt_margin_summary.KIND,wt_shenwan_source.KIND,wt_shsz_pb.KIND,ant_bse_pb.KIND,*etf_flow.ETF_KINDS,*WT_DERIVED})
+        _need('history_from' not in source or source['kind'] in STRUCTURE_KINDS | ANT_BACKUP_KINDS | {
+            WT_GOV10Y,wt_margin_summary.KIND,wt_shenwan_source.KIND,wt_shsz_pb.KIND,*etf_flow.ETF_KINDS,*WT_DERIVED})
         if schedule.get('date_policy')=='source-aware-v1':
             _need(source.get('date_policy') in ('calendar-day','cn-closed-day','hk-closed-day','cn-prior-day'))
             # 允许保守的前日口径只用于已接入的 WT 事实；其他登记来源沿各自截止。
@@ -156,6 +159,26 @@ def validate_configuration(value):
                 and type(source['symbols']) is list and 1<=len(source['symbols'])<=10
                 and all(type(s) is str and re.fullmatch(r'\d{6}\.BJ',s) for s in source['symbols'])
                 and len(set(source['symbols']))==len(source['symbols'])
+                and date.fromisoformat(source['history_from']).isoformat()==source['history_from']
+                and 0<=source['overlap_days']<value['max_days_per_batch'])
+        elif source['kind']==ant_indices.KIND:
+            _need(set(source)=={'id','kind','url','tables','symbols','history_from','overlap_days','date_policy'}
+                and identity==ant_indices.SOURCE_ID and source['url']==ant_indices.URL
+                and source['tables']==[ant_indices.TABLE] and source['date_policy']=='cn-closed-day'
+                and type(source['symbols']) is list and 1<=len(source['symbols'])<=len(ant_indices.SYMBOLS)
+                and all(type(s) is str and s in ant_indices.SYMBOLS for s in source['symbols'])
+                and len(set(source['symbols']))==len(source['symbols'])
+                and date.fromisoformat(source['history_from']).isoformat()==source['history_from']
+                and 0<=source['overlap_days']<value['max_days_per_batch'])
+            if any(ant_indices.is_hk(s) for s in source['symbols']):
+                _need(value['models'].get('calendars',{}).get('hk',{}).get('kind')=='official-exchange-calendar/v1')
+        elif source['kind']==ant_macro.KIND:
+            _need(set(source)=={'id','kind','url','tables','groups','history_from','overlap_days','date_policy'}
+                and identity==ant_macro.SOURCE_ID and source['url']==ant_macro.URL
+                and source['tables']==[ant_macro.TABLE] and source['date_policy']=='cn-closed-day'
+                and type(source['groups']) is list and 1<=len(source['groups'])<=len(ant_macro.GROUPS)
+                and all(type(g) is str and g in ant_macro.GROUPS for g in source['groups'])
+                and len(set(source['groups']))==len(source['groups'])
                 and date.fromisoformat(source['history_from']).isoformat()==source['history_from']
                 and 0<=source['overlap_days']<value['max_days_per_batch'])
         elif source['kind'] in (CSI_KIND, STOCK_KIND):
@@ -322,7 +345,7 @@ def validate_configuration(value):
                 and source.get('max_pages')==16 and 'www.bse.cn' in hosts)
             _need(not {'input_manifest','input_sha256','symbols','replace_tables','window_mode','scope','bse_history','reports'} & set(source))
         else:_need(not {'input_manifest','input_sha256','input_directory'} & set(source))
-        for key in ('tables','datasets','derived_metrics','symbols','products'):
+        for key in ('tables','datasets','derived_metrics','symbols','groups','products'):
             if key in source:
                 _need(type(source[key]) is list and 1<=len(source[key])<=128
                     and all(type(item) is str and 0<len(item)<=100 for item in source[key])

@@ -50,7 +50,10 @@ def comparison_model(tables, datasets, definitions, config):
                 activity[day]=None;prior=[];previous_unit=unit;continue
             if unit!=previous_unit:prior=[]
             previous_unit=unit
-            volume=row['provider_volume']; activity[day]=volume/statistics.mean(prior[-20:]) if len(prior)>=20 and statistics.mean(prior[-20:])>0 else None
+            volume=row['provider_volume']
+            if volume is None:
+                activity[day]=None;prior=[];continue
+            activity[day]=volume/statistics.mean(prior[-20:]) if len(prior)>=20 and statistics.mean(prior[-20:])>0 else None
             prior.append(volume)
         own_activity[symbol]=activity
     common=sorted(set(markets['sh000001']) & set(markets['hkHSCEI']) & calendars['cn'] & calendars['hk'])
@@ -77,14 +80,24 @@ def market_models(tables, datasets, definitions, config,as_of):
     attach_pcr_context(tables,datasets,definitions,config.get('pcr_underlyings',{}))
     markets={k[7:]:{r['date']:r for r in v} for k,v in tables.items() if k.startswith('market.')}
     for prod,symbol in dict(if_='sh000300',ih='sh000016',ic='sh000905',im='sh000852').items():
-        prod=prod.rstrip('_'); rows=datasets.get('cffex_'+prod,[]); previous=None
+        prod=prod.rstrip('_'); rows=datasets.get('cffex_'+prod,[]); previous=None; saw_gap=False
         for row in rows:
             spot=markets.get(symbol,{}).get(row['date'],{}).get('close')
-            # 期货披露可先于现货；派生列显式为空，后继同日现货抵达再统一重算。
+            front=row.get('front_close')
+            # 期货披露可先于现货，备用源亦可仅含持仓与结算价；缺近月收盘时不臆造基差或换月事件。
+            has_basis=front is not None and spot is not None and spot>0
             row.update(spot_close=spot,
-                basis_points=row['front_close']-spot if spot is not None else None,
-                basis_pct=(row['front_close']/spot-1)*100 if spot is not None else None)
-            row['roll_changed']=float(previous is not None and previous!=row['front_contract']); previous=row['front_contract']
+                basis_points=front-spot if has_basis else None,
+                basis_pct=(front/spot-1)*100 if has_basis else None)
+            contract=row.get('front_contract')
+            if contract is not None:
+                row['roll_changed']=float(previous!=contract) if previous is not None else (None if saw_gap else 0.0)
+                previous=contract
+                saw_gap=False
+            else:
+                row['roll_changed']=None
+                previous=None
+                saw_gap=True
         if rows: datasets['basis_'+prod]=[dict(r) for r in rows]
         if rows and 'basis_'+prod in definitions:
             definitions['basis_'+prod]['field_schema']['sse_reference']=dict(label='上证指数',unit='指数点',missing='同日来源缺失时为null')
@@ -102,13 +115,14 @@ def market_models(tables, datasets, definitions, config,as_of):
         system_dates=sorted(set(markets.get('sh000001',{})) & set(markets.get('hkHSTECH',{})) & set(markets.get('hkHSI',{})))
         system_dates=[d for d in system_dates if d>=base and d not in config.get('closed_dates',{}).get('hk',[])]
         if system_dates:
-            a=[markets['sh000001'][d]['close'] for d in system_dates]; h=[markets['hkHSTECH'][d]['close'] for d in system_dates]; v=[markets['hkHSTECH'][d]['provider_volume'] for d in system_dates]
+            a=[markets['sh000001'][d]['close'] for d in system_dates]; h=[markets['hkHSTECH'][d]['close'] for d in system_dates]
+            v=[None if markets['hkHSTECH'][d].get('provider_volume_unit')=='unknown' else markets['hkHSTECH'][d]['provider_volume'] for d in system_dates]
             ra=[None]+[math.log(a[i]/a[i-1]) for i in range(1,len(a))]; rh=[None]+[math.log(h[i]/h[i-1]) for i in range(1,len(h))]
             ve=ema(v,20); pressure=[]; repair=[]
             for i in range(len(a)):
                 if i<21: pressure.append(None); repair.append(None); continue
                 sh=statistics.pstdev(rh[i-20:i]); sd=statistics.pstdev([rh[j]-ra[j] for j in range(i-20,i)])
-                h5=math.log(h[i]/h[i-5]); a5=math.log(a[i]/a[i-5]); q=v[i]/ve[i-1] if ve[i-1]>0 else None
+                h5=math.log(h[i]/h[i-5]); a5=math.log(a[i]/a[i-5]); q=v[i]/ve[i-1] if v[i] is not None and ve[i-1] is not None and ve[i-1]>0 else None
                 pressure.append(max(0,-h5/(sh*math.sqrt(5)))*q if sh>1e-10 and q is not None else None)
                 repair.append(max(0,(h5-a5)/(sd*math.sqrt(5)))*q*int(a[i]<statistics.mean(a[i-20:i])) if sd>1e-10 and q is not None else None)
             old={r['date']:r for r in datasets['system_c.research']}; smoothed=ema(pressure,5); repaired=ema(repair,5)

@@ -38,3 +38,10 @@ it('指数日线缺失直接说明来源缺口和保留原值',()=>{
   expect(failureLabel('market_volume_unit_unknown')).toContain('尚未确认成交量单位')
   expect(failureLabel('other')).not.toContain('错误码')
 })
+
+it('蚂蚁指数与宏观备用源标签和错误提示使用中文',()=>{
+  expect(sourceLabel('ant.indices')).toBe('蚂蚁金融数据 · 核心指数日线备用源')
+  expect(sourceLabel('ant.macro')).toBe('蚂蚁金融数据 · 宏观与衍生品备用源')
+  expect(failureLabel('ant_indices_credentials_invalid')).toContain('指数备用源凭证缺失或无效')
+  expect(failureLabel('ant_macro_history_incomplete')).toContain('仍有缺口')
+})

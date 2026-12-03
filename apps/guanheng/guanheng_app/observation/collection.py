@@ -35,7 +35,7 @@ from .nfra_source import history as nfra_history
 from . import legulegu_gdp
 from . import institution_reports, bond_mtm, shareholder_source
 from . import market_structure, market_structure_source
-from . import ant_bse_pb, etf_flow, wt_margin_summary, wt_shenwan_source, wt_shsz_pb
+from . import ant_bse_pb, ant_indices, ant_macro, etf_flow, wt_margin_summary, wt_shenwan_source, wt_shsz_pb
 from .collection_config import WT_DERIVED
 from .data_repair import WT_SOURCES
 from .gov10y_source import TABLE as GOV10Y_TABLE, WT_KIND as WT_GOV10Y
@@ -56,11 +56,12 @@ def refresh(reader,config,*,as_of,deadline,source_ids=None,window_key=None,now=N
     调用者提供原绝对D与已准入配置。外部SDK在独立受管进程内运行；
     本函数不创建另一线程/队列，不操作策略、账户或真实下撤单。
     """
+    ant_history_kinds=(ant_bse_pb.KIND,ant_indices.KIND,ant_macro.KIND)
     if history_start is not None:
         allowed={source['id']:source['history_from']
-                 if source['kind']==ant_bse_pb.KIND else market_structure_source.FIRST_DAY
+                 if source['kind'] in ant_history_kinds else market_structure_source.FIRST_DAY
                  for source in config['sources'] if source['kind'] in (
-                     market_structure_source.CSI_KIND,market_structure_source.STOCK_KIND,ant_bse_pb.KIND)}
+                     market_structure_source.CSI_KIND,market_structure_source.STOCK_KIND,*ant_history_kinds)}
         if (window_key or not source_ids or set(source_ids)-set(allowed)
                 or not max(allowed[source] for source in source_ids)<=history_start<=as_of
                 or date.fromisoformat(history_start).isoformat()!=history_start):
@@ -139,6 +140,20 @@ def _refresh(reader,config,*,as_of,deadline,source_ids,window_key,attempt,cancel
             datasets.setdefault(breaknet.METRIC, [])
         tables={key:[dict(row) for row in reader.rows(value)] for key,value in manifest.get('source_tables',{}).items()}
         table_parents=copy.deepcopy(manifest.get('source_table_parents',{}))
+        # 主源游标仅依据真实主源数据推进，先移除上次可重算的蚂蚁宏观叠加行。
+        prior_macro_overlay={k:set(v) for k,v in manifest.get('ant_macro_overlay_dates',{}).items() if v}
+        macro_lf_cutoff=min(as_of,closed_day_cutoff(cutoff))
+        preserved_macro_overlay={}
+        for key,skip in prior_macro_overlay.items():
+            if key in datasets and skip:
+                skip_now={d for d in skip if ant_macro.overlay_reapplicable(key,d,macro_lf_cutoff)}
+                keep_later=skip-skip_now
+                if skip_now:
+                    datasets[key]=[row for row in datasets[key] if row['date'] not in skip_now]
+                if keep_later:
+                    existing_later={row['date'] for row in datasets[key]} & keep_later
+                    if existing_later:
+                        preserved_macro_overlay[key]=existing_later
     except Exception as exc:
         return _failed_run(reader,run,exc,deadline,cancelled)
     for source in config['sources']:
@@ -169,7 +184,7 @@ def _refresh(reader,config,*,as_of,deadline,source_ids,window_key,attempt,cancel
                 latest=(date.fromisoformat(effective)-timedelta(days=source['overlap_days'])).isoformat()
                 start=max(repair_history_start or latest,source['history_from'],calendar['coverage_start'])
                 end=min(effective,(date.fromisoformat(start)+timedelta(days=config['max_days_per_batch']-1)).isoformat())
-            if source['kind']==ant_bse_pb.KIND:
+            if source['kind'] in (ant_bse_pb.KIND,ant_indices.KIND,ant_macro.KIND):
                 calendar=config['models']['calendars']['cn']
                 effective=min(effective,as_of,closed_day_cutoff(policy_clock))
                 start=max(history_start or (start if existing else source['history_from']),
@@ -278,6 +293,24 @@ def _refresh(reader,config,*,as_of,deadline,source_ids,window_key,attempt,cancel
                 days=[row['date'] for row in sessions if row['is_open'] and start<=row['date']<=end]
                 rows,backup_missing=ant_bse_pb.collect(fetch,source,days,tables.get(ant_bse_pb.TABLE,()))
                 updates={ant_bse_pb.TABLE:rows} if rows else {}
+            elif source['kind']==ant_indices.KIND:
+                cn_sessions,_=official_calendar(calendar,check=budget.remaining)
+                cn_days=[row['date'] for row in cn_sessions if row['is_open'] and start<=row['date']<=end]
+                hk_days=[]
+                if any(ant_indices.is_hk(s) for s in source['symbols']):
+                    hk_sessions,_=official_calendar(config['models']['calendars']['hk'],check=budget.remaining)
+                    hk_days=[row['date'] for row in hk_sessions if row['is_open'] and start<=row['date']<=end]
+                rows,backup_missing=ant_indices.collect(fetch,source,cn_days,hk_days,tables.get(ant_indices.TABLE,()))
+                updates={ant_indices.TABLE:rows} if rows else {}
+            elif source['kind']==ant_macro.KIND:
+                cn_sessions,_=official_calendar(calendar,check=budget.remaining)
+                cn_days=[row['date'] for row in cn_sessions if row['is_open'] and start<=row['date']<=end]
+                rows,backup_missing=ant_macro.collect(
+                    fetch,source,cn_days,tables.get(ant_macro.TABLE,()),
+                    low_freq_start=start,low_freq_end=end,
+                    strict_low_freq_floor=history_start is not None,
+                )
+                updates={ant_macro.TABLE:rows} if rows else {}
             else:updates=PARSERS[source['kind']](fetch,source,start,end)
             allowed=set(source.get('tables',[]))|set(source.get('datasets',[]))
             if breaknet.METRIC in source.get('derived_metrics', []):allowed.add(breaknet.METRIC)
@@ -359,6 +392,10 @@ def _refresh(reader,config,*,as_of,deadline,source_ids,window_key,attempt,cancel
             if etf_incomplete:receipt['error_code']='wt_history_incomplete'
             if source['kind']==ant_bse_pb.KIND and backup_missing:
                 receipt.update(status='partial',error_code='ant_pb_history_incomplete')
+            if source['kind']==ant_indices.KIND and backup_missing:
+                receipt.update(status='partial',error_code='ant_indices_history_incomplete')
+            if source['kind']==ant_macro.KIND and backup_missing:
+                receipt.update(status='partial',error_code='ant_macro_history_incomplete')
             if source['kind'] in WT_DERIVED:
                 derived=WT_DERIVED[source['kind']]
                 rows=updates.get(derived.METRIC,())
@@ -431,33 +468,73 @@ def _refresh(reader,config,*,as_of,deadline,source_ids,window_key,attempt,cancel
     try:
         finalization.remaining();admit_calendars(reader.objects,candidate,tables,config['models'])
         table_parents.update({key:value for key,value in candidate.get('source_table_parents',{}).items() if key.endswith('_official_calendar')})
-        market_models(tables,datasets,definitions,config['models'],as_of)
-        spread_and_bond(tables,datasets,config['models']);attach_sse_reference(tables,datasets)
-        bond_mtm.extend(tables,datasets,check=finalization.remaining)
-        if bond_mtm.TABLE in tables and bond_mtm.METRIC in definitions:
+        ant_index_tables=set(); ant_macro_tables=set()
+        effective_tables=ant_macro.overlay_tables(
+            ant_indices.overlay_tables(tables,changed=ant_index_tables),
+            changed=ant_macro_tables,low_freq_end=macro_lf_cutoff,
+        )
+        observed_before_gdp={r['date'] for r in datasets.get('valuation_marketcap_gdp_observed',())}
+        overlaid_macro=ant_macro.overlay_datasets(tables,datasets,effective_tables,low_freq_end=macro_lf_cutoff)
+        if 'valuation_marketcap_gdp_monthly' in overlaid_macro and 'valuation_marketcap_gdp_observed' in datasets:
+            obs_added=overlaid_macro['valuation_marketcap_gdp_monthly']-observed_before_gdp
+            if obs_added:
+                overlaid_macro.setdefault('valuation_marketcap_gdp_observed',set()).update(obs_added)
+        market_models(effective_tables,datasets,definitions,config['models'],as_of)
+        spread_and_bond(effective_tables,datasets,config['models']);attach_sse_reference(effective_tables,datasets)
+        bond_mtm.extend(effective_tables,datasets,check=finalization.remaining)
+        if bond_mtm.TABLE in effective_tables and bond_mtm.METRIC in definitions:
             bond_mtm.update_definition(definitions[bond_mtm.METRIC])
         mapping=config['models'].get('daily_context',{})
         if 'valuation_marketcap_gdp_observed' in datasets:
-            datasets['valuation_marketcap_gdp_observed']=merge(datasets['valuation_marketcap_gdp_observed'],datasets.get('valuation_marketcap_gdp_monthly',[]))[0]
-        rebase_gdp_dependencies(tables,datasets);attach_daily_context(tables,datasets,definitions,mapping)
+            skip_backup=(overlaid_macro.get('valuation_marketcap_gdp_monthly',set()) | preserved_macro_overlay.get('valuation_marketcap_gdp_monthly',set())) & observed_before_gdp
+            monthly_for_obs=[r for r in datasets.get('valuation_marketcap_gdp_monthly',[]) if r['date'] not in skip_backup]
+            datasets['valuation_marketcap_gdp_observed']=merge(datasets['valuation_marketcap_gdp_observed'],monthly_for_obs)[0]
+        rebase_gdp_dependencies(effective_tables,datasets);attach_daily_context(effective_tables,datasets,definitions,mapping)
         financial_models.refresh_ranks(datasets,check=finalization.remaining)
-        attach_trends(datasets,definitions,tables,check=finalization.remaining)
-        attach_benchmark(datasets,definitions,tables)
+        attach_trends(datasets,definitions,effective_tables,check=finalization.remaining)
+        attach_benchmark(datasets,definitions,effective_tables)
         if breaknet.METRIC in datasets:
-            datasets[breaknet.METRIC] = breaknet.calendar_rows(datasets[breaknet.METRIC], tables['source.cn_official_calendar'])
+            datasets[breaknet.METRIC] = breaknet.calendar_rows(datasets[breaknet.METRIC], effective_tables['source.cn_official_calendar'])
             breaknet.update_history(definitions[breaknet.METRIC], datasets[breaknet.METRIC])
-        structure_inputs=market_structure.derive(tables,datasets,definitions,check=finalization.remaining)
-        margin_rows=tables.get(wt_margin_summary.TABLE, [])
+        structure_inputs=market_structure.derive(effective_tables,datasets,definitions,check=finalization.remaining)
+        margin_rows=effective_tables.get(wt_margin_summary.TABLE, [])
         if margin_rows and 'leverage_margin' in datasets:
             datasets['leverage_margin']=merge(datasets['leverage_margin'],margin_rows)[0]
         for row in datasets.get('leverage_margin',[]):
             if row.get('fin_buy') is not None and row.get('fin_repay') is not None:row['fin_net_arithmetic']=row['fin_buy']-row['fin_repay']
         if 'leverage_margin' in datasets:datasets['margin.short']=[dict(r) for r in datasets['leverage_margin']]
+        ant_indices_receipt=next((r for r in receipts if r['source_id']==ant_indices.SOURCE_ID and r['status']!='failed'),None)
+        ant_macro_receipt=next((r for r in receipts if r['source_id']==ant_macro.SOURCE_ID and r['status']!='failed'),None)
         for key in sorted(datasets,key=lambda name:bool(definitions[name].get('input_metrics'))):
             rows=datasets[key]
             if key not in manifest['datasets'] and not rows:continue
             finalization.remaining();definition=definitions[key]
             relevant=[r for r in receipts if any(s['id']==r['source_id'] and key in s.get('datasets',[])+s.get('derived_metrics',[])+s.get('tables',[]) for s in config['sources'])]
+            used_ant_indices=bool(ant_index_tables) and (
+                (key in mapping and 'market.'+mapping[key]['symbol'] in ant_index_tables)
+                or (key in structure_inputs and bool(set(structure_inputs[key]) & ant_index_tables))
+                or (key==bond_mtm.METRIC and bool({'source.csi_all','market.sh000001'} & ant_index_tables))
+                or (key in ('spread_sw','pb_shsz_daily','pb_all','pb_sw_daily','cffex_if','cffex_ih','cffex_ic','cffex_im','basis_if','basis_ih','basis_ic','basis_im') and 'market.sh000001' in ant_index_tables)
+                or (key=='bond.erp_rank756' and bool({'market.sh000001','market.sh000300','source.csi_all'} & ant_index_tables))
+                or (key in (*wt_shenwan_source.DATASETS,'csi300_daily.reference') and 'market.sh000300' in ant_index_tables)
+                or (key=='system_c.research' and bool({'market.sh000001','market.hkHSTECH','market.hkHSI'} & ant_index_tables))
+                or (key=='crossmarket.hk_a' and bool({'market.sh000001','market.hkHSCEI','market.hkHSI','market.hkHSTECH'} & ant_index_tables))
+                or (key in ('system_c.weekly.oversold','system_c.weekly.pressure') and bool({'market.sh000001','market.hkHSI','market.hkHSTECH'} & ant_index_tables))
+                or (key=='breadth.trend' and bool({'market.sh000300','market.sh000905','market.sh000852'} & ant_index_tables))
+                or (key in ('basis_if','cffex_if') and 'market.sh000300' in ant_index_tables)
+                or (key in ('basis_ih','cffex_ih') and 'market.sh000016' in ant_index_tables)
+                or (key in ('basis_ic','cffex_ic') and 'market.sh000905' in ant_index_tables)
+                or (key in ('basis_im','cffex_im') and 'market.sh000852' in ant_index_tables)
+            )
+            used_ant_macro=(
+                key in overlaid_macro
+                or (key in ('spread_sw','bond.erp_rank756') and 'source.gov10y' in ant_macro_tables)
+                or (key in ('basis_if','basis_ih','basis_ic','basis_im') and ('cffex_'+key[6:]) in overlaid_macro)
+            )
+            if used_ant_indices and ant_indices_receipt is not None and ant_indices_receipt not in relevant:
+                relevant.append(ant_indices_receipt)
+            if used_ant_macro and ant_macro_receipt is not None and ant_macro_receipt not in relevant:
+                relevant.append(ant_macro_receipt)
             if relevant:definition['freshness']=dict(last_checked_at=run['completed_at'],source_results=relevant,loaded_end=rows[-1]['date'] if rows else None)
             if definition['board'] in (etf_flow.BOARD,etf_flow.CAP_BOARD):
                 available=[row['date'] for row in rows if row[definition['primary_field']] is not None]
@@ -473,42 +550,61 @@ def _refresh(reader,config,*,as_of,deadline,source_ids,window_key,attempt,cancel
                     source['kind'] in ('pbc_custody','wealth_allocation','citic_broker')
                     and key in source.get('datasets',[]) for source in config['sources']):
                 institution_reports.update_definition(key,definition,rows,relevant,run['completed_at'])
-            if key==bond_mtm.METRIC and bond_mtm.TABLE in tables and relevant:
+            if key==bond_mtm.METRIC and bond_mtm.TABLE in effective_tables and relevant:
                 institution_reports.update_definition(key,definition,rows,relevant,run['completed_at'])
             old=manifest['datasets'].get(key,dict(parents=[]))
             universe_table=definition.get('universe_table')
-            if universe_table in tables:
-                definition['universe_version']=reader.objects.put(parquet_bytes(tables[universe_table]),kind='standard')
+            if universe_table in effective_tables:
+                definition['universe_version']=reader.objects.put(parquet_bytes(effective_tables[universe_table]),kind='standard')
             context_parents=table_parents.get('market.'+mapping[key]['symbol'],[]) if key in mapping else []
             if key in ('spread_sw', 'bond.erp_rank756'):
                 context_parents=[*context_parents,*table_parents.get(GOV10Y_TABLE, []),
                                  *table_parents.get(WT_GOV10Y_TABLE, [])]
             if key in (*wt_shenwan_source.DATASETS,'bond.erp_rank756','system_c.research'):
                 context_parents=[*context_parents,*table_parents.get(wt_shenwan_source.TABLE, [])]
-            if key in wt_margin_summary.DATASETS and wt_margin_summary.TABLE in tables:
+            if key in wt_margin_summary.DATASETS and wt_margin_summary.TABLE in effective_tables:
                 context_parents=[*context_parents,*table_parents.get(wt_margin_summary.TABLE, [])]
             if key==wt_shsz_pb.METRIC:
                 context_parents=[*context_parents,*table_parents.get(wt_shsz_pb.TABLE, [])]
             if key in wt_shsz_pb.FULL_DATASETS and key!=wt_shsz_pb.METRIC:
                 context_parents=[*context_parents,*table_parents.get(wt_shsz_pb.BREADTH_TABLE, [])]
             if key in structure_inputs:
-                context_parents=[reader.objects.put(parquet_bytes(tables[name]),kind='standard')
+                context_parents=[reader.objects.put(parquet_bytes(effective_tables[name]),kind='standard')
                                  for name in structure_inputs[key]]
             for derived in WT_DERIVED.values():
                 if key==derived.METRIC:
-                    context_parents.extend(reader.objects.put(parquet_bytes(tables[name]),kind='standard')
-                        for name in getattr(derived,'SOURCE_TABLES',()) if name in tables)
-            if key==bond_mtm.METRIC and bond_mtm.TABLE in tables:
+                    context_parents.extend(reader.objects.put(parquet_bytes(effective_tables[name]),kind='standard')
+                        for name in getattr(derived,'SOURCE_TABLES',()) if name in effective_tables)
+            if key==bond_mtm.METRIC and bond_mtm.TABLE in effective_tables:
                 context_parents=[*context_parents,*[parent for name in
                     (bond_mtm.TABLE,'source.csi_all','market.sh000001') for parent in table_parents.get(name,[])]]
             if key==shareholder_source.METRIC and any(r['status']=='success' for r in relevant):
                 context_parents=[*context_parents,*[parent for name in shareholder_source.INDEX_TABLES.values()
                     for parent in table_parents.get(name,[])]]
+            if used_ant_indices:
+                context_parents=[*context_parents,*table_parents.get(ant_indices.TABLE,[])]
+            if used_ant_macro:
+                context_parents=[*context_parents,*table_parents.get(ant_macro.TABLE,[])]
             input_parents=[candidate['datasets'][name]['partition'] for name in definition.get('input_metrics',[])]
             # 只登记直接前代和本轮输入；递归历史由原不可变快照持有，避免每轮复制历史图。
             candidate['datasets'][key]=admit_dataset(reader.objects,definition,rows,[*([old['partition']] if 'partition' in old else []),*context_parents,*input_parents,
                 *[r['source_manifest'] for r in relevant if r.get('source_manifest')]])
         candidate['source_tables']={key:reader.objects.put(parquet_bytes(rows),kind='standard') for key,rows in tables.items()}
+        combined_overlay={}
+        for k in set(overlaid_macro)|set(preserved_macro_overlay):
+            dates=sorted(overlaid_macro.get(k,set())|preserved_macro_overlay.get(k,set()))
+            if dates:combined_overlay[k]=dates
+        if combined_overlay:candidate['ant_macro_overlay_dates']=combined_overlay
+        else:candidate.pop('ant_macro_overlay_dates',None)
+        for stale_key in (
+            'source_cursor','ant_source_cursor','ant_checked_ends','ant_indices_retry',
+            'ant_macro_retry_days','ant_macro_retry_cursor','ant_macro_retry_isolate_until',
+            'ant_macro_tail_cursor','ant_macro_tail_isolate_until','ant_macro_lf_cursor',
+            'ant_macro_phase_cursor','ant_macro_daily_group_queue','ant_macro_retry_group_queue',
+            'ant_macro_hist_state','ant_macro_gap_turns','ant_macro_gap_cursors',
+            'ant_macro_gap_isolates','ant_macro_gap_sym_cursors','ant_macro_tail_sym_cursors',
+        ):
+            candidate.pop(stale_key,None)
         attach_boards(candidate,candidate['datasets'])
         financial_models.attach_boards(candidate,candidate['datasets'])
         executive_models.attach_boards(candidate,candidate['datasets'])

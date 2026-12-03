@@ -17,7 +17,9 @@ def continue_weekly(markets,datasets,definitions,ema,as_of):
             observed=date.fromisoformat(day);monday=(observed-timedelta(days=observed.weekday())).isoformat()
             if monday<coverage_start or date.fromisoformat(monday)+timedelta(days=4)>end:continue
             found=grouped[symbol].setdefault(monday,dict(date=day,open=bar['open'],close=bar['close'],high=bar['high'],low=bar['low'],provider_volume=0))
-            found.update(date=day,close=bar['close'],high=max(found['high'],bar['high']),low=min(found['low'],bar['low']),provider_volume=found['provider_volume']+bar['provider_volume'])
+            vol=None if bar.get('provider_volume') is None or bar.get('provider_volume_unit')=='unknown' else bar['provider_volume']
+            weekly_vol=None if found['provider_volume'] is None or vol is None else found['provider_volume']+vol
+            found.update(date=day,close=bar['close'],high=max(found['high'],bar['high']),low=min(found['low'],bar['low']),provider_volume=weekly_vol)
     common=set(grouped['sh000001'])&set(grouped['hkHSI'])&set(grouped['hkHSTECH'])
     if not common:return
     for week in sorted(common):
@@ -29,7 +31,8 @@ def continue_weekly(markets,datasets,definitions,ema,as_of):
     returns=[None]+[math.log(t[i]/t[i-1]) for i in range(1,len(t))];raw=[None]*len(t)
     for i in range(21,len(t)):
         sd=statistics.pstdev(returns[i-20:i])
-        if sd>1e-10 and volume[i-1]>0:raw[i]=max(0,-math.log(t[i]/t[i-5])/(sd*math.sqrt(5)))*v[i]/volume[i-1]
+        if sd>1e-10 and v[i] is not None and volume[i-1] is not None and volume[i-1]>0:
+            raw[i]=max(0,-math.log(t[i]/t[i-5])/(sd*math.sqrt(5)))*v[i]/volume[i-1]
     pressure=ema(raw,5)
     for i,row in enumerate(rows):
         row.update(oversold=oversold[i],pressure=pressure[i])

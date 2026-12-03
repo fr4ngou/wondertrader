@@ -133,14 +133,14 @@ class Fetcher:
             raise SourceFailure('source_public_form_invalid')
         return self._read('POST', url, form=form, referer=referer, session_handoff=session_handoff)
 
-    def post_private_query(self, url, payload, *, observation_date=None, ant_api_key=None):
+    def post_private_query(self, url, payload, *, observation_date=None, ant_api_key=None, ant_error_code='ant_pb_credentials_invalid'):
         """只读供应商 JSON 查询，认证正文只交给当前 HTTPS 请求，不进入原件记录。"""
         if urlsplit(url).scheme != 'https':
             raise SourceFailure('source_private_query_requires_https')
         if ant_api_key is not None:
             from .ant_bse_pb import URL
             if url != URL or not 1 <= len(ant_api_key) <= 256 or not all(33 <= ord(c) <= 126 for c in ant_api_key):
-                raise SourceFailure('ant_pb_credentials_invalid')
+                raise SourceFailure(ant_error_code)
         return self._read('POST', url, private_payload=payload, observation_date=observation_date,
                           ant_api_key=ant_api_key)
 

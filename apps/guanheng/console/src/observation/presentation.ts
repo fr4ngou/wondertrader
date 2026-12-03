@@ -43,6 +43,8 @@ const statuses: Record<string,string> = {
 }
 const sources: Record<string,string> = {
   'ant.bse.pb': '蚂蚁金融数据 · 北交所历史 PB 备用源',
+  'ant.indices': '蚂蚁金融数据 · 核心指数日线备用源',
+  'ant.macro': '蚂蚁金融数据 · 宏观与衍生品备用源',
   'ashare-public-day':'沪深北日终广度与换手',
   'wondertrader.indices':'统一行情指数',
   'qmt.t2108':'40期均线股票覆盖',
@@ -114,6 +116,12 @@ export function failureLabel(code?:string) {
   if (code === 'ant_pb_credentials_missing' || code === 'ant_pb_credentials_invalid') return '观察更新进程的蚂蚁 API 凭证缺失或无效'
   if (code === 'ant_pb_history_incomplete') return '部分已登记证券的历史 PB 仍有缺口'
   if (code === 'ant_pb_response_invalid') return '蚂蚁返回的证券、日期或字段校验失败'
+  if (code === 'ant_indices_credentials_missing' || code === 'ant_indices_credentials_invalid') return '观察更新进程的蚂蚁指数备用源凭证缺失或无效'
+  if (code === 'ant_indices_history_incomplete') return '部分已登记指数的备用日线仍有缺口'
+  if (code === 'ant_indices_response_invalid') return '蚂蚁返回的指数日线标的、日期或字段校验失败'
+  if (code === 'ant_macro_credentials_missing' || code === 'ant_macro_credentials_invalid') return '观察更新进程的蚂蚁宏观备用源凭证缺失或无效'
+  if (code === 'ant_macro_history_incomplete') return '部分已登记宏观或衍生品指标仍有缺口'
+  if (code === 'ant_macro_response_invalid') return '蚂蚁返回的宏观指标编码、日期或数值校验失败'
   if (code === 't2108_no_qualified_observations') return '本批尚无同日且满40期有效前复权收盘的股票，保留原指标'
   if (code === 't2108_source_not_closed') return '日线闭合时间尚未核实，本批暂未接纳'
   if (code === 't2108_ready_not_available') return '所需交易日的40期均线原件尚未到达，继续显示原数据'

@@ -7,6 +7,7 @@ from .source_fetch import SourceFailure
 from .contracts import ObservationError
 from .ashare_public import capture_due
 from .data_repair import repair
+from . import ant_indices, ant_macro
 from .ant_bse_pb import KIND as ANT_BSE_PB
 
 CONTROL_BUDGET_ERRORS={'collection_stopped','collection_timeout','observation_stopped','observation_timeout'}
@@ -44,11 +45,15 @@ def run(reader,config,stop,*,now=lambda:datetime.now(timezone.utc),clock=monoton
 def _run(reader,config,stop,lease,now,clock,fetcher_factory,market_client_factory,on_ready):
     reader.snapshot()
     backup_enabled=any(source['kind']==ANT_BSE_PB for source in config.get('sources', ()))
+    indices_enabled=any(source['kind']==ant_indices.KIND for source in config.get('sources', ()))
+    macro_enabled=any(source['kind']==ant_macro.KIND for source in config.get('sources', ()))
     def observe(phase):
         reader.repository.record_scheduler(dict(enabled=phase!='stopped',state='running' if phase!='stopped' else 'stopped',
             phase=phase,last_heartbeat=now().isoformat(),heartbeat_max_age_seconds=config['budget']['seconds']+config['schedule']['poll_seconds'],
             schedule={key:config['schedule'][key] for key in ('timezone','times')},error_code=None,
-            **({'ant_bse_pb_enabled':True} if backup_enabled else {})),lease=lease)
+            ant_bse_pb_enabled=backup_enabled,
+            ant_indices_enabled=indices_enabled,
+            ant_macro_enabled=macro_enabled),lease=lease)
     observe('waiting')
     try:
         if on_ready is not None:on_ready()

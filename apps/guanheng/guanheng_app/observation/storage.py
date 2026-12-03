@@ -474,8 +474,9 @@ class SnapshotRepository:
     @staticmethod
     def _scheduler_fields(status):
         fields={'enabled','state','phase','last_heartbeat','heartbeat_max_age_seconds','schedule','error_code'}
-        if (type(status) is not dict or not fields<=set(status)<=fields|{'ant_bse_pb_enabled'}
-                or type(status.get('ant_bse_pb_enabled', False)) is not bool):
+        optional={'ant_bse_pb_enabled','ant_indices_enabled','ant_macro_enabled'}
+        if (type(status) is not dict or not fields<=set(status)<=fields|optional
+                or any(type(status.get(k, False)) is not bool for k in optional)):
             raise ValueError('scheduler fields')
         enabled=status['enabled'];maximum=status['heartbeat_max_age_seconds'];schedule=status['schedule']
         from .schedule_policy import valid_schedule_times

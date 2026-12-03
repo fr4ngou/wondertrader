@@ -239,6 +239,18 @@ it.each([true,false])('从调度状态和发布结果显示北交所 PB 备用�
     :/北交所历史 PB 备用源 · 已启用.*目录未确认采用/)).toBeVisible()
 })
 
+it('从调度状态和发布结果显示中港指数与宏观蚂蚁备用源状态',async()=>{
+  const {query}=await open('/observation/quality')
+  act(()=>query.setQueryData(['observation','updates'], {
+    scheduler:{enabled:true,state:'running',ant_bse_pb_enabled:true,ant_indices_enabled:true,ant_macro_enabled:false},
+    runs:[{status:'partial',completed_at:'2026-12-02T09:00:00Z',sources:[
+      {source_id:'ant.indices',status:'success',loaded_period:'2026-12-02'},
+    ]}],
+  }))
+  expect(await screen.findByText(/中港核心与结构指数备用源 · 已启用.*归档至 2026-12-02/)).toBeVisible()
+  expect(await screen.findByText(/宏观、利率与资金备用源 · 未启用/)).toBeVisible()
+})
+
 it('旧截止保留且明确新末期，用户主动查看最新时保留六个月，部分失败如实显示',async()=>{
   pcrState.newer=true
   await open('/observation?metric=pcr_510050&start=2026-04-16&end=2026-10-16&preset=m6')

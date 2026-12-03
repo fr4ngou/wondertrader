@@ -86,8 +86,12 @@ def calculate(day,quarters,stocks,bonds,common):
         stock_index_base=stocks[base])  # 中证全指季度基准日收盘原值，指数点。
 
 
+def _is_calculated(row):
+    return row.get('anchor_date') is not None and row.get('stock_index_base') is not None
+
+
 def extend(tables,datasets,*,check):
-    """只追加旧尾日之后有完整真实输入的行；独立运行时缺少此表保持原模型。"""
+    """只追加及重算由完整真实输入产出的估计行；早期无基准元数据旧行保持不变。"""
     if TABLE not in tables or METRIC not in datasets:
         return
     stocks={row['date']:row['close'] for row in tables.get('source.csi_all',[])}
@@ -96,22 +100,33 @@ def extend(tables,datasets,*,check):
     quarters=datasets.get('holdings_fund',[])
     reference={row['date']:row['close'] for row in tables.get('market.sh000001',[])}
     old=datasets[METRIC]
-    last=max((row['date'] for row in old),default='2023-01-01')
-    additions=[]
+    by_day={}
+    legacy_days=set()
+    for row in old:
+        day=row['date']
+        if _is_calculated(row):
+            by_day[day]=dict(row)
+        else:
+            by_day[day]=row
+            legacy_days.add(day)
+    max_legacy=max(legacy_days,default=None)
     for day in common:
         check()
-        if day<=last:
+        if day in legacy_days or (max_legacy is not None and day<=max_legacy and day not in by_day):
             continue
+        existing=by_day.get(day)
         value=calculate(day,quarters,stocks,bonds,common)
         if value is None:
             continue
-        additions.append(dict(
+        recomputed=dict(
             date=day,  # 两个真实指数共有的观察日期，不补缺失日。
             reference=reference.get(day),  # 同日上证收盘，指数点；缺失时null。
             csi_all_reference=stocks[day],  # 同日中证全指原收盘，指数点。
             available_at=None,  # 模型历史首次可知时刻未知；45日是独立假定。
-            **value))  # 同一纯公式产出的比例及基准说明；字段语义沿calculate。
-    datasets[METRIC]=[*old,*additions]
+            **value)  # 同一纯公式产出的比例及基准说明；字段语义沿calculate。
+        if existing is None or existing!=recomputed:
+            by_day[day]=recomputed
+    datasets[METRIC]=[by_day[day] for day in sorted(by_day)]
 
 
 def update_definition(definition):

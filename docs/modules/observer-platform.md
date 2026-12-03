@@ -28,3 +28,17 @@
 每次运维读取按 CURRENT 的控制代、实例和配置摘要核对 status，再查询本机运行进程和组件 PID。组内 `services` 逐项给出公开服务名、有效状态、就绪标志、运行进程存活结果和各组件的脱敏问题。故障或未就绪的发布、进程失活、缺少必需 PID、收据无法核实均进入 `faulted_services`；业务仍就绪且仅诊断降级的服务进入 `degraded_services`。两份名单互斥。`counts` 汇总本次总数、就绪、故障和降级数。进程存活只说明这一刻该 PID 存在，行情新鲜度沿行情事实核实。
 
 WT 控制结果中的 `runtime_pid` 来自 status 根字段 `pid`。观衡只公开 `pid_alive`，为 `false` 表示已核实退出，为 `null` 表示缺 PID 或存活未知。宿主内分析窗口沿宿主 PID 核验。组件发布的 `warning_codes` 接受 `output_truncated`、`pipe_read_degraded`、`unrecognized_structured_line`，组内 `issues` 仅返回安全的 `code` 和中文 `label`。只有旧 `error_code` 的发布继续显示原故障。清单中的未知名称显示为“WT 服务”及其序号，状态页按既有 15 秒刷新周期重读，也可手动刷新。
+
+## 市场观察蚂蚁备用源扩展
+
+市场观察（`guanheng_app/observation`）支持以**主源优先、只读叠加**原则配置蚂蚁金融数据备用源（`ant.bse.pb`、`ant.indices`、`ant.macro`）：
+
+- **只读叠加与主源恢复**：`ant.indices`（`kind: ant_indices`）与 `ant.macro`（`kind: ant_macro`）在定稿阶段仅于内存中生成 `effective_tables` 并对主源缺失日期补齐派生数据集（`overlay_tables` / `overlay_datasets`），不改写持久化原源表，兼容主源 `replace_tables` 全量替换策略；主源恢复后自动优先采用主源。
+- **支持范围与映射**：
+  - `ant.indices`：通过 `/api/v1/quote/kline-batch` 按最多 10 标的分组拉取 12 个中港核心与结构指数未复权日线，按 CN/HK 交易日历校验 OHLC 并补充 `market.*`、`source.csi_all` 与 `source.market_structure.*`。
+  - `ant.macro`：通过单次 `macro_query` 按每段 20 指标拉取 8 组 30 个代码，覆盖 `repo_fixing`、`northbound`（百万元折亿元）、`swap_irs`（9 期限）、`gov10y`、`bond.custody`（亿元折万亿元）、`nfra_insurance`、`marketcap_gdp` 与 `cffex`（总持仓与当月结算价，`front_close` 缺失时安全置空）。
+- **无状态幂等补缺与恢复规格**：
+  - `ant.indices`、`ant.macro` 与 `ant.bse.pb` 共享一致的简单时间窗计算：每次运行在配置批窗 `[start, end]` 内比对持久化备份表已有数据，只向蚂蚁接口请求当前仍缺失的标的/日期（或结构正成交额）与已闭合低频报告期；全零缺口则不发起网络请求。
+  - 若多块或双市场/日低频分批执行期间后续批次触及预算上限（`collection_budget_exhausted` / `request_budget_exceeded` / `capture_budget_exceeded` / `decode_budget_exceeded`），已取得的部分批次仍保留入表并按剩余缺失数量记为 `partial`（`ant_indices_history_incomplete` / `ant_macro_history_incomplete`），下次刷新直接重算剩余缺口幂等续补，不持久化复杂多级游标、隔离队列或核销状态机；任何残余旧快照游标字段在发布新快照时一并清理。
+  - 主源叠加恢复继续依赖 `ant_macro_overlay_dates`：每次采集启动前移除可重算的叠加日期行，使主源推进游标时仅见真实主源数据；原持久化 `source_tables` 始终保持主源纯净，待定稿阶段再生成只读 `effective_tables` 并精确登记血缘。
+- **容量限制、状态公开与部署边界**：来源清单上限 41 个（非蚂蚁源 ≤ 38、核心源 ≤ 32，每种蚂蚁备用类型最多 1 个）；调度心跳按配置公开 `ant_bse_pb_enabled`、`ant_indices_enabled`、`ant_macro_enabled`，工作台「更新与数据缺口」页及错误翻译同步展示。该能力全部内聚于观衡应用与观察配置文件，发布或回退仅需重启观衡，不影响 WonderTrader 行情采集或策略交易进程。
