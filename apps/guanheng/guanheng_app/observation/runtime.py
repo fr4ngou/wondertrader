@@ -8,7 +8,7 @@ def build_reader(root):
     """从显式配置的观察根目录创建当前读侧。"""
     if not root:
         raise ObservationError('not_configured', '尚未配置独立市场观察数据', 503)
-    return SimpleObservationReader(SimpleStore(root))
+    return SimpleObservationReader(SimpleStore(root, read_only=True))
 
 
 def build_prepared_reader(root):

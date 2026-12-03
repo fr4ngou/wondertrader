@@ -1,4 +1,4 @@
-"""三个监督器共用的回归场景，使用独立 Windows Job 和合成子进程。"""
+"""两个监督器共用的回归场景，使用独立 Windows Job 和合成子进程。"""
 import importlib
 from importlib.util import module_from_spec, spec_from_file_location
 from io import BytesIO
@@ -38,14 +38,11 @@ while not stop.exists():
 """
 
 
-@pytest.fixture(params=['wt_runtime', 'guanheng', 'observer_read_side'])
+@pytest.fixture(params=['wt_runtime', 'observer_read_side'])
 def supervisor(request, monkeypatch):
     """给读侧安装包单独的模块名，避免和 WT Runtime 的包名冲突。"""
     if request.param == 'wt_runtime':
         return ManagedLocalProcess
-    if request.param == 'guanheng':
-        from guanheng_app.managed_local_process import ManagedLocalProcess as AppSupervisor
-        return AppSupervisor
     package = Path(__file__).resolve().parents[3] / 'packages/observer-read-side/wt_runtime/guanheng_wt_runtime'
     name = '_ws1_observer_read_side'
     spec = spec_from_file_location(name, package / '__init__.py')

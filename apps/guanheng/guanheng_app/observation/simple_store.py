@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+from threading import Lock
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -52,13 +53,17 @@ def _replace(candidate, target):
 class SimpleStore:
     """文件保存数据，SQLite 保存最近状态和单调目录修订号。"""
 
-    def __init__(self, root):
-        """在显式根目录下初始化空存储，现有文件可继续读取。"""
+    def __init__(self, root, *, read_only=False):
+        """刷新器初始化数据库，Web 只打开已发布的结果。"""
         self.root = Path(root)
         self.directory = self.root / 'datasets'
-        self.directory.mkdir(parents=True, exist_ok=True)
         self.database = self.root / 'state.sqlite3'
         self.metadata = self.root / 'catalog_meta.json'
+        self._read_only = read_only
+        self._writer = Lock()
+        if read_only:
+            return
+        self.directory.mkdir(parents=True, exist_ok=True)
         with self._connect() as db:
             db.execute('PRAGMA journal_mode=WAL')
             db.executescript("""
@@ -95,8 +100,20 @@ class SimpleStore:
     @contextmanager
     def _connect(self):
         """每次调用独占连接，退出时提交或回滚并关闭。"""
-        with closing(sqlite3.connect(self.database)) as db, db:
+        database = self.database
+        if self._read_only:
+            if not database.is_file():
+                raise ObservationError('catalog_unavailable', '观察目录尚未初始化，请先迁移或登记数据', 503)
+            database = database.resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(database, uri=self._read_only)) as db, db:
             db.row_factory = sqlite3.Row
+            yield db
+
+    @contextmanager
+    def _write_transaction(self):
+        """一个刷新宿主在进程内排队写入，SQLite 事务覆盖文件切换与提交。"""
+        with self._writer, self._connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             yield db
 
     def _state(self, db, key):
@@ -115,7 +132,7 @@ class SimpleStore:
 
     def set_state(self, key, value):
         """写入命名小状态，供任务或调度状态使用。"""
-        with self._connect() as db:
+        with self._write_transaction() as db:
             self._save_state(db, key, value, utc_now())
 
     def catalog_version(self):
@@ -144,8 +161,7 @@ class SimpleStore:
         """独立原子更新目录，保留正在读取的旧文件。"""
         candidate = self.metadata.with_name(f'.{uuid4().hex}.tmp')
         try:
-            with self._connect() as db:
-                db.execute('BEGIN IMMEDIATE')
+            with self._write_transaction() as db:
                 revision, _ = self._state(db, 'catalog_revision')
                 current = self.read_catalog_meta()
                 file_revision = current.get('revision', 0) if current is not None else 0
@@ -207,15 +223,14 @@ class SimpleStore:
         """以 SQLite 写事务排序本表的文件替换与状态更新。"""
         dates = table['date'].to_pylist() if 'date' in table.column_names else []
         latest = max((str(day) for day in dates if day is not None), default=None)
-        with self._connect() as db:
-            db.execute('BEGIN IMMEDIATE')
+        with self._write_transaction() as db:
             db.execute('INSERT OR REPLACE INTO datasets VALUES(?,?,?,?,?)',
                        (dataset_id, latest, table.num_rows, now, _dump(table.column_names)))
             _replace(candidate, target)
 
     def record_run(self, task_id, status, started_at, finished_at, duration_sec, dataset_ids, error_summary=None):
         """保存单个任务的最近回执，失败任务不触碰数据集。"""
-        with self._connect() as db:
+        with self._write_transaction() as db:
             db.execute('INSERT OR REPLACE INTO task_runs VALUES(?,?,?,?,?,?,?)',
                        (task_id, status, started_at, finished_at, duration_sec, _dump(dataset_ids), error_summary))
 

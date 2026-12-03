@@ -37,17 +37,17 @@ WT 控制结果中的 `runtime_pid` 来自 status 根字段 `pid`。观衡只公
 
 ## 市场观察存储与运行契约
 
-观衡应用按数据源运行独立刷新任务。WT 日线与补充数据的采集和读取沿用 `integrations/guanheng/obs_compat`，日线轮包直接打包该闭包。
+观衡登记 39 个独立任务，由单进程 `guanheng_app.observation.worker` 并发调度。任务按表直写 Parquet，SQLite 记录数据发布状态与任务回执，目录覆盖 26 个看板、85 个数据集。ETF 净申赎、沪深300 ETF 市值占比、券商热度、IPO 供给和市场结构从公开来源及本地观察数据生成，可在没有 WT 的环境独立运行。WT 自有的日线与补充数据采集沿用 `integrations/guanheng/obs_compat`，观衡的全 A 日线类任务可选读现有日线。
 
 - **目录配置**。观衡使用 `GUANHENG_OBSERVATION_ROOT` 指定观察根目录。任务宿主通过 `simple_config.load_config` 读取 JSON。`data_root` 指定任务读写目录，`wt_daily_root` 可选，指向本地全 A 日线目录。相对路径以配置文件父目录为准。`max_workers` 默认 6，`request_timeout_sec` 默认 20 秒。`tasks` 按任务 ID 提供 `enabled`、`interval_sec`、`timeout_sec`，缺省启用并采用任务声明的间隔和时限。
 - **现有数据迁移**。向 `simple_store.migrate_legacy_root(old_root, new_root)` 提供旧目录和独立的新目录。迁移读取旧目录的当前发布，将数据集和源表 Parquet 写入 `datasets/`，并生成 `catalog_meta.json` 与 `state.sqlite3`。迁移完成后把观衡读取配置指向新目录。
-- **读取契约**。目录修订随目录元数据更新，数据集版本随该表发布更新，客户端原样传回两者。分页游标绑定查询条件、数据集版本和位置。同表版本过期返回 409，其他表更新期间可继续翻页。导出与图表共享字段和日期筛选。参考图使用数据 URL 或根目录内的相对文件。
-- **任务运行**。一个数据目录由一个刷新进程持有，各任务在进程内独立采集并逐表原子发布，已取得的日期先写入，缺失日期保留历史值。采集异常或超时写入各自的 `task_runs`。超时后丢弃迟到结果，采集函数返回时释放线程名额。派生任务读取本地 Parquet，缺少输入时保留已发布结果。蚂蚁备用数据写入独立源表，派生任务优先使用主源。
+- **Web 读取**。独立的 `observer-web.py run --config <Web 配置>` 从一份 JSON 启动前台 Uvicorn，使用 `observation_root` 打开观察库。市场观察读侧以只读方式访问 SQLite 和 Parquet，使用目录修订和数据集发布时间去除读取链路的内容哈希。路径解析限制在配置的根目录内。分页游标绑定查询条件、表版本和位置。同表版本过期返回 409，其他表更新期间可继续翻页。导出与图表共享字段和日期筛选。参考图使用数据 URL 或根目录内的相对文件。
+- **任务运行**。一个数据目录由一个刷新进程持有，各任务在进程内独立采集和编码 Parquet，表发布与任务回执共用排队的 SQLite 写事务。已取得的日期先写入，缺失日期保留历史值。采集异常或超时写入各自的 `task_runs`。超时后丢弃迟到结果，采集函数返回时释放线程名额。派生任务读取本地 Parquet，缺少输入时保留已发布结果。蚂蚁备用数据写入独立源表，派生任务优先使用主源。
 - **更新入口**。执行 `python -B -m guanheng_app.observation.worker --config <任务配置> --daemon`，一个进程按各任务间隔运行。安装后的 `guanheng-observation` 使用同一入口。Ctrl+C 或 SIGTERM 停止派发并等待已运行任务收尾。改用新数据根时可执行 `--migrate-from <旧根> --to <新根>`，然后将 Web 的 `observation_root` 指向新根。
 
 ### 独立任务试跑
 
-命令 `python -B -m guanheng_app.observation.worker --config <任务配置> --once --task <任务ID>` 从配置根创建本地观察库。省略 `--task` 可执行一轮全部启用任务。配置根为空时，初始化 26 个看板与 85 个展示数据集的定义。已有的目录元数据及用户偏好沿用原文件。单个来源成功的日期可先发布，缺失日期保留旧值，同一任务在 `task_runs` 记录 `partial` 和原因。
+命令 `python -B -m guanheng_app.observation.worker --config <任务配置> --once --task <任务ID>` 从配置根创建本地观察库。省略 `--task` 可执行一轮全部启用任务。配置根为空时，初始化 26 个看板与 85 个展示数据集的定义。“待接入”看板可只有目录项。已有的目录元数据及用户偏好沿用原文件。单个来源成功的日期可先发布，缺失日期保留旧值，同一任务在 `task_runs` 记录 `partial` 和原因。
 
 - `start_date`、`end_date` 可指定 ISO 日期区间，缺省按各表最近观察日与最近收盘日续接。 `overlap_days` 默认 7 个自然日，重查游标前的迟到或修订记录。更早缺口可用显式日期补采。
 - `wt_daily_root` 可指向已有全 A 单日 Parquet 目录，文件名为 ISO 交易日加 `.parquet`。普通日线含 `date`、`code`、`close`、`preclose`、`volume`、`turn`、`tradestatus` 等列。T2108 读取明确为前复权收盘的 `qfq_close`。本地缺日时由相关任务发起公开源请求。

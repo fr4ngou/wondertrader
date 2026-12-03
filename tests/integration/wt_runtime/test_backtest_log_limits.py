@@ -7,16 +7,13 @@ import sys
 
 import pytest
 
-from guanheng_app import strategy_host as app_host
 from guanheng_wt_runtime import strategy_host as wt_host
 
 
-@pytest.fixture(params=['wt', 'app', 'observer'])
+@pytest.fixture(params=['wt', 'observer'])
 def host_module(request, monkeypatch):
     if request.param == 'wt':
         return wt_host
-    if request.param == 'app':
-        return app_host
     root = Path(__file__).resolve().parents[3]
     source = root / 'packages/observer-read-side/wt_runtime/guanheng_wt_runtime/strategy_host.py'
     spec = importlib.util.spec_from_file_location('guanheng_wt_runtime.observer_strategy_host_test', source)

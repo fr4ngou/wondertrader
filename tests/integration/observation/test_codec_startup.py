@@ -15,6 +15,8 @@ def test_configured_observation_codec_ready_before_first_request(tmp_path):
     with TestClient(app) as client:
         assert 'pyarrow.parquet' in sys.modules
         assert client.get('/v1/ui/market-observation/catalog').json()['code'] == 'catalog_unavailable'
+        assert not (tmp_path / 'state.sqlite3').exists()
+        assert not (tmp_path / 'datasets').exists()
     assert app.state.shutdown_complete and app.state.reader.live_threads == 0
 
 
