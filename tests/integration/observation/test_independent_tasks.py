@@ -393,3 +393,19 @@ def test_closes_falls_back_to_sina_when_tencent_501_and_eastmoney_disconnect():
     with SimpleHttpClient(transport=httpx.MockTransport(respond)) as client:
         prices = common.closes(client, 'sh510300', '2026-12-02', '2026-12-03', adjusted=False)
     assert prices == {'2026-12-02': 4.151, '2026-12-03': 4.129}
+
+
+def test_write_cached_day_normalizes_mixed_baostock_and_bse_types(tmp_path):
+    """共享缓存写入同时包含 BaoStock 字符串与北交所浮点/整数/空值时统一落盘并可读。"""
+    from guanheng_app.observation.tasks import ashare_daily
+
+    store = SimpleStore(tmp_path)
+    day = '2026-12-03'
+    mixed = [
+        dict(date=day, code='sh.600000', close='10.35', preclose='10.20', volume='532203', amount='5500000.0', turn='0.18', tradestatus='1'),
+        dict(date=day, code='bj.920000', close=11.0, preclose=10.5, volume=100, amount=None, turn=None, tradestatus='1'),
+    ]
+    ashare_daily._write_cached_day(store, day, mixed)
+    loaded = ashare_daily._read_cached_day(store, day)
+    assert [row['code'] for row in loaded] == ['sh.600000', 'bj.920000']
+    assert loaded[1]['close'] == '11.0' and loaded[1]['amount'] == ''

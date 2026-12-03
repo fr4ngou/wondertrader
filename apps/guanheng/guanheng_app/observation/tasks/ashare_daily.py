@@ -71,7 +71,9 @@ def _write_cached_day(store, day, rows):
     target = directory / f'{day}.parquet'
     tmp = directory / f'.{day}.{uuid4().hex}.tmp'
     fields = dict.fromkeys(key for row in rows for key in row)
-    table = pa.Table.from_pylist([{key: row.get(key) for key in fields} for row in rows])
+    table = pa.Table.from_pylist(
+        [{key: ('' if row.get(key) is None else str(row.get(key))) for key in fields} for row in rows]
+    )
     try:
         pq.write_table(table, tmp)
         os.replace(tmp, target)

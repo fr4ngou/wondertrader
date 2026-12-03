@@ -129,20 +129,40 @@ def sina_quotes(http, symbol, first, last):
     return rows
 
 
+def baostock_qfq_quotes(symbol, first, last):
+    """通过 BaoStock 读取单只沪深证券的前复权收盘价，作为第三通道兜底。"""
+    from .stock_pool import bs_batch
+
+    code = f'{symbol[:2]}.{symbol[2:]}'
+    res, err = bs_batch([(code, 'qfq', [code, 'date,close', first, last, 'd', '2'])], 60)
+    if code in err or code not in res:
+        raise ValueError(err.get(code, f'BaoStock 前复权缺少 {code}'))
+    _, bars = res[code]
+    rows = [dict(date=day, close=number(close)) for day, close in bars if first <= day <= last and number(close)]
+    if not rows:
+        raise ValueError(f'BaoStock 前复权 {code} 缺少 {first} 至 {last} 数据')
+    return rows
+
+
 def closes(http, symbol, first, last, *, adjusted=False):
-    """提取可用于估值或收益计算的公开收盘价，腾讯与东财均异常时回退新浪未复权日线。"""
+    """提取可用于估值或收益计算的公开收盘价；腾讯与东财均异常时回退新浪未复权或 BaoStock 前复权。"""
     try:
         rows = quotes(http, symbol, first, last, adjusted=adjusted)
     except (ValueError, KeyError, httpx.HTTPError) as primary:
         try:
             rows = eastmoney_quotes(http, symbol, first, last, adjusted=adjusted)
         except Exception as backup:
-            if adjusted or not symbol.startswith(('sh', 'sz', 'bj')):
-                raise ValueError(f'{primary}；备用源 {backup}') from backup
             try:
-                rows = sina_quotes(http, symbol, first, last)
+                if adjusted and symbol.startswith(('sh', 'sz')):
+                    rows = baostock_qfq_quotes(symbol, first, last)
+                elif not adjusted and symbol.startswith(('sh', 'sz', 'bj')):
+                    rows = sina_quotes(http, symbol, first, last)
+                else:
+                    raise ValueError(f'{primary}；备用源 {backup}') from backup
             except Exception as third:
-                raise ValueError(f'{primary}；东财 {backup}；新浪 {third}') from third
+                if str(third) == f'{primary}；备用源 {backup}':
+                    raise
+                raise ValueError(f'{primary}；东财 {backup}；第三通道 {third}') from third
     return {row['date']: row['close'] for row in rows if row['close'] and row['close'] > 0}
 
 

@@ -153,7 +153,7 @@ def comparison_model(tables, datasets, definitions, config):
                 activity[day]=None;prior=[];previous_unit=unit;continue
             if unit!=previous_unit:prior=[]
             previous_unit=unit
-            volume=row['provider_volume']
+            volume=row.get('provider_volume')
             if volume is None:
                 activity[day]=None;prior=[];continue
             activity[day]=volume/statistics.mean(prior[-20:]) if len(prior)>=20 and statistics.mean(prior[-20:])>0 else None
@@ -169,7 +169,7 @@ def comparison_model(tables, datasets, definitions, config):
             # 同日价格、原量和量窗口属于本日事实；固定基价只决定重定基列。
             # 独立赋值会清除旧快照中已失去本轮资格的量活跃度。
             if value:
-                row.update({prefix+'_close':value['close'],prefix+'_provider_volume':value['provider_volume'],prefix+'_activity':own_activity[symbol].get(day)})
+                row.update({prefix+'_close':value['close'],prefix+'_provider_volume':value.get('provider_volume'),prefix+'_activity':own_activity[symbol].get(day)})
                 if first:row[prefix+'_rebased']=100*value['close']/first['close']
         result.append(row)
     datasets['crossmarket.hk_a']=result
@@ -191,7 +191,7 @@ def market_models(tables, datasets, definitions, config,as_of):
         system_dates=[d for d in system_dates if d>=base and d not in config.get('closed_dates',{}).get('hk',[])]
         if system_dates:
             a=[markets['sh000001'][d]['close'] for d in system_dates]; h=[markets['hkHSTECH'][d]['close'] for d in system_dates]
-            v=[None if markets['hkHSTECH'][d].get('provider_volume_unit')=='unknown' else markets['hkHSTECH'][d]['provider_volume'] for d in system_dates]
+            v=[None if markets['hkHSTECH'][d].get('provider_volume_unit')=='unknown' else markets['hkHSTECH'][d].get('provider_volume') for d in system_dates]
             ra=[None]+[math.log(a[i]/a[i-1]) for i in range(1,len(a))]; rh=[None]+[math.log(h[i]/h[i-1]) for i in range(1,len(h))]
             ve=ema(v,20); pressure=[]; repair=[]
             for i in range(len(a)):
@@ -212,7 +212,7 @@ def market_models(tables, datasets, definitions, config,as_of):
             # Recompute this candidate from its admitted inputs, including revisions.
             # The repository retains the preceding immutable snapshot unchanged.
             for i,day in enumerate(system_dates):
-                old[day]=dict(old.get(day,{}),date=day,pressure=smoothed[i],repair=repaired[i],dual_activity_pressure=dual[i],reference=a[i],hstech_close=h[i],hstech_volume=v[i],a_provider_volume=markets['sh000001'][day]['provider_volume'],a_all_volume_field=broad.get(day),a_all_activity=activities[i],available_at=None)
+                old[day]=dict(old.get(day,{}),date=day,pressure=smoothed[i],repair=repaired[i],dual_activity_pressure=dual[i],reference=a[i],hstech_close=h[i],hstech_volume=v[i],a_provider_volume=markets['sh000001'][day].get('provider_volume'),a_all_volume_field=broad.get(day),a_all_activity=activities[i],available_at=None)
             datasets['system_c.research']=sorted(old.values(),key=lambda r:r['date'])
             definitions['system_c.research']['definition_version']='system-c-revision-consistent/3'
         continue_weekly(markets,datasets,definitions,ema,as_of)
