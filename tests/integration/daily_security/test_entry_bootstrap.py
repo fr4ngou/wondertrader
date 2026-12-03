@@ -14,9 +14,9 @@ class EntryBootstrapTests(unittest.TestCase):
         script = '''
 import sys
 from pathlib import Path
-import integrations.guanheng
 root=Path(sys.argv[1])
-integrations.guanheng.__path__.insert(0,str(root/'integrations/guanheng'))
+# 装载本次检出的 WT 源码，SDK 继续沿隔离解释器的安装路径导入。
+sys.path[:0]=[str(root),str(root/'connectors/qmt_shm/host'),str(root/'connectors/qmt_shm/agent')]
 before=list(sys.path)
 import integrations.guanheng.quote_collection_service
 assert sys.path==before, 'package import changed host search paths'

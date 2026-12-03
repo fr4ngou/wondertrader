@@ -3,7 +3,7 @@ from datetime import date, timedelta
 
 import pytest
 
-from guanheng_app.observation.breadth_trends import attach_benchmark, attach_trends, trend_rows
+from guanheng_app.observation.breadth_trends import attach_benchmark, trend_rows
 from guanheng_app.observation.contracts import ObservationError
 
 
@@ -30,9 +30,7 @@ def test_full_history_seeds_and_cumulative_anchor_are_hand_checkable():
 def test_canonical_calendar_gap_resets_warmup_and_cumulative_origin():
     days, breadth, rana = samples(43)
     del breadth[40]
-    datasets = {'breadth.shsz': breadth, 'rana.shsz': rana}
-    attach_trends(datasets, {}, {'source.cn_calendar': [dict(date=day, is_open=1) for day in days]})
-    row = datasets['msi.shsz'][-2]
+    row = trend_rows(breadth, rana, trading_days=days)[-2]
     assert row['date'] == days[41] and row['msi'] is None
     assert row['warmup_observations'] == 1 and row['seed_start'] == days[41]
     assert row['cumulative_start'] is None

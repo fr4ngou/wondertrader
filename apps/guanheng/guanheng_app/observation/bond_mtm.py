@@ -1,56 +1,14 @@
 """原基金样本45日假定重估续接；不改变已有模型行或推定真实每日持仓。"""
 from bisect import bisect_right
-from datetime import date, datetime, timezone
+from datetime import date
 import math
-import re
-from urllib.parse import urlencode
-from zoneinfo import ZoneInfo
 
-from .source_fetch import SourceFailure
-from .provider_tables import parse_json
+from .source_errors import SourceFailure
 
 INDEX_ID='8a8b2ca0332abed20134ea76d8885831'
 URL='https://yield.chinabond.com.cn/cbweb-mn/indices/singleIndexQuery'
 TABLE='source.chinabond_wealth'
 METRIC='bond.mtm45'
-
-
-def history(fetch,config,start,end):
-    """原新综合/财富/总值公开POST；全历史供季度基准匹配，原请求和总截止继续生效。"""
-    tree=parse_json(fetch.post_readonly('https://yield.chinabond.com.cn/cbweb-mn/indices/queryTree?locale=zh_CN',{'locale':'zh_CN'}))
-    matches=[row for row in tree if row.get('id')==INDEX_ID] if type(tree) is list else []
-    if len(matches)!=1 or matches[0].get('name')!='中债-新综合指数':
-        raise SourceFailure('bond_index_identity')
-    params=dict(indexid=INDEX_ID,qxlxt='00',ltcslx='',zslxt='CFZS',lx='1',locale='')
-    data=parse_json(fetch.post_readonly(config['url']+'?'+urlencode(params),{'locale':''}))
-    if type(data) is not dict:
-        raise SourceFailure('bond_index_schema')
-    if data.get('dqcName')!={'00':'总值'} or data.get('dqcList')!=['00']:
-        raise SourceFailure('bond_index_scope')
-    values=data.get('CFZS_00')
-    if type(values) is not dict or not 1<=len(values)<=20000:
-        raise SourceFailure('bond_index_schema')
-    rows,seen=[],set()
-    for stamp,value in values.items():
-        fetch.budget.remaining()
-        if re.fullmatch(r'\d{13}',stamp) is None or type(value) not in (int,float) or not math.isfinite(value) or not 0<value<100000:
-            raise SourceFailure('bond_index_value')
-        local=datetime.fromtimestamp(int(stamp)/1000,timezone.utc).astimezone(ZoneInfo('Asia/Shanghai'))
-        if (local.hour,local.minute,local.second,local.microsecond)!=(0,0,0,0) or local.date().year<2002:
-            raise SourceFailure('bond_index_timestamp')
-        day=local.date().isoformat()
-        if day in seen:
-            raise SourceFailure('bond_index_duplicate_date')
-        seen.add(day)
-        if day<=end:
-            rows.append(dict(
-                date=day,  # 原毫秒时间戳转上海交易日期；不顺延或补造日期。
-                close=float(value),  # 原中债-新综合财富指数CFZS、总值00，单位指数点。
-                available_at=None))  # 历史首次可知时刻未核实；本轮抓取时间归原Fetcher。
-    if not rows:
-        raise SourceFailure('bond_index_no_observations')
-    fetch.records[-1]['parsed_document']=dict(index_id=INDEX_ID,index_name='中债-新综合指数',indicator='CFZS',term='00',unit='index_points',latest=max(row['date'] for row in rows))
-    return {TABLE:sorted(rows,key=lambda row:row['date'])}
 
 
 def calculate(day,quarters,stocks,bonds,common):

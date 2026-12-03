@@ -1,7 +1,8 @@
 """已安装App的独立观察调度入口；父Job拥有阻塞调用的硬回收。"""
 import argparse
 from datetime import datetime,timezone
-import importlib
+import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -11,10 +12,10 @@ from uuid import UUID,uuid4
 from guanheng_app.managed_local_process import _require,_path,_sha,_read,_json,_inspect
 from guanheng_app.thread_owner import ThreadOwner
 from guanheng_app.observation_process import load_service_configuration
-from guanheng_app.observation.collection_config import load_configuration
-from guanheng_app.observation.runtime import build_legacy_reader as build_reader,market_client_factory
-from guanheng_app.observation.scheduler import run
-from guanheng_app.observation.storage import encode
+from guanheng_app.observation.simple_config import load_config
+from guanheng_app.observation.simple_store import SimpleStore
+from guanheng_app.observation.task_runner import TaskRunner
+from guanheng_app.observation.tasks import build_tasks
 from guanheng_app.observation.contracts import ObservationError
 
 
@@ -71,31 +72,42 @@ def _failure_metadata(error,stage):
     return dict(stage=stage,observed_at=datetime.now(timezone.utc).isoformat(),exceptions=chain)
 
 
-def serve(configuration,expected_sha256,directory,control_id,*,now=lambda:datetime.now(timezone.utc)):
-    """主线程独占调度/采集；now仅为可注入时钟，正式CLI固定系统UTC。"""
+def serve(configuration, expected_sha256, directory, control_id):
+    """保留原进程控制收据，调度由独立来源任务负责。"""
     _require(str(UUID(control_id))==control_id and directory.name==control_id)
     _sha(expected_sha256);stop=None;created=False;error=None;joined=False;stage='configuration';diagnostic=None
     def publish(name,value):
-        raw=encode(value);_require(0<len(raw)<=4096)
+        raw=json.dumps(value,ensure_ascii=False,allow_nan=False).encode('utf-8');_require(0<len(raw)<=4096)
         temporary=directory/(name+'-'+str(uuid4())+'.tmp')
         with temporary.open('xb') as stream:
             _require(stream.write(raw)==len(raw));stream.flush();os.fsync(stream.fileno())
         _inspect(temporary);os.rename(temporary,directory/name)
     try:
         value=load_service_configuration(configuration,expected_sha256)
-        config=load_configuration(value['sources_file'],value['sources_sha256'])
-        importlib.import_module('httpx')
-        if any(s['kind'] in ('baostock','ashare_public') for s in config['sources']):importlib.import_module('baostock')
-        reader=build_reader(value['root'])
-        # control_root由维护人员提供受保护父目录，新实例继承同一ACL；正文不含凭据。
-        _inspect(directory.parent,directory=True);directory.mkdir();created=True
-        stop=StopController(directory,control_id);stop.monitor.start()
-        def ready():
-            publish('ready.json',dict(schema='guanheng.observation-ready.v1',control_id=control_id,pid=os.getpid(),
-                configuration_sha256=expected_sha256,scheduler_ready=True))
-        stage='scheduler'
-        run(reader,config,stop,now=now,on_ready=ready,market_client_factory=market_client_factory())
-        if stop.error or stop.deadline is None:error=stop.error or 'stop_missing'
+        source_path = Path(value['sources_file'])
+        content = source_path.read_bytes()
+        if hashlib.sha256(content).hexdigest() != value['sources_sha256']:
+            raise ObservationError('observation_config_changed', '任务配置身份已变化', 503)
+        config = load_config(source_path, content=content)
+        if config.data_root.resolve() != Path(value['root']).resolve():
+            raise ObservationError('observation_root_mismatch', '任务数据目录与服务声明不一致', 503)
+        store = SimpleStore(config.data_root)
+        with store.refresh_owner():
+            tasks = build_tasks(store, config)
+            # control_root由维护人员提供受保护父目录，新实例继承同一ACL；正文不含凭据。
+            _inspect(directory.parent,directory=True);directory.mkdir();created=True
+            stop=StopController(directory,control_id);stop.monitor.start()
+            def ready():
+                publish('ready.json',dict(schema='guanheng.observation-ready.v1',control_id=control_id,pid=os.getpid(),
+                    configuration_sha256=expected_sha256,scheduler_ready=True))
+            stage='scheduler'
+            runner = TaskRunner(store, config, tasks)
+            try:
+                ready()
+                runner.run_daemon(stop)
+            finally:
+                runner.close(cancel_pending=True)
+            if stop.error or stop.deadline is None:error=stop.error or 'stop_missing'
     except ObservationError as exc:
         error=exc.code;diagnostic=_failure_metadata(exc,stage)
     except BaseException as exc:

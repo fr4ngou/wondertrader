@@ -16,10 +16,7 @@ from integrations.guanheng.market_supplement_store import MarketSupplementStore
 from integrations.guanheng_market_client import MarketProtocolError
 from integrations.guanheng_market_client.supplement_facts import GOV10Y_SCOPE,GOV10Y_YIELD
 from guanheng_qmt_shm.read_retention_client import RetainedReadPending
-from integrations.guanheng.obs_compat.source_fetch import SourceFailure
-from integrations.guanheng.obs_compat.gov10y_source import TABLE,URL
-from guanheng_app.observation.wt_gov10y_source import TABLE as WT_GOV10Y_TABLE, history as read_gov10y
-from guanheng_app.observation.refresh_models import spread_and_bond
+from integrations.guanheng.obs_compat.gov10y_source import URL
 from types import SimpleNamespace
 
 
@@ -191,7 +188,7 @@ def test_margin_purchase_keeps_provider_scope_and_distinct_value(tmp_path):
     finally:store.close()
 
 
-def test_gov10y_published_facts_feed_spread_and_keep_missing_day(tmp_path):
+def test_gov10y_published_facts_keep_missing_day(tmp_path):
     class ChinaBondFetch(FrozenFetch):
         def get(self, url, params, referer):
             assert url == URL
@@ -210,36 +207,12 @@ def test_gov10y_published_facts_feed_spread_and_keep_missing_day(tmp_path):
     fetch = ChinaBondFetch()
     descriptor = collect(tmp_path, targets, fetch, QmtTransport())
     store = MarketSupplementStore(descriptor)
-    identity = '1' * 64
-    requested = []
-
-    class WTClient:
-        def source_market_snapshot_query(self, day):
-            return dict(status={'code': 'Ok'}, data=dict(observation_date=day, snapshot_id=identity,
-                provenance={'supplement_facts_sha256': descriptor['sha256']}))
-
-        def source_supplement_query(self, request):
-            requested.append(request)
-            return dict(status={'code': 'Ok'}, data=store.query(request))
-
     try:
         store.verify_sources()
         found = store.query(query(metric=GOV10Y_YIELD, symbols=[GOV10Y_SCOPE]))
         assert [(row['date'], row['value'], row['unit'], row['source']) for row in found['rows']] == [
             (DAYS[0], '1.72', 'pct', 'ChinaBond')]
         assert [gap['date'] for gap in found['gaps']] == [DAYS[-1]]
-        reader = SimpleNamespace(budget=fetch.budget, timeout=5, records=[], objects=ContentStore(tmp_path/'observer'))
-        tables = read_gov10y(reader, DAYS[0], DAYS[-1], lambda _: WTClient(), snapshot_dates=[DAYS[-1]])
-        assert tables == {WT_GOV10Y_TABLE: [{'date': DAYS[0], 'gov10y_pct': 1.72}]}
-        assert requested == [query(metric=GOV10Y_YIELD, symbols=[GOV10Y_SCOPE])]
-        assert [record['kind'] for record in reader.records] == ['wt_market_snapshot', 'wt_supplement_gov10y']
-        tables[TABLE] = [dict(date=DAYS[0], gov10y_pct=1.5), dict(date=DAYS[-1], gov10y_pct=1.6)]
-        datasets = {'spread_sw': [dict(date=day, pe=10) for day in DAYS]}
-        spread_and_bond(tables, datasets, {})
-        assert datasets['spread_sw'][0]['spread'] == pytest.approx(8.28)
-        assert datasets['spread_sw'][-1]['spread'] == pytest.approx(8.4)
-        assert read_gov10y(reader, DAYS[-1], DAYS[-1], lambda _: WTClient(),
-                           snapshot_dates=[DAYS[-1]]) == {WT_GOV10Y_TABLE: []}
     finally:
         store.close()
 

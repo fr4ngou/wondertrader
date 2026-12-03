@@ -13,7 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/guanheng'))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'market_supplement'))
 from msf_fixture import capture_metadata
-from guanheng_app.observation.storage import ContentStore
+from integrations.guanheng.obs_compat.storage import ContentStore
 
 from integrations.guanheng.market_service import MarketHTTPServer
 from integrations.guanheng.market_snapshot import SnapshotSourceMarket

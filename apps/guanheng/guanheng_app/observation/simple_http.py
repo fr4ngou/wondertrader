@@ -28,11 +28,11 @@ class SimpleHttpClient:
         """释放客户端持有的网络连接。"""
         self.client.close()
 
-    def _get(self, url, **kwargs):
+    def _request(self, method, url, **kwargs):
         """对传输错误、429 和服务端错误最多重试两次。"""
         for attempt in range(3):
             try:
-                response = self.client.get(url, **kwargs)
+                response = self.client.request(method, url, **kwargs)
                 response.raise_for_status()
                 return response
             except httpx.HTTPStatusError as exc:
@@ -45,12 +45,20 @@ class SimpleHttpClient:
 
     def get_bytes(self, url, **kwargs):
         """返回本次响应的原始字节供任务解析。"""
-        return self._get(url, **kwargs).content
+        return self._request("GET", url, **kwargs).content
 
     def get_text(self, url, **kwargs):
         """按响应编码读取文本。"""
-        return self._get(url, **kwargs).text
+        return self._request("GET", url, **kwargs).text
 
     def get_json(self, url, **kwargs):
         """解析本次响应的 JSON。"""
-        return self._get(url, **kwargs).json()
+        return self._request("GET", url, **kwargs).json()
+
+    def post_text(self, url, **kwargs):
+        """提交表单并按响应编码读取文本。"""
+        return self._request('POST', url, **kwargs).text
+
+    def post_json(self, url, **kwargs):
+        """提交请求并解析响应中的 JSON。"""
+        return self._request('POST', url, **kwargs).json()

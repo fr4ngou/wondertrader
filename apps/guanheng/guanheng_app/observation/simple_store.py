@@ -2,7 +2,8 @@
 
 import base64
 from contextlib import closing, contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+import errno
 import json
 import mimetypes
 import os
@@ -14,6 +15,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from .calculations import closed_day_cutoff, derive, quantile
+from .calendars import cn_open_days
 from .contracts import ObservationError, SCHEMA_VERSION, USAGE
 from .pcr_daily import definition_view
 
@@ -71,6 +73,26 @@ class SimpleStore:
             """)
 
     @contextmanager
+    def refresh_owner(self):
+        """同一数据根只允许一个进程刷新，各来源在该进程内仍并行。"""
+        with (self.root / '.refresh.lock').open('a+b') as stream:
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                raise ObservationError('observation_refresh_active', '该观察目录已有刷新进程', 409) from error
+            yield
+
+    @contextmanager
     def _connect(self):
         """每次调用独占连接，退出时提交或回滚并关闭。"""
         with closing(sqlite3.connect(self.database)) as db, db:
@@ -118,14 +140,21 @@ class SimpleStore:
         except FileNotFoundError:
             return None
 
-    def write_catalog_meta(self, metadata):
+    def write_catalog_meta(self, metadata, *, initialize=False):
         """独立原子更新目录，保留正在读取的旧文件。"""
         candidate = self.metadata.with_name(f'.{uuid4().hex}.tmp')
         try:
             with self._connect() as db:
                 db.execute('BEGIN IMMEDIATE')
                 revision, _ = self._state(db, 'catalog_revision')
-                revision = (revision or 0) + 1
+                current = self.read_catalog_meta()
+                file_revision = current.get('revision', 0) if current is not None else 0
+                if initialize and current is not None:
+                    # 文件替换后若进程先退出，将已发布的修订补登到 SQLite。
+                    if file_revision > (revision or 0):
+                        self._save_state(db, 'catalog_revision', file_revision, current.get('published_at') or utc_now())
+                    return
+                revision = max(revision or 0, file_revision) + 1
                 candidate.write_text(_dump(dict(metadata, revision=revision)), encoding='utf-8')
                 _replace(candidate, self.metadata)
                 self._save_state(db, 'catalog_revision', revision, metadata.get('published_at') or utc_now())
@@ -302,8 +331,8 @@ class SimpleObservationReader:
         from copy import deepcopy
 
         definition = definition_view(deepcopy(item['definition']))
+        coverage = definition.setdefault('coverage', {'start': None, 'end': None, 'observations': 0})
         if state and state['latest_date']:
-            coverage = definition['coverage']
             coverage.update(end=state['latest_date'], observations=state['row_count'])
         return definition
 
@@ -418,14 +447,14 @@ class SimpleObservationReader:
         yield from rows
 
     def recent_events(self, metadata, states=None, *, as_of=None):
-        """用已迁移的官方日历标注最近五个已收盘交易日。"""
-        if 'source.cn_official_calendar' in metadata.get('source_tables', []):
+        """按实际发布的开闭市记录或内置日历选择最近五个已收盘交易日。"""
+        try:
             calendar = self.store.read_table('source.cn_official_calendar').to_pylist()
-        else:
+        except FileNotFoundError:
             calendar = []
         cutoff = closed_day_cutoff(as_of or datetime.now(timezone.utc))
-        days = set(sorted(str(row['date']) for row in calendar
-                          if row.get('is_open') == 1 and str(row['date']) <= cutoff)[-5:])
+        first = (date.fromisoformat(cutoff) - timedelta(days=28)).isoformat()
+        days = set(cn_open_days(calendar, first, cutoff)[-5:])
         complete = bool(calendar) and max(str(row['date']) for row in calendar) >= cutoff and len(days) == 5
         result = {}
         for identity, item in metadata['datasets'].items():

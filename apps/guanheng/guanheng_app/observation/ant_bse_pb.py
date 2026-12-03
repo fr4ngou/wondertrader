@@ -2,9 +2,8 @@
 
 import json
 import math
-import os
 
-from .source_fetch import SourceFailure
+from .source_errors import SourceFailure
 
 KIND = 'ant_bse_pb'
 SOURCE_ID = 'ant.bse.pb'
@@ -42,36 +41,3 @@ def _parse(body, day, symbols):
         return admitted
     except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
         raise SourceFailure('ant_pb_response_invalid') from None
-
-
-def collect(fetch, source, days, previous):
-    """只请求每个正式交易日缺失的证券，已存字段保持原值。"""
-    symbols = set(source['symbols'])
-    prior = {row['date']: row['securities'] for row in previous}
-    rows = []
-    missing_count = 0
-    for day in days:
-        fetch.budget.remaining()
-        existing = {row['symbol']: row for row in prior.get(day, [])}
-        missing = {s for s in symbols if s not in existing or any(
-            existing[s][field] is None for field in ('pb_mrq', 'pb_lf'))}
-        if not missing:
-            continue
-        key = os.environ.get('FINANCIAL_DATA_API_KEY', '').strip()
-        if not key:
-            raise SourceFailure('ant_pb_credentials_missing')
-        params = dict(symbols=sorted(missing), start_date=day + ' 00:00:00',
-                      end_date=day + ' 23:59:59', fields=list(FIELDS))
-        body = fetch.post_private_query(source['url'], dict(mode='data',
-            requests=[dict(url=ENDPOINT, params=params)]), observation_date=day, ant_api_key=key)
-        data = _parse(body, day, missing)
-        for symbol, row in data.items():
-            old = existing.get(symbol, {})
-            existing[symbol] = dict(symbol=symbol, **{
-                field: old[field] if old.get(field) is not None else row[field]
-                for field in ('pb_mrq', 'pb_lf')})
-        missing_count += sum(s not in existing or any(existing[s][field] is None
-            for field in ('pb_mrq', 'pb_lf')) for s in missing)
-        if data:
-            rows.append(dict(date=day, securities=[existing[s] for s in sorted(existing)]))
-    return rows, missing_count

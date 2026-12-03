@@ -12,7 +12,6 @@ from integrations.guanheng.daily_data_stages import prepare_directory
 from integrations.guanheng import daily_data_update as update
 from integrations.guanheng.daily_data_service import target_date, serve
 from integrations.guanheng.market_generation import GenerationPublisher, encode
-from guanheng_app.observation.refresh_models import source_window
 
 
 class RecoveryTests(unittest.TestCase):
@@ -121,12 +120,6 @@ class RecoveryTests(unittest.TestCase):
             self.assertFalse((root / 'state').exists())
             self.assertTrue((root / control_id / 'failure.json').exists())
 
-    def test_t2108_backlog_selects_current_snapshot_without_losing_old_source_window_policy(self):
-        budget = dict(max_days_per_batch=93)
-        current = source_window('2026-03-01', '2026-11-03', dict(kind='wt_t2108', overlap_days=0), budget)
-        historical = source_window('2026-03-01', '2026-11-03', dict(kind='wt_breadth', overlap_days=0), budget)
-        self.assertEqual(current, ('2026-03-01', '2026-11-03'))
-        self.assertEqual(historical, ('2026-03-01', '2026-06-01'))
 
 
 if __name__ == '__main__':

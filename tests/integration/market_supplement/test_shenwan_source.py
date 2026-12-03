@@ -4,18 +4,14 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
-from msf_fixture import ContentStore, DAYS, FrozenFetch, QmtTransport, plan
+from msf_fixture import DAYS, FrozenFetch, QmtTransport, plan, query
 from test_capture_flow import collect
 
-from guanheng_app.observation import wt_shenwan_source
 from integrations.guanheng.obs_compat.source_fetch import SourceFailure
-from guanheng_app.observation import refresh_models
-from guanheng_app.observation.refresh_models import spread_and_bond
 from integrations.guanheng.market_supplement_capture import SupplementPending
 from integrations.guanheng.market_supplement_sources import SourceUnavailable, shenwan_history
 from integrations.guanheng.market_supplement_store import MarketSupplementStore
@@ -62,31 +58,14 @@ def test_shenwan_group_roundtrip_preserves_original_and_retries_only_missing(tmp
     for old in value['rows'].values():
         assert old in new_value['rows']
     store = MarketSupplementStore(completed)
-    identity = 'a' * 64
-
-    class WTClient:
-        def source_market_snapshot_query(self, day):
-            return dict(status={'code':'Ok'}, data=dict(observation_date=day, snapshot_id=identity,
-                provenance={'supplement_facts_sha256':completed['sha256']}))
-
-        def source_supplement_query(self, query):
-            return dict(status={'code':'Ok'}, data=store.query(query))
-
     try:
         store.verify_sources()
-        fetch = SimpleNamespace(budget=source.budget, timeout=5, records=[],
-                                objects=ContentStore(tmp_path/'observer'))
-        tables = wt_shenwan_source.history(fetch, DAYS[0], DAYS[-1], lambda _: WTClient(),
-                                           snapshot_dates=[DAYS[-1]])
-        assert tables[wt_shenwan_source.TABLE] == [dict(date=day, pe=16.1, weighted_pb=1.78,
-            reference=3947.67,bargainamount=1031.17,turnoverrate=3.27) for day in DAYS]
-        datasets = {'spread_sw':[], 'pb_sw_daily':[]}
-        old_day = '2026-11-02'
-        tables['source.gov10y'] = [dict(date=day,gov10y_pct=1.6) for day in [old_day, *DAYS]]
-        tables[wt_shenwan_source.LEGACY_TABLE] = [dict(date=old_day, pe=15.5, weighted_pb=1.7, reference=3900)]
-        spread_and_bond(tables,datasets,{})
-        assert [row['date'] for row in datasets['pb_sw_daily']] == [old_day, *DAYS]
-        assert datasets['spread_sw'][-1]['spread'] == pytest.approx(100/16.1-1.6)
+        for metric in SHENWAN_FIELDS:
+            found = store.query(query(metric=metric, symbols=[SHENWAN_SCOPE]))
+            assert [row['date'] for row in found['rows']] == DAYS
+            assert found['gaps'] == []
+        pb = store.query(query(metric='shenwan_market_pb', symbols=[SHENWAN_SCOPE]))['rows']
+        assert [row['value'] for row in pb] == ['1.78', '1.78']
     finally:
         store.close()
 
@@ -119,16 +98,3 @@ def test_shenwan_transport_failure_leaves_history_for_next_cycle(tmp_path):
     catalog = json.loads(Path(result['path']).read_bytes())
     assert {gap['reason'] for gap in catalog['gaps']} == {'source_rate_limited'}
     assert len(fetch.calls) == 1 and len(catalog['gaps']) == 2
-
-
-def test_partial_shenwan_projection_preserves_system_c_historical_turnover(monkeypatch):
-    monkeypatch.setattr(refresh_models,'comparison_model',lambda *args:None)
-    monkeypatch.setattr(refresh_models,'continue_weekly',lambda *args:None)
-    day = DAYS[-1]
-    tables = {'market.'+symbol:[dict(date=day,close=3,provider_volume=123)]
-              for symbol in ('sh000001','hkHSTECH','hkHSI','hkHSCEI')}
-    tables[wt_shenwan_source.TABLE] = [dict(date=day,weighted_pb=2)]
-    datasets = {'system_c.research':[dict(date=day,a_all_volume_field=42)]}
-    definitions = {'system_c.research':{}}
-    refresh_models.market_models(tables,datasets,definitions,dict(base_date=day),day)
-    assert datasets['system_c.research'][0]['a_all_volume_field'] == 42

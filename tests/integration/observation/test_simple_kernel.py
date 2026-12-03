@@ -194,6 +194,55 @@ def test_dataset_update_isolated_from_other_queries(tmp_path, monkeypatch):
         assert client.get(path + '/series', params=query).status_code == 200
 
 
+def test_refresh_owner_serializes_same_root(tmp_path):
+    """同根刷新互斥，读侧和其他配置根仍可继续。"""
+    store = SimpleStore(tmp_path)
+    store.write_dataset('a', [{'date': '2026-12-01'}])
+    contender = SimpleStore(tmp_path)
+    separate = SimpleStore(tmp_path / 'other')
+    with store.refresh_owner(), separate.refresh_owner():
+        assert contender.read_table('a').num_rows == 1
+        with pytest.raises(ObservationError) as error:
+            with contender.refresh_owner():
+                pytest.fail('重复刷新取得了同一数据根')
+        assert error.value.code == 'observation_refresh_active'
+    with contender.refresh_owner():
+        assert contender.read_table('a').num_rows == 1
+
+
+def test_task_runner_service_stop_cancels_waiting_tasks(tmp_path):
+    """服务停派后，等待中的来源不会开始抓取或写盘。"""
+    store = SimpleStore(tmp_path)
+    release = Event()
+    started = Event()
+
+    def first():
+        """模拟已经占用唯一线程的采集。"""
+        started.set()
+        assert release.wait(10)
+        return {'a': [{'date': '2026-12-01', 'value': 1}]}
+
+    runner = TaskRunner(store, ObservationConfig(tmp_path, max_workers=1), [
+        TaskSpec('first', '运行中', ('a',), 60, 15, first),
+        TaskSpec('second', '排队中', ('b',), 60, 15, lambda: {'b': [{'date': '2026-12-01', 'value': 2}]}),
+    ])
+    with ThreadPoolExecutor() as executor:
+        runner.trigger_repair()
+        receipt = runner.active['second'][1]
+        stop_started = Event()
+        receipt.add_done_callback(lambda _: stop_started.set())
+        closing_runner = executor.submit(runner.close, cancel_pending=True)
+        try:
+            assert started.wait(5)
+            assert stop_started.wait(5)
+            assert receipt.cancelled()
+        finally:
+            release.set()
+            closing_runner.result(timeout=5)
+    assert [run['task_id'] for run in store.task_runs()] == ['first']
+    assert not (tmp_path / 'datasets' / 'b.parquet').exists()
+
+
 def test_task_runner_concurrent_and_isolates_errors(tmp_path):
     """三任务必须同时抵达屏障；两个失败场景保留既有数据。"""
     path = tmp_path / 'observation.json'

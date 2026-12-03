@@ -1,15 +1,9 @@
 """主要ETF使用同版WT总份额、原始收盘及官方交易日。"""
 
-from datetime import datetime, timezone
 from decimal import Decimal
 
-from guanheng_market_client import MarketHTTPError, MarketUnavailable
-from guanheng_market_client.supplement_facts import CSI300_INDEX, INDEX_FREE_FLOAT_CAP
+from guanheng_market_client.supplement_facts import CSI300_INDEX
 
-from .calendars import official_calendar
-from .market_structure_source import wt_snapshot
-from .source_fetch import SourceFailure
-from .storage import encode
 
 KIND = 'wt_etf_flow'
 CAP_KIND = 'wt_csi300_etf_cap'
@@ -42,7 +36,7 @@ def definition(symbol):
     return dict(
         id=identifier, board=BOARD, label=label, definition_version=identifier + '/1',
         frequency='交易日日终', unit='亿元', parameters=False, primary_field='flow', overlay=True,
-        source='WT 日线与 ETF 总份额', source_url='', formula=formula,
+        source='两交易所 ETF 总份额与公开未复权收盘价', source_url='', formula=formula,
         reading='正值为估算净申购，负值为估算净赎回。',
         limitations=['收盘价估算申赎金额。任一相邻交易日份额缺失时留空。基金发生份额折算时需结合公告解释。'],
         field_schema={
@@ -66,7 +60,7 @@ def cap_definition():
     reading = '四只基金为510300、510310、510330和159919。'
     return dict(id=CAP_METRIC, board=CAP_BOARD, label=CAP_LABEL, definition_version=CAP_METRIC+'/1',
         frequency='交易日日终', unit='%', parameters=False, primary_field='ratio', overlay=True,
-        source='WT 日线、两交易所总份额与中证指数日报', source_url='',
+        source='两交易所 ETF 总份额、公开收盘价与中证指数日报', source_url='',
         formula=formula, reading=reading,
         limitations=['分母沿中证指数日报的自由流通市值。任一输入缺失时占比留空。'],
         field_schema={
@@ -117,99 +111,6 @@ def calculate(days, first, close, shares):
             result.append(dict(date=day, close=price, shares=float(current) if current is not None else None, flow=flow))
         previous = current
     return result
-
-
-def snapshot_reader(fetch, client_factory, snapshot_dates):
-    """记录同一 WT 快照及该版本下的读取原件。"""
-    check = fetch.budget.remaining
-    def request(kind, call, *, absent=()):
-        fetch.budget.request(kind='sdk')
-        try:
-            response = call(client_factory(min(fetch.timeout, check())))
-        except MarketHTTPError as error:
-            response = error.response
-            if response['status']['code'] not in absent:
-                raise
-        body = encode(response)
-        fetch.budget.consume(len(body))
-        sha = fetch.objects.put(body)
-        fetch.records.append(dict(kind=kind, sha256=sha, source_host='wondertrader', status=200,
-                                  retrieved_at=datetime.now(timezone.utc).isoformat(), media_type='application/json'))
-        if response['status']['code'] in absent:
-            return None
-        if response['status']['code'] != 'Ok':
-            raise SourceFailure('wt_market_snapshot_input_unavailable')
-        return response['data']
-
-    snapshot = wt_snapshot(lambda day: request('wt_market_snapshot',
-        lambda c: c.source_market_snapshot_query(day), absent=('Unavailable',)), snapshot_dates)
-    return snapshot,request
-
-
-def history(fetch, source, start, end, client_factory, *, calendar, snapshot_dates):
-    """先冻结WT快照，再读取已声明ETF的原价及定日总份额。"""
-    check = fetch.budget.remaining
-    calendar_rows, _ = official_calendar(calendar, check=check)
-    if not calendar['coverage_start'] <= start <= end <= min(snapshot_dates) <= max(snapshot_dates) <= calendar['coverage_end']:
-        raise SourceFailure('official_calendar_outside_coverage')
-    open_days = [row['date'] for row in calendar_rows if row['is_open'] and row['date'] <= end]
-    cap = source.get('kind') == CAP_KIND
-    previous = start if cap else max((day for day in open_days if day < start), default=start)
-    days = [day for day in open_days if day >= previous]
-    if not days:
-        return {}
-    snapshot,request=snapshot_reader(fetch,client_factory,snapshot_dates)
-    identity = snapshot['snapshot_id']
-    symbols = source['symbols']
-    price_symbols = sorted([*symbols,CSI300_INDEX]) if cap else symbols
-    dates = {int(day.replace('-', '')): day for day in days}
-    prices = request('wt_source_daily_history_batch', lambda c: c.source_daily_history_batch_query(dict(
-        symbols=price_symbols, **{'from': min(dates), 'to': max(dates)}, limit=len(dates), adjustment='none',
-        snapshot_id=identity)))
-    close = {symbol: {} for symbol in price_symbols}
-    for item in prices['results']:
-        if item['status']['code'] in (TEMPORARY_STATUS if cap else ('Unavailable',)):
-            continue
-        if item['status']['code'] != 'Ok':
-            raise SourceFailure('wt_etf_flow_input_unavailable')
-        data = item['data']
-        if data['source_snapshot_id'] != identity or data['metadata']['adjustment'] != 'none':
-            raise SourceFailure('wt_market_snapshot_price_differs')
-        bars = data['bars']
-        parts = data.get('provenance', [dict(offset=0, count=len(bars), metadata=data['metadata'])])
-        for part in parts:
-            if item['symbol']==CSI300_INDEX or part['metadata']['price_unit'] == 'CNY':
-                close[item['symbol']].update({dates[row['date']]: row['close']
-                    for row in bars[part['offset']:part['offset'] + part['count']] if row['date'] in dates})
-
-    supplement_id = snapshot.get('provenance', {}).get('supplement_facts_sha256')
-    def facts(kind, metric_id, symbols, unit, absent):
-        values={symbol:{} for symbol in symbols}
-        offset=0 if supplement_id else None
-        while offset is not None:
-            try:
-                data=request(kind,lambda c:c.source_supplement_query(dict(snapshot_id=identity,metric=metric_id,
-                    symbols=symbols,**{'from':days[0],'to':days[-1]},offset=offset,limit=2000)),absent=absent)
-            except MarketUnavailable as error:
-                if isinstance(error,MarketHTTPError):
-                    raise
-                break
-            if data is None:
-                break
-            if data['source_snapshot_id']!=identity or data['source_sha256']!=supplement_id:
-                raise SourceFailure('wt_market_snapshot_date_differs')
-            for row in data['rows']:
-                if row['unit']==unit and Decimal(row['value'])>0:
-                    values[row['symbol']][row['date']]=Decimal(row['value'])
-            offset=data['selection']['next_offset']
-        return values
-    unavailable=('NotSupported',*TEMPORARY_STATUS)
-    shares=facts('wt_supplement_etf_shares','etf_total_shares',symbols,'share',unavailable)
-    if cap:
-        denominator=facts('wt_supplement_index_free_float_cap',INDEX_FREE_FLOAT_CAP,[CSI300_INDEX],
-                          'CNY',(*unavailable,'InvalidInput'))
-        return {CAP_METRIC:cap_rows(days,close,shares,denominator[CSI300_INDEX])}
-    return {metric(symbol): calculate(days, start, close[symbol], shares[symbol]) for symbol in symbols}
 
 
 def attach_board(candidate):

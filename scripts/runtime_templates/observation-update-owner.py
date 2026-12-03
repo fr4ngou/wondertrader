@@ -259,27 +259,21 @@ def control_status(prepared, profile):
     return result
 
 
-def business_status(prepared,profile):
-    result={}
+def business_status(prepared, profile):
+    """只读当前观察仓中的任务回执和目录修订。"""
+    from contextlib import closing
+
     root = Path(prepared['profiles'][profile]['root'])
-    from guanheng_app.observation.storage import SnapshotRepository
     try:
-        deadline=time.monotonic()+2
-        with sqlite3.connect((root / 'catalog.sqlite3').as_uri() + '?mode=ro', uri=True, timeout=.25) as db:
-            db.set_progress_handler(lambda:int(time.monotonic()>=deadline),1000)
-            result['current'] = db.execute('SELECT version FROM current WHERE id=1').fetchone()[0]
-            result['completed_windows'] = db.execute('SELECT * FROM completed_windows ORDER BY rowid DESC LIMIT 100').fetchall()
-            result['attempts'] = db.execute('SELECT * FROM window_attempts ORDER BY rowid DESC LIMIT 100').fetchall()
-            result['runs_count'] = db.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
-            result['history_page_limit']=100
-    except Exception:
-        result={'business_error':'catalog_query_unavailable'}
-    try:
-        value=SnapshotRepository(root).scheduler_status()
-        result['scheduler']={key:value.get(key) for key in ('enabled','state','phase','last_heartbeat','schedule')}
-    except Exception:
-        result['scheduler_error']='scheduler_query_unavailable'
-    return result
+        with closing(sqlite3.connect((root / 'state.sqlite3').as_uri() + '?mode=ro', uri=True, timeout=.25)) as db:
+            db.row_factory = sqlite3.Row
+            revision = db.execute("SELECT value FROM kv_state WHERE key='catalog_revision'").fetchone()
+            runs = [dict(row) for row in db.execute(
+                'SELECT * FROM task_runs ORDER BY finished_at DESC, task_id')]
+            return {'current': str(json.loads(revision['value'])) if revision else None,
+                    'runs_count': len(runs), 'task_runs': runs}
+    except (OSError, ValueError, sqlite3.Error):
+        return {'business_error': 'catalog_query_unavailable'}
 
 
 def status(prepared,profile):

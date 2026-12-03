@@ -4,12 +4,10 @@ from datetime import date
 from decimal import Decimal
 from html import unescape
 from html.parser import HTMLParser
-import io
 import re
 from urllib.parse import urljoin, urlsplit
 
-from .source_fetch import SourceFailure
-from .provider_tables import parse_json
+from .source_errors import SourceFailure
 
 PBC_URL = 'https://www.pbc.gov.cn/jinrongshichangsi/147160/147173/index.html'
 WEALTH_URL = 'https://www.chinawealth.com.cn/lc_lcsj/lcbg/'
@@ -85,88 +83,8 @@ def _published(text, end):
     return value if value <= end else None
 
 
-def pdf_pages(body, budget, *, max_pages, max_bytes):
-    """固定字节/页数/文本上限的原PDF读取；每页检查原截止，不执行嵌入对象。"""
-    budget.remaining()
-    if not body.startswith(b'%PDF-') or len(body) > min(max_bytes, budget.response_bytes):
-        raise SourceFailure('institution_pdf_format_or_budget')
-    try:
-        from pypdf import PdfReader
-    except ImportError:
-        raise SourceFailure('institution_pdf_dependency_missing') from None
-    try:
-        with io.BytesIO(body) as stream:
-            reader = PdfReader(stream, strict=True)
-            try:
-                count = reader.root_object['/Pages']['/Count']
-                if reader.is_encrypted or not isinstance(count, int) or not 1 <= count <= max_pages:
-                    raise SourceFailure('institution_pdf_format_or_budget')
-                if sum(len(items) for items in reader.xref.values()) + len(reader.xref_objStm) > 100000:
-                    raise SourceFailure('institution_pdf_object_budget')
-                pages, size = [], 0
-                for page in reader.pages:
-                    budget.remaining()
-                    text = page.extract_text() or ''
-                    budget.remaining()
-                    size += len(text.encode('utf8'))
-                    if len(pages) >= max_pages or size > 4 * 1024 * 1024:
-                        raise SourceFailure('institution_pdf_text_budget')
-                    pages.append(text)
-                if len(pages) != count:
-                    raise SourceFailure('institution_pdf_format_or_budget')
-                return pages
-            finally:
-                reader.close()
-    except SourceFailure:
-        raise
-    except Exception:
-        raise SourceFailure('institution_pdf_invalid') from None
-
-
-def pbc_custody(fetch, config, start, end):
-    """月末全市场余额，万亿元；只追加游标之后真实已公布报告，不改旧行。"""
-    directory = _html(fetch.get(config['url']))
-    reports = {}
-    for href, title in directory.links:
-        match = re.fullmatch(r'(20\d{2})年(\d{1,2})月(?:份)?金融市场运行情况', title)
-        if match:
-            period = _period(int(match[1]), int(match[2]))
-            url = _official(config['url'], href, 'www.pbc.gov.cn', '/jinrongshichangsi/147160/147173/')
-            if period in reports and reports[period] != url:
-                raise SourceFailure('custody_duplicate_report')
-            reports[period] = url
-    if not reports:
-        raise SourceFailure('custody_directory_schema')
-    rows = []
-    for period, url in sorted(reports.items()):
-        if not start < period <= end:
-            continue
-        document = _html(fetch.get(url))
-        text = re.sub(r'\s+', '', ''.join(document.text))
-        published = _published(' '.join(document.text), end)
-        if published is None:
-            continue
-        if published < period:
-            raise SourceFailure('custody_publication_before_period')
-        year, month = int(period[:4]), int(period[5:7])
-        pattern = rf'{year}年{month}月末[，,]?债券市场托管余额(\d+(?:\.\d+)?)万亿元'
-        values = re.findall(pattern, text)
-        if len(values) != 1:
-            raise SourceFailure('custody_report_schema_or_unit')
-        value = Decimal(values[0])
-        if not value.is_finite() or not 0 < value < 10000:
-            raise SourceFailure('custody_report_value')
-        rows.append(dict(
-            date=period,  # 人民银行正文所属月末，ISO日期；实际报告期而非抓取日。
-            custody=float(value),  # 全市场债券托管余额，万亿元；不含义推为某单一托管机构余额。
-            available_at=published))  # 官网公布日期；精度为自然日，沿原字段保留。
-        fetch.records[-1]['parsed_document'] = dict(period=period, published=published, unit='CNY_trillion', scope='whole_bond_market')
-    return {'bond.custody': rows}
-
-
-def wealth_pdf(body, period, published, budget):
-    """原市场报告债券及存单百分数；金额与分母仅做舍入精度内的交叉核对。"""
-    pages = pdf_pages(body, budget, max_pages=100, max_bytes=8*1024*1024)
+def wealth_text(pages, period, published):
+    """从原报告页面解析债券及存单占比。"""
     text = re.sub(r'\s+', '', ''.join(pages))
     year, month = int(period[:4]), int(period[5:7])
     quarter = month // 3
@@ -202,46 +120,8 @@ def wealth_pdf(body, period, published, budget):
         available_at=published)  # 官网报告公布日期，日精度；不把PDF元数据当首次可知时刻。
 
 
-def wealth_allocation(fetch, config, start, end):
-    """自动发现后继季度/半年/年度报告；正文变更时失败保旧，不用新闻代替数值。"""
-    directory = _html(fetch.get(config['url']))
-    reports = {}
-    for href, title in directory.links:
-        match = re.fullmatch(r'中国银行业理财市场(季度|半年|年度)报告[（(](20\d{2})年(.*?)[）)]', title)
-        if not match:
-            continue
-        kind, year, suffix = match[1], int(match[2]), match[3]
-        quarter = {'一季度':3, '二季度':6, '三季度':9, '四季度':12, '上':6, '上半年':6, '':12}.get(suffix)
-        if quarter is None or (kind=='半年' and quarter!=6) or (kind=='年度' and quarter!=12):
-            raise SourceFailure('wealth_directory_period')
-        period = _period(year, quarter)
-        url = _official(config['url'], href, 'www.chinawealth.com.cn', '/lc_lcsj/lcbg/')
-        if period in reports and reports[period] != url:
-            raise SourceFailure('wealth_duplicate_report')
-        reports[period] = url
-    if not reports:
-        raise SourceFailure('wealth_directory_schema')
-    rows = []
-    for period, url in sorted(reports.items()):
-        if not start < period <= end:
-            continue
-        document = _html(fetch.get(url))
-        published = _published(' '.join(document.text), end)
-        if published is None:
-            continue
-        if published < period:
-            raise SourceFailure('wealth_publication_before_period')
-        attachments = {_official(url, link, 'www.chinawealth.com.cn', '/lc_lcsj/lcbg/') for link in document.attachments if link.lower().endswith('.pdf')}
-        if len(attachments) != 1:
-            raise SourceFailure('wealth_attachment_schema')
-        rows.append(wealth_pdf(fetch.get(attachments.pop()), period, published, fetch.budget))
-        fetch.records[-1]['parsed_document'] = dict(period=period,published=published,unit='percent',denominator='investment_assets',broad='rounded_components_sum')
-    return {'holdings_wealth': rows}
-
-
-def citic_pdf(body, year, published, budget, *, annual=False):
-    """合并财务附注8的两个日期及公允价值合计列；母公司表与成本列不参与。"""
-    pages = pdf_pages(body, budget, max_pages=600, max_bytes=12*1024*1024)
+def citic_text(pages, year, published, *, annual=False):
+    """按月末口径读取原财务报表附注。"""
     title = re.sub(r'\s+', '', ''.join(pages[:12]))
     financial_period = f'截至{year}年12月31日止年度财务报表' if annual else f'{year}年1月1日至6月30日止期间财务报表'
     if ('中信证券' not in title or ('年度报告' if annual else '半年度报告') not in title or '600030' not in title
@@ -311,86 +191,3 @@ def _citic_amounts(text):
         if set(values)=={'债券','股票','合计'}:
             return values
     raise SourceFailure('citic_table_rows')
-
-
-def citic_broker(fetch, config, start, end):
-    """指定披露平台自动查原600030半年/年报；比较数随原报告读取，旧行不改写。"""
-    identities=parse_json(fetch.post_readonly('https://www.cninfo.com.cn/new/information/topSearch/query',dict(keyWord='600030',maxNum='10')))
-    if type(identities) is not list or any(type(row) is not dict for row in identities):
-        raise SourceFailure('citic_security_identity')
-    matches=[r for r in identities if r.get('code')=='600030']
-    if len(matches)!=1 or re.fullmatch(r'[A-Za-z0-9]{1,32}',matches[0].get('orgId','')) is None:
-        raise SourceFailure('citic_security_identity')
-    rows, seen, expected=[],set(),None
-    for page in range(1,config.get('max_pages',4)+1):
-        params=dict(pageNum=str(page),pageSize='50',column='sse',tabName='fulltext',stock='600030,'+matches[0]['orgId'],
-            searchkey='年度报告',secid='',plate='',category='',trade='',seDate=start[:4]+'-01-01~'+end,sortName='',sortType='',isHLtitle='false')
-        raw=parse_json(fetch.post_readonly(config['url'],params))
-        if type(raw) is not dict:
-            raise SourceFailure('citic_directory_schema')
-        items=raw.get('announcements');count=raw.get('totalAnnouncement')
-        if (type(count) is not int or not 0<count<=50*config.get('max_pages',4)
-                or type(items) is not list or len(items)!=min(50,count-(page-1)*50)
-                or type(raw.get('hasMore')) is not bool or raw['hasMore']!=(page*50<count)):
-            raise SourceFailure('citic_directory_schema')
-        if expected is not None and expected!=count:
-            raise SourceFailure('citic_directory_changed')
-        expected=count
-        for item in items:
-            title=item.get('announcementTitle','');match=re.fullmatch(r'中信证券股份有限公司(20\d{2})年(半年度|年度)报告',title)
-            if match is None:
-                continue
-            if item.get('secCode')!='600030' or item.get('orgId')!=matches[0]['orgId']:
-                raise SourceFailure('citic_report_identity')
-            year=int(match[1]);annual=match[2]=='年度';period=_period(year,12 if annual else 6)
-            if not start<period<=end:
-                continue
-            url=_official('https://static.cninfo.com.cn/',item['adjunctUrl'],'static.cninfo.com.cn','/finalpage/')
-            publication=re.search(r'/finalpage/(20\d{2}-\d{2}-\d{2})/',url)
-            if publication is None or publication[1]>end:
-                continue
-            if publication[1]<period:
-                raise SourceFailure('citic_publication_before_period')
-            if period in seen:
-                raise SourceFailure('citic_duplicate_report')
-            seen.add(period)
-            parsed=citic_pdf(fetch.get(url),year,publication[1],fetch.budget,annual=annual)
-            rows.extend(row for row in parsed if start<row['date']<=end)
-            fetch.records[-1]['parsed_document']=dict(period=period,published=publication[1],unit='CNY',scope='CITIC_consolidated_trading_financial_assets',columns='fair_value_total')
-        if not raw.get('hasMore'):
-            break
-    else:
-        raise SourceFailure('citic_directory_page_budget')
-    unique={}
-    for row in rows:
-        previous=unique.get(row['date'])
-        # 同期可在年报和后继半年报比较列重复出现；采用本次最新公布的原报告，
-        # 同一公布日的数值冲突拒绝。available_at表示选中报告日，不声称最早可知。
-        if previous is not None and previous['available_at']==row['available_at'] and previous!=row:
-            raise SourceFailure('citic_conflicting_period')
-        if previous is None or previous['available_at']<row['available_at']:
-            unique[row['date']]=row
-    return {'holdings_broker':sorted(unique.values(),key=lambda r:r['date'])}
-
-
-def update_definition(metric, definition, rows, receipts, completed):
-    """本次原数字来源回执更新采集状态；旧报告行及原方法版本保持。"""
-    policy=dict(definition.get('refresh_policy',{}))
-    policy.update(mode='automatic',mode_label='自动采集',automatic_refresh_enabled=True,
-        source_checked_at=completed,source_frequency=definition['frequency'],
-        source_latest_period=max((row['date'] for row in rows),default=None),
-        freshness_status='按已取得报告期显示；未披露期间保持空缺')
-    collected=[r['completed_at'] for r in receipts if r.get('status')=='success' and r.get('observations',0)>0]
-    if collected:policy['source_collected_at']=max(collected)
-    definition['refresh_policy']=policy
-    if metric=='holdings_broker':
-        definition['source']='中信证券合并半年/年报附注8：交易性金融资产'
-        definition['source_url']='https://www.cninfo.com.cn/new/disclosure/stock?stockCode=600030'
-        definition['frequency']='半年 / 年报含期末比较数'
-    elif metric=='holdings_wealth':
-        definition['frequency']='季度 / 半年 / 年度实际报告'
-        definition['frequency_audit'].update(kind='quarterly_disclosure',label='季度披露')
-    # 字段来源名称随当前报告家族更新；历史每份实际原件由原父对象及本轮捕获持有。
-    for field in definition['field_schema'].values():
-        if metric=='holdings_broker':field['source']=definition['source']
-    policy['source_frequency']=definition['frequency']

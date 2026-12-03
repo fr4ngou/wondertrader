@@ -18,7 +18,7 @@ from integrations.guanheng.market_generation import GenerationPublisher
 from integrations.guanheng.market_service import MarketHTTPServer
 from integrations.guanheng.market_snapshot import SnapshotSourceMarket
 from integrations.guanheng.market_supplement_capture import SupplementPending
-from integrations.guanheng_market_client import API_VERSION,MarketClient
+from integrations.guanheng_market_client import MarketClient
 from integrations.guanheng_market_client.daily_facts import FIELDS,STATS
 
 
@@ -336,41 +336,9 @@ def test_required_pending_then_real_owner_publish_and_http_sdk(tmp_path,monkeypa
         previous = client.source_day_facts_query(DAYS[0], snapshot['snapshot_id'],
                                                  include_shsz_valuation=True)['data']
         assert 'shsz_valuation' not in previous
-        from guanheng_app.observation import wt_shsz_pb
-        from integrations.guanheng.obs_compat.source_fetch import CollectionBudget
-        from guanheng_app.observation.runtime import build_legacy_reader as build_reader
-        from types import SimpleNamespace
-        monkeypatch.setattr('guanheng_app.observation.wt_shsz_pb.official_calendar',
-                            lambda *_args, **_kwargs: ([dict(date=d, is_open=1) for d in DAYS], None))
-        target = build_reader(tmp_path/'breadth-observation')
-        target.repository.initialize()
-        breadth_fetch = SimpleNamespace(objects=target.objects, budget=CollectionBudget(time.monotonic()+5),
-                                        records=[], timeout=2)
-        shsz = wt_shsz_pb.history(breadth_fetch, dict(tables=wt_shsz_pb.FULL_TABLES, minimum_universe=1),
-            DAYS[0], DAYS[-1], lambda _: client, calendar=dict(coverage_start=DAYS[0], coverage_end=DAYS[-1]),
-            snapshot_dates=[DAYS[-1]])
-        assert shsz['breadth.shsz'][0]['advancing_pct'] == 50
-        assert shsz['trin.shsz'][0]['trin'] == 2/3
-        assert shsz['rana.shsz'][0]['rana'] == 0
-        assert shsz['turnover.gt5.shsz'][0]['turnover_gt5_pct'] == 50
-        assert [row['date'] for row in shsz[wt_shsz_pb.BREADTH_TABLE]] == [DAYS[-1]]
-        assert shsz[wt_shsz_pb.UNIVERSE_TABLE][0]['market_count'] == 2
-        assert len(shsz[wt_shsz_pb.CALENDAR_TABLE]) == len(DAYS)
         section=client.source_day_facts_query(DAYS[-1],snapshot['snapshot_id'],
                                                include_stock_cross_section=True)['data']['stock_cross_section']
         assert section['provider']=='BigQuant' and section['sample_count']==1 and section['top5_pct']==100
-        from guanheng_app.observation.market_structure_source import STOCK_TABLE, wt_stock_history
-        monkeypatch.setattr('guanheng_app.observation.market_structure_source.official_calendar',
-                            lambda *_args, **_kwargs: ([dict(date=day, is_open=1) for day in DAYS], None))
-        observer = build_reader(tmp_path/'observation')
-        observer.repository.initialize()
-        fetch = SimpleNamespace(objects=observer.objects, budget=CollectionBudget(time.monotonic()+5),
-                                records=[], timeout=2)
-        rows = wt_stock_history(fetch, DAYS[0], DAYS[-1],
-            dict(coverage_start=DAYS[0],coverage_end=DAYS[-1]), lambda _: client, snapshot_dates=[DAYS[-1]])
-        assert [row['date'] for row in rows[STOCK_TABLE]] == [DAYS[0], DAYS[-1]]
-        assert rows[STOCK_TABLE][-1] == dict(date=DAYS[-1], **section)
-        assert len(fetch.records) == 3
         reply=client.source_supplement_query(query(snapshot['snapshot_id']))
         assert reply['status']['code']=='Ok'
         assert [r['value'] for r in reply['data']['rows']]==['1750001250','1750001250']
@@ -410,7 +378,6 @@ def test_input_owner_closes_sources_when_qmt_binding_unresolved(tmp_path,monkeyp
 
 def test_optional_supplement_public_budget_timeout_keeps_latest_and_publishes(tmp_path,monkeypatch):
     """旧缺口耗尽公共预算后仍发布已得最新事实；原owner总D继续有效。"""
-    from integrations.guanheng.obs_compat.source_fetch import SourceFailure
     config,pool,facts,original_request=owner_fixture(tmp_path)
     config['inputs']['supplement_facts']=plan(('etf_total_shares','SSE.510300'),
         ('margin_balance','CN.MARGIN_REPORT'),required=False)

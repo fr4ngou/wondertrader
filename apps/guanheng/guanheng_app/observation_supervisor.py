@@ -1,5 +1,6 @@
 """独立观察服务维护入口；原进程owner持有Job，Web生命周期只读同根。"""
 import argparse
+import json
 import math
 import os
 from pathlib import Path
@@ -9,7 +10,6 @@ import time
 from uuid import UUID, uuid4
 
 from .managed_local_process import _inspect, _path, _require, _sha
-from .observation.storage import encode
 from .observation_process import ObservationCollectionProcess, ObservationCollectionProcessConfig
 from .observation_service import StopController
 from .thread_owner import ThreadOwner
@@ -39,7 +39,7 @@ def supervise(deployment, expected_sha256, directory, control_id, *, seconds=Non
             if time.monotonic() >= deadline:
                 raise TimeoutError('supervisor receipt deadline')
         within_deadline()
-        raw = encode(value)
+        raw = json.dumps(value, ensure_ascii=False, allow_nan=False).encode('utf-8')
         _require(len(raw) <= 4096)
         temporary = directory / (name + '-' + str(uuid4()) + '.tmp')
         with temporary.open('xb') as stream:

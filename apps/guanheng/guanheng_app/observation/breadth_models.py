@@ -1,10 +1,6 @@
 """股票日终派生指标的唯一登记和行投影；采集与发布沿原观察owner。"""
 
-import copy
 
-from .contracts import ObservationError
-from .storage import digest, encode
-from .breadth_provenance import retain_history_provenance
 
 
 METRICS = {
@@ -116,53 +112,9 @@ def definition(metric):
                     boundary='请连同有效数、缺失数和实际市场范围阅读。'))
 
 
-
-def admit_definition(metric, previous, prior, incoming):
-    """方法升级只接纳完整历史重算；增量缺口保留原定义与原分区。"""
-    current = definition(metric)
-    if previous is None:
-        return current
-    old_version = previous.get('definition_version')
-    if old_version == current['definition_version']:
-        admitted=copy.deepcopy(previous)
-        if metric in ASHARE_METRICS:
-            # 同方法的展示勘误沿定义owner更新；业务字段、历史和计算版本保持。
-            for field in ('formula','reading','limitations','how_to_read'):
-                admitted[field]=copy.deepcopy(current[field])
-            descriptions={line['key']:line for line in current['lines']}
-            for line in admitted['lines']:
-                if line['key'] in descriptions:
-                    for field in ('formula','reading'):
-                        line[field]=descriptions[line['key']][field]
-        return retain_history_provenance(admitted,previous,current)
-    if (metric in ASHARE_METRICS and old_version==metric+'/1' and current['definition_version']==metric+'/2'
-            and {row['date'] for row in prior}<={row['date'] for row in incoming}):
-        return retain_history_provenance({**copy.deepcopy(previous), **current},previous,current)
-    if (metric == 'turnover.gt5.shsz' and old_version == metric+'/1'
-            and current['definition_version'] == metric+'/2'
-            and {row['date'] for row in prior} <= {row['date'] for row in incoming}):
-        return retain_history_provenance({**copy.deepcopy(previous), **current},previous,current)
-    raise ObservationError('stock_method_mismatch', '统计口径变更须使用完整历史原件重新计算', 409)
-
-
 def rows_for_metrics(result, selected):
     return {key: dict(date=result['date'], available_at=result['available_at'],
                       **{field: result[field] for field in METRICS[key]['keys']}) for key in selected}
-
-
-def universe_row(day, codes, basic_sha256):
-    """同一快照保留逐日股票池版本与证券表父对象；不把技术身份推入页面表格。"""
-    return dict(date=day, universe_version=digest(encode(dict(date=day,codes=sorted(codes)))),
-                market_count=len(codes), source_basic_sha256=basic_sha256)
-
-
-def prepare_definitions(definitions, datasets, sources):
-    requested={metric for source in sources if source['kind'] in ('baostock','ashare_snapshot','ashare_public','wt_shsz_pb')
-               for metric in source.get('datasets',[]) if metric in METRICS}
-    for metric in sorted(requested):
-        if metric not in definitions:
-            definitions[metric]=definition(metric)
-            datasets[metric]=[]
 
 
 def attach_boards(candidate, datasets):

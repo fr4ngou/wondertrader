@@ -1,21 +1,10 @@
 """公告金额的来源日期、空日、金额及凭证归档回归。"""
-from datetime import date,timedelta
 import json
-from time import monotonic
 
-import httpx
 import pytest
 
 from guanheng_app.observation import buyback_announced as source,ipo_supply
-from guanheng_app.observation.source_fetch import CollectionBudget,Fetcher,SourceFailure
-from guanheng_app.observation.storage import ContentStore
-
-
-def test_local_history_never_needs_network():
-    class Offline:
-        def __getattr__(self,name):raise AssertionError('local reuse must not request network')
-    prior=[dict(date='2026-11-20',amount_cny=100,announcement_count=1)]
-    assert source.history(Offline(),['2026-11-20'],existing=prior)==prior
+from guanheng_app.observation.source_errors import SourceFailure
 
 
 def public_packet(days,rows,total=None):
@@ -27,26 +16,6 @@ def public_packet(days,rows,total=None):
             data=[dict(DIM_UPDATEDATE=days[-1],DIM_REPURAMOUNT=amount,SUM=str(source._money(amount)))])])}))
     return dict(code='100'if rows else '201',data=dict(result=dict(
         columns=[dict(title='回购',key=key)],dataList=data,total=len(rows)if total is None else total)))
-
-
-def test_public_query_pagination_uses_no_key_and_checks_complete_range(tmp_path):
-    days=['2026-11-16','2026-11-17','2026-11-18','2026-11-19','2026-11-20'];calls=[]
-    def handle(request):
-        payload=json.loads(request.content);calls.append(payload)
-        assert 'em_api_key'not in request.headers and 'token'not in payload
-        import re
-        requested=['-'.join(parts)for parts in re.findall(r'(\d{4})年(\d{2})月(\d{2})日',payload['keyWord'])]
-        body=public_packet(requested,[('60000'+str(payload['pageNo']),'1亿')],total=2)
-        return httpx.Response(200,stream=httpx.ByteStream(json.dumps(body).encode()))
-    fetch=Fetcher(ContentStore(tmp_path),['np-tjxg-g.eastmoney.com'],budget=CollectionBudget(monotonic()+10),
-        client=httpx.Client(transport=httpx.MockTransport(handle)))
-    rows=source.public_window(fetch,days)
-    assert rows[-1]['amount_cny']==200000000 and rows[-1]['announcement_count']==2
-    assert calls[0]['fingerprint']==calls[1]['fingerprint'] and [c['pageNo']for c in calls[:2]]==[1,2]
-    assert fetch.records[-1]['kind']=='choice_window'
-    proof=json.loads(fetch.objects.get(rows[-1]['source_sha256']))
-    assert len(proof['parents'])==2
-    fetch.close()
 
 
 def test_public_preview_cannot_be_used_as_complete_amount():

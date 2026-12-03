@@ -12,6 +12,14 @@ from .simple_store import utc_now
 
 
 @dataclass(frozen=True)
+class TaskResult:
+    """同一次来源刷新中可独立发布的有效数据与缺失说明。"""
+
+    datasets: dict  # 本次可发布的完整数据集，以数据集 ID 为键。
+    error_summary: str | None = None  # 局部缺失或失败原因，无异常时为空。
+
+
+@dataclass(frozen=True)
 class TaskSpec:
     """任务声明。采集函数返回完整数据集，写盘权归调度器。"""
 
@@ -67,11 +75,11 @@ class TaskRunner:
                 elapsed = monotonic() - start
                 if elapsed >= seconds:
                     status, summary = 'timeout', '采集超过配置的时间'
-                elif status == 'ok':
+                elif status in ('ok', 'partial'):
                     try:
                         self.store.write_datasets(data)
                     except Exception as error:
-                        status, summary = 'error', type(error).__name__
+                        status, summary = 'error', f'{type(error).__name__}: {error}'
                 finished_at = utc_now()
                 try:
                     self.store.record_run(spec.task_id, status, started_at, finished_at,
@@ -86,13 +94,17 @@ class TaskRunner:
         timer.daemon = True
         timer.start()
         try:
-            data = spec.run_fn()
-            if set(data) != set(spec.dataset_ids):
+            result = spec.run_fn()
+            if isinstance(result, TaskResult):
+                data, summary = result.datasets, result.error_summary
+            else:
+                data, summary = result, None
+            if set(data) - set(spec.dataset_ids) or (not summary and set(data) != set(spec.dataset_ids)):
                 raise ValueError('采集结果与任务声明的数据集不一致')
         except BaseException as error:
-            finish('error', type(error).__name__)
+            finish('error', f'{type(error).__name__}: {error}')
         else:
-            finish('ok', data=data)
+            finish(('partial' if data else 'error') if summary else 'ok', summary, data)
         finally:
             timer.cancel()
 
@@ -182,6 +194,11 @@ class TaskRunner:
         with self.lock:
             return self._repair_status()
 
-    def close(self):
-        """停止接收工作并等待已提交任务实际释放线程。"""
+    def close(self, *, cancel_pending=False):
+        """服务收到停止信号时撤销排队项，等待运行中的任务释放线程。"""
+        if cancel_pending:
+            with self.lock:
+                for worker, receipt in self.active.values():
+                    if worker.cancel():
+                        receipt.cancel()
         self.pool.shutdown()

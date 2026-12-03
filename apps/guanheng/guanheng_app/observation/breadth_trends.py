@@ -1,7 +1,6 @@
 """广度趋势的单一公式：原RANA口径、EMA预热和MSI累计起点分别登记。"""
 import math
 from .contracts import ObservationError
-from .breadth_provenance import retain_history_provenance
 
 
 class _EMA:
@@ -75,20 +74,6 @@ def definition(kind,scope):
             '缺值或已知交易日缺口切断连续段并重新预热，不跨缺口累计。历史首次可知时间未知。',
             '广度推力0.40和0.615为参考水平；两线并不单独构成已确认的十日推力事件。'],
         how_to_read=dict(purpose=label,signals=[],boundary='同时核对股票池、有效观察数及累计起点。'))
-
-
-def attach_trends(datasets,definitions,tables,*,check=lambda:None):
-    calendar=tables.get('source.cn_calendar',[])
-    days=[r['date'] for r in calendar if r.get('is_open') == 1]
-    for scope in ('shsz','ashare'):
-        breadth=datasets.get('breadth.'+scope,[]);rana=datasets.get('rana.'+scope,[])
-        if not breadth or not rana:continue
-        rows=trend_rows(breadth,rana,trading_days=days,check=check)
-        for kind in ('msi','breadth.thrust'):
-            metric=kind+'.'+scope
-            method=definition(kind,scope)
-            definitions[metric]=retain_history_provenance(method,definitions.get(metric),method)
-            datasets[metric]=rows
 
 
 def attach_benchmark(datasets,definitions,tables):

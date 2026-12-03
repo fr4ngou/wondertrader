@@ -1,13 +1,8 @@
 """根据同一 WT 快照计算券商交易生态过热事件。"""
 
-from decimal import Decimal
 
-from guanheng_market_client import MarketHTTPError, MarketUnavailable
-from guanheng_market_client.supplement_facts import CSI300_INDEX, MARGIN_PURCHASE, MARGIN_REPORT
+from guanheng_market_client.supplement_facts import CSI300_INDEX
 
-from .calendars import official_calendar
-from .etf_flow import snapshot_reader, TEMPORARY_STATUS
-from .source_fetch import SourceFailure
 
 KIND = 'wt_broker_heat'
 METRIC = 'structure.broker_heat'
@@ -57,51 +52,6 @@ def calculate(days, prices, purchases, first, *, check=lambda: None):
     return result
 
 
-def history(fetch, start, end, client_factory, *, calendar, snapshot_dates):
-    check = fetch.budget.remaining
-    if not calendar['coverage_start'] <= start <= end <= min(snapshot_dates) <= max(snapshot_dates) <= calendar['coverage_end']:
-        raise SourceFailure('official_calendar_outside_coverage')
-    sessions, _ = official_calendar(calendar, check=check)
-    days = [r['date'] for r in sessions if r['is_open'] and start <= r['date'] <= end]
-    if not days:
-        return {}
-    warmup = [r['date'] for r in sessions if r['is_open'] and r['date'] < days[0]][-PERIOD:]
-    dates = {int(day.replace('-', '')): day for day in warmup + days}
-    snapshot, request = snapshot_reader(fetch, client_factory, snapshot_dates)
-    identity = snapshot['snapshot_id']
-    prices = {symbol: {} for symbol in (CSI300_INDEX, BROKER, ETF)}
-    for symbols, adjustment in (([CSI300_INDEX], 'none'), (sorted((BROKER, ETF)), 'front_ratio')):
-        reply = request('wt_source_daily_history_batch', lambda c: c.source_daily_history_batch_query(dict(
-            symbols=symbols, **{'from':min(dates),'to':max(dates)}, limit=len(dates),
-            adjustment=adjustment, snapshot_id=identity)))
-        for item in reply['results']:
-            if item['status']['code'] in TEMPORARY_STATUS:
-                continue
-            if item['status']['code'] != 'Ok':
-                raise SourceFailure('wt_broker_heat_prices_unavailable')
-            data = item['data']
-            if data['source_snapshot_id'] != identity or data['metadata']['adjustment'] != adjustment:
-                raise SourceFailure('wt_market_snapshot_price_differs')
-            prices[item['symbol']] = {dates[b['date']]: b['close'] for b in data['bars'] if b['date'] in dates}
-    purchases = {}
-    supplement = snapshot.get('provenance', {}).get('supplement_facts_sha256')
-    if supplement:
-        try:
-            data = request('wt_supplement_margin_purchase', lambda c: c.source_supplement_query(dict(
-                snapshot_id=identity, metric=MARGIN_PURCHASE, symbols=[MARGIN_REPORT],
-                **{'from':min(dates.values()),'to':days[-1]}, offset=0, limit=2000)),
-                absent=('NotSupported','InvalidInput',*TEMPORARY_STATUS))
-        except MarketUnavailable as error:
-            if isinstance(error,MarketHTTPError):
-                raise
-            data = None
-        if data is not None:
-            if data['source_snapshot_id'] != identity or data['source_sha256'] != supplement:
-                raise SourceFailure('wt_market_snapshot_date_differs')
-            purchases = {row['date']:Decimal(row['value']) for row in data['rows'] if row['unit']=='CNY'}
-    return {METRIC:calculate(warmup + days, prices, purchases, start, check=check)}
-
-
 def row_complete(row):
     return row.get('event_state') is not None
 
@@ -132,7 +82,7 @@ def definition():
         )
     ]
     return dict(id=METRIC,board=METRIC,label=LABEL,definition_version=METRIC+'/1',frequency='交易日日终',
-        unit='无量纲',parameters=False,primary_field='heat',overlay=True,source='WT 日线与定日融资买入额',
+        unit='无量纲',parameters=False,primary_field='heat',overlay=True,source='东财融资买入额与公开日线',
         source_url='',formula=formula,reading='竖线标记过热条件首次同时满足。',
         limitations=['观衡研究口径。使用国泰证券ETF（512880）。历史首次可知时间未知。'],
         field_schema={key:dict(label=label,unit=unit) for key,(label,unit) in labels.items()},lines=lines,

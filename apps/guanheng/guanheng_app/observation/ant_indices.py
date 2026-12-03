@@ -2,25 +2,16 @@
 
 import json
 import math
-import os
 
 from datetime import date
 
-from .ant_bse_pb import URL
-from .source_fetch import SourceFailure
+from .source_errors import SourceFailure
 
 KIND = 'ant_indices'
 SOURCE_ID = 'ant.indices'
 TABLE = 'source.ant_indices'
 ENDPOINT = '/api/v1/quote/kline-batch'
 MAX_SYMBOLS_PER_REQUEST = 10
-
-_BUDGET_CODES = frozenset({
-    'collection_budget_exhausted',
-    'request_budget_exceeded',
-    'capture_budget_exceeded',
-    'decode_budget_exceeded',
-})
 
 # 观衡逻辑标的到蚂蚁标准指数代码映射（2026-12-02 实盘接口核验）。
 SYMBOLS = {
@@ -79,12 +70,6 @@ def _valid_structure_amount(value):
     return value is not None and type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
-def _needs_fill(item, sym):
-    if item is None:
-        return True
-    return sym in STRUCTURE_SYMBOLS and not _valid_structure_amount(item.get('amount'))
-
-
 def _parse(body, expected_ant_symbols, allowed_days):
     """按相邻 meta.fields 严格解析蚂蚁日线；字段、日界、OHLC 或重复键值非法时整批拒绝。"""
     try:
@@ -134,96 +119,6 @@ def _parse(body, expected_ant_symbols, allowed_days):
         return admitted
     except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
         raise SourceFailure('ant_indices_response_invalid') from None
-
-
-def collect(fetch, source, cn_days, hk_days, previous):
-    """按 CN/HK 交易日历分别只请求当前仍缺的指数与结构成交额，已存有效字段保持原值。"""
-    selected = list(source['symbols'])
-    cn_symbols = [sym for sym in selected if not is_hk(sym)]
-    hk_symbols = [sym for sym in selected if is_hk(sym)]
-    merged = {
-        row['date']: {item['symbol']: dict(item) for item in row.get('items', ())}
-        for row in previous
-    }
-    changed_days = set()
-    completed_chunks = 0
-
-    def _collect_market(symbols, days):
-        nonlocal completed_chunks
-        if not symbols or not days:
-            return
-        missing_days = [day for day in days if any(_needs_fill(merged.get(day, {}).get(sym), sym) for sym in symbols)]
-        if not missing_days:
-            return
-        missing_symbols = [sym for sym in symbols if any(_needs_fill(merged.get(day, {}).get(sym), sym) for day in missing_days)]
-        allowed_set = {day for day in days if missing_days[0] <= day <= missing_days[-1]}
-        missing_set = set(missing_days)
-        for offset in range(0, len(missing_symbols), MAX_SYMBOLS_PER_REQUEST):
-            fetch.budget.remaining()
-            key = os.environ.get('FINANCIAL_DATA_API_KEY', '').strip()
-            if not key:
-                raise SourceFailure('ant_indices_credentials_missing')
-            chunk = missing_symbols[offset:offset + MAX_SYMBOLS_PER_REQUEST]
-            ant_symbols = [SYMBOLS[sym] for sym in chunk]
-            params = dict(
-                symbols=ant_symbols,
-                period='P_Day1',
-                split='S_Unsplit',
-                start_date=missing_days[0] + ' 00:00:00',
-                end_date=missing_days[-1] + ' 23:59:59',
-            )
-            body = fetch.post_private_query(
-                source['url'],
-                dict(mode='data', requests=[dict(url=ENDPOINT, params=params)]),
-                observation_date=missing_days[-1],
-                ant_api_key=key,
-                ant_error_code='ant_indices_credentials_invalid',
-            )
-            parsed = _parse(body, set(ant_symbols), allowed_set)
-            completed_chunks += 1
-            for (day, sym), item in parsed.items():
-                if day not in missing_set:
-                    continue
-                day_bucket = merged.setdefault(day, {})
-                existing_item = day_bucket.get(sym)
-                if existing_item is None:
-                    day_bucket[sym] = item
-                    changed_days.add(day)
-                else:
-                    updated = False
-                    if existing_item.get('volume') is None and item.get('volume') is not None:
-                        existing_item['volume'] = item['volume']
-                        updated = True
-                    existing_amt = existing_item.get('amount')
-                    new_amt = item.get('amount')
-                    if (
-                        (existing_amt is None and new_amt is not None)
-                        or (sym in STRUCTURE_SYMBOLS and not _valid_structure_amount(existing_amt) and _valid_structure_amount(new_amt))
-                    ):
-                        existing_item['amount'] = new_amt
-                        updated = True
-                    if updated:
-                        changed_days.add(day)
-
-    try:
-        _collect_market(cn_symbols, cn_days)
-        _collect_market(hk_symbols, hk_days)
-    except SourceFailure as exc:
-        if completed_chunks == 0 or exc.code not in _BUDGET_CODES:
-            raise
-
-    rows = [
-        dict(
-            date=day,  # 观察交易日（YYYY-MM-DD）。
-            items=[merged[day][sym] for sym in sorted(merged[day])],  # 当日已取得的备用指数行列表，按 symbol 排序。
-        )
-        for day in sorted(changed_days)
-    ]
-    missing_count = (
-        sum(1 for day in cn_days for sym in cn_symbols if _needs_fill(merged.get(day, {}).get(sym), sym))
-        + sum(1 for day in hk_days for sym in hk_symbols if _needs_fill(merged.get(day, {}).get(sym), sym))
-    )
-    return rows, missing_count
 
 
 def overlay_tables(tables, *, changed=None, added_dates=None):

@@ -1,30 +1,39 @@
-"""期货与基差在同次最终化取得一致上证参考，重复更新保持数值。"""
-import copy
+"""同日现货、期货与上证参考保持单位和日期。"""
+
 import pytest
-from guanheng_app.observation.refresh_models import market_models,attach_sse_reference
 
-@pytest.mark.parametrize('product,spot',[('if','sh000300'),('ih','sh000016'),('ic','sh000905'),('im','sh000852')])
-def test_futures_and_basis_share_benchmark_in_first_refresh(product,spot):
-    day='2026-10-30'
-    tables={'market.sh000001':[dict(date=day,close=3599.02)],
-            'market.'+spot:[dict(date=day,close=4000.0)]}
-    datasets={'cffex_'+product:[dict(date=day,front_close=4012.0,front_contract=product.upper()+'2611',sse_reference=None)]}
-    definitions={'basis_'+product:dict(field_schema={})}
-    def finalize():
-        market_models(tables,datasets,definitions,{},'2026-11-01')
-        attach_sse_reference(tables,datasets)
-    finalize()
-    assert datasets['cffex_'+product][0]['sse_reference']==3599.02
-    assert datasets['basis_'+product][0]['sse_reference']==3599.02
-    assert datasets['basis_'+product][0]['basis_points']==12
-    once=copy.deepcopy(datasets);finalize()
-    assert datasets==once
-    tables['market.sh000001'][0]['close']=3601.5
-    finalize()
-    assert datasets['cffex_'+product][0]['sse_reference']==datasets['basis_'+product][0]['sse_reference']==3601.5
+from guanheng_app.observation.tasks import derived_views
+from guanheng_app.observation.tasks.derived_views import basis_rows
+from guanheng_app.observation.tasks.common import merge_rows
 
-def test_reference_outside_current_source_coverage_retains_qualified_archive():
-    legacy=dict(date='2014-01-02',sse_reference=2109.39)
-    datasets={name:[dict(legacy)] for name in ('cffex_if','basis_if','pb_shsz_daily')}
-    attach_sse_reference({'market.sh000001':[dict(date='2026-10-30',close=3599.02)]},datasets)
-    assert all(rows==[legacy] for rows in datasets.values())
+
+def test_basis_uses_same_day_spot_and_preserves_existing_reference():
+    """上证参考缺失时保留既有值，基差由同日新行情更新。"""
+    day = '2026-11-03'
+    old = [{'date': day, 'sse_reference': 3400.0}]
+    rows = basis_rows([{'date': day, 'front_close': 4010.0, 'front_contract': 'IF2611'}],
+                      [{'date': day, 'close': 4000.0}], [])
+    result = merge_rows(old, rows)
+    assert result[0]['sse_reference'] == 3400.0
+    assert result[0]['basis_points'] == 10.0
+    assert result[0]['basis_pct'] == pytest.approx(0.25)
+
+
+def test_basis_requires_a_same_day_spot_price():
+    assert basis_rows([{'date': '2026-11-03', 'front_close': 4010.0}],
+                      [{'date': '2026-11-02', 'close': 4000.0}], []) == []
+
+
+
+def test_partial_shenwan_projection_preserves_system_c_historical_turnover(monkeypatch):
+    """申万只发布估值时，System C 保留历史成交额。"""
+    monkeypatch.setattr(derived_views, 'comparison_model', lambda *_: None)
+    monkeypatch.setattr(derived_views, 'continue_weekly', lambda *_: None)
+    day = '2026-11-05'
+    tables = {'market.' + symbol: [dict(date=day, close=3, provider_volume=123)]
+              for symbol in ('sh000001', 'hkHSTECH', 'hkHSI', 'hkHSCEI')}
+    tables['source.shenwan'] = [dict(date=day, weighted_pb=2)]
+    datasets = {'system_c.research': [dict(date=day, a_all_volume_field=42)]}
+    definitions = {'system_c.research': {}}
+    derived_views.market_models(tables, datasets, definitions, dict(base_date=day), day)
+    assert datasets['system_c.research'][0]['a_all_volume_field'] == 42

@@ -29,25 +29,21 @@
 
 WT 控制结果中的 `runtime_pid` 来自 status 根字段 `pid`。观衡只公开 `pid_alive`，为 `false` 表示已核实退出，为 `null` 表示缺 PID 或存活未知。宿主内分析窗口沿宿主 PID 核验。组件发布的 `warning_codes` 接受 `output_truncated`、`pipe_read_degraded`、`unrecognized_structured_line`，组内 `issues` 仅返回安全的 `code` 和中文 `label`。只有旧 `error_code` 的发布继续显示原故障。清单中的未知名称显示为“WT 服务”及其序号，状态页按既有 15 秒刷新周期重读，也可手动刷新。
 
-## 市场观察 Phase 1 存储与运行契约
+## 市场观察存储与运行契约
 
-WT 日线及补充输入在 `integrations/guanheng/obs_compat` 内保留原采集和读取行为。日线轮包直接打包该闭包。观衡读取入口使用新目录，旧采集服务与离线命令在来源迁移前继续使用旧目录。
+观衡应用按数据源运行独立刷新任务。WT 日线与补充数据的采集和读取沿用 `integrations/guanheng/obs_compat`，日线轮包直接打包该闭包。
 
-- **目录配置**。观衡使用 `GUANHENG_OBSERVATION_ROOT` 指定新根目录。任务宿主用 `simple_config.load_config` 读取明文 JSON。`data_root` 是新目录，`wt_daily_root` 可选，指向 WT 日线读取目录。相对路径以配置文件父目录为准。`max_workers` 默认 6，`request_timeout_sec` 默认 20 秒。`tasks` 按任务 ID 提供 `enabled`、`interval_sec`、`timeout_sec`，缺省启用并沿用任务声明的间隔和采集时限。
-- **一次性迁移**。向 `simple_store.migrate_legacy_root(old_root, new_root)` 提供旧目录和独立的新目录。在旧目录读取当前发布的登记资料，将数据集和源表 Parquet 原样写入 `datasets/`，保存 `catalog_meta.json` 与 `state.sqlite3`。迁移成功后把观衡读取配置指向新目录。
-- **读取契约**。目录修订随目录元数据更新，数据集版本随该表发布更新，两者都是客户端应原样传回的不透明字符串。分页游标绑定查询条件、数据集版本和位置。同表版本过期返回 409，其他表更新期间可继续翻页。导出与图表共享字段和日期筛选。旧目录的历史发布、原始对象下载和原件链路留在过渡引擎。新目录中的参考图使用数据 URL 或根目录内的相对文件。
-- **任务运行**。任务返回自己负责的数据集完整结果，成功后逐表原子替换。采集异常或超时保存独立回执。超时后已运行的 Python 线程会在采集函数返回时退出，本轮迟到结果丢弃，线程名额届时释放。同源本机补齐在挂载已启用任务后返回 202。观衡默认读侧尚无任务挂载，此时返回 503。
+- **目录配置**。观衡使用 `GUANHENG_OBSERVATION_ROOT` 指定观察根目录。任务宿主通过 `simple_config.load_config` 读取 JSON。`data_root` 指定任务读写目录，`wt_daily_root` 可选，指向本地全 A 日线目录。相对路径以配置文件父目录为准。`max_workers` 默认 6，`request_timeout_sec` 默认 20 秒。`tasks` 按任务 ID 提供 `enabled`、`interval_sec`、`timeout_sec`，缺省启用并采用任务声明的间隔和时限。
+- **现有数据迁移**。向 `simple_store.migrate_legacy_root(old_root, new_root)` 提供旧目录和独立的新目录。迁移读取旧目录的当前发布，将数据集和源表 Parquet 写入 `datasets/`，并生成 `catalog_meta.json` 与 `state.sqlite3`。迁移完成后把观衡读取配置指向新目录。
+- **读取契约**。目录修订随目录元数据更新，数据集版本随该表发布更新，客户端原样传回两者。分页游标绑定查询条件、数据集版本和位置。同表版本过期返回 409，其他表更新期间可继续翻页。导出与图表共享字段和日期筛选。参考图使用数据 URL 或根目录内的相对文件。
+- **任务运行**。一个数据目录由一个刷新进程持有，各任务在进程内独立采集并逐表原子发布，已取得的日期先写入，缺失日期保留历史值。采集异常或超时写入各自的 `task_runs`。超时后丢弃迟到结果，采集函数返回时释放线程名额。派生任务读取本地 Parquet，缺少输入时保留已发布结果。蚂蚁备用数据写入独立源表，派生任务优先使用主源。
+- **过渡服务**。现有进程监督入口启动独立来源任务。服务配置的 `sources_file` 指向上面的任务 JSON；其 `data_root` 与服务配置的 `root` 指向同一目录。启用新版本前更新配置文件及原服务控制记录中的对应身份，并将首次 live 启动校验的 `expected_current` 设为新目录已核实的目录修订。维护命令从新目录的 SQLite 读取目录修订及任务回执。观衡 Web 读侧挂载并启用补齐任务后才受理同源补齐请求。
 
-## 旧采集引擎的市场观察蚂蚁备用源扩展
+### 独立任务试跑
 
-市场观察（`guanheng_app/observation`）支持以**主源优先、只读叠加**原则配置蚂蚁金融数据备用源（`ant.bse.pb`、`ant.indices`、`ant.macro`）：
+命令 `python -B -m guanheng_app.observation.tasks --config <配置文件> --task <任务ID>` 从配置根创建本地观察库。配置根为空时，初始化 26 个看板与 85 个展示数据集的定义。已有的目录元数据及用户偏好沿用原文件。单个来源成功的日期可先发布，缺失日期保留旧值，同一任务在 `task_runs` 记录 `partial` 和原因。
 
-- **只读叠加与主源恢复**：`ant.indices`（`kind: ant_indices`）与 `ant.macro`（`kind: ant_macro`）在定稿阶段仅于内存中生成 `effective_tables` 并对主源缺失日期补齐派生数据集（`overlay_tables` / `overlay_datasets`），不改写持久化原源表，兼容主源 `replace_tables` 全量替换策略；主源恢复后自动优先采用主源。
-- **支持范围与映射**：
-  - `ant.indices`：通过 `/api/v1/quote/kline-batch` 按最多 10 标的分组拉取 12 个中港核心与结构指数未复权日线，按 CN/HK 交易日历校验 OHLC 并补充 `market.*`、`source.csi_all` 与 `source.market_structure.*`。
-  - `ant.macro`：通过单次 `macro_query` 按每段 20 指标拉取 8 组 30 个代码，覆盖 `repo_fixing`、`northbound`（百万元折亿元）、`swap_irs`（9 期限）、`gov10y`、`bond.custody`（亿元折万亿元）、`nfra_insurance`、`marketcap_gdp` 与 `cffex`（总持仓与当月结算价，`front_close` 缺失时安全置空）。
-- **无状态幂等补缺与恢复规格**：
-  - `ant.indices`、`ant.macro` 与 `ant.bse.pb` 共享一致的简单时间窗计算：每次运行在配置批窗 `[start, end]` 内比对持久化备份表已有数据，只向蚂蚁接口请求当前仍缺失的标的/日期（或结构正成交额）与已闭合低频报告期；全零缺口则不发起网络请求。
-  - 若多块或双市场/日低频分批执行期间后续批次触及预算上限（`collection_budget_exhausted` / `request_budget_exceeded` / `capture_budget_exceeded` / `decode_budget_exceeded`），已取得的部分批次仍保留入表并按剩余缺失数量记为 `partial`（`ant_indices_history_incomplete` / `ant_macro_history_incomplete`），下次刷新直接重算剩余缺口幂等续补，不持久化复杂多级游标、隔离队列或核销状态机；任何残余旧快照游标字段在发布新快照时一并清理。
-  - 主源叠加恢复继续依赖 `ant_macro_overlay_dates`：每次采集启动前移除可重算的叠加日期行，使主源推进游标时仅见真实主源数据；原持久化 `source_tables` 始终保持主源纯净，待定稿阶段再生成只读 `effective_tables` 并精确登记血缘。
-- **容量限制、状态公开与部署边界**：来源清单上限 41 个（非蚂蚁源 ≤ 38、核心源 ≤ 32，每种蚂蚁备用类型最多 1 个）；调度心跳按配置公开 `ant_bse_pb_enabled`、`ant_indices_enabled`、`ant_macro_enabled`，工作台「更新与数据缺口」页及错误翻译同步展示。该能力全部内聚于观衡应用与观察配置文件，发布或回退仅需重启观衡，不影响 WonderTrader 行情采集或策略交易进程。
+- `start_date`、`end_date` 可指定 ISO 日期区间，缺省按各表最近观察日与最近收盘日续接。 `overlap_days` 默认 7 个自然日，重查游标前的迟到或修订记录。更早缺口可用显式日期补采。
+- `wt_daily_root` 可指向已有全 A 单日 Parquet 目录，文件名为 ISO 交易日加 `.parquet`。普通日线含 `date`、`code`、`close`、`preclose`、`volume`、`turn`、`tradestatus` 等列。T2108 读取明确为前复权收盘的 `qfq_close`。本地缺日时由相关任务发起公开源请求。
+- 蚂蚁备用源沿用受控环境中的 `FINANCIAL_DATA_API_KEY`。乐咕乐股 PB 公开接口要求当日请求值，可通过 `LEGULEGU_REQUEST_TOKEN` 提供，目录和回执只记录失败原因。
+- 上海与深圳 ETF 公告、公开券商热度、IPO 供给、中证指数和中债等任务可对单独的临时 `data_root` 试跑。此入口与已部署采集进程的启动方式独立。

@@ -1,7 +1,8 @@
 """以固定交易日历计算两张市场结构观察图。"""
 from statistics import fmean, pstdev
 
-from .market_structure_source import INDEX_TABLES, STOCK_TABLE
+INDEX_TABLES = {code: 'source.market_structure.' + code for code in ('000688', '000300', '932000')}
+STOCK_TABLE = 'source.market_structure.stock'
 
 STAR = 'structure.star50'
 SMALL = 'structure.csi2000'
@@ -78,7 +79,7 @@ def calculate(metric, days, price, benchmark, *, amounts=None, stocks=None, chec
             stock = stocks.get(day, {})
             concentration.append(stock.get('top5_pct'))
             breadth.append(stock.get('median_return_pct'))
-            provider = stock.get('provider') or 'Tushare'
+            provider = stock.get('provider')
             # WT 已统一股票池及聚合定义，供应方名称变化保留历史窗口。
             z_concentration = _zscore(concentration, i)
             z_breadth = _zscore(breadth, i)
@@ -93,8 +94,7 @@ def calculate(metric, days, price, benchmark, *, amounts=None, stocks=None, chec
                     state = 1
             row.update(top5_pct=concentration[-1], median_return_pct=breadth[-1],
                        sample_count=stock.get('sample_count'), concentration_z=z_concentration, breadth_z=z_breadth,
-                       stock_provider=provider if stock.get('sample_count') is not None else None,
-                       stock_source_sha256=stock.get('source_sha256'))
+                       stock_provider=provider if stock.get('sample_count') is not None else None)
         row['score'] = fmean(components) if None not in components else None
         # 未知之后的首个状态不能确认是新触发，连续确认后才画事件。
         row['event_code'] = None if state is None else 0
@@ -144,8 +144,8 @@ def definition(metric):
         limits.append('成交集中度与市场宽度使用WT统一定义的合格历史，保留逐日供应方；真实缺值阻断252日窗口。')
         fields.update(top5_pct=('前5%个股成交额占比', '%'), median_return_pct=('个股日涨跌幅中位数', '%'),
                       sample_count=('当日有成交样本数', '只'), concentration_z=('成交集中度标准分', '无量纲'),
-                      breadth_z=('市场宽度标准分', '无量纲'), stock_provider=('股票横截面供应方', '文本'),
-                      stock_source_sha256=('WT股票横截面原件摘要', '文本'))
+                      breadth_z=('市场宽度标准分', '无量纲'), stock_provider=('股票横截面供应方', '文本'))
+
         lines.extend([line('concentration_z', '成交集中度标准分', '无量纲', '#c17c23',
                            '按成交额排序取前5%的普通A股，计算成交额占比和252日Z分数。', shown=False),
                       line('breadth_z', '市场宽度标准分', '无量纲', '#5b8da5',

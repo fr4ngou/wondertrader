@@ -4,19 +4,17 @@ import json
 from pathlib import Path
 import sys
 import time
-from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0,str(Path(__file__).parent))
-from msf_fixture import ContentStore,DAYS,FrozenFetch,QmtTransport,plan
+from msf_fixture import query, ContentStore,DAYS,FrozenFetch,QmtTransport,plan
 from test_capture_flow import collect
 from integrations.guanheng.market_supplement_sources import (
     MARGIN_REGIONAL_HOST, collect_external, margin_summary_regional, SourceUnavailable,
 )
 from integrations.guanheng.market_supplement_store import MarketSupplementStore
 from integrations.guanheng_market_client.supplement_facts import MARGIN_DAILY_SUMMARY, MARGIN_SUMMARY_FIELDS, SIGNED_MARGIN_SUMMARY
-from guanheng_app.observation.wt_margin_summary import TABLE, history as read_margin_summary
 
 
 def get_response(value):
@@ -241,22 +239,10 @@ def test_margin_summary_keeps_signed_value_and_only_retries_missing_report_field
     assert {row['value'] for row in catalog['rows'] if row['metric'] == SIGNED_MARGIN_SUMMARY} == {'-30000000'}
 
     store = MarketSupplementStore(descriptor)
-    identity = '1' * 64
-
-    class WTClient:
-        def source_market_snapshot_query(self, day):
-            return dict(status={'code':'Ok'}, data=dict(observation_date=day, snapshot_id=identity,
-                provenance={'supplement_facts_sha256':descriptor['sha256']}))
-
-        def source_supplement_query(self, request):
-            assert request['snapshot_id'] == identity and request['symbols'] == [MARGIN_DAILY_SUMMARY]
-            return dict(status={'code':'Ok'}, data=store.query(request))
-
     try:
         store.verify_sources()
-        reader = SimpleNamespace(budget=fetch.budget, timeout=5, records=[], objects=ContentStore(tmp_path/'observer'))
-        tables = read_margin_summary(reader, DAYS[0], DAYS[-1], lambda _: WTClient(), snapshot_dates=[DAYS[-1]])
-        assert tables[TABLE] == [dict(date=d, available_at=None, fin_balance=8.0, fin_buy=1.2,
-            fin_net_reported=-0.3, fin_repay=1.5, short_balance=0.9, total_balance=8.9) for d in DAYS]
+        rows = store.query(query(metric=SIGNED_MARGIN_SUMMARY, symbols=[MARGIN_DAILY_SUMMARY]))['rows']
+        assert [(row['date'], row['value'], row['unit']) for row in rows] == [
+            (day, '-30000000', 'CNY') for day in DAYS]
     finally:
         store.close()

@@ -1,13 +1,10 @@
 """原45自然日假定、季度基准、指数身份与不改旧模型数值的定向回归。"""
 from copy import deepcopy
-from urllib.parse import parse_qs,urlsplit
-import json
-import time
 
 import pytest
 
 from guanheng_app.observation import bond_mtm
-from guanheng_app.observation.source_fetch import CollectionBudget,SourceFailure
+from guanheng_app.observation.source_errors import SourceFailure
 
 
 def inputs():
@@ -60,45 +57,3 @@ def test_expired_calculation_does_not_partly_append_rows():
     def expired():raise SourceFailure('collection_timeout')
     with pytest.raises(SourceFailure):bond_mtm.extend(tables,datasets,check=expired)
     assert datasets==before
-
-
-class IndexCapture:
-    """合成有限指数回包，明确CFZS/00；真实6209期原件另由主链存证。"""
-    def __init__(self):
-        self.budget=CollectionBudget(time.monotonic()+20)  # 全部请求沿同一总截止。
-        self.records=[]  # 固定请求回执容器，正式适配器写入解析身份。
-        self.calls=[]  # 原POST地址及公开表单，验证未改成GET或换指数。
-        self.tree=[dict(id=bond_mtm.INDEX_ID,name='中债-新综合指数')]  # 官方身份合同的合成样本。
-        self.data=dict(dqcName={'00':'总值'},dqcList=['00'],CFZS_00={'1793548800000':257.851,'1793635200000':258})  # 上海11/2、11/3零点原毫秒形态。
-
-    def post_readonly(self,url,form):
-        self.calls.append((url,form));self.records.append({});self.budget.request()
-        return json.dumps(self.tree if 'queryTree' in url else self.data,ensure_ascii=False).encode()
-
-
-def test_original_index_post_identity_timestamp_and_cutoff():
-    fetch=IndexCapture();value=bond_mtm.history(fetch,dict(url=bond_mtm.URL),'2026-11-02','2026-11-02')
-    assert value=={bond_mtm.TABLE:[dict(date='2026-11-02',close=257.851,available_at=None)]}
-    params=parse_qs(urlsplit(fetch.calls[-1][0]).query)
-    assert params['indexid']==[bond_mtm.INDEX_ID] and params['zslxt']==['CFZS'] and params['qxlxt']==['00']
-
-
-@pytest.mark.parametrize('change',[
-    lambda f:f.tree[0].update(name='中债-总指数'),
-    lambda f:f.data.update(dqcName={'00':'1-3年'}),
-    lambda f:f.data['CFZS_00'].update({'1793548800000':float('nan')}),
-    lambda f:f.data['CFZS_00'].update({'1793548800001':250}),
-    lambda f:f.data.update(CFZS_00={}),
-])
-def test_wrong_index_term_nonfinite_and_nonmidnight_data_rejected(change):
-    fetch=IndexCapture();change(fetch)
-    with pytest.raises(SourceFailure):bond_mtm.history(fetch,dict(url=bond_mtm.URL),'2026-11-02','2026-11-02')
-
-
-def test_duplicate_json_keys_fail_in_original_shared_json_boundary():
-    fetch=IndexCapture();original=fetch.post_readonly
-    def repeated(url,form):
-        body=original(url,form)
-        return body if 'queryTree' in url else b'{"CFZS_00":{},"CFZS_00":{}}'
-    fetch.post_readonly=repeated
-    with pytest.raises(SourceFailure):bond_mtm.history(fetch,dict(url=bond_mtm.URL),'2026-11-02','2026-11-02')

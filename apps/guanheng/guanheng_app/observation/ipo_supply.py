@@ -1,12 +1,7 @@
 """科创50、WT供给事实与Choice公告回购金额的观察投影。"""
-from datetime import date,timedelta
-from decimal import Decimal
 
-from guanheng_market_client.supplement_facts import IPO_PROCEEDS, SHAREHOLDER_REDUCTION, SH_SZ_SCOPE
+from guanheng_market_client.supplement_facts import IPO_PROCEEDS, SHAREHOLDER_REDUCTION
 
-from .calendars import official_calendar
-from .etf_flow import snapshot_reader, TEMPORARY_STATUS
-from .source_fetch import SourceFailure
 from . import buyback_announced
 
 KIND = 'wt_ipo_supply'
@@ -43,60 +38,6 @@ def calculate(days, closes, inputs, start, *, check=lambda: None):
                          **amounts,  # 当日三项金额，亿元。
                          **gaps))  # 每项输入在20日窗口中的缺日数。
     return rows
-
-
-def history(fetch, start, end, client_factory, *, calendar, snapshot_dates, source_tables=None,completion_check=None):
-    check = fetch.budget.remaining
-    if not calendar['coverage_start'] <= start <= end <= min(snapshot_dates) <= max(snapshot_dates) <= calendar['coverage_end']:
-        raise SourceFailure('official_calendar_outside_coverage')
-    sessions,_ = official_calendar(calendar,check=check)
-    opened = [row['date'] for row in sessions if row['is_open'] and row['date']<=end]
-    display = [day for day in opened if day>=start]
-    if not display:
-        return {METRIC:[]}
-    days = [day for day in opened if day<start][-(PERIOD-1):]+display
-    date_map = {int(day.replace('-','')):day for day in days}
-    snapshot,request = snapshot_reader(fetch,client_factory,snapshot_dates)
-    identity = snapshot['snapshot_id']
-    reply = request('wt_source_daily_history_batch',lambda c:c.source_daily_history_batch_query(dict(
-        symbols=[STAR50], **{'from':min(date_map),'to':max(date_map)}, limit=len(days), adjustment='none',snapshot_id=identity)))
-    result, = reply['results']
-    status = result['status']['code']
-    closes = {}
-    if status == 'Ok':
-        data = result['data']
-        if data['source_snapshot_id'] != identity or data['metadata']['adjustment'] != 'none':
-            raise SourceFailure('wt_market_snapshot_price_differs')
-        closes = {date_map[bar['date']]:bar['close'] for bar in data['bars'] if bar['date'] in date_map}
-    elif status not in TEMPORARY_STATUS:
-        raise SourceFailure('wt_ipo_supply_prices_unavailable')
-    amounts = {field:{} for field in INPUTS}
-    expected = snapshot.get('provenance',{}).get('supplement_facts_sha256')
-    if expected:
-        for field,metric in INPUTS.items():
-            if field=='buyback':continue
-            data = request(f'wt_supplement_{metric}',lambda c:c.source_supplement_query(dict(
-                snapshot_id=identity,metric=metric,symbols=[SH_SZ_SCOPE],**{'from':days[0],'to':days[-1]},offset=0,limit=2000)),
-                absent=('NotSupported','InvalidInput',*TEMPORARY_STATUS))
-            if data is None:
-                continue
-            if data['source_snapshot_id'] != identity or data['source_sha256'] != expected:
-                raise SourceFailure('wt_market_snapshot_date_differs')
-            amounts[field] = {row['date']:Decimal(row['value']) for row in data['rows'] if row['unit']=='CNY'}
-    previous=next((day for day in reversed(opened) if day<days[0]),None)
-    first=date.fromisoformat(previous or days[0])+timedelta(days=bool(previous))
-    calendar_days=[(first+timedelta(days=i)).isoformat() for i in range((date.fromisoformat(end)-first).days+1)]
-    announced=buyback_announced.history(fetch,calendar_days,
-        existing=(source_tables or {}).get(buyback_announced.TABLE,()))
-    # 非交易日公告并入下一交易日；当日已有完整查询且无公告时使用已核零值。
-    by_day={row['date']:Decimal(str(row['amount_cny'])) for row in announced}
-    for day in days:
-        prior=opened[opened.index(day)-1] if opened.index(day)>0 else None
-        first=date.fromisoformat(prior or day)+timedelta(days=bool(prior))
-        required=[(first+timedelta(days=i)).isoformat() for i in range((date.fromisoformat(day)-first).days+1)]
-        if all(d in by_day for d in required):amounts['buyback'][day]=sum(by_day[d] for d in required)
-    # 来源截止后的已获输入在原发布收束预算内完成投影，仍服从原总D及停止信号。
-    return {METRIC:calculate(days,closes,amounts,start,check=completion_check or check),buyback_announced.TABLE:announced}
 
 
 def versioned_history(rows):
