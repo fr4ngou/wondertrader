@@ -15,4 +15,5 @@
 | [ADR-0034](adr/0034-strategy-start-and-account-readiness.md) | 策略启动恢复与账户交易就绪资格分离 |
 | [ADR-0035](adr/0035-shared-account-net-allocation.md) | 共享账户多策略净额计划与内部划转 |
 | [ADR-0036](adr/0036-storage-path-configuration.md) | 统一受控存储路径配置注入 |
+| [ADR-0037（提案）](adr/0037-qmt-proxy-sdk.md) | QMT Proxy 的独立客户端 SDK 与部署职责 |
 | [ADR 模板](adr/TEMPLATE.md) | 新增长期架构决策的记录格式 |

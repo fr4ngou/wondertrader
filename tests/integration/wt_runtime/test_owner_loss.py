@@ -1,5 +1,6 @@
 """复现已发布的 WT 进程内分析窗口状态缺少独立 PID。"""
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -10,9 +11,10 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'apps/wt_runtime'))
-from guanheng_wt_runtime import __main__ as cli, execution_recovery
+from guanheng_wt_runtime import __main__ as cli, execution_recovery, managed_local_process
 
 
+@unittest.skipUnless(os.name == "nt", "核对 Windows 实例租约及原子替换")
 class OwnerLossTests(unittest.TestCase):
     def setUp(self):
         self.control_id = str(uuid4())
@@ -26,10 +28,15 @@ class OwnerLossTests(unittest.TestCase):
             ('analysis_host', SimpleNamespace(kind='qmt_read')),
             ('analysis_window', SimpleNamespace(kind='analysis_window')),
         ))
-        temporary = tempfile.TemporaryDirectory(dir=ROOT / 'build')
+        temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name) / self.control_id
         self.directory.mkdir()
+        # 仅本用例的目录模拟综合服务旧卷；真实固定卷、路径、租约与磁盘收据照常核验。
+        legacy_volume = patch.object(managed_local_process, 'on_legacy_service_volume',
+                                     side_effect=lambda path: Path(path) == self.directory)
+        legacy_volume.start()
+        self.addCleanup(legacy_volume.stop)
         cli._publish(self.directory, 'ready.json',
                      dict(self.identity, schema='guanheng.wt-runtime-ready.v1'))
 

@@ -2,12 +2,18 @@
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, Inexact, InvalidOperation, Rounded, localcontext
 from fractions import Fraction
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
 import random
 from types import SimpleNamespace
 import unittest
 
-from guanheng_strategy_native import _numbers as current
-
+# 读侧与执行侧使用同名发行包；该组用例只验观衡部署的读侧缓存。
+source = (Path(__file__).resolve().parents[3] / 'packages/observer-read-side/strategy_native'
+          / 'guanheng_strategy_native/_numbers.py')
+spec = spec_from_file_location('observer_quantity_numbers', source)
+current = module_from_spec(spec)
+spec.loader.exec_module(current)
 original = SimpleNamespace(number=current._number, rational=current._rational)
 
 

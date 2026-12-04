@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { chartHoverDay, daySummaryLines } from './BacktestVisualChart'
+import { chartHoverDay, daySummaryLines, formatCnyTick } from './BacktestVisualChart'
 
 test('成交标记序号与主曲线日序不同，优先使用真实轴日期', () => {
   const days = [20261103, 20261104, 20261105]
@@ -20,4 +20,8 @@ test('持仓与两边成交按证券摘要，完整数量留给固定详情，�
   expect(value).toContain('买入 沪深300')
   expect(value).toContain('卖出 沪深300')
   expect(value).toContain('其它方向成交 1 笔')
+})
+
+test('百万元本金仅波动六十元时，各人民币刻度仍能区分', () => {
+  expect([999940, 999960, 999980, 1000000].map(formatCnyTick)).toEqual(['999,940', '999,960', '999,980', '1,000,000'])
 })

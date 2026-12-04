@@ -198,6 +198,8 @@ void WtRtRunner::registerHftCallbacks(FuncStraInitCallback cbInit, FuncStraTickC
 
 bool WtRtRunner::loadFinalHisBars(void* obj, const char* stdCode, WTSKlinePeriod period, FuncReadBars cb)
 {
+	if (_history.backend)
+		return _history.backend->bars(obj, stdCode, period, cb, true);
 	StdUniqueLock lock(_feed_mtx);
 	if (_ext_fnl_bar_loader == NULL)
 		return false;
@@ -223,6 +225,8 @@ bool WtRtRunner::loadFinalHisBars(void* obj, const char* stdCode, WTSKlinePeriod
 
 bool WtRtRunner::loadRawHisBars(void* obj, const char* stdCode, WTSKlinePeriod period, FuncReadBars cb)
 {
+	if (_history.backend)
+		return _history.backend->bars(obj, stdCode, period, cb, false);
 	StdUniqueLock lock(_feed_mtx);
 	if (_ext_raw_bar_loader == NULL)
 		return false;
@@ -248,6 +252,8 @@ bool WtRtRunner::loadRawHisBars(void* obj, const char* stdCode, WTSKlinePeriod p
 
 bool WtRtRunner::loadAllAdjFactors(void* obj, FuncReadFactors cb)
 {
+	if (_history.backend)
+		return _history.backend->factors(obj, "", cb);
 	StdUniqueLock lock(_feed_mtx);
 	if (_ext_adj_fct_loader == NULL)
 		return false;
@@ -260,6 +266,8 @@ bool WtRtRunner::loadAllAdjFactors(void* obj, FuncReadFactors cb)
 
 bool WtRtRunner::loadAdjFactors(void* obj, const char* stdCode, FuncReadFactors cb)
 {
+	if (_history.backend)
+		return _history.backend->factors(obj, stdCode, cb);
 	StdUniqueLock lock(_feed_mtx);
 	if (_ext_adj_fct_loader == NULL)
 		return false;
@@ -486,6 +494,11 @@ bool WtRtRunner::config(const char* cfgFile, bool isFile /* = true */)
 {
 	_config = isFile ? WTSCfgLoader::load_from_file(cfgFile) : WTSCfgLoader::load_from_content(cfgFile, false);
 
+	if (!_config) return false;
+	if (!_history.configure(_config->get("data"), _ext_fnl_bar_loader || _ext_raw_bar_loader || _ext_adj_fct_loader,
+		[](const char* msg) { WTSLogger::error("QMT history: {}", msg); }))
+		return false;
+
 	//基础数据文件
 	WTSVariant* cfgBF = _config->get("basefiles");
 	if (cfgBF->get("session"))
@@ -578,7 +591,11 @@ bool WtRtRunner::config(const char* cfgFile, bool isFile /* = true */)
 	initEngine();
 
 	//初始化数据管理
-	initDataMgr();
+	if (!initDataMgr() && _history.backend)
+	{
+		_history.rejected = true;
+		return false;
+	}
 
 	//初始化开平策略
 	if (!initActionPolicy())
@@ -881,9 +898,22 @@ bool WtRtRunner::initDataMgr()
 	if (cfg == NULL)
 		return false;
 
+	if (_history.backend)
+	{
+		auto* store = cfg->get("store");
+		if (!store || !store->isObject()) return false;
+		const auto module = store->getString("module");
+		if (!module.empty() && module != "WtDataStorage" && module != "ReaderQmtHistory")
+		{
+			WTSLogger::error("QMT history requires the WT storage reader");
+			return false;
+		}
+		store->append("module", "ReaderQmtHistory");
+	}
+
 	_data_mgr.regsiter_loader(this);
 
-	_data_mgr.init(cfg, _engine, true);
+	if (!_data_mgr.init(cfg, _engine, true)) return false;
 
 	WTSLogger::log_raw(LL_INFO, "Data manager initialized");
 	return true;
@@ -1084,6 +1114,11 @@ bool WtRtRunner::initTraders(WTSVariant* cfgTraders)
 
 void WtRtRunner::run(bool bAsync /* = false */)
 {
+	if (_history.rejected)
+	{
+		WTSLogger::error("Cannot start with invalid QMT history configuration, loader conflict or time range");
+		return;
+	}
 	try
 	{
 		_parsers.run();

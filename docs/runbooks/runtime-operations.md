@@ -58,6 +58,6 @@ python -B <解压目录>/tools/scripts/system-runtime.py resolve --root <新安�
 
 ## 研究回测与查看
 
-1. 策略日常开发、试参与历史对照默认使用 WonderTrader 原生回测引擎（`WtBtRunner` / `wt_strategy_replay.py`），结果保存在独立研究目录。
+1. 策略日常开发、试参与历史对照默认从[策略目录](../../strategies/README.md)的 wtpy 入口运行 WonderTrader 回测引擎，结果保存在独立研究目录。
 2. 启动独立 `WtBtSnooper`（默认端口 `8081`）或通过观衡已归档回测页面查看净值曲线、日末持仓与逐笔成交。
-3. 严禁将研究目录临时试验结果直接写入正式运行归档或策略状态目录。
+3. wtpy 回测可在启动时将 `--archive-root` 指向 Web 的 `backtest_archive_root`。运行结束并通过核验后，观衡按这次独立回执展示日末资金、逐笔成交以及实际归档的持仓、信号、平仓、策略决策和行情来源。研究工作目录保持独立。命令见[查看资金曲线和逐笔成交](qmt-proxy-wtpy.md#查看资金曲线和逐笔成交)。

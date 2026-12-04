@@ -83,6 +83,11 @@ def build_performance_preview(report, initial, *, check, packed, unpack):
         capture = record["capture"]
         navs.append(None if capture is None else _fraction(capture["basis"]["nav_cny"]))
 
+    return preview_navs(initial, navs)
+
+
+def preview_navs(initial, navs):
+    """对已核验的逐日净资产复用收益、回撤及分段采样公式。"""
     metrics = _nav_metrics(initial, navs)
     returns = [_percentage((nav / initial - 1) * 100) if nav is not None else None for nav in navs]
     valid = [index for index, value in enumerate(returns) if value is not None]

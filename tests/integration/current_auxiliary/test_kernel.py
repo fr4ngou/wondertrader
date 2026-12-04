@@ -15,7 +15,7 @@ from guanheng_strategy_v1.role_profile import KC_SYMBOL,SYMBOLS
 ROOT=Path(__file__).resolve().parents[3]
 
 def sample():
-    value=json.loads((ROOT/'apps/guanheng/strategy_v1/examples/INPUT.json').read_text(encoding='utf8').replace('589000.SH',KC_SYMBOL))['cases'][0]['request']
+    value=json.loads((ROOT/'strategies/strategy_v1_wtpy/model_examples/INPUT.json').read_text(encoding='utf8').replace('589000.SH',KC_SYMBOL))['cases'][0]['request']
     value['cycles']=[dict(symbol=s,status='flat',quantity=0,source_sha256='1'*64)for s in SYMBOLS]
     return RetainedInput.from_dict(value)
 

@@ -24,6 +24,11 @@ export function chartHoverDay(value: unknown, days: readonly number[], labels: R
   return days[Number(item.dataIndex)]
 }
 
+const cnyTick = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 8 })
+
+/** 使用人民币原单位，确保窄幅资金曲线上的相邻刻度不会都显示为同一万元数值。 */
+export const formatCnyTick = (value: number) => cnyTick.format(value)
+
 /** 全量摘要已在报告加载时读取，悬停只格式化该日；未知与空仓/无成交分别说明。 */
 export function daySummaryLines(row: DaySummary | undefined, label: string): string[] {
   if (!row) return [`${label}持仓与买卖摘要暂不可用`, '点击查看日期详情']
@@ -64,7 +69,7 @@ type ChartReport = {
 }
 
 /** 同步真实日期、缺口、回撤与原生成交标记；缩放/点日仅影响只读视图。 */
-export default function BacktestVisualChart({ left, right, visual, rightVisual, mode, markers, onDay, equityUnit = 'CNY', selectedDay, summaries = emptySummaries, summaryLabel = '主报告', positions = false, benchmarks = emptyBenchmarks }: {
+export default function BacktestVisualChart({ left, right, visual, rightVisual, mode, markers, onDay, equityUnit = 'CNY', selectedDay, summaries = emptySummaries, summaryLabel = '主报告', showDaySummary = true, positions = false, benchmarks = emptyBenchmarks }: {
   /** 主报告已核验净值。 */ left: ChartReport
   /** 对比报告自己的净值与本金。 */ right?: ChartReport
   /** 主报告派生及成交计数；未读到时保留主曲线。 */ visual?: Pick<Visuals, 'points' | 'trades_available' | 'position_points'>
@@ -76,6 +81,7 @@ export default function BacktestVisualChart({ left, right, visual, rightVisual, 
   /** 点击或键盘固定的交易日，不随光标悬停改变。 */ selectedDay?: number | null
   /** 当前明细所属报告的同身份只读摘要。 */ summaries?: ReadonlyMap<number, DaySummary>
   /** 明确持仓摘要来自主报告或对比报告。 */ summaryLabel?: string
+  /** 原生 CSV 研究报告只含日末资金，悬停使用资金摘要。 */ showDaySummary?: boolean
   /** 正式回测使用三组同步坐标；线上表现沿原两组坐标。 */ positions?: boolean
   /** 已选且有合格基点的价格指数收益，与主报告交易日对齐。 */ benchmarks?: readonly BenchmarkSeries[]
 }) {
@@ -91,6 +97,7 @@ export default function BacktestVisualChart({ left, right, visual, rightVisual, 
     const chart = echarts.init(root.current, undefined, { renderer: 'svg' })
     const days = [...new Set([...left.points, ...(right?.points ?? [])].map(p => p[0]))].sort((a, b) => a - b)
     const dates = days.map(reportDate)
+    const singleMonth = dates[0].slice(0, 7) === dates.at(-1)!.slice(0, 7)
     const axes = positions ? [0, 1, 2] : [0, 1]
     const dayByLabel = new Map(dates.map((label, index) => [label, days[index]]))
     const series: (LineSeriesOption | ScatterSeriesOption)[] = []
@@ -158,11 +165,12 @@ export default function BacktestVisualChart({ left, right, visual, rightVisual, 
           const shown = nav === undefined || nav === null ? '未知' : equityUnit === 'normalized-equity' ? Number(nav).toLocaleString('zh-CN', { maximumFractionDigits: 8 }) : backtestMoney(String(nav)) + ' 元'
           return [`${item.name}${label}：${shown}`, `日收益：${reportPct(row?.[1] ?? null)}`, `日末回撤：${reportPct(row?.[2] ?? null)}`,
             ...(positions ? [`日末仓位：${reportPct(item.positionByDay.get(day) ?? null)}`] : [])]
-        }), ...indexes.map(index => `${index.name}：${reportPct(reports[0].navs.has(day) ? index.values[day] ?? null : null)}`), '', ...daySummaryLines(summaries.get(day), summaryLabel)].join('\n')
+        }), ...indexes.map(index => `${index.name}：${reportPct(reports[0].navs.has(day) ? index.values[day] ?? null : null)}`), '', ...(showDaySummary ? daySummaryLines(summaries.get(day), summaryLabel) : ['点击查看当日资金'])].join('\n')
       } },
       xAxis: axes.map(index => ({ type: 'category', gridIndex: index, data: dates, boundaryGap: false,
-        axisLabel: { color: palette.muted, show: !positions || index === 2, hideOverlap: true, showMinLabel: true, showMaxLabel: true, formatter: (v: string) => v.slice(0, 7) }, axisLine: { lineStyle: { color: palette.border } } })),
-      yAxis: [{ type: 'value', scale: true, axisLabel: { color: palette.muted, formatter: (n: number) => mode === 'return' ? `${n.toFixed(0)}%` : equityUnit === 'normalized-equity' ? n.toFixed(3) : `${(n / 10000).toFixed(1)}万` }, splitLine: { lineStyle: { color: palette.line } } },
+        axisLabel: { color: palette.muted, show: !positions || index === 2, hideOverlap: true, showMinLabel: true, showMaxLabel: true, formatter: (v: string) => singleMonth ? v.slice(5) : v.slice(0, 7) }, axisLine: { lineStyle: { color: palette.border } } })),
+      yAxis: [{ type: 'value', scale: true, axisLabel: { color: palette.muted, formatter: (n: number) => mode === 'return' ? `${n.toFixed(0)}%`
+          : equityUnit === 'normalized-equity' ? n.toFixed(3) : formatCnyTick(n) }, splitLine: { lineStyle: { color: palette.line } } },
         { type: 'value', gridIndex: 1, max: 0, name: positions ? '日末回撤' : '', nameGap: 8,
           nameTextStyle: { color: palette.muted, align: 'left' }, axisLabel: { color: palette.muted, formatter: '{value}%' }, splitLine: { lineStyle: { color: palette.line } } },
         ...(positions ? [{ type: 'value', gridIndex: 2, min: 0, max: ({ max }: { max: number }) => Math.max(100, max || 0),
@@ -185,9 +193,9 @@ export default function BacktestVisualChart({ left, right, visual, rightVisual, 
     }
     const observer = new ResizeObserver(() => chart.resize()); observer.observe(root.current)
     return () => { observer.disconnect(); chart.dispose() }
-  }, [left, right, visual, rightVisual, mode, markers, equityUnit, summaries, summaryLabel, positions, benchmarks, theme])
+  }, [left, right, visual, rightVisual, mode, markers, equityUnit, summaries, summaryLabel, showDaySummary, positions, benchmarks, theme])
   return <><ChartZoomToolbar plot={root} /><div ref={root} className={positions ? 'bt-visual-chart bt-visual-chart-positions' : 'bt-visual-chart'} role="img" tabIndex={0}
-    aria-label={positions ? '真实日期收益、日末回撤与日末仓位曲线；点击固定详情，左右键切日' : '真实日期收益与日末回撤曲线；悬停看持仓买卖，点击固定详情，左右键切日'}
+    aria-label={!showDaySummary ? '逐日资金与回撤曲线；点击查看当日资金，左右键切日' : positions ? '真实日期收益、日末回撤与日末仓位曲线；点击固定详情，左右键切日' : '真实日期收益与日末回撤曲线；悬停看持仓买卖，点击固定详情，左右键切日'}
     onKeyDown={event => {
       if (event.altKey || event.ctrlKey || event.metaKey || !keyboardDays.length) return
       const index = keyboardDays.indexOf(selectedDay ?? keyboardDays.at(-1)!)

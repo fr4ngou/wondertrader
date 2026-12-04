@@ -22,6 +22,6 @@ name = "guanheng_wt_runtime"
 
 [tool.uv.sources]
 guanheng-market-client = { path = "../../integrations" }
-guanheng-strategy-core = { path = "../guanheng/strategy_core" }
-guanheng-strategy-v1 = { path = "../guanheng/strategy_v1" }
-guanheng-strategy-native = { path = "../guanheng/strategy_native" }
+guanheng-strategy-core = { path = "../../strategies/strategy_core" }
+guanheng-strategy-v1 = { path = "../../strategies/strategy_v1_wtpy" }
+guanheng-strategy-native = { path = "../../strategies/strategy_native" }

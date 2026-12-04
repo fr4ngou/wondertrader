@@ -75,6 +75,7 @@ inline const char* formatAction(WTSDirectionType dType, WTSOffsetType oType)
 TraderAdapter::TraderAdapter(EventNotifier* caster /* = NULL */)
 	: _id("")
 	, _cfg(NULL)
+	, _trading_day(0)
 	, _state(AS_NOTLOGIN)
 	, _trader_api(NULL)
 	, _orders(NULL)
@@ -407,6 +408,22 @@ bool TraderAdapter::run()
 		_stat_map = TradeStatMap::create();
 
 	_trader_api->registerSpi(this);
+
+	if (_cfg && _cfg->getString("module") == "TraderQmtProxy")
+	{
+		// 此插件同步完成连接、登录和账户查询，不能在返回后覆盖回调已发布的状态。
+		if (_state == AS_ALLREADY && _trader_api->isConnected())
+			return true;
+		_state = AS_LOGINING;
+		_trader_api->connect();
+		if (_state != AS_ALLREADY)
+		{
+			_state = AS_LOGINFAILED;
+			_trader_api->disconnect();
+			return false;
+		}
+		return true;
+	}
 
 	_trader_api->connect();
 	_state = AS_LOGINING;
@@ -1427,6 +1444,19 @@ void TraderAdapter::onLoginResult(bool bSucc, const char* msg, uint32_t tradingd
 	}
 	else
 	{
+		if (_trading_day && _cfg && _cfg->getString("module") == "TraderQmtProxy")
+		{
+			// Proxy 在日切或查明旧挂单归属后重建四项完整基线。统计和未决量
+			// 来自新快照，持仓先清零以通知此前持有而新快照已无的证券。
+			for (auto& entry : _positions)
+				entry.second = PosItem();
+			_orderids.clear();
+			_trade_refs.clear();
+			_undone_qty.clear();
+			if (_stat_map) _stat_map->clear();
+			SpinLock lock(_mtx_orders);
+			if (_orders) _orders->clear();
+		}
 		_state = AS_LOGINED;
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_INFO,"[{}] Trader login succeed, trading date: {}", _id.c_str(), tradingdate);
 		_trading_day = tradingdate;
@@ -1536,7 +1566,8 @@ void TraderAdapter::onRspAccount(WTSArray* ayAccounts)
 
 void TraderAdapter::onRspPosition(const WTSArray* ayPositions)
 {
-	if (ayPositions && ayPositions->size() > 0)
+	if (ayPositions && (ayPositions->size() > 0 ||
+		(_cfg && _cfg->getString("module") == "TraderQmtProxy" && _state == AS_LOGINED)))
 	{
 		for (auto it = ayPositions->begin(); it != ayPositions->end(); it++)
 		{

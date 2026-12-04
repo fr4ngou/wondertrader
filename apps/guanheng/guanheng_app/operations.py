@@ -89,7 +89,7 @@ def service_group_summary(services, *, unavailable=False):
 
 def observe_service_group(filename, deadline, *, primary=None, primary_invalid=False):
     """按只读清单解析本代状态。单成员缺失或短暂占用仅影响该行。"""
-    from .wt_runtime_observation import catalog_instances, read_runtime_snapshot, _COMPONENTS
+    from .wt_runtime_observation import catalog_instances, read_runtime_snapshot, _COMPONENTS, _QMT_COMPONENTS
     rows = [('账户WT', primary)] if primary is not None or primary_invalid else []
     unavailable = False
     try:
@@ -107,7 +107,7 @@ def observe_service_group(filename, deadline, *, primary=None, primary_invalid=F
                 # WT 的 analysis_window 是宿主内线程，本版状态协议没有独立 PID。
                 in_process = (role == 'analysis_window' and 'pid' not in component
                               and component.get('schema') == 'guanheng.analysis-window-process-status.v1')
-                child_alive = alive if in_process else _pid_alive(component.get('pid'))
+                child_alive = alive if in_process or role in _QMT_COMPONENTS else _pid_alive(component.get('pid'))
                 components.append(_health(_COMPONENTS.get(role, '其他运行组件'), component, child_alive))
             service['components'] = components
             if any(not item['ready'] for item in components):

@@ -9,6 +9,7 @@
  */
 #pragma once
 #include "PorterDefs.h"
+#include "../QmtAdapters/history/PorterHistory.h"
 #include "../WtBtCore/EventNotifier.h"
 #include "../WtBtCore/HisDataReplayer.h"
 #include "../Includes/WTSMarcos.h"
@@ -55,7 +56,7 @@ public:
 
 	virtual bool isAutoTrans() override
 	{
-		return _loader_auto_trans;
+		return !_history.backend && _loader_auto_trans;
 	}
 
 	void feedRawBars(WTSBarStruct* bars, uint32_t count);
@@ -78,6 +79,11 @@ public:
 
 	void		registerExtDataLoader(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader, FuncLoadAdjFactors fctLoader, FuncLoadRawTicks tickLoader, bool bAutoTrans = true)
 	{
+		if (_history.backend && (fnlBarLoader || rawBarLoader || fctLoader || tickLoader))
+		{
+			_history.rejected = true;
+			return;
+		}
 		_ext_fnl_bar_loader = fnlBarLoader;
 		_ext_raw_bar_loader = rawBarLoader;
 		_ext_adj_fct_loader = fctLoader;
@@ -158,6 +164,9 @@ public:
 	}
 
 private:
+	uint64_t _history_stime = 0, _history_etime = 0; // 生效的回放起止分钟。
+	guanheng::qmt::HistoryRouting _history; // 本实例选择的历史源。
+
 	FuncStraInitCallback	_cb_cta_init;
 	FuncSessionEvtCallback	_cb_cta_sessevt;
 	FuncStraTickCallback	_cb_cta_tick;

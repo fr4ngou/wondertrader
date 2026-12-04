@@ -54,7 +54,7 @@ prepare_nullable_reason_labels(Path(sys.argv[2])/'backend')
 assert run_sh50_strategy(rows)==actual
 print(json.dumps(dict(original_red=True,economics_equal=True,file_unchanged=True)))
 ''',encoding='utf8')
-    result=subprocess.run([sys.executable,'-I','-S','-B',str(probe),str(ROOT/'apps/guanheng/strategy_original'),str(source),
+    result=subprocess.run([sys.executable,'-I','-S','-B',str(probe),str(ROOT/'strategies/strategy_original'),str(source),
                            'true'if bounce else'false'],capture_output=True,timeout=20)
     assert result.returncode==0,result.stderr.decode('utf8',errors='replace')
     assert json.loads(result.stdout)==dict(original_red=True,economics_equal=True,file_unchanged=True)

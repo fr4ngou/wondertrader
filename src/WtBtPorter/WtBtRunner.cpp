@@ -97,6 +97,8 @@ WtBtRunner::~WtBtRunner()
 
 bool WtBtRunner::loadRawHisBars(void* obj, const char* stdCode, WTSKlinePeriod period, FuncReadBars cb)
 {
+	if (_history.backend)
+		return _history.backend->bars(obj, stdCode, period, cb, false);
 	StdUniqueLock lock(_feed_mtx);
 	if (_ext_raw_bar_loader == NULL)
 		return false;
@@ -122,6 +124,8 @@ bool WtBtRunner::loadRawHisBars(void* obj, const char* stdCode, WTSKlinePeriod p
 
 bool WtBtRunner::loadFinalHisBars(void* obj, const char* stdCode, WTSKlinePeriod period, FuncReadBars cb)
 {
+	if (_history.backend)
+		return _history.backend->bars(obj, stdCode, period, cb, true);
 	StdUniqueLock lock(_feed_mtx);
 	if (_ext_fnl_bar_loader == NULL)
 		return false;
@@ -147,6 +151,8 @@ bool WtBtRunner::loadFinalHisBars(void* obj, const char* stdCode, WTSKlinePeriod
 
 bool WtBtRunner::loadAllAdjFactors(void* obj, FuncReadFactors cb)
 {
+	if (_history.backend)
+		return _history.backend->factors(obj, "", cb);
 	StdUniqueLock lock(_feed_mtx);
 	if (_ext_adj_fct_loader == NULL)
 		return false;
@@ -159,6 +165,8 @@ bool WtBtRunner::loadAllAdjFactors(void* obj, FuncReadFactors cb)
 
 bool WtBtRunner::loadAdjFactors(void* obj, const char* stdCode, FuncReadFactors cb)
 {
+	if (_history.backend)
+		return _history.backend->factors(obj, stdCode, cb);
 	StdUniqueLock lock(_feed_mtx);
 	if (_ext_adj_fct_loader == NULL)
 		return false;
@@ -171,6 +179,8 @@ bool WtBtRunner::loadAdjFactors(void* obj, const char* stdCode, FuncReadFactors 
 
 bool WtBtRunner::loadRawHisTicks(void* obj, const char* stdCode, uint32_t uDate, FuncReadTicks cb)
 {
+	if (_history.backend)
+		return _history.backend->ticks(obj, stdCode, uDate, cb);
 	StdUniqueLock lock(_feed_mtx);
 	if (_ext_tick_loader == NULL)
 		return false;
@@ -466,7 +476,21 @@ void WtBtRunner::config(const char* cfgFile, bool isFile /* = true */)
 	//初始化事件推送器
 	initEvtNotifier(_cfg->get("notifier"));
 
-	_replayer.init(_cfg->get("replayer"), &_notifier, _ext_fnl_bar_loader != NULL ? this : NULL);
+	if (!_history.configure(_cfg->get("replayer"), _ext_fnl_bar_loader || _ext_raw_bar_loader || _ext_adj_fct_loader || _ext_tick_loader,
+		[](const char* msg) { WTSLogger::error("QMT history: {}", msg); }))
+		return;
+
+	auto replay = _cfg->get("replayer");
+	if (_history.backend)
+	{
+		if (!_history_stime) _history_stime = replay->getUInt64("stime");
+		if (!_history_etime) _history_etime = replay->getUInt64("etime");
+	}
+	if (!_replayer.init(replay, &_notifier, (_history.backend || _ext_fnl_bar_loader) ? this : NULL) && _history.backend)
+	{
+		_history.rejected = true;
+		return;
+	}
 
 	WTSVariant* cfgEnv = _cfg->get("env");
 	const char* mode = cfgEnv->getCString("mocker");
@@ -510,6 +534,11 @@ void WtBtRunner::config(const char* cfgFile, bool isFile /* = true */)
 
 void WtBtRunner::run(bool bNeedDump /* = false */, bool bAsync /* = false */)
 {
+	if (_history.rejected || (_history.backend && !_history.backend->covers(_history_stime, _history_etime)))
+	{
+		WTSLogger::error("Cannot start with invalid QMT history configuration, loader conflict or time range");
+		return;
+	}
 	if (_running)
 		return;
 
@@ -522,7 +551,7 @@ void WtBtRunner::run(bool bNeedDump /* = false */, bool bAsync /* = false */)
 	else if (_hft_mocker)
 		_hft_mocker->enable_hook(_async);
 
-	_replayer.prepare();
+	if (!_replayer.prepare() && _history.backend) return;
 	if (!bAsync)
 	{
 		_replayer.run(bNeedDump);
@@ -591,6 +620,8 @@ void WtBtRunner::release()
 
 void WtBtRunner::set_time_range(WtUInt64 stime, WtUInt64 etime)
 {
+	_history_stime = stime;
+	_history_etime = etime;
 	_replayer.set_time_range(stime, etime);
 
 	WTSLogger::info("Backtest time range is set to be [{},{}] mannually", stime, etime);

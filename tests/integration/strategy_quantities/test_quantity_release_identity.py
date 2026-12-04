@@ -18,8 +18,9 @@ class QuantityReleaseIdentityTests(unittest.TestCase):
         new = binding('guanheng_strategy_native/planner.py', 'b'*64)
         with self.assertRaises(ValueError):
             _compatible_python(old, new)
-        with self.assertRaises(ValueError):
-            _compatible_python(old, new, strategy_upgrade=True)
+        for permission in ('strategy_extension', 'source_handoff'):
+            with self.subTest(permission=permission), self.assertRaises(ValueError):
+                _compatible_python(old, new, **{permission: True})
         _compatible_python(old, new, strategy_upgrade=True)
 
     def test_new_quantity_member_and_metadata_are_covered_by_transition(self):

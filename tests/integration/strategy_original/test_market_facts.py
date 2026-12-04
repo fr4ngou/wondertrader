@@ -8,7 +8,7 @@ import sys
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / 'apps/guanheng/strategy_original'))
+sys.path.insert(0, str(ROOT / 'strategies/strategy_original'))
 SPEC = importlib.util.spec_from_file_location('original_market_facts_candidate', ROOT / 'apps/wt_runtime/guanheng_wt_runtime/original_market_facts.py')
 MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE

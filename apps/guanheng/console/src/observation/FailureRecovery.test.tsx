@@ -5,19 +5,19 @@ import { afterEach, expect, it, vi } from 'vitest'
 import ObservationShell from './ObservationShell'
 import type { Catalog, Definition } from './types'
 
-const state = vi.hoisted(() => ({ failure: '', futures: false, empty: false }))
+const state = vi.hoisted(() => ({ failure: '', breadth: false, empty: false }))
 vi.mock('./ObservationChart', () => ({ ObservationChart: () => <div data-testid="chart">固定版本图表</div> }))
 const coverage = { start: '2026-10-01', end: '2026-10-16', observations: 2 }
 function definition(id: string): Definition {
-  return { id, board: id.startsWith('cffex') ? 'cffex' : 'pb', label: id, frequency: 'daily',
+  return { id, board: id === 'pb_shsz_daily' ? 'pb' : 'breadth', label: id, frequency: 'daily',
     coverage, parameters: false, primary_field: 'value', lines: [], field_schema: { date: { label: '日期' }, value: { label: '值' } },
     source: '人工样本', source_url: 'https://example.invalid/fixture', unit: '倍', limitations: [], reading: '人工样本', formula: '人工样本' }
 }
 function catalog(): Catalog {
-  const id = state.futures ? 'cffex_if' : 'pb_shsz_daily', d = definition(id)
+  const id = state.breadth ? 'rana.ashare' : 'pb_shsz_daily', d = definition(id)
   return { snapshot_id: 'a'.repeat(64), published_at: '2026-10-17T00:00:00Z',
     boards: [{ id: d.board, label: d.board }], preferences: { default_board: d.board, default_datasets: { [d.board]: id } },
-    datasets: [{ ...d, dataset_version: 'b'.repeat(64) }] }
+    datasets: (state.breadth ? [id, 'market.sh000001', 'msi.ashare'] : [id]).map(key => ({...definition(key), dataset_version: 'b'.repeat(64)})) }
 }
 vi.mock('./api', () => ({
   getCatalog: async () => { if (state.failure === 'catalog') throw new Error('目录读取失败'); return catalog() },
@@ -36,7 +36,7 @@ vi.mock('./api', () => ({
 }))
 
 let active: QueryClient | undefined
-afterEach(() => { cleanup(); active?.clear(); active = undefined; state.failure = ''; state.futures = false; state.empty = false })
+afterEach(() => { cleanup(); active?.clear(); active = undefined; state.failure = ''; state.breadth = false; state.empty = false })
 function open(path = '/observation?metric=pb_shsz_daily') {
   const query = active = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   render(<QueryClientProvider client={query}><MemoryRouter initialEntries={[path]}><ObservationShell /></MemoryRouter></QueryClientProvider>)
@@ -94,24 +94,28 @@ it('切换日期后的首次失败不显示其他日期图表', async () => {
   expect(screen.queryByText('7', { selector: 'td' })).not.toBeInTheDocument()
 })
 
-it('期货首次失败仍显示对应期权和其他品种', async () => {
-  state.futures = true; state.failure = 'series:cffex_ih'
-  open('/observation?metric=cffex_if')
-  await screen.findByText(/IH期货读取失败：指标读取失败/)
-  await waitFor(() => expect(screen.getAllByTestId('chart')).toHaveLength(7))
+it('广度组单项首次读取失败仍显示其他已发布观察，可单独重试', async () => {
+  state.breadth = true; state.failure = 'series:msi.ashare'
+  open('/observation?metric=rana.ashare')
+  expect(await screen.findByText(/msi.ashare读取失败：指标读取失败/)).toBeVisible()
+  expect(screen.getByTestId('chart')).toBeVisible()
+  state.failure = ''
+  fireEvent.click(screen.getByRole('button', {name: '重新读取msi.ashare'}))
+  await waitFor(() => expect(screen.queryByText(/msi.ashare读取失败/)).not.toBeInTheDocument())
 })
 
-it.each(['cffex_ih', 'pcr_ho'])('期货组的%s历史失败只影响导航，图表保留并可恢复', async id => {
-  state.futures = true
-  const query = open('/observation?metric=cffex_if')
-  await waitFor(() => expect(screen.getAllByTestId('chart')).toHaveLength(8))
+it.each([['rana.ashare', '历史导航'], ['market.sh000001', '上证指数导航']])('广度组的%s历史失败保留组合图，并可重读恢复', async (id, label) => {
+  state.breadth = true
+  const query = open('/observation?metric=rana.ashare')
+  await screen.findByTestId('chart')
   state.failure = 'history:' + id
   await query.refetchQueries({ queryKey: ['observation', 'history', id] })
-  await screen.findByText(/读取失败：子历史读取失败/)
-  expect(screen.getAllByTestId('chart')).toHaveLength(8)
+  expect(await screen.findByText(new RegExp(label + '读取失败：子历史读取失败'))).toBeVisible()
+  expect(screen.getByTestId('chart')).toBeVisible()
   state.failure = ''
-  fireEvent.click(screen.getByRole('button', { name: id === 'cffex_ih' ? '重新读取IH期货历史导航' : '重新读取IH期权历史导航' }))
-  await waitFor(() => expect(screen.getAllByTestId('chart')).toHaveLength(8))
+  fireEvent.click(screen.getByRole('button', { name: '重新读取' + label }))
+  await waitFor(() => expect(screen.queryByText(/读取失败：子历史读取失败/)).not.toBeInTheDocument())
+  expect(screen.getByTestId('chart')).toBeVisible()
 })
 
 it('更新回执成功后后台失败保留旧回执，手动重读恢复', async () => {

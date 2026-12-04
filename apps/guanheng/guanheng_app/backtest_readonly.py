@@ -113,6 +113,21 @@ def router(root):
         return await read(request, lambda deadline: archive.visual(run_id, receipt_sha256, deadline,
             ledger=True, day=day, offset=offset, limit=limit), ('receipt_sha256', 'day', 'offset', 'limit'))
 
+    @routes.get('/archive/{run_id}/wtpy')
+    async def wtpy(request: Request, run_id: str, receipt_sha256: str = Query(pattern=r'^[a-f0-9]{64}$'),
+                   offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=50)):
+        """读取收据指定的 wtpy 原生资金及一页成交。"""
+        return await read(request, lambda deadline: archive.wtpy(run_id, receipt_sha256, deadline,
+                          offset=offset, limit=limit), ('receipt_sha256', 'offset', 'limit'))
+
+    @routes.get('/archive/{run_id}/wtpy/{dataset}')
+    async def wtpy_dataset(request: Request, run_id: str, dataset: str,
+                           receipt_sha256: str = Query(pattern=r'^[a-f0-9]{64}$'),
+                           offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=50)):
+        """按收据与原始顺序读取持仓、信号、平仓或策略决策页。"""
+        return await read(request, lambda deadline: archive.wtpy(run_id, receipt_sha256, deadline,
+                          dataset=dataset, offset=offset, limit=limit), ('receipt_sha256', 'offset', 'limit'))
+
     @routes.get('/archive/{run_id}')
     @routes.get('/archive/{run_id}/{selection}')
     @routes.get('/archive/{run_id}/records/{index}')

@@ -33,13 +33,18 @@ def _sha(value):
     return value
 
 
+def on_legacy_service_volume(path: PureWindowsPath) -> bool:
+    """识别旧版综合服务的部署卷，独立 Host 的固定卷由另一条准入路径核验。"""
+    return path.drive.casefold() == 'e:'
+
+
 def _path(value, *, e_drive=False):
     _require(type(value) is str and 1 <= len(value) <= 1024 and chr(0) not in value)
     win = PureWindowsPath(value)
     _require(win.is_absolute() and re.fullmatch(r'[A-Za-z]:', win.drive) is not None
              and '..' not in win.parts and all(':' not in p for p in win.parts[1:]))
     if e_drive:
-        _require(win.drive.lower() == 'e:')
+        _require(on_legacy_service_volume(win))
     return Path(value)
 
 

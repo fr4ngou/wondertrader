@@ -1,0 +1,85 @@
+syntax = "proto3";
+package qmt.proxy.v1;
+
+import "qmt/proxy/v1/common.proto";
+
+service HistoryService {
+  // 默认只读；允许补数时在首批数据交付前核验覆盖，随后固定来源版本，按 K 线起点升序分页。
+  rpc QueryBars(QueryBarsRequest) returns (BarPage);
+  // 查询来源记录的历史快照 Tick，按源时间及同毫秒源顺序分页。
+  rpc QueryTicks(QueryTicksRequest) returns (TickPage);
+  // 查询单证券除权除息事件；分页固定来源版本，系数沿用 QMT 源口径。
+  rpc QueryAdjustmentFactors(HistoryQuery) returns (AdjustmentFactorPage);
+}
+
+enum BarPeriod {
+  BAR_PERIOD_UNSPECIFIED = 0; // 未指定，QueryBars 拒绝。
+  BAR_PERIOD_MINUTE = 1; // QMT period="1m"，一分钟。
+  BAR_PERIOD_DAY = 2; // QMT period="1d"，日线。
+  BAR_PERIOD_MINUTE_5 = 3; // QMT period="5m"，五分钟。
+}
+
+enum Adjustment {
+  ADJUSTMENT_UNSPECIFIED = 0; // 未指定，QueryBars 拒绝。
+  ADJUSTMENT_RAW = 1; // QMT dividend_type="none"，不复权。
+  ADJUSTMENT_FORWARD = 2; // QMT dividend_type="front"，普通前复权。
+  ADJUSTMENT_BACKWARD = 3; // QMT dividend_type="back"，普通后复权。
+  ADJUSTMENT_FORWARD_RATIO = 4; // QMT dividend_type="front_ratio"，等比前复权。
+  ADJUSTMENT_BACKWARD_RATIO = 5; // QMT dividend_type="back_ratio"，等比后复权。
+}
+
+message HistoryQuery {
+  Instrument instrument = 1; // 查询的证券。
+  TimeRange range = 2; // 按来源时间筛选；日线起点按上海交易日零时换算。
+  uint32 page_size = 3; // 单页期望最大行数；零采用服务配置。
+  bytes page_token = 4; // 首次为空；续页沿用相同查询和返回的令牌。
+}
+
+message QueryBarsRequest {
+  HistoryQuery query = 1; // 证券、窗口与分页参数。
+  BarPeriod period = 2; // 要求的 K 线周期，必须显式选择。
+  Adjustment adjustment = 3; // 价格复权口径，必须显式选择；复权依据固定在来源版本中。
+  bool allow_download_if_missing = 4; // 默认 false，只读终端缓存。true 允许 Proxy 对已确认缺口安排 QMT 下载并重读；续页沿用原值。
+}
+
+message QueryTicksRequest {
+  HistoryQuery query = 1; // 逐条快照的查询条件；使用原始价格。
+}
+
+message HistoryPageInfo {
+  string source_version = 1; // 同次查询的不可变数据版本，包含来源与适用的复权基准。
+  TimeRange scanned = 2; // 本页已检查的时间区间；同毫秒跨页时区间可重叠，以令牌续读。
+  repeated TimeRange gaps = 3; // 已检查区间内的资料缺口；正常休市不构成缺口。
+  bytes next_page_token = 4; // 空表示该查询结束；有缺口的末页仍须报告缺口。
+}
+
+message Bar {
+  int64 start_ms = 1; // 周期起点，UTC Unix 毫秒。
+  uint32 trading_day = 2; // 上海市场交易日 YYYYMMDD。
+  double open = 3; // 周期开盘价，元/股或元/份，复权口径沿查询。
+  double high = 4; // 周期最高价，同开盘价单位。
+  double low = 5; // 周期最低价，同开盘价单位。
+  double close = 6; // 周期收盘价，同开盘价单位。
+  uint64 volume = 7; // 周期实际成交数量，股或份。
+  double amount = 8; // 周期实际成交额，元。
+}
+
+message BarPage {
+  HistoryPageInfo info = 1; // 来源版本、覆盖和续页位置。
+  repeated Bar bars = 2; // 已闭合的 K 线，合法休市时可为空。
+}
+
+message TickPage {
+  HistoryPageInfo info = 1; // 来源版本、覆盖和续页位置。
+  repeated Tick ticks = 2; // 保留源顺序与精度的历史快照。
+}
+
+message AdjustmentFactor {
+  uint32 effective_day = 1; // 上海市场除权除息生效日 YYYYMMDD，按该日零时筛选。
+  double source_factor = 2; // get_divid_factors 该日的无量纲复权系数；有效值须为有限正数。
+}
+
+message AdjustmentFactorPage {
+  HistoryPageInfo info = 1; // 固定来源版本及窗口覆盖，包括缺口和续页令牌。
+  repeated AdjustmentFactor factors = 2; // 按生效日升序，每日一项；完整覆盖但没有事件时为空。
+}

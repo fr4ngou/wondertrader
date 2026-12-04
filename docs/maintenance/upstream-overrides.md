@@ -37,6 +37,8 @@
 
 ## CORE-010：显式Writer生命周期与映射同步
 
+QMT 独立构建入口也使用同一份已登记补丁，在构建目录生成 `WtDataStorageLifecycle`。模块供 QuoteFactory 写入实时分钟块。[构建接线](../../src/QmtAdapters/writer-lifecycle.cmake) · [Writer、Reader 与 CTA 分钟回调探针](../../tests/integration/qmt_cpp_adapters/minute_host.cpp)
+
 用户明确批准显式 Writer 生命周期覆盖的开发与隔离验收。仅 `WtDataWriter.h/.cpp` 相对固定原版形成自有受控覆盖，旧CORE005工作树差异保持冻结。默认 `WtDataStorage` 原DLL保留，显式 `WtDataStorageLifecycle` 选择适配；原聚合与文件格式沿用。统一覆盖入口为 `integrations/wondertrader_lifecycle/writer-lifecycle.patch`。上游提供等价生命周期/映射同步且对应主路径和并发回归通过后退出覆盖。维护者：行情存储接入。
 
 ## CORE-011：显式股票执行单元借用引用配对
@@ -50,3 +52,19 @@
 ## CORE-013：受管 CTA 原生状态按变化保存
 
 用户 2026-11-15 批准。仅在 `CtaStraBaseCtx.cpp::save_userdata/save_data` 和 `WtEngine.cpp::save_datas` 接入自有保存器。受管宿主缺省及显式 `native` 保留原行为，`on_change` 按原 JSON 字节和文件身份跳过重复写入，改动随正常重启生效。ABI、文件路径和格式沿原实现。见[私有持久化规格](../specs/wt-private-persistence.md)。维护者：执行接入。上游提供等价保存接口并通过原写入边界、失败重试及配置回归后退出该覆盖。
+
+## 两个 Porter 的 QMT 历史加载
+
+`WtPorter/WtRtRunner.h/.cpp` 和 `WtBtPorter/WtBtRunner.h/.cpp` 在配置时选择 `history_loader.source`。缺省与 `native` 使用原回调。显式 `qmt_proxy` 通过已有加载器虚接口同步供数，C++ 客户端和构建入口位于 [QmtAdapters](../../src/QmtAdapters)。两个 Runner 布局有变化，构建时须与所属宿主重新链接。原有 C 导出和加载器虚接口保持兼容。
+
+实盘仅在 `data.history_loader.source=qmt_proxy` 时选择 `ReaderQmtHistory`。该动态模块在构建 `WtDataReader.cpp` 时启用 `QMT_READER_HISTORY_CUTOFF`，沿用 WT 本地实时分钟块和同一存储格式，并在读取加载器整窗时按查询分钟裁剪历史前缀、合并已闭合的实时段。`WtDataStorage` 的缺省 Reader 构建不启用此定义。
+
+回放仅在 `replayer.history_loader.source=qmt_proxy` 时启用 `HisDataReplayer.h/.cpp` 的来源检查和时钟约束。模拟时钟只可读取已闭合的 K 线，失败的 RPC 释放未填满的缓存槽并保留重试能力。按日读取 Tick 时，完整空集可以合成 Tick，来源失败则停止回放并记录失败，避免发布正常结束回执。原生回放模式继续沿用原规则。
+
+用 [mTLS 历史探针](../../tests/integration/qmt_cpp_adapters/history_rpc.py) 验证后端分页和状态，用[原生历史宿主探针](../../tests/integration/qmt_cpp_adapters/history_host.cpp)验证 Reader 实际注册、裁剪、迟订证券、真实或合成 Tick 与失败分支。上游提供等价的实例内 C++ 加载、可见时点和来源约束后可退出覆盖。维护者为 QMT 接入。
+
+## QMT Proxy 交易插件的同步登录回调
+
+`WtCore/TraderAdapter.cpp::run` 在交易配置 `module: TraderQmtProxy` 下先置登录中，再调用连接并检查同步回调完成后的就绪状态。重复启动已就绪通道返回成功。登录或初始查询失败时断开该通道并返回失败。原生通道管理器会继续启动其他通道，应以该通道的就绪状态核对成功。插件在查明挂单归属或日切时重新发布四项基线。该模块在再次登录时清理旧持仓数量、订单、成交引用和未决统计，随后由完整查询重建。空持仓快照也可进入初始化流程，发布此前持有而当前已无的证券的零持仓。类布局和导出 ABI 保持兼容，其他模块沿原启动和回报路径。标准入口覆盖拒绝、重复启动和旧模块，跨日及同日基线重建使用 mTLS 替身验证。[交易宿主启停探针](../../tests/integration/qmt_cpp_adapters/trader_host.cpp) · [交易回报恢复探针](../../tests/integration/qmt_cpp_adapters/trader_recovery_rpc.py)
+
+上游具备等价的同步回调及完整基线重建契约后可退出覆盖。维护者为 QMT 接入。

@@ -1,0 +1,16 @@
+{
+  "SD0930": {
+    "name": "China cash ETF",
+    "offset": 0,
+    "sections": [
+      {
+        "from": 930,
+        "to": 1130
+      },
+      {
+        "from": 1300,
+        "to": 1500
+      }
+    ]
+  }
+}

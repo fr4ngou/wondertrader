@@ -1,0 +1,62 @@
+syntax = "proto3";
+package qmt.proxy.v1;
+
+import "google/protobuf/empty.proto";
+import "qmt/proxy/v1/common.proto";
+
+service MarketDataService {
+  // 查询指定证券的最新终端快照，不创建订阅；源不可达时返回错误。
+  rpc GetSnapshot(GetSnapshotRequest) returns (SnapshotResult);
+  // 原子替换该消费者的完整证券集合；相同版本与集合可重试。超出能力时整组拒绝。
+  rpc SetSubscription(SetSubscriptionRequest) returns (Subscription);
+  // 首次交付初始快照，再推送增量。取消流只结束本次读取。
+  rpc WatchTicks(WatchTicksRequest) returns (stream QuoteFrame);
+  // 释放订阅。对同一已关闭版本重复调用成功；过期版本不能关闭新版本。
+  rpc CloseSubscription(Subscription) returns (google.protobuf.Empty);
+}
+
+message GetSnapshotRequest {
+  repeated Instrument instruments = 1; // 非空且无重复的证券集合，超出配对能力整组拒绝。
+}
+
+message SnapshotResult {
+  repeated Tick ticks = 1; // 每只可用证券一条，时间见 Tick；不同证券可有不同报价时间。
+  repeated Instrument unavailable = 2; // 本次成功查询中暂无值的证券，与 ticks 恰好覆盖请求集合。
+}
+
+message Subscription {
+  string subscription_id = 1; // SDK 为每份逻辑订阅生成的 UUID，作用域为本 Proxy 的 client_id，关闭后不复用。
+  uint64 revision = 2; // 从 1 开始的订阅版本，每次改动加一。
+  string client_id = 3; // WT 实例首次初始化后持久保存的 UUIDv4（小写带连字符）。必填，Proxy 须与已认证凭据绑定的实例 ID 核对。
+}
+
+message SetSubscriptionRequest {
+  Subscription subscription = 1; // 本次要建立的订阅及新版本。
+  repeated Instrument instruments = 2; // 非空、去重、顺序无关的期望集合；删掉证券即退订该证券。
+}
+
+message WatchTicksRequest {
+  Subscription subscription = 1; // 必须是当前已生效的版本。
+  bytes after_cursor = 2; // 空则取新基线；非空则从已处理批次之后续读，绑定订阅及版本。
+}
+
+enum QuoteBatchKind {
+  QUOTE_BATCH_KIND_UNSPECIFIED = 0;
+  QUOTE_BATCH_KIND_SNAPSHOT = 1;
+  QUOTE_BATCH_KIND_INCREMENTAL = 2;
+}
+
+message TickBatch {
+  QuoteBatchKind kind = 1; // 初始快照分片或增量批次。
+  repeated Tick ticks = 2; // 批内按源交付顺序，可含同一证券多次更新。
+  bytes cursor = 3; // 整批处理成功后可保存的位置，包含来源代次。
+  bool snapshot_complete = 4; // 仅快照最后一片为真；其后才交付增量。
+  repeated Instrument unavailable = 5; // 仅最后一片列明初始快照中暂无值的订阅证券。
+}
+
+message QuoteFrame {
+  oneof payload {
+    TickBatch batch = 1; // 可推进消费位置的一批数据。
+    Heartbeat heartbeat = 2; // 流空闲时的存活提示。
+  }
+}

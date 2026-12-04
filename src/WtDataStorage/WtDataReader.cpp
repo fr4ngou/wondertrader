@@ -6,6 +6,9 @@
 #include "../Share/StdUtils.hpp"
 
 #include "../Includes/WTSContractInfo.hpp"
+#ifdef QMT_READER_HISTORY_CUTOFF
+#include "../Includes/WTSSessionInfo.hpp"
+#endif
 #include "../Includes/IBaseDataMgr.h"
 #include "../Includes/IHotMgr.h"
 #include "../Includes/WTSDataDef.hpp"
@@ -1538,6 +1541,24 @@ bool WtDataReader::cacheHisBarsFromFile(void* codeInfo, const std::string& key, 
 	return true;
 }
 
+#ifdef QMT_READER_HISTORY_CUTOFF
+namespace
+{
+template<class Iterator>
+Iterator closedBarEnd(Iterator first, Iterator last, WTSKlinePeriod period, uint32_t date,
+	uint32_t time, bool includeDay)
+{
+	if (period == KP_DAY && !includeDay)
+		return std::lower_bound(first, last, date,
+			[](const WTSBarStruct& bar, uint32_t day) { return bar.date < day; });
+	const auto cutoff = period == KP_DAY ? date : (uint64_t(date) - 19900000) * 10000 + time;
+	return std::upper_bound(first, last, cutoff, [period](uint64_t cutoff, const WTSBarStruct& bar) {
+		return cutoff < (period == KP_DAY ? bar.date : bar.time);
+	});
+}
+}
+#endif
+
 WTSKlineSlice* WtDataReader::readKlineSlice(const char* stdCode, WTSKlinePeriod period, uint32_t count, uint64_t etime /* = 0 */)
 {
 	CodeHelper::CodeInfo cInfo = CodeHelper::extractStdCode(stdCode, _hot_mgr);
@@ -1641,6 +1662,71 @@ WTSKlineSlice* WtDataReader::readKlineSlice(const char* stdCode, WTSKlinePeriod 
 		barsList._raw_code = cInfo._code;
 	}
 	*/
+
+#ifdef QMT_READER_HISTORY_CUTOFF
+	if (curDate < 19900101 || curTime / 100 >= 24 || curTime % 100 >= 60) return slice;
+	// Loader 只接收证券和周期，Reader 按本次查询的时间从整窗中选择闭合数据。
+	const auto* session = _base_data_mgr->getSessionByCode(barsList._raw_code.c_str(), cInfo._exchg);
+	const bool dayClosed = session && session->offsetTime(curTime, true) >= session->getCloseTime(true);
+	const auto appendTail = [slice](auto first, auto last, uint32_t limit) {
+		const auto length = std::min<std::size_t>(last - first, limit);
+		if (length)
+			slice->appendBlock(&*(last - length), static_cast<uint32_t>(length));
+	};
+	const auto closedHistory = [&] {
+		return closedBarEnd(barsList._bars.begin(), barsList._bars.end(), period, curDate, curTime, dayClosed);
+	};
+	auto historicalEnd = closedHistory();
+	if (bHasToday && count)
+	{
+		auto* mapped = getRTKilneBlock(cInfo._exchg, barsList._raw_code.c_str(), period);
+		if (mapped && mapped->_block && mapped->_block->_size)
+		{
+			auto* first = mapped->_block->_bars;
+			const auto physicalEnd = first + mapped->_block->_size;
+			auto* realtimeEnd = closedBarEnd(first, physicalEnd, period, curDate, curTime, dayClosed);
+			if (realtimeEnd != first)
+			{
+				const auto value = [period](const WTSBarStruct& row) -> uint64_t {
+					return period == KP_DAY ? row.date : row.time;
+				};
+				const auto consumed = static_cast<uint32_t>(realtimeEnd - first - 1);
+				if (barsList._rt_cursor == UINT_MAX || barsList._rt_cursor < consumed)
+					barsList._rt_cursor = consumed;
+				// 文档支持空盘、只有历史或历史与本地实时相交。覆盖区间由历史优先，避免双算。
+				if (historicalEnd != barsList._bars.begin())
+				{
+					const auto lastHistorical = value(historicalEnd[-1]);
+					first = std::upper_bound(first, realtimeEnd, lastHistorical,
+						[&](uint64_t stamp, const WTSBarStruct& row) { return stamp < value(row); });
+				}
+				// 若缓存含未来数据，则不能把较早的实时块追加到其后。
+				if (cInfo._exright == 2 && first != realtimeEnd
+					&& (barsList._bars.empty() || value(barsList._bars.back()) < value(*first)))
+				{
+					const auto previousSize = barsList._bars.size();
+					barsList._bars.insert(barsList._bars.end(), first, realtimeEnd);
+					const auto factor = barsList._factor;
+					for (auto it = barsList._bars.begin() + previousSize; it != barsList._bars.end(); ++it)
+					{
+						it->open *= factor; it->high *= factor;
+						it->low *= factor; it->close *= factor;
+					}
+					historicalEnd = closedHistory();
+				}
+				else if (cInfo._exright != 2 && first != realtimeEnd)
+				{
+					const auto realtimeCount = std::min<uint32_t>(realtimeEnd - first, count);
+					appendTail(barsList._bars.begin(), historicalEnd, count - realtimeCount);
+					appendTail(first, realtimeEnd, realtimeCount);
+					return slice;
+				}
+			}
+		}
+	}
+	appendTail(barsList._bars.begin(), historicalEnd, count);
+	return slice;
+#endif
 
 	if (bHasToday)
 	{

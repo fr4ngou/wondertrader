@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
 import { fetchStrategyCatalog, type StrategyDefinition } from './strategyCatalogApi'
-import type { ArchiveEntry } from './backtestApi'
+import { WTPY_ARCHIVE_SCOPE, type ArchiveEntry } from './backtestApi'
 import './strategy-catalog.css'
 
 export const strategyKey = (strategy: Pick<StrategyDefinition, 'strategy_id' | 'strategy_version'>) => `${strategy.strategy_id}@${strategy.strategy_version ?? 'unknown'}`
@@ -38,9 +38,9 @@ export function useStrategySelection(entries: readonly ArchiveEntry[] = [], pref
   const names = new Map<string, string>()
   for (const item of definitions.values()) if (!names.has(item.strategy_id)) names.set(item.strategy_id, item.display_name)
   const archived = new Set<string>()
-  for (const { summary } of entries) if (summary) {
+  for (const { summary, scope, configuration } of entries) if (summary) {
     const { id, version } = summary.strategy
-    const item: StrategyVersion = { strategy_id: id, strategy_version: version, display_name: names.get(id) ?? id,
+    const item: StrategyVersion = { strategy_id: id, strategy_version: version, display_name: names.get(id) ?? (scope === WTPY_ARCHIVE_SCOPE ? configuration.label : id),
       description: '已保存的历史回测结果。', historical_versions: [], historyOnly: true }
     const key = strategyKey(item)
     archived.add(key)
@@ -61,8 +61,12 @@ export function useStrategySelection(entries: readonly ArchiveEntry[] = [], pref
       : group.versions.find(item => !item.historyOnly)) ?? group.versions[0]
   }
   const requested = params.get('strategy')
-  const firstGroup = groups.values().next().value
-  const selected = requested ? definitions.get(requested) : firstGroup && defaultVersion(firstGroup)
+  const archivedRun = params.get('run')
+  const archivedStrategy = entries.find(entry => entry.run_id === archivedRun)?.summary?.strategy
+  const firstGroup = (preferArchive ? [...groups.values()].find(group => group.versions.some(item => archived.has(strategyKey(item)))) : undefined)
+    ?? groups.values().next().value
+  const selected = requested ? definitions.get(requested) : archivedStrategy ? definitions.get(`${archivedStrategy.id}@${archivedStrategy.version}`)
+    : firstGroup && defaultVersion(firstGroup)
   function selectVersion(value: string) {
     const next = new URLSearchParams(params)
     next.set('strategy', value)

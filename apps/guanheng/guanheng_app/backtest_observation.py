@@ -17,6 +17,7 @@ from .backtest_performance import (
 from .backtest_schemas import ORIGINAL_REPORT_SCHEMA, PER_DATE_REPORT_SCHEMA, RETAINED_REPORT_SCHEMAS
 from .backtest_visuals import build_visuals, project_native_tables
 from .published_json import contained_path, read_status_snapshot
+from . import wtpy_archive
 
 
 SCHEMA = 'nbw-completed-archive-v1'
@@ -124,9 +125,14 @@ class BacktestArchive:
         runs, invalid, unarchived = [], 0, 0
         for path in self.root.iterdir():
             self._check(deadline)
-            if not path.is_dir():
+            if path.name.startswith('.wtpy-') or not path.is_dir():
                 continue
             try:
+                if (path / wtpy_archive.MARKER).exists():
+                    directory, receipt, digest = self._wtpy_receipt(path.name)
+                    runs.append(wtpy_archive.catalog_entry(directory, receipt, digest, lambda: self._check(deadline),
+                                                            summaries=summaries))
+                    continue
                 directory, receipt = self._receipt(path.name)
                 fields = ('run_id', 'owner_id', 'request_id', 'record_count', 'report_sha256', 'configuration', 'scope')
                 item = {key: receipt[key] for key in fields}
@@ -148,6 +154,36 @@ class BacktestArchive:
         runs.sort(key=lambda item: item['run_id'])
         return dict(schema='nbw-archive-summary-index-v1' if summaries else 'nbw-archive-index-v1',
                     runs=runs, invalid_receipts=invalid, unarchived_runs=unarchived, scope=SCOPE)
+
+    def _wtpy_receipt(self, run_id):
+        """原生归档以运行目录、固定收据和原件摘要共同绑定身份。"""
+        if not re.fullmatch(r'[a-f0-9]{32}', run_id):
+            raise ArchiveError('回测运行编号无效', 422)
+        root = self.root.resolve()
+        directory = contained_path(root, root / run_id)
+        if directory != root / run_id:
+            raise ArchiveError('wtpy 运行目录身份冲突')
+        if not (directory / wtpy_archive.MARKER).exists():
+            raise ArchiveError('当前归档没有所选的 wtpy 完成报告', 404)
+        if (directory / 'completed-archive.json').exists():
+            raise ArchiveError('wtpy 完成收据与原报告收据冲突')
+        receipt, digest = wtpy_archive.receipt_for(directory)
+        return directory, receipt, digest
+
+    def wtpy(self, run_id, receipt_sha, deadline, *, offset, limit, dataset=None):
+        """主报告和所选原生明细页均绑定同一完成收据。"""
+        self._check(deadline)
+        directory, receipt, digest = self._wtpy_receipt(run_id)
+        if digest != receipt_sha:
+            raise ArchiveError('wtpy 完成收据已变化，请重新选择报告', 409)
+        def check():
+            self._check(deadline)
+        if dataset is not None:
+            schema = wtpy_archive.DATASETS.get(dataset)
+            if schema is None or schema[0] not in receipt['files']:
+                raise ArchiveError('本次归档未发布所选的 wtpy 明细', 404)
+            return wtpy_archive.dataset_page(directory, receipt, digest, check, dataset, offset, limit)
+        return wtpy_archive.detail(directory, receipt, digest, check, offset, limit)
 
     def _summary(self, directory, receipt, deadline):
         """列表摘要沿原档归属和本金，逐日值用于收益预览。"""

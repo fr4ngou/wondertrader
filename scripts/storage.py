@@ -9,9 +9,16 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
+from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parents[1]
+_WTPY_BACKTESTS = {
+    'local-history': 'strategy_v1_wtpy/run_local_history.py',
+    'qmt-history': 'strategy_v1_wtpy/run_archive.py',
+    'cta': 'strategy_v1_wtpy/run_backtest.py',
+    'original': 'strategy_original/run_backtest.py',
+}
 
 
 def _module(name, path):
@@ -48,7 +55,12 @@ def _parser():
                                  help='仅stop/status可显式使用原DEPLOYMENT，存储配置损坏时仍能正常关闭')
     backtest = commands.add_parser('backtest')
     backtest.add_argument('--python', required=True, type=Path)
-    backtest.add_argument('--formal', action='store_true')
+    backtest.add_argument('--entry', choices=_WTPY_BACKTESTS,
+                          help='wtpy 回测入口；默认 Mac 本地日线，Windows QMT 日线')
+    backtest.add_argument('--site', type=Path, help='Windows 私有 wtpy 包的父目录')
+    backtest.add_argument('--dll-dir', type=Path, action='append', default=[], help='Windows 的依赖 DLL 目录')
+    backtest.add_argument('--formal', action='store_true',
+                          help='将验证完成的归档发布至 formal_reports_root')
     backtest.add_argument('--topic')
     backtest.add_argument('--experiment')
     backtest.add_argument('arguments', nargs=argparse.REMAINDER)
@@ -102,6 +114,64 @@ def _call(arguments, **kwargs):
     return subprocess.call(arguments, **kwargs)
 
 
+def _backtest(args, layout):
+    """新运行进入检出的 wtpy 策略；显式旧安装绑定仍交给它原有的隔离解释器。"""
+    tail = args.arguments[1:] if args.arguments[:1] == ['--'] else args.arguments
+    options = {arg.partition('=')[0] for arg in tail if arg.startswith('--')}
+    environment = dict(os.environ, GUANHENG_STORAGE_CONFIG=str(layout.source))
+    if '--work-root' in options:
+        raise ValueError('storage_backtest_work_root_override')
+    if '--binding' in options:
+        if args.entry is not None or args.site or args.dll_dir:
+            raise ValueError('storage_backtest_binding_conflicts_with_wtpy')
+        if args.formal != ('--archive-label' in options):
+            raise ValueError('storage_formal_report_requires_explicit_archive')
+        if args.formal:
+            if args.topic is not None or args.experiment is not None:
+                raise ValueError('storage_formal_report_has_no_research_identity')
+            work = layout.path('formal_reports_root')
+        else:
+            work = layout.work_directory('research', args.experiment, topic=args.topic, create=True)
+        return _call([str(args.python), '-I', '-B', '-m', 'guanheng_wt_runtime.backtest_cli',
+                      '--work-root', str(work), *tail], env=environment)
+
+    entry = args.entry or ('qmt-history' if os.name == 'nt' else 'local-history')
+    # 八 ETF 归档回放的 --archive 是输入目录；其他子入口的同名缩写可能指向 --archive-root。
+    input_options = {'--archive'} if entry in ('qmt-history', 'local-history') else set()
+    if any(full.startswith(opt) for opt in options - input_options for full in ('--output', '--archive-root')):
+        raise ValueError('storage_backtest_output_override')
+    if '--archive-label' in options:
+        raise ValueError('storage_backtest_wtpy_uses_formal')
+    if (args.topic is None) != (args.experiment is None):
+        raise ValueError('storage_backtest_topic_and_experiment_required_together')
+    work = layout.work_directory('research', args.experiment or uuid4().hex, topic=args.topic or entry)
+    # 原生结果根需由回测进程独占创建；目录重名交由它拒绝，不覆盖先前运行。
+    command = [str(args.python), '-B']
+    script = str(ROOT / 'strategies' / _WTPY_BACKTESTS[entry])
+    dll_options = []
+    if args.site:
+        dll_options.extend(['--site', str(args.site)])
+    for directory in args.dll_dir:
+        dll_options.extend(['--dll-dir', str(directory)])
+    if os.name == 'nt' and entry != 'local-history':
+        # Windows 必须在导入 wtpy 前加载匹配 Porter。保留其余命令行的原始顺序。
+        native = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        native.add_argument('--built-porter')
+        porter, _ = native.parse_known_args(tail)
+        if not porter.built_porter:
+            raise ValueError('storage_backtest_windows_requires_built_porter')
+        command.extend([str(ROOT / 'src/QmtAdapters/wtpy_windows.py'), '--porter', porter.built_porter, *dll_options])
+    elif dll_options and (os.name != 'nt' or entry != 'local-history'):
+        raise ValueError('storage_backtest_dll_options_windows_only')
+    command.extend([script, *tail])
+    if entry == 'local-history':
+        command.extend(dll_options)
+    command.extend(['--output', str(work)])
+    if args.formal:
+        command.extend(['--archive-root', str(layout.path('formal_reports_root'))])
+    return _call(command, env=environment)
+
+
 def main(argv=None):
     arguments = sys.argv[1:] if argv is None else argv
     args = _parser().parse_args(arguments)
@@ -130,21 +200,7 @@ def main(argv=None):
             return _call([str(args.python), '-B', str(args.script), args.output_option, str(work), *tail],
                                    env=environment)
         if args.command == 'backtest':
-            tail = args.arguments[1:] if args.arguments[:1] == ['--'] else args.arguments
-            if any(arg == '--work-root' or arg.startswith('--work-root=') for arg in tail):
-                raise ValueError('storage_backtest_work_root_override')
-            archive = any(arg == '--archive-label' or arg.startswith('--archive-label=') for arg in tail)
-            if args.formal != archive:
-                raise ValueError('storage_formal_report_requires_explicit_archive')
-            if args.formal:
-                if args.topic is not None or args.experiment is not None:
-                    raise ValueError('storage_formal_report_has_no_research_identity')
-                work = layout.path('formal_reports_root')
-            else:
-                work = layout.work_directory('research', args.experiment, topic=args.topic, create=True)
-            environment = dict(os.environ, GUANHENG_STORAGE_CONFIG=str(layout.source))
-            return _call([str(args.python), '-I', '-B', '-m', 'guanheng_wt_runtime.backtest_cli',
-                                    '--work-root', str(work), *tail], env=environment)
+            return _backtest(args, layout)
         if not original_only:
             entry = _entry(layout, args.target)
         python = Path(entry['python']).resolve()

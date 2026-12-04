@@ -8,7 +8,8 @@ from pathlib import Path
 
 def render(root):
     """元数据绑定原协议源码身份；固定角色、必需字段和分支仅取原声明。"""
-    owner = root / 'apps/guanheng/strategy_v1/guanheng_strategy_v1'
+    # 浏览器与观衡后端共用已发行读侧协议，研究策略可以独立升级。
+    owner = root / 'packages/observer-read-side/strategy_v1/guanheng_strategy_v1'
     source = owner / 'diagnostics.py'
     profile = owner / 'role_profile.py'
     current = owner / 'current_auxiliary.py'

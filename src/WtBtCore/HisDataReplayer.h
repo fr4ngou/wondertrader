@@ -380,6 +380,7 @@ public:
 	bool init(WTSVariant* cfg, EventNotifier* notifier = NULL, IBtDataLoader* dataLoader = NULL);
 
 	bool prepare();
+	bool qmtHistoryTickFailed() const { return _qmt_history_tick_failed; }
 
 	/*
 	 *	运行回测
@@ -489,6 +490,7 @@ private:
 	std::string		_min_period;	//最小K线周期,这个主要用于未订阅品种的信号处理上
 	std::string		_main_period;	//主周期
 	bool			_tick_enabled;	//是否开启了tick回测
+	bool _qmt_history_tick_failed = false; // QMT Tick 查询失败后终止本次回放。
 	bool			_tick_simulated;	//是否需要模拟tick
 	bool			_align_by_section;	//重采样分钟线是否按小节对齐
 	

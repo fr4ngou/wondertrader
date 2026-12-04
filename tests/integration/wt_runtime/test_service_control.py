@@ -16,7 +16,9 @@ from contextlib import redirect_stdout
 from types import SimpleNamespace
 from uuid import uuid4
 
-from guanheng_wt_runtime import service_control
+import pytest
+
+from guanheng_wt_runtime import managed_local_process, service_control
 from guanheng_wt_runtime.service_control import (
     ServiceConfig,
     ServiceController,
@@ -221,9 +223,22 @@ class _RuntimeFixture:
 
 @unittest.skipUnless(os.name == "nt", "WT 服务锁和路径合同属于 Windows 运行产品")
 class ServiceControlTests(unittest.TestCase):
+    # pytest 从 --basetemp 分配目录；直接用 unittest 时沿用系统的临时目录设置。
+    temp_parent = None
+
+    @pytest.fixture(autouse=True)
+    def configure_temp_parent(self, tmp_path_factory):
+        self.temp_parent = tmp_path_factory.getbasetemp()
+
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir="E:/workspace")
+        self.temp = tempfile.TemporaryDirectory(dir=self.temp_parent)
+        self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        # 以本用例目录模拟旧部署卷，保留固定卷检查、文件身份核验及原生锁。
+        legacy_volume = patch.object(managed_local_process, "on_legacy_service_volume",
+                                     side_effect=lambda path: path.is_relative_to(self.root))
+        legacy_volume.start()
+        self.addCleanup(legacy_volume.stop)
         self.control = self.root / "controls"
         self.generations = self.root / "generations"
         self.public = self.root / "public"
@@ -272,9 +287,6 @@ class ServiceControlTests(unittest.TestCase):
             launcher=self.fixture.launch,
             sleeper=self.fixture.sleep,
         )
-
-    def tearDown(self):
-        self.temp.cleanup()
 
     def test_windows_process_probe_reports_current_process_alive(self):
         self.assertTrue(_process_exists(os.getpid()))
@@ -1139,7 +1151,9 @@ class ServiceControlTests(unittest.TestCase):
 
     def test_private_adoption_binds_proof_before_launch_and_reuses_it_on_restart(self):
         controller, entries, native_calls, ledger = self._dependency_failure_controller(fail_runs=(), trading=True)
-        private_control = Path(self.enterContext(tempfile.TemporaryDirectory(dir="D:/")))
+        private_temp = tempfile.TemporaryDirectory(dir=self.temp_parent)
+        self.addCleanup(private_temp.cleanup)
+        private_control = Path(private_temp.name)
         runtime_control = private_control / "runtime"
         runtime_control.mkdir()
         before_ledger = ledger.read_bytes()

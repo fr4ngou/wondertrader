@@ -1,6 +1,8 @@
 """原CLI普通异常丢失原因的离线回归；全程无Host/Scan/SHM实例。"""
+from contextlib import contextmanager
 import errno
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -11,7 +13,7 @@ from uuid import uuid4
 
 ROOT=Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT/'apps/wt_runtime'))
-from guanheng_wt_runtime import __main__ as cli
+from guanheng_wt_runtime import __main__ as cli, managed_local_process
 from guanheng_wt_runtime.runtime_diagnostics import flush_process_logs
 
 
@@ -29,9 +31,22 @@ class OfflineRuntime:
     def close(self,timeout):self.close_calls.append(timeout);self.closed=True;return True
 
 
+@unittest.skipUnless(os.name == 'nt', '独立 WT 入口使用 Windows 固定卷和实例锁')
 class FailureDiagnostics(unittest.TestCase):
+    @contextmanager
+    def control_root(self):
+        # 临时目录代表旧部署卷，实际固定卷、路径、实例锁及文件替换仍走原入口。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(managed_local_process, 'on_legacy_service_volume',
+                              side_effect=lambda path: path.is_relative_to(root)):
+                try:
+                    yield root
+                finally:
+                    self.assertTrue(flush_process_logs(5))
+
     def test_real_windows_replace_denied_preserves_health_and_normal_close(self):
-        with tempfile.TemporaryDirectory(dir=ROOT/'build') as root:
+        with self.control_root() as root:
             directory=Path(root)/str(uuid4());runtime=OfflineRuntime();captured=[]
             original=cli.replace_status
             def deny_once(candidate,target):
@@ -61,17 +76,13 @@ class FailureDiagnostics(unittest.TestCase):
 
     def _run(self, runtime, directory, *, publish=None):
         configuration=SimpleNamespace(instance_id=str(uuid4()),startup_seconds=1,stop_seconds=1)
-        try:
-            with patch.object(cli,'Runtime',return_value=runtime):
-                if publish is None:return cli.run(configuration,'a'*64,directory,str(uuid4()))
-                with patch.object(cli,'_publish',side_effect=publish):
-                    return cli.run(configuration,'a'*64,directory,str(uuid4()))
-        finally:
-            # 测试在同一进程内调用入口，清理临时目录前等候日志文件句柄关闭。
-            self.assertTrue(flush_process_logs(5))
+        with patch.object(cli,'Runtime',return_value=runtime):
+            if publish is None:return cli.run(configuration,'a'*64,directory,str(uuid4()))
+            with patch.object(cli,'_publish',side_effect=publish):
+                return cli.run(configuration,'a'*64,directory,str(uuid4()))
 
     def test_normal_run_has_original_receipt_and_no_diagnostic(self):
-        with tempfile.TemporaryDirectory(dir=ROOT/'build') as root:
+        with self.control_root() as root:
             directory=Path(root)/str(uuid4());runtime=OfflineRuntime()
             self.assertEqual(self._run(runtime,directory),0)
             self.assertEqual(runtime.close_calls,[1])
@@ -87,7 +98,7 @@ class FailureDiagnostics(unittest.TestCase):
                 self.snapshots+=1
                 if self.snapshots==2:raise OSError(errno.EIO,'private snapshot detail')
                 return super().status()
-        with tempfile.TemporaryDirectory(dir=ROOT/'build') as root:
+        with self.control_root() as root:
             directory=Path(root)/str(uuid4())
             self.assertEqual(self._run(SnapshotFail(),directory),2)
             value=json.loads((directory/'diagnostic.json').read_bytes())
@@ -100,7 +111,7 @@ class FailureDiagnostics(unittest.TestCase):
             def check(self):
                 custom=type(secret,(Exception,),{})
                 raise custom(secret) from ValueError(secret)
-        with tempfile.TemporaryDirectory(dir=ROOT/'build') as root:
+        with self.control_root() as root:
             directory=Path(root)/str(uuid4());runtime=Failing()
             self.assertEqual(self._run(runtime,directory),2)
             raw=(directory/'diagnostic.json').read_text()
@@ -115,7 +126,7 @@ class FailureDiagnostics(unittest.TestCase):
             def close(self,timeout):
                 self.assert_early_log()
                 return super().close(timeout)
-        with tempfile.TemporaryDirectory(dir=ROOT/'build') as root:
+        with self.control_root() as root:
             directory=Path(root)/str(uuid4())
             runtime=Failing()
 
@@ -147,7 +158,7 @@ class FailureDiagnostics(unittest.TestCase):
             attempts.append(name)
             if name=='diagnostic.json':raise OSError(errno.EACCES,'private path')
             return original(directory,name,value,**kwargs)
-        with tempfile.TemporaryDirectory(dir=ROOT/'build') as root:
+        with self.control_root() as root:
             directory=Path(root)/str(uuid4());runtime=Failing()
             self.assertEqual(self._run(runtime,directory,publish=publish),2)
             self.assertEqual(runtime.close_calls,[1])
@@ -159,7 +170,7 @@ class FailureDiagnostics(unittest.TestCase):
         class Failing(OfflineRuntime):
             def check(self):raise ValueError('private trigger')
             def close(self,timeout):raise OSError(errno.EIO,'private close path')
-        with tempfile.TemporaryDirectory(dir=ROOT/'build') as root:
+        with self.control_root() as root:
             directory=Path(root)/str(uuid4())
             # 原close抛异常会跳过原信号恢复；替身避免测试自身改变进程的真实信号处理器。
             with patch.object(cli.signal,'signal',return_value=None):
@@ -178,7 +189,7 @@ class FailureDiagnostics(unittest.TestCase):
             # 正常关闭接住后台写盘故障，首错与该清理错误仍须分别落在原日志及诊断里。
             raise OSError(errno.ENOSPC,'private cleanup detail')
         background=SimpleNamespace(submit=lambda value: None,stop=stop_background)
-        with tempfile.TemporaryDirectory(dir=ROOT/'build') as root:
+        with self.control_root() as root:
             directory=Path(root)/str(uuid4());runtime=Failing()
             with patch.object(cli,'BackgroundSnapshotPublisher',return_value=background):
                 self.assertEqual(self._run(runtime,directory),2)
@@ -187,6 +198,7 @@ class FailureDiagnostics(unittest.TestCase):
             self.assertEqual(value['failure']['exception_type'],'ValueError')
             self.assertEqual(value['cleanup_failure']['phase'],'loop_status_publish')
             self.assertEqual(value['cleanup_failure']['errno'],errno.ENOSPC)
+            self.assertTrue(flush_process_logs(5))
             events=[json.loads(row) for row in (directory.parent/'process-events.jsonl').read_text().splitlines()]
             self.assertEqual([event['phase'] for event in events],['component_check','loop_status_publish'])
             self.assertNotIn('private',json.dumps(value)+json.dumps(events))
@@ -199,20 +211,21 @@ class FailureDiagnostics(unittest.TestCase):
         def rethrow(*args):raise failure
         # 真实后台发布者submit/stop会再次抛出同一个_failure，传播本身不形成新故障。
         background=SimpleNamespace(submit=rethrow,stop=rethrow)
-        with tempfile.TemporaryDirectory(dir=ROOT/'build') as root:
+        with self.control_root() as root:
             directory=Path(root)/str(uuid4())
             with patch.object(cli,'BackgroundSnapshotPublisher',return_value=background):
                 self.assertEqual(self._run(OfflineRuntime(),directory),2)
             value=json.loads((directory/'diagnostic.json').read_bytes())
             self.assertEqual(value['failure']['errno'],errno.ENOSPC)
             self.assertIsNone(value['cleanup_failure'])
+            self.assertTrue(flush_process_logs(5))
             events=[json.loads(row) for row in (directory.parent/'process-events.jsonl').read_text().splitlines()]
             self.assertEqual(len(events),1)
 
     def test_component_failure_result_is_not_changed_into_an_exception(self):
         class Failing(OfflineRuntime):
             def check(self):return False
-        with tempfile.TemporaryDirectory(dir=ROOT/'build') as root:
+        with self.control_root() as root:
             directory=Path(root)/str(uuid4());runtime=Failing()
             self.assertEqual(self._run(runtime,directory),2)
             self.assertEqual(json.loads((directory/'failure.json').read_bytes())['error_code'],'component_runtime')

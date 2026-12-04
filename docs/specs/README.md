@@ -12,4 +12,5 @@
 | [原生制品发布与上游维护](native-release-and-upstream.md) | 制品身份、编译运行分离、上游基线与差异控制 |
 | [策略目录与版本选择](strategy-catalog.md) | 只读策略目录、版本筛选与观衡页面边界 |
 | [本地持续集成](local-continuous-integration.md) | 源码指纹绑定、文档/软件/执行链三阶段检查与本地集成流程 |
+| [QMT Proxy 与客户端 SDK](qmt-cpp-adapters.md) | 独立客户端、WT 适配器与 QMT 接入代理的行情、历史和交易接口 |
 | [规格模板](TEMPLATE.md) | 新增或修订核心规格的标准结构 |

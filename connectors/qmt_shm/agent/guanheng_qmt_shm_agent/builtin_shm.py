@@ -28,6 +28,21 @@ HEADER_BYTES, SLOT_HEADER_BYTES = 256, 64
 CLAIM_OFFSET, SELECTED_OFFSET = 96, 144
 CLOSE_OFFSETS = {'host': 192, 'agent': 200}
 MAX_SEQUENCE = 2 ** 53 - 1
+# Proxy 窗口只容许无副作用且回复较小的独立查询，两个端点共同使用此表。
+READ_WINDOW_OPS = ('GetAccount', 'GetInstrument')
+
+
+def read_window_slots(transport):
+    """业务端在已核验的传输配置上读取回包窗口。旧配对始终为一。"""
+    if transport.get('schema_version') == PIPELINED_PROFILE_SCHEMA:
+        return transport['agent_slots']
+    return 1
+
+
+def mapped_sizes(max_frame, agent_slots):
+    """单槽与数据映射字节数。另一个 HEADER_BYTES 大小的映射用于会合。"""
+    slot_bytes = ((SLOT_HEADER_BYTES + max_frame + 63) // 64) * 64
+    return slot_bytes, HEADER_BYTES + (1 + agent_slots) * slot_bytes
 
 
 class PendingIO(Exception):
@@ -46,17 +61,23 @@ class BuiltinMemoryProfile(object):
             raise ValueError('invalid builtin SHM profile fields')
         fields = {'kind', 'schema_version', 'name', 'max_mapped_bytes', 'poll_seconds', 'windows_session_id'}
         schema = config.get('schema_version')
+        proxy = type(business_profile) is dict and business_profile.get('schema') == 'qmt.proxy-agent.v1'
         if schema == PIPELINED_PROFILE_SCHEMA:
             from .quote_stream_contract import WARMUP_PROFILE_SCHEMA
             slots = config.get('agent_slots')
             if (set(config) != fields | {'agent_slots'} or type(slots) is not int or not 2 <= slots <= 16
-                    or type(business_profile) is not dict
-                    or business_profile.get('schema_version') != WARMUP_PROFILE_SCHEMA):
-                raise ValueError('invalid pipelined quote SHM layout')
+                    or type(business_profile) is not dict):
+                raise ValueError('invalid pipelined SHM layout')
+            if not proxy and business_profile.get('schema_version') != WARMUP_PROFILE_SCHEMA:
+                raise ValueError('unsupported pipelined SHM business profile')
         elif schema == PROFILE_SCHEMA and set(config) == fields:
             slots = 1
         else:
             raise ValueError('invalid builtin SHM profile fields')
+        if proxy:
+            declared = business_profile.get('agent_slots', 1)
+            if type(declared) is not int or declared != slots:
+                raise ValueError('proxy and transport agent_slots differ')
         self.agent_slots = slots  # Agent 到 Host 的循环槽数量，反向确认仍为一个槽。
         if not isinstance(config['name'], str) or not re.fullmatch(r'qmt-broker-[A-Za-z0-9_-]{1,80}', config['name']):
             raise ValueError('invalid builtin SHM private name')
@@ -67,8 +88,7 @@ class BuiltinMemoryProfile(object):
         poll, maximum = config['poll_seconds'], config['max_mapped_bytes']
         if type(poll) not in (int, float) or not math.isfinite(poll) or not .001 <= poll <= .05:
             raise ValueError('invalid builtin SHM polling seconds')
-        self.slot_bytes = ((SLOT_HEADER_BYTES + max_frame + 63) // 64) * 64
-        self.mapped_bytes = HEADER_BYTES + (1 + self.agent_slots) * self.slot_bytes
+        self.slot_bytes, self.mapped_bytes = mapped_sizes(max_frame, self.agent_slots)
         if type(maximum) is not int or not self.mapped_bytes + HEADER_BYTES <= maximum <= 67108864:
             raise ValueError('builtin SHM exceeds declared mapped-byte budget')
         self.max_frame, self.poll_seconds = max_frame, float(poll)

@@ -30,6 +30,11 @@ function timeText(value: string | null) {
   return value && Number.isFinite(Date.parse(value)) ? absoluteChinaTime(value) : '未知'
 }
 
+/** 原生观察发布接收时点，主动查询发布完成时点。 */
+function groupTime(group?: AccountGroup) {
+  return group && 'received_at' in group ? group.received_at : group?.execution_finished_at ?? null
+}
+
 function numericField(field?: AccountField): number | null {
   if (field?.availability !== 'present' || field.value === null || String(field.value).trim() === '') return null
   const number = Number(field.value)
@@ -100,17 +105,18 @@ export default function AccountWorkspace({ capability, view = 'account' }: {
   const state = query.isFetching ? 'refreshing' : !capability.available ? 'unconfigured' : publication?.state ?? data?.status ?? 'waiting'
   const stateLabel = ({ refreshing: '正在更新', ready: '已发布', stopped: '已停止', degraded: '更新失败',
     unconfigured: '未配置', waiting: '等待数据', complete: '读取完成', partial: '部分可用', unavailable: '不可用' } as Record<string,string>)[state] ?? state
-  const latest = publication?.last_success_at ?? funds?.execution_finished_at ?? null
+  const fundsAt = groupTime(funds)
+  const latest = publication?.last_success_at ?? fundsAt
   const positionGroup = query.data?.complete.position ?? data?.groups.position
   const holdingValue = positionTotal(positionGroup, 'market_value')
   const accountProfit = numericField(fundRow?.fields.float_profit)
   const floatingProfit = accountProfit ?? positionTotal(positionGroup, 'float_profit')
-  const fundsAt = funds?.execution_finished_at ?? null
-  const positionsAt = positionGroup && ('received_at' in positionGroup ? positionGroup.received_at : positionGroup.execution_finished_at)
+  const positionsAt = groupTime(positionGroup)
   const accountStatus = (overview: boolean) => <div className="account-heading-meta">
-    <div className="account-heading-status" role="status">
+    <div className="account-heading-status" role="status" aria-label="账户状态">
       <StatusBadge state={state} label={`账户 · ${stateLabel}`} />
-      <small>{latest ? `${overview ? '账户更新于' : '数据时间'} ${timeText(latest)}` : overview ? '等待账户数据' : capability.reason ?? '等待首轮数据'}</small>
+      {publication?.state === 'degraded' ? <small>最近发布 {timeText(publication.updated_at)} · 上次成功 {timeText(publication.last_success_at)}</small>
+        : <small>{latest ? `${overview ? '账户更新于' : '数据时间'} ${timeText(latest)}` : capability.reason ?? (overview ? '等待账户数据' : '等待首轮数据')}</small>}
     </div>
     <button onClick={() => void query.refetch()} disabled={query.isFetching}>
       {overview ? (query.isFetching ? '更新中…' : '刷新') : (query.isFetching ? '正在读取账户…' : '刷新账户')}
@@ -160,7 +166,7 @@ export default function AccountWorkspace({ capability, view = 'account' }: {
           if (target) { event.preventDefault(); setTab(target); setPage(0); document.getElementById(`account-tab-${target}`)?.focus() }
         }}>{names[kind]}</button>)}</div>
       {group ? <article className="surface-card" role="tabpanel" id={`account-panel-${tab}`} aria-labelledby={`account-tab-${tab}`}>
-        <div className="account-table-heading"><h2>{names[tab]}</h2><small>数据时间 {timeText('received_at' in group ? group.received_at : group.execution_finished_at)}</small></div>{groupPrevious ? <p role="status">本轮{names[tab]}未更新，保留上次成功结果。{data.groups[tab].reason}</p> : null}
+        <div className="account-table-heading"><h2>{names[tab]}</h2><small>数据时间 {timeText(groupTime(group))}</small></div>{groupPrevious ? <p role="status">本轮{names[tab]}未更新，保留上次成功结果。{data.groups[tab].reason}</p> : null}
         {group.status === 'unavailable' ? <p role="status">{group.reason ?? `本轮${names[tab]}查询未完成，请稍后重读。`}</p>
           : group.rows.length === 0 ? <p role="status">{group.source?.kind === 'wt_native_observation' ? `最近发布的${names[tab]}观察为空。` : `本轮${names[tab]}查询完整，返回 0 条记录。`}</p>
             : <div className="account-table-scroll" tabIndex={0} role="region" aria-label={`${names[tab]}明细，可横向滚动`}><table><thead><tr><th scope="col">证券</th>{tab !== 'position' ? <th scope="col">{tab === 'deal' ? '成交编号 / 委托编号' : '委托编号'}</th> : null}

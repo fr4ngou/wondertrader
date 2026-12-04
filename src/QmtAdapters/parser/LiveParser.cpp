@@ -1,0 +1,318 @@
+#include "Parser.h"
+#include "QuoteConversion.h"
+#include "../common/ClientState.h"
+#include "../common/RetainedValue.h"
+#include "../common/StreamWatchdog.h"
+#include <map>
+#include "../sdk/Connection.h"
+#include "../../Includes/WTSDataDef.hpp"
+#include "../../Includes/WTSVariant.hpp"
+#include "qmt/proxy/v1/market.grpc.pb.h"
+
+#include <grpcpp/grpcpp.h>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <set>
+
+namespace guanheng::qmt
+{
+namespace wire = ::qmt::proxy::v1;
+class LiveParser final : public wtp::IParserApi
+{
+public:
+    ~LiveParser() override { disconnect(); }
+
+    void registerSpi(wtp::IParserSpi* spi) override { spi_ = spi; }
+
+    bool init(wtp::WTSVariant* settings) override
+    {
+        try
+        {
+            requireSource(settings && settings->get("proxy"), "missing proxy configuration");
+            auto cfg = settings->get("proxy");
+            config_ = ConnectionConfig::fromVariant(cfg);
+            client_ = loadClientId(std::filesystem::u8path(cfg->getString("client_id_file")));
+            channel_ = openChannel(config_);
+            quotes_ = wire::MarketDataService::NewStub(channel_);
+            return true;
+        }
+        catch (const std::exception& ex) { log(ex.what()); return false; }
+    }
+
+    bool connect() override
+    {
+        if (current_ == this) return !stopping_;
+        std::lock_guard<std::mutex> lifecycle(lifecycleMutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!quotes_ || !spi_)
+            return false;
+        if (worker_.joinable())
+            return !stopping_;
+        stopping_ = false;
+        worker_ = std::thread([this] { run(); });
+        return true;
+    }
+
+    bool disconnect() override
+    {
+        // 行情回调可以发起停机，外部宿主负责随后等待回收。
+        std::unique_lock<std::mutex> lifecycle(lifecycleMutex_, std::defer_lock);
+        if (current_ != this) lifecycle.lock();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+            if (reading_)
+                reading_->TryCancel();
+            wake_.notify_all();
+        }
+        if (current_ != this && worker_.joinable()) worker_.join();
+        return true;
+    }
+    void release() override { disconnect(); }
+    bool isConnected() override { return connected_; }
+    void subscribe(const wtp::CodeSet& codes) override { update(codes, true); }
+    void unsubscribe(const wtp::CodeSet& codes) override { update(codes, false); }
+
+private:
+    void log(const char* text) const { if (spi_) spi_->handleParserLog(wtp::LL_ERROR, text); }
+
+    void update(const wtp::CodeSet& codes, bool add)
+    {
+        std::set<std::string> parsed;
+        try
+        {
+            for (const auto& code : codes)
+            {
+                std::string s(code.c_str());
+                auto dot = s.find('.');
+                requireSource(dot != std::string::npos, "expected exchange.security for subscription");
+                parsed.insert(qmtCode(s.substr(0, dot), s.substr(dot+1)));
+            }
+        }
+        catch (const std::exception& ex) { log(ex.what()); return; }
+        std::lock_guard<std::mutex> lock(mutex_);
+        bool changed = false;
+        for (const auto& s : parsed)
+            changed |= add ? desired_.insert(s).second : desired_.erase(s) != 0;
+        if (changed && reading_)
+            reading_->TryCancel();
+        wake_.notify_all();
+    }
+
+    grpc::Status close(const wire::Subscription& key)
+    {
+        grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + config_.timeout);
+        google::protobuf::Empty response;
+        return quotes_->CloseSubscription(&ctx, key, &response);
+    }
+
+    grpc::Status set(const wire::Subscription& key, const std::set<std::string>& selection)
+    {
+        wire::SetSubscriptionRequest request;
+        *request.mutable_subscription() = key;
+        for (const auto& code : selection)
+            request.add_instruments()->set_stock_code(code);
+        grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + config_.timeout);
+        wire::Subscription handle;
+        auto result = quotes_->SetSubscription(&ctx, request, &handle);
+        if (result.ok())
+            requireSource(handle.client_id() == key.client_id() && handle.revision() == key.revision() &&
+                handle.subscription_id() == key.subscription_id(), "proxy returned different subscription identity");
+        return result;
+    }
+
+    grpc::Status watch(const wire::Subscription& key, const std::set<std::string>& selection, std::string& cursor, bool& baseline)
+    {
+        grpc::ClientContext ctx;
+        StreamWatchdog watchdog(ctx, config_.stream_idle_timeout);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_ || desired_ != selection)
+                return grpc::Status(grpc::StatusCode::CANCELLED, "subscription changed");
+            reading_ = &ctx;
+        }
+        struct Reset {
+            LiveParser& owner;
+            ~Reset() { std::lock_guard<std::mutex> lock(owner.mutex_); owner.reading_ = nullptr; }
+        } reset{*this};
+        wire::WatchTicksRequest request;
+        *request.mutable_subscription() = key;
+        request.set_after_cursor(cursor);
+        auto reader = quotes_->WatchTicks(&ctx, request);
+        wire::QuoteFrame frame;
+        while (reader->Read(&frame))
+        {
+            watchdog.progress();
+            if (!connected_.exchange(true))
+                spi_->handleEvent(wtp::WPE_Connect, 0);
+            if (frame.has_heartbeat())
+                continue;
+            requireSource(frame.has_batch() && !frame.batch().cursor().empty(), "incomplete quote stream frame");
+            const auto& batch = frame.batch();
+            requireSource(batch.kind() == (baseline ? wire::QUOTE_BATCH_KIND_INCREMENTAL : wire::QUOTE_BATCH_KIND_SNAPSHOT),
+                          "quote increment before baseline or unexpected second baseline");
+            requireSource(!batch.snapshot_complete() || !baseline, "invalid quote baseline boundary");
+            for (const auto& quote : frame.batch().ticks())
+            {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (stopping_ || selection != desired_)
+                        return grpc::Status(grpc::StatusCode::CANCELLED, "subscription changed");
+                }
+                requireSource(selection.count(quote.instrument().stock_code()) != 0, "quote outside subscription");
+                WtRef<wtp::WTSTickData> row(new RetainedValue<wtp::WTSTickData>());
+                row->getTickStruct() = toWtTick(quote);
+                auto& tick = row->getTickStruct();
+                auto& previous = counters_[quote.instrument().stock_code()];
+                if (baseline && previous.day == tick.trading_date)
+                {
+                    requireSource(tick.total_volume >= previous.volume && tick.total_turnover >= previous.amount,
+                                  "QMT intraday quote counters regressed");
+                    tick.volume = tick.total_volume - previous.volume;
+                    tick.turn_over = tick.total_turnover - previous.amount;
+                }
+                previous = {tick.trading_date, tick.total_volume, tick.total_turnover};
+                spi_->handleQuote(row.get(), 0);
+            }
+            if (batch.snapshot_complete()) baseline = true;
+            cursor = batch.cursor();
+        }
+        return reader->Finish();
+    }
+
+    void run()
+    {
+        current_ = this;
+        counters_.clear();
+        wire::Subscription key;
+        key.set_client_id(client_);
+        std::set<std::string> applied, pending;
+        std::string cursor;
+        bool updating = false, baseline = false;
+        try
+        {
+            while (!stopping_)
+            {
+                std::set<std::string> desired;
+                {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    if (key.subscription_id().empty() && desired_.empty())
+                        wake_.wait(lock, [&] { return stopping_ || !desired_.empty(); });
+                    desired = desired_;
+                }
+                if (stopping_)
+                    break;
+                grpc::Status status;
+                if (!updating && desired.empty())
+                {
+                    status = close(key);
+                    if (status.ok() || status.error_code() == grpc::StatusCode::NOT_FOUND)
+                    {
+                        key.clear_subscription_id();
+                        key.set_revision(0);
+                        applied.clear();
+                        cursor.clear();
+                        baseline = false;
+                        continue;
+                    }
+                }
+                else if (updating || desired != applied)
+                {
+                    if (!updating)
+                    {
+                        if (key.subscription_id().empty())
+                            key.set_subscription_id(newUuid());
+                        key.set_revision(key.revision() + 1);
+                        pending = desired;
+                        updating = true;
+                    }
+                    // 未确定响应前保持相同 UUID、版本和集合，避免并发退订改写在途请求。
+                    status = set(key, pending);
+                    if (status.ok())
+                    {
+                        updating = false;
+                        applied = pending;
+                        counters_.clear();
+                        cursor.clear();
+                        baseline = false;
+                        if (!connected_.exchange(true))
+                            spi_->handleEvent(wtp::WPE_Connect, 0);
+                        continue;
+                    }
+                }
+                else
+                    status = watch(key, applied, cursor, baseline);
+
+                if (status.error_code() == grpc::StatusCode::CANCELLED)
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (stopping_ || desired_ != desired) continue;
+                }
+                if (status.error_code() == grpc::StatusCode::PERMISSION_DENIED ||
+                    status.error_code() == grpc::StatusCode::UNAUTHENTICATED ||
+                    status.error_code() == grpc::StatusCode::INVALID_ARGUMENT ||
+                    status.error_code() == grpc::StatusCode::FAILED_PRECONDITION)
+                    throw std::runtime_error(status.error_message());
+                if (status.error_code() == grpc::StatusCode::OUT_OF_RANGE)
+                {
+                    cursor.clear();
+                    baseline = false;
+                    log("QMT quote cursor expired; fetching a new snapshot");
+                }
+                else if (status.error_code() == grpc::StatusCode::NOT_FOUND)
+                {
+                    key.clear_subscription_id();
+                    key.set_revision(0);
+                    applied.clear();
+                    cursor.clear();
+                    baseline = false;
+                    updating = false;
+                }
+                else if (!status.ok())
+                {
+                    log(status.error_message().c_str());
+                    if (connected_.exchange(false))
+                        spi_->handleEvent(wtp::WPE_Close, -1);
+                }
+                std::unique_lock<std::mutex> lock(mutex_);
+                wake_.wait_for(lock, std::chrono::seconds(1), [&] { return stopping_.load() || desired_ != desired; });
+            }
+        }
+        catch (const std::exception& ex) { log(ex.what()); }
+        if (!key.subscription_id().empty())
+        {
+            auto result = close(key);
+            if (!result.ok() && result.error_code()!=grpc::StatusCode::NOT_FOUND)
+                log("QMT Proxy did not confirm subscription closure");
+        }
+        if (connected_.exchange(false))
+            spi_->handleEvent(wtp::WPE_Close, 0);
+    }
+
+    struct Counters
+    {
+        uint32_t day = 0;    // 上一份观测的交易日。
+        double volume = 0;   // 该证券当日累计成交股数或份额。
+        double amount = 0;   // 该证券当日累计成交额，元。
+    };
+    std::map<std::string, Counters> counters_; // 工作线程按证券维护，只在连续游标间计算增量。
+    wtp::IParserSpi* spi_ = nullptr;                     // WT 在初始化前注册，释放时等待工作线程退出。
+    ConnectionConfig config_{};                         // 此实例的 mTLS 凭据和超时。
+    std::shared_ptr<grpc::Channel> channel_;             // 本实例复用的 gRPC 通道。
+    std::unique_ptr<wire::MarketDataService::Stub> quotes_; // 生成的行情客户端。
+    std::string client_;                                // 实例跨重启复用的 UUID。
+    std::atomic<bool> connected_{false}, stopping_{false}; // 连接及排空状态。
+    std::thread worker_;                                // 串行拥有订阅修订、读游标和 WT 行情回调。
+    inline static thread_local LiveParser* current_ = nullptr; // 识别行情回调中的停机重入。
+    std::mutex lifecycleMutex_;                           // 外部线程串行发起运行和回收。
+    std::mutex mutex_;                                  // 跨线程保护期望集合及活动流。
+    std::condition_variable wake_;                      // 更改集合及停机时唤醒。
+    std::set<std::string> desired_;                     // 客户端期望订阅的证券全集。
+    grpc::ClientContext* reading_ = nullptr;             // 受锁保护，在流结束前可请求取消。
+};
+
+wtp::IParserApi* createLiveParser() { return new LiveParser(); }
+}

@@ -2,6 +2,7 @@
 from hashlib import sha256
 import importlib.util
 import json
+import os
 from pathlib import Path
 from time import monotonic
 from unittest.mock import patch
@@ -14,6 +15,15 @@ from guanheng_app.settings import ConsoleSettings
 from guanheng_app.strategy_catalog import strategy_catalog,ORIGINAL_WT_ID
 
 RETIRED_ID='resonance-original-351f9d5-stable'
+
+
+@pytest.fixture
+def fixed_drive_tmp(tmp_path):
+    """旧原生宿主只接纳 Windows 本机固定盘，先保证 503 测到的是目标故障。"""
+    if os.name != 'nt':
+        pytest.skip('旧原生归档的文件完整性验证使用 Windows 本机固定盘')
+    from guanheng_app.strategy_host import _path
+    return _path(tmp_path)
 
 
 def retired(tmp_path):
@@ -33,8 +43,8 @@ def test_catalog_keeps_dynamic_wt_identity_and_only_wt_original_registration():
     assert len(strategy_catalog()['strategies'])==1
 
 
-def test_retired_orr_is_absent_from_both_indices_and_direct_reads_are_explicitly_gone(tmp_path):
-    root,run,digest=retired(tmp_path);owner=BacktestArchive(root)
+def test_retired_orr_is_absent_from_both_indices_and_direct_reads_are_explicitly_gone(fixed_drive_tmp):
+    root,run,digest=retired(fixed_drive_tmp);owner=BacktestArchive(root)
     before=(root/run/'completed-archive.json').read_bytes()
     for summaries in (False,True):
         value=owner.list(monotonic()+5,summaries=summaries)
@@ -58,6 +68,20 @@ def test_http_retired_financial_projections_and_orr_signals_are_not_public(tmp_p
         assert client.post(f'/v1/ui/backtest/archive/{run}').status_code==405
 
 
+def test_http_indices_distinguish_retired_and_invalid_receipts(tmp_path):
+    root,run,digest=retired(tmp_path)
+    unknown=root/('a'*32)
+    unknown.mkdir()
+    (unknown/'completed-archive.json').write_text('{"schema":"unknown-native.v99"}',encoding='utf-8')
+    with TestClient(create_app(ConsoleSettings(backtest_archive_root=str(root)))) as client:
+        for index in ('archive','archive-summaries'):
+            response=client.get(f'/v1/ui/backtest/{index}')
+            assert response.status_code==200,response.text
+            value=response.json()
+            assert value['runs']==[] and value['invalid_receipts']==1 and value['unarchived_runs']==0
+    assert sha256((root/run/'completed-archive.json').read_bytes()).hexdigest()==digest
+
+
 def test_public_importer_removed_but_wt_internal_reference_contract_remains():
     assert importlib.util.find_spec('guanheng_app.original_report_import') is None
     assert importlib.util.find_spec('guanheng_app.original_reports') is None
@@ -65,8 +89,8 @@ def test_public_importer_removed_but_wt_internal_reference_contract_remains():
     assert ALGORITHM_ID==RETIRED_ID and 'reference_report' in INPUT_FIELDS
 
 
-def test_unknown_native_receipt_is_still_invalid_not_silently_retired(tmp_path):
-    root=tmp_path/'archive';root.mkdir();run=root/('a'*32);run.mkdir()
+def test_unknown_native_receipt_is_still_invalid_not_silently_retired(fixed_drive_tmp):
+    root=fixed_drive_tmp/'archive';root.mkdir();run=root/('a'*32);run.mkdir()
     (run/'completed-archive.json').write_text('{"schema":"unknown-native.v99"}',encoding='utf8')
     value=BacktestArchive(root).list(monotonic()+5)
     assert value['invalid_receipts']==1 and value['runs']==[]
@@ -104,8 +128,8 @@ def test_missing_run_all_readonly_http_projections_are_404(tmp_path):
 
 
 @pytest.mark.parametrize('case',('missing-root','missing-receipt','unknown-receipt','malformed-receipt','missing-native-originals','receipt-conflict'))
-def test_archive_source_and_integrity_failures_keep_their_status(tmp_path,case):
-    root=tmp_path/'archive';run='d'*32;digest='a'*64
+def test_archive_source_and_integrity_failures_keep_their_status(fixed_drive_tmp,case):
+    root=fixed_drive_tmp/'archive';run='d'*32;digest='a'*64
     if case!='missing-root':root.mkdir()
     if case in ('missing-receipt','unknown-receipt','malformed-receipt'):
         directory=root/run;directory.mkdir()
@@ -119,12 +143,12 @@ def test_archive_source_and_integrity_failures_keep_their_status(tmp_path,case):
     assert failure.value.code==(409 if case=='receipt-conflict'else 503)
 
 
-def test_archive_root_loss_during_run_lookup_remains_503(tmp_path):
+def test_archive_root_loss_during_run_lookup_remains_503(fixed_drive_tmp):
     import guanheng_app.backtest_archive as archive
-    root=tmp_path/'archive';root.mkdir();run='d'*32;original=archive._Read.directory
+    root=fixed_drive_tmp/'archive';root.mkdir();run='d'*32;original=archive._Read.directory
     def lose_root(read,path):
         if Path(path)==root/run:root.rmdir()
         return original(read,path)
     with patch.object(archive._Read,'directory',lose_root),pytest.raises(ArchiveError)as failure:
         BacktestArchive(root).read(run,'a'*64,monotonic()+5,configuration=True)
-    assert failure.value.code==503
+    assert failure.value.code==503 and not root.exists()

@@ -14,7 +14,7 @@ import sys
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
-PACKAGE = ROOT / 'apps/guanheng/strategy_original'
+PACKAGE = ROOT / 'strategies/strategy_original'
 sys.path.insert(0, str(PACKAGE))
 from guanheng_strategy_original import reference
 from guanheng_strategy_original.cli import main
@@ -56,7 +56,7 @@ def snapshot():
 def test_actual_cli_manual_execution_and_no_overwrite(source, snapshot, tmp_path):
     inp, out = tmp_path/'input.json', tmp_path/'report.json'
     inp.write_bytes(reference.canonical(snapshot))
-    command = [sys.executable, '-B', str(PACKAGE/'run.py'), 'run', '--source', str(source),
+    command = [sys.executable, '-B', str(PACKAGE/'run.py'), 'reference', '--source', str(source),
                '--input', str(inp), '--output', str(out)]
     process = subprocess.run(command, capture_output=True, timeout=30, check=False)
     assert process.returncode == 0, process.stdout
@@ -198,7 +198,7 @@ def test_readonly_export_sees_committed_wal(snapshot, tmp_path):
 def test_cli_malformed_input_reports_failure_without_output(tmp_path, capsys):
     inp,out = tmp_path/'broken.json',tmp_path/'no-report.json'
     inp.write_text('{',encoding='utf8')
-    assert main(['run','--source',str(tmp_path),'--input',str(inp),'--output',str(out)]) == 1
+    assert main(['reference','--source',str(tmp_path),'--input',str(inp),'--output',str(out)]) == 1
     assert json.loads(capsys.readouterr().out)['status'] == 'failed'
     assert not out.exists()
 

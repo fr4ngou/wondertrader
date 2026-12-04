@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from guanheng_wt_runtime.managed_local_process import _path
 from guanheng_wt_runtime.trade_host_process import TradeHostProcess, TradeHostProcessConfig
 
 
@@ -63,10 +64,11 @@ class TradePairAnalysisTests(unittest.TestCase):
 
     def validate(self, manifest):
         raw = json.dumps(manifest).encode()
-        config = TradeHostProcessConfig('E:/example/pythonw.exe', 'a'*64, 'E:/example/pair',
-            hashlib.sha256(raw).hexdigest(), 'E:/example/agent', 'E:/example/control', 10, 10, 8192)
+        # 此组核合成清单的版本、字段及路径身份；固定卷的系统调用由真实收据用例覆盖。
+        with patch('guanheng_wt_runtime.trade_host_process.runtime_control_path', wraps=_path):
+            config = TradeHostProcessConfig('E:/example/pythonw.exe', 'a'*64, 'E:/example/pair',
+                hashlib.sha256(raw).hexdigest(), 'E:/example/agent', 'E:/example/control', 10, 10, 8192)
         owner = TradeHostProcess(config)
-        owner._directory = Path('E:/example/control/not-created')
         with patch('guanheng_wt_runtime.trade_host_process._inspect'), patch.object(owner, '_verify_file'), \
                 patch('guanheng_wt_runtime.trade_host_process._read', return_value=raw), patch.object(owner, '_check'):
             owner._validate_inputs(10.)

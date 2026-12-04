@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import IndependentApp from './IndependentApp'
@@ -78,7 +78,7 @@ test.each([['/research', '/market', '行情'], ['/research/legacy?tab=news', '/m
     expect(await screen.findByRole('heading', { name: heading, level: 1 }, { timeout: 5000 })).toBeInTheDocument()
     expect(screen.getByLabelText('当前路径')).toHaveTextContent(target)
     const nav = screen.getByRole('navigation', { name: '主要工作区' })
-    expect([...nav.querySelectorAll('a')].map(a => a.textContent)).toEqual(['总览', '行情', '市场观察', '策略', '账户', '交易记录', '系统状态'])
+    expect([...nav.querySelectorAll('a')].map(a => a.textContent)).toEqual(['总览', '行情', '市场观察', '策略', '回测', '账户', '交易记录', '系统状态'])
     expect(nav.querySelector('a[href="/research"]')).toBeNull()
     expect(document.querySelector('iframe')).toBeNull()
     expect(requests).toEqual(target === '/operations'
@@ -99,10 +99,39 @@ function mountPersonalMarket() {
   render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/market']}><IndependentApp /></MemoryRouter></QueryClientProvider>)
 }
 
-test('真实独立壳将个人观察能力传入行情页；分钟关闭仍可一次保存且不读旧bootstrap', async () => {
-  const requests: { url: string; method: string }[] = []
+// 选择证券时工作区还会读取名称和图表；模拟行情来源不可用，以验证自选独立工作。
+function mockPersonalService(handler: (url: string, init?: RequestInit) => Promise<Response>) {
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
+    if ((init?.method ?? 'GET') === 'GET' && (url.startsWith('/v1/ui/securities/search?')
+      || url.startsWith('/v1/ui/market/chart/'))) return new Response('', { status: 503 })
+    return handler(url, init)
+  }))
+}
+
+async function selectMarketSymbol(symbol: string) {
+  fireEvent.change(screen.getByRole('combobox', { name: '全局证券搜索' }), { target: { value: symbol } })
+  fireEvent.submit(screen.getByRole('search', { name: '证券搜索' }))
+  await screen.findByRole('heading', { level: 1, name: symbol })
+}
+
+function star() { return screen.getByRole('button', { name: /^(已加入自选|加入自选)$/ }) }
+
+function expectSymbols(symbols: string[]) {
+  const watchlist = screen.getByRole('complementary', { name: '我的自选' })
+  expect(within(watchlist).queryAllByRole('button', { name: /^查看 / }).map(row => row.getAttribute('aria-label')))
+    .toEqual(symbols.map(symbol => `查看 ${symbol}`))
+}
+
+async function saveSymbol(symbol: string) {
+  await selectMarketSymbol(symbol)
+  await waitFor(() => expect(star()).toBeEnabled())
+  fireEvent.click(star())
+}
+
+test('真实独立壳将个人观察能力传入行情页；分钟关闭仍可一次保存且不读旧bootstrap', async () => {
+  const requests: { url: string; method: string }[] = []
+  mockPersonalService(async (url, init) => {
     const method = init?.method ?? 'GET'
     requests.push({ url, method })
     if (url === '/v1/ui/capabilities') return Response.json({ read_only: true, features: {
@@ -117,33 +146,32 @@ test('真实独立壳将个人观察能力传入行情页；分钟关闭仍可�
         watchlist: personalSnapshot(['600000.SH'], 2) })
     }
     throw new Error('unexpected old service')
-  }))
+  })
   mountPersonalMarket()
-  expect(await screen.findByRole('heading', { name: '我的个人观察' }, { timeout: 5000 })).toBeVisible()
-  const input = await screen.findByRole('textbox', { name: '加入个人观察的证券代码' })
-  await waitFor(() => expect(input).toBeEnabled())
-  fireEvent.change(input, { target: { value: '600000.SH' } })
-  fireEvent.submit(input.closest('form')!)
-  await screen.findByText('已保存个人观察；策略交易范围不变。')
+  expect(await screen.findByRole('complementary', { name: '我的自选' })).toBeVisible()
+  await saveSymbol('600000.SH')
+  await waitFor(() => expectSymbols(['600000.SH']))
   expect(screen.getByText('只读')).toBeVisible()
-  expect(screen.getByRole('button', { name: '查看 600000.SH 分钟线' })).toBeEnabled()
+  expect(star()).toHaveAttribute('aria-pressed', 'true')
   expect(requests).toEqual([{ url: '/v1/ui/capabilities', method: 'GET' },
     { url: '/v1/ui/watchlists/default', method: 'GET' }, { url: '/v1/ui/watchlists/default', method: 'PUT' }])
 })
 
-test('独立壳的个人观察能力关闭只请求capabilities，不采用旧自选接口', async () => {
+test('独立壳关闭个人观察时仍可选证券，星标禁用且零自选请求', async () => {
   const requests: string[] = []
-  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-    requests.push(String(input))
-    if (String(input) !== '/v1/ui/capabilities') throw new Error('unexpected source')
+  mockPersonalService(async url => {
+    requests.push(url)
+    if (url !== '/v1/ui/capabilities') throw new Error('unexpected source')
     return Response.json({ read_only: true, features: {
       minute_chart: { available: false, reason: '分钟未配置' },
       personal_watchlist: { ...personalCapability, available: false, editable: false, reason: '未配置' },
     } })
-  }))
+  })
   mountPersonalMarket()
-  expect(await screen.findByText(/个人观察暂不可用，请检查本机配置或偏好资料。/, {}, { timeout: 5000 })).toBeVisible()
-  expect(screen.queryByRole('textbox', { name: '加入个人观察的证券代码' })).not.toBeInTheDocument()
+  await screen.findByText('观衡连接正常')
+  await selectMarketSymbol('600000.SH')
+  expect(screen.getByText('手工自选暂不可用')).toBeVisible()
+  expect(star()).toBeDisabled()
   expect(requests).toEqual(['/v1/ui/capabilities'])
 })
 
@@ -157,8 +185,7 @@ test.each(routeStates)('跨实际路由保留$phase的完整目标；返回GET=$
   let reads = 0
   let repaired = false
   const target = ['600000.SH', '510300.SH']
-  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input)
+  mockPersonalService(async (url, init) => {
     const method = init?.method ?? 'GET'
     requests.push({ url, method, body: typeof init?.body === 'string' ? init.body : undefined })
     if (url === '/v1/ui/capabilities') return Response.json({ read_only: true, features: {
@@ -175,42 +202,40 @@ test.each(routeStates)('跨实际路由保留$phase的完整目标；返回GET=$
       watchlist_id: '12345678-1234-4234-9234-123456789abc' })
     if (outcome === 'different-order' && !repaired) return Response.json(personalSnapshot([...target].reverse(), 2))
     return Response.json(personalSnapshot(target, 2))
-  }))
+  })
   mountPersonalMarket()
-  const input = await screen.findByRole('textbox', { name: '加入个人观察的证券代码' })
-  await waitFor(() => expect(input).toBeEnabled())
-  fireEvent.change(input, { target: { value: '510300.SH' } })
-  fireEvent.submit(input.closest('form')!)
+  await saveSymbol('510300.SH')
   await waitFor(() => expect(requests.filter(item => item.method === 'PUT')).toHaveLength(1))
   if (phase === 'unknown') {
     await act(async () => { response.reject(new Error('private://secret/path')) })
-    await screen.findByText(/保存结果尚未确认/)
+    await screen.findByText('保存结果待确认，请刷新自选。')
   }
   fireEvent.click(screen.getByRole('link', { name: '账户' }))
   await screen.findByRole('heading', { level: 1, name: '账户' })
   if (phase === 'pending') await act(async () => { response.reject(new Error('private://secret/path')) })
   fireEvent.click(screen.getByRole('link', { name: '行情' }))
   await waitFor(() => expect(reads).toBe(2))
+  await selectMarketSymbol('510300.SH')
   if (outcome === 'committed') {
-    await screen.findByText('已核实当前列表与本次保存目标一致；策略交易范围不变。')
-    await waitFor(() => expect(screen.getByRole('button', { name: '加入个人观察' })).toBeEnabled())
-    expect(screen.queryByText(/本次待核实的完整观察目标/)).not.toBeInTheDocument()
+    await waitFor(() => expect(star()).toBeEnabled())
+    expectSymbols(target)
+    expect(star()).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.queryByRole('button', { name: '确认当前列表' })).not.toBeInTheDocument()
   } else {
-    const message = outcome === 'get-failure' ? /个人观察读取失败或资料无效/
-      : outcome === 'different-id' ? /列表身份已变化/ : /本次目标尚未在当前列表中确认/
-    await screen.findByText(message)
-    expect(screen.getByText(/本次待核实的完整观察目标（2项）：600000.SH、510300.SH/)).toBeVisible()
-    expect(screen.getByRole('button', { name: '加入个人观察' })).toBeDisabled()
-    expect(screen.queryByText(/已核实当前列表与本次保存目标一致/)).not.toBeInTheDocument()
+    await screen.findByText(outcome === 'get-failure' ? '自选读取失败' : '请确认当前自选列表')
+    expect(star()).toBeDisabled()
+    const observed = outcome === 'different-id' ? target : outcome === 'different-order' ? [...target].reverse()
+      : outcome === 'different-target' ? ['000001.SZ'] : ['600000.SH']
+    expectSymbols(observed)
     if (outcome === 'get-failure') {
-      expect(screen.queryByRole('button', { name: '确认当前列表后继续编辑' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: '确认当前列表' })).not.toBeInTheDocument()
       repaired = true
-      fireEvent.click(screen.getByRole('button', { name: '重新读取个人观察' }))
-      await screen.findByText('已核实当前列表与本次保存目标一致；策略交易范围不变。')
-      await waitFor(() => expect(screen.getByRole('button', { name: '加入个人观察' })).toBeEnabled())
+      fireEvent.click(screen.getByRole('button', { name: '刷新自选' }))
+      await waitFor(() => expectSymbols(target))
+      await waitFor(() => expect(star()).toBeEnabled())
     } else {
-      fireEvent.click(screen.getByRole('button', { name: '确认当前列表后继续编辑' }))
-      await waitFor(() => expect(screen.getByRole('button', { name: '加入个人观察' })).toBeEnabled())
+      fireEvent.click(screen.getByRole('button', { name: '确认当前列表' }))
+      await waitFor(() => expect(star()).toBeEnabled())
     }
   }
   const puts = requests.filter(item => item.method === 'PUT')
@@ -232,8 +257,7 @@ test('返回行情时原PUT仍在途，旧GET不解除门禁；晚异常后只GE
   const response = personalDeferred<Response>()
   const methods: string[] = []
   let committed = false
-  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input)
+  mockPersonalService(async (url, init) => {
     if (url === '/v1/ui/capabilities') return Response.json({ read_only: true, features: {
       minute_chart: { available: false, reason: '分钟未配置' }, account: { available: false, reason: '账户未配置' },
       personal_watchlist: personalCapability,
@@ -242,26 +266,25 @@ test('返回行情时原PUT仍在途，旧GET不解除门禁；晚异常后只GE
     methods.push(init?.method ?? 'GET')
     if (init?.method === 'PUT') return response.promise
     return Response.json(committed ? personalSnapshot(['600000.SH'], 2) : personalSnapshot())
-  }))
+  })
   mountPersonalMarket()
-  const input = await screen.findByRole('textbox', { name: '加入个人观察的证券代码' })
-  await waitFor(() => expect(input).toBeEnabled())
-  fireEvent.change(input, { target: { value: '600000.SH' } })
-  fireEvent.submit(input.closest('form')!)
+  await saveSymbol('600000.SH')
   await waitFor(() => expect(methods.filter(item => item === 'PUT')).toHaveLength(1))
   fireEvent.click(screen.getByRole('link', { name: '账户' }))
   await screen.findByRole('heading', { level: 1, name: '账户' })
   fireEvent.click(screen.getByRole('link', { name: '行情' }))
   await waitFor(() => expect(methods.filter(item => item === 'GET')).toHaveLength(2))
-  expect(screen.getByText(/正在保存个人观察/)).toBeVisible()
-  expect(screen.getByRole('button', { name: '加入个人观察' })).toBeDisabled()
-  expect(screen.getByRole('button', { name: '重新读取个人观察' })).toBeDisabled()
+  await selectMarketSymbol('600000.SH')
+  expect(screen.getByText('正在保存…')).toBeVisible()
+  expect(star()).toBeDisabled()
+  expect(screen.getByRole('button', { name: '刷新自选' })).toBeDisabled()
   await act(async () => { response.reject(new Error('response lost')) })
-  await screen.findByText(/保存结果尚未确认/)
-  expect(screen.getByRole('button', { name: '加入个人观察' })).toBeDisabled()
+  await screen.findByText('保存结果待确认，请刷新自选。')
+  expect(star()).toBeDisabled()
   committed = true
-  fireEvent.click(screen.getByRole('button', { name: '重新读取个人观察' }))
-  await screen.findByText('已核实当前列表与本次保存目标一致；策略交易范围不变。')
+  fireEvent.click(screen.getByRole('button', { name: '刷新自选' }))
+  await waitFor(() => expectSymbols(['600000.SH']))
+  await waitFor(() => expect(star()).toBeEnabled())
   expect(methods).toEqual(['GET', 'PUT', 'GET', 'GET'])
 })
 
@@ -269,21 +292,18 @@ test('原PUT卸载期间成功由同一owner采用，回到行情显示已保存
   const response = personalDeferred<Response>()
   const methods: string[] = []
   let committed = false
-  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (String(input) === '/v1/ui/capabilities') return Response.json({ read_only: true, features: {
+  mockPersonalService(async (url, init) => {
+    if (url === '/v1/ui/capabilities') return Response.json({ read_only: true, features: {
       minute_chart: { available: false, reason: '分钟未配置' }, account: { available: false, reason: '账户未配置' },
       personal_watchlist: personalCapability,
     } })
-    if (String(input) !== '/v1/ui/watchlists/default') throw new Error('unexpected service')
+    if (url !== '/v1/ui/watchlists/default') throw new Error('unexpected service')
     methods.push(init?.method ?? 'GET')
     if (init?.method === 'PUT') return response.promise
     return Response.json(committed ? personalSnapshot(['600000.SH'], 2) : personalSnapshot())
-  }))
+  })
   mountPersonalMarket()
-  const input = await screen.findByRole('textbox', { name: '加入个人观察的证券代码' })
-  await waitFor(() => expect(input).toBeEnabled())
-  fireEvent.change(input, { target: { value: '600000.SH' } })
-  fireEvent.submit(input.closest('form')!)
+  await saveSymbol('600000.SH')
   await waitFor(() => expect(methods.filter(item => item === 'PUT')).toHaveLength(1))
   fireEvent.click(screen.getByRole('link', { name: '账户' }))
   await screen.findByRole('heading', { level: 1, name: '账户' })
@@ -291,7 +311,7 @@ test('原PUT卸载期间成功由同一owner采用，回到行情显示已保存
   await act(async () => { response.resolve(Response.json({ schema_version: 'guanheng.personal-watchlist.v1',
     changed: true, watchlist: personalSnapshot(['600000.SH'], 2) })) })
   fireEvent.click(screen.getByRole('link', { name: '行情' }))
-  await screen.findByText('已保存个人观察；策略交易范围不变。')
-  await waitFor(() => expect(screen.getByRole('button', { name: '加入个人观察' })).toBeEnabled())
+  await waitFor(() => expectSymbols(['600000.SH']))
+  await waitFor(() => expect(star()).toBeEnabled())
   expect(methods).toEqual(['GET', 'PUT', 'GET'])
 })

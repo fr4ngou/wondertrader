@@ -1,5 +1,6 @@
 import { Component, lazy, Suspense, type ReactNode } from 'react'
 import { useSearchParams, Link } from 'react-router-dom'
+import { WTPY_ARCHIVE_SCOPE } from './backtestApi'
 import { useBacktestArchiveSummaries } from './useBacktestReports'
 import { reportKey, reportLabel } from './backtestPresentation'
 import BacktestSourceState from './BacktestSourceState'
@@ -8,6 +9,7 @@ import BacktestReportList, { type ReportItem } from './BacktestReportList'
 import './backtest-performance.css'
 
 // 完整分析及图表只随已选中的报告加载，列表共享的文字格式保持轻量。
+const WtpyArchiveReport = lazy(() => import('./WtpyArchiveReport'))
 const BacktestPerformance = lazy(() => import('./BacktestPerformance'))
 
 /** 只隔离当前分析视图；归档目录与返回入口继续由外层工作区提供。 */
@@ -39,7 +41,8 @@ export default function BacktestWorkspace() {
   const unclassified = entries.filter(item => item.summary === null).length
   const selected = reports.find(item => item.entry.run_id === runId)
   const compareId = params.get('compare')
-  const comparison = reports.find(item => item.entry.run_id === compareId && item !== selected)
+  const comparison = reports.find(item => item.entry.run_id === compareId && item !== selected
+    && (item.entry.scope === WTPY_ARCHIVE_SCOPE) === (selected?.entry.scope === WTPY_ARCHIVE_SCOPE))
   const capitals = Object.fromEntries(reports.map(item => [reportKey(item.entry), item.summary.initial_capital_cny]))
   function open(run: string, compare?: string) {
     if (!strategy) return
@@ -48,6 +51,12 @@ export default function BacktestWorkspace() {
     setParams(next)
   }
   function back() { const next = new URLSearchParams(params); next.delete('run'); next.delete('compare'); setParams(next) }
+  const mainSelector = selected && <label>主报告<select aria-label="选择历史回测" value={selected.entry.run_id} onChange={event => {
+    const next = reports.find(item => item.entry.run_id === event.target.value)
+    open(event.target.value, (next?.entry.scope === WTPY_ARCHIVE_SCOPE) === (comparison?.entry.scope === WTPY_ARCHIVE_SCOPE) ? comparison?.entry.run_id : undefined)
+  }}>
+    {reports.map((item, index) => <option key={item.entry.run_id} value={item.entry.run_id}>{reportLabel(item.entry, capitals[reportKey(item.entry)], index + 1)}</option>)}
+  </select></label>
   return <section className="workspace-page bt-workspace">
     <header className="strategy-page-heading">{runId ? null : <h1>回测记录</h1>}
       <div className="strategy-page-controls">
@@ -66,13 +75,11 @@ export default function BacktestWorkspace() {
       {unclassified ? <p role="alert">{unclassified} 份报告的归属读取失败，其他报告仍可查看。<button disabled={query.isFetching} onClick={() => void query.refetch()}>重读报告目录</button></p> : null}
     {strategy ? <>
       {runId ? <>
-        {selected && compareId && !comparison ? <p role="status">当前策略下未取得该对比报告，请重新选择。<button onClick={() => open(runId)}>重新选择对比报告</button></p> : selected ? <BacktestAnalysisBoundary key={strategyKey(strategy) + selected.entry.run_id + selected.entry.receipt_sha256 + (compareId ?? '')}><Suspense fallback={<p role="status">正在读取所选报告…</p>}><BacktestPerformance
-          entry={selected.entry} entries={reports.map(item => item.entry)} capitalLabels={capitals} initialComparison={params.get('compare') ?? ''}
-          ready={true}
-          onRefreshArchive={() => void query.refetch()} archiveRefreshing={query.isFetching}
-          mainSelector={<label>主报告<select aria-label="选择历史回测" value={selected.entry.run_id} onChange={event => open(event.target.value, params.get('compare') ?? undefined)}>
-            {reports.map((item, index) => <option key={item.entry.run_id} value={item.entry.run_id}>{reportLabel(item.entry, capitals[reportKey(item.entry)], index + 1)}</option>)}
-          </select></label>} /></Suspense></BacktestAnalysisBoundary> : <p role="status">{query.isPending ? '正在读取所选报告…' : '当前策略下未取得该报告，请返回列表重新选择。'}</p>}
+        {selected && compareId && !comparison ? <p role="status">当前策略下未取得该对比报告，请重新选择。<button onClick={() => open(runId)}>重新选择对比报告</button></p> : selected ? <BacktestAnalysisBoundary key={strategyKey(strategy) + selected.entry.run_id + selected.entry.receipt_sha256 + (compareId ?? '')}><Suspense fallback={<p role="status">正在读取所选报告…</p>}>{selected.entry.scope === WTPY_ARCHIVE_SCOPE
+          ? <WtpyArchiveReport entry={selected.entry} comparison={comparison?.entry} mainSelector={mainSelector} />
+          : <BacktestPerformance entry={selected.entry} entries={reports.filter(item => item.entry.scope !== WTPY_ARCHIVE_SCOPE).map(item => item.entry)}
+              capitalLabels={capitals} initialComparison={compareId ?? ''} onRefreshArchive={() => void query.refetch()}
+              archiveRefreshing={query.isFetching} mainSelector={mainSelector} />}</Suspense></BacktestAnalysisBoundary> : <p role="status">{query.isPending ? '正在读取所选报告…' : '当前策略下未取得该报告，请返回列表重新选择。'}</p>}
       </> : query.data ? <BacktestReportList key={strategyKey(strategy)} reports={reports} pending={false} unclassified={unclassified} onOpen={open} /> : null}
     </> : null}
   </section>

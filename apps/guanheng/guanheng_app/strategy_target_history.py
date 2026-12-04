@@ -4,6 +4,7 @@ from collections import deque
 import csv
 from datetime import datetime, timezone
 from decimal import Decimal, DecimalException
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,8 @@ def _cursor(value):
         return None
     data = json.loads(base64.urlsafe_b64decode(value + '=' * (-len(value) % 4)))
     if (not isinstance(data, dict) or not isinstance(data.get('source'), str)
+            or ('prefix' in data and (not isinstance(data['prefix'], str)
+                                     or not re.fullmatch('[0-9a-f]{64}', data['prefix'])))
             or any(type(data.get(key)) is not int or data[key] <= 0
                    for key in ('bytes', 'modified', 'before'))):
         raise ValueError('目标记录分页游标无效')
@@ -92,7 +95,9 @@ def read_signal_history(path, logical_instance, strategy_id, limit, cursor, dead
         with stream_context as stream:
             opened = os.fstat(stream.fileno())
             source_id = f'{logical_instance}:{strategy_id}:{opened.st_dev}:{opened.st_ino}'
-            if token and (token['source'] != source_id or opened.st_size < token['bytes']
+            # 新游标为来源身份使用定长摘要，避免长实例名超过 HTTP 游标边界。
+            source_key = sha256(source_id.encode()).hexdigest()
+            if token and ('prefix' not in token or token['source'] != source_key or opened.st_size < token['bytes']
                           or (opened.st_size == token['bytes'] and opened.st_mtime_ns != token['modified'])):
                 raise TargetHistoryChanged()
             size = token['bytes'] if token else opened.st_size
@@ -102,6 +107,7 @@ def read_signal_history(path, logical_instance, strategy_id, limit, cursor, dead
             latest_targets = {}
             first_at = last_at = None
             incomplete = False
+            prefix = sha256()
 
             def verify_file():
                 """文件替换、缩短或原地覆盖时，旧分页需要重新读取。"""
@@ -114,6 +120,7 @@ def read_signal_history(path, logical_instance, strategy_id, limit, cursor, dead
             try:
                 header = stream.readline(remaining) if remaining else b''
                 remaining -= len(header)
+                prefix.update(header)
                 if header and (header.rstrip(b'\r\n') != _HEADER or not header.endswith(b'\n')):
                     raise ValueError('目标记录表头无效')
                 while remaining:
@@ -122,6 +129,7 @@ def read_signal_history(path, logical_instance, strategy_id, limit, cursor, dead
                     if not raw:
                         raise TargetHistoryChanged()
                     remaining -= len(raw)
+                    prefix.update(raw)
                     if not raw.endswith(b'\n'):
                         incomplete = True
                         break
@@ -147,16 +155,25 @@ def read_signal_history(path, logical_instance, strategy_id, limit, cursor, dead
                         selected.append(row)
             except (ValueError, UnicodeError, csv.Error, DecimalException):
                 verify_file()
+                # 前一页已经解析过同一字节范围；现在不能解析时应让调用方刷新游标。
+                if token:
+                    raise TargetHistoryChanged() from None
                 raise
             verify_file()
+            prefix_id = prefix.hexdigest()
+            if token and token['prefix'] != prefix_id:
+                raise TargetHistoryChanged()
     except FileNotFoundError:
         if token:
             raise TargetHistoryChanged() from None
         raise
     items = list(reversed(selected))[:limit]
-    next_cursor = _encode_cursor(dict(source=source_id, bytes=size, modified=modified, before=items[-1]['sequence'])) if len(selected)>limit else None
+    next_cursor = None
+    if len(selected) > limit:
+        next_cursor = _encode_cursor(dict(source=source_key, bytes=size, modified=modified,
+                                          prefix=prefix_id, before=items[-1]['sequence']))
     _check(deadline)
-    return dict(kind='wt-native-signals', source_id=source_id, snapshot_id=f'{source_id}:{size}:{modified}', raw_count=sequence,
+    return dict(kind='wt-native-signals', source_id=source_id, snapshot_id=f'{source_id}:{size}:{modified}:{prefix_id}', raw_count=sequence,
         changed_count=changed, initial_count=initial, unchanged_count=unchanged, incomplete_tail=incomplete,
         first_at=first_at, last_at=last_at, latest_targets=sorted(latest_targets.values(), key=lambda row: row['sequence'], reverse=True)), items, next_cursor
 

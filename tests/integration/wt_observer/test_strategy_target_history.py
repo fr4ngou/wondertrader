@@ -1,6 +1,7 @@
 """原生目标设置记录的行为回归；合成日志及运行身份，不接触交易账户。"""
 import base64
 import json
+import os
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
@@ -69,6 +70,31 @@ def test_old_prefix_change_requires_refresh(tmp_path,change):
     else:
         replacement=tmp_path/'replacement';replacement.write_bytes(p.read_bytes());replacement.replace(p)
     with pytest.raises(TargetHistoryChanged):read(p,1,cursor)
+
+
+@pytest.mark.parametrize('new_target', ['900', 'NaN'])
+@pytest.mark.parametrize('append', [False, True])
+def test_prefix_rewrite_with_original_mtime_invalidates_cursor(tmp_path, new_target, append):
+    path = tmp_path / 'signals.csv'
+    path.write_bytes(HEADER + line(100) + line(200, '02'))
+    source, _, cursor = read(path, 1)
+    original = path.stat()
+    path.write_bytes(HEADER + line(new_target) + line(200, '02'))
+    assert path.stat().st_size == original.st_size
+    if append:
+        with path.open('ab') as stream:
+            stream.write(line(300, '03'))
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert path.stat().st_mtime_ns == original.st_mtime_ns
+    with pytest.raises(TargetHistoryChanged):
+        read(path, 1, cursor)
+    if new_target == '900':
+        fresh, rows, _ = read(path)
+        assert fresh['snapshot_id'] != source['snapshot_id']
+        assert rows[-1]['target_quantity'] == 900
+    else:
+        with pytest.raises(ValueError, match='WT 目标记录字段无效'):
+            read(path)
 
 
 def test_incomplete_append_is_explicit_and_completed_on_refresh(tmp_path):

@@ -13,7 +13,8 @@
 | 目录 | 职责说明 | 模块文档 |
 |---|---|---|
 | `apps/wt_runtime/`、`apps/analysis_window_producer/` | 受管运行时控制代、多策略分账、恢复接账与分析窗口发布（`source_closures/` 最多保留 5 个正式历史版本） | [独立运行体宿主](docs/modules/wt-runtime-owner.md) |
-| `apps/guanheng/` | 策略核心逻辑（`strategy_*`）、FastAPI 只读后端（`guanheng_app`）与前端工作台（`console`） | [策略运行](docs/modules/strategy-runtime.md)、[观衡平台](docs/modules/observer-platform.md) |
+| `strategies/` | wtpy 策略、共用信号与份额模型、回测入口及归档发布 | [策略目录与运行教程](strategies/README.md) |
+| `apps/guanheng/` | FastAPI 只读后端（`guanheng_app`）与前端工作台（`console`） | [观衡平台](docs/modules/observer-platform.md) |
 | `packages/`、`connectors/` | 全市场日线维护、分钟补齐分析与 QMT 命名共享内存连接器 | [行情与日线数据](docs/modules/market-data.md) |
 | `src/`、`integrations/` | WonderTrader 原生框架、QMT 标准交易插件（`TraderQMT`）与执行宿主（`GuanhengExecution`） | [交易与执行接入](docs/modules/execution.md) |
 | `scripts/`、`config/`、`tests/` | 构建、项目导航检查、本地 CI 编排与分级回归套件 | [构建手册](docs/runbooks/build.md)、[测试手册](docs/runbooks/testing.md) |

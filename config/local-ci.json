@@ -6,7 +6,7 @@
     ],
     "software": [
       {"name": "documents", "argv": ["{python}", "-B", "scripts/project.py", "check"], "seconds": 120},
-      {"name": "software-regression", "argv": ["{python}", "-B", "-m", "pytest", "tests/local_ci", "tests/integration/app_console", "tests/integration/wt_runtime", "tests/integration/wt_observer", "tests/integration/qmt_read_retention/test_account_expiry.py", "tests/tools/test_project_documents.py", "-q", "-o", "cache_dir={run}/pytest-cache", "--basetemp", "{run}/pytest-temp", "--junitxml", "{run}/junit.xml"], "seconds": 600}
+      {"name": "software-regression", "argv": ["{python}", "-B", "-m", "pytest", "tests/local_ci", "tests/integration/storage_layout/test_storage_entry.py", "tests/integration/strategy_v1_wtpy/test_result_archive.py", "tests/integration/backtest_visuals/test_wtpy_archive_http.py", "tests/integration/app_console", "tests/integration/wt_runtime", "tests/integration/wt_observer", "tests/integration/qmt_read_retention/test_account_expiry.py", "tests/tools/test_project_documents.py", "-q", "-o", "cache_dir={run}/pytest-cache", "--basetemp", "{run}/pytest-temp", "--junitxml", "{run}/junit.xml"], "seconds": 600}
     ],
     "execution": [
       {"name": "documents", "argv": ["{python}", "-B", "scripts/project.py", "check"], "seconds": 120},

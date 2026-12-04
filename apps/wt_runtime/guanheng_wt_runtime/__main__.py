@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 from guanheng_market_client.runtime_status import replace_status
 
+from . import managed_local_process
 from .managed_local_process import _inspect, _json, _path, _read, _require, _sha, runtime_control_path
 from .runtime import Runtime, RuntimeConfig
 from .runtime_diagnostics import FailureDiagnostic
@@ -71,8 +72,7 @@ def _instance_lease(directory, instance_id, lease_root):
 def _control_directory(config, directory, lease_root):
     """独立 QMT 实例在选定卷持锁，既有生产与迁移入口沿原租约。"""
     path = runtime_control_path(str(directory))
-    drive = path.drive.casefold()
-    if drive == 'e:' or (drive == 'd:' and lease_root is not None):
+    if managed_local_process.on_legacy_service_volume(path) or (path.drive.casefold() == 'd:' and lease_root is not None):
         return path
     _require(lease_root is None)
     from .trade_host_process import validate_standalone_trade_host

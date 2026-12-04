@@ -272,3 +272,20 @@ def test_wt_supervisor_warning_flows_to_observer_service_group(tmp_path, monkeyp
         assert labels == ['进程输出已截断', '发现未识别的结构化诊断行']
     finally:
         assert owner._diagnostic.drain(5)
+
+
+def test_qmt_public_status_is_current_and_separate_from_order_authority(tmp_path):
+    from time import time_ns
+    member_row, path, value = member(tmp_path, 'wtpy_channel')
+    settings = ConsoleSettings(wt_instance_catalog=str(catalog(tmp_path, [member_row])))
+    with TestClient(create_app(settings)) as client:
+        # 文件当前有新 mtime，但业务状态的产生时刻已过期。
+        value['published_at_ms'] = time_ns() // 1_000_000 - 31000
+        write(path, value)
+        assert get(client)['service_group']['faulted_services'] == ['wtpy 只读交易通道']
+        value['published_at_ms'] = time_ns() // 1_000_000
+        write(path, value)
+        group = get(client)['service_group']
+        assert group['state'] == 'ready'
+        assert group['services'][0]['components'][0]['name'] == 'wtpy 只读交易通道'
+        assert str(tmp_path) not in json.dumps(group)

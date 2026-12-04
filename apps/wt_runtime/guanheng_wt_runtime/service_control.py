@@ -21,6 +21,7 @@ from guanheng_market_client.runtime_status import (
     replace_status,
 )
 
+from . import managed_local_process
 from .execution_recovery import execution_state_files, prepare_transition, require_process_exited
 from .managed_local_process import _inspect, _path, _read, _require, _sha, runtime_control_path
 from .runtime import RuntimeConfig, _READ_ONLY_PROCESSES
@@ -226,7 +227,7 @@ class ServiceConfig:
         paths = (self.pythonw, self.bootstrap_configuration, self.environment_file,
                  self.generation_root, self.current_file)
         _require(all(path.drive.casefold() == self.control_root.drive.casefold() for path in paths))
-        if self.control_root.drive.casefold() != 'e:':
+        if not managed_local_process.on_legacy_service_volume(self.control_root):
             _require(self.private_control_root is None)
             from .trade_host_process import validate_standalone_trade_host
             validate_standalone_trade_host(runtime.components, self.control_root)
@@ -658,7 +659,7 @@ class ServiceController:
         reference = native["recovery"]["transition"]
         transition = _pinned_json(_path(transition_file, e_drive=True), reference["sha256"], 1024 * 1024)
         state_root = _path(native["output_directory"])
-        _require(state_root.drive.lower() in ("d:", "e:"))
+        _require(state_root.drive.casefold() == "d:" or managed_local_process.on_legacy_service_volume(state_root))
         if terminal["exit_code"] == 2 and not (child / "failure.json").exists():
             names = {item.name for item in child.iterdir()}
             expected = {"execution.json", "python-binding.json"}

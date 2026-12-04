@@ -238,8 +238,8 @@ export type ArchiveSummary = {
 }
 export type ArchiveEntry = {
   /** 原完成归档的运行ID，用于选择同一份报告。 */ run_id: string
-  /** 原运行所有者ID，沿完成证明保留。 */ owner_id: string
-  /** 原运行请求ID，沿完成证明保留。 */ request_id: string
+  /** 原运行所有者ID，wtpy 回测无安装所有者。 */ owner_id: string | null
+  /** 原运行请求ID，wtpy 回测无监管运行请求。 */ request_id: string | null
   /** 原报告记录数，按该报告声明的期数计数。 */ record_count: number
   /** 原规范报告正文的SHA256，绑定完整绩效读取。 */ report_sha256: string
   /** 完成证明原字节的SHA256，绑定同一归档身份。 */ receipt_sha256: string
@@ -251,7 +251,7 @@ export type ArchiveEntry = {
     /** 原回测起点，YYYYMMDDHHmm整数。 */ start: number
     /** 原回测终点，YYYYMMDDHHmm整数。 */ end: number
     /** 原冻结会话输入的SHA256。 */ session_sha256: string
-    /** 原运行截止预算，单位秒。 */ max_seconds: number
+    /** 原运行截止预算（秒）；wtpy 研究运行未配置此预算。 */ max_seconds: number | null
   }
 }
 export type ArchiveIndex = { schema: 'nbw-archive-index-v1'; runs: ArchiveEntry[]; invalid_receipts: number; unarchived_runs: number; scope: string }
@@ -283,13 +283,19 @@ export type OriginalNativeMetadata = {
 function validateArchiveSelection(value: ArchiveSelection) {
   if (!validId(value.runId) || !validDigest(value.receiptSha) || value.reportSha !== undefined && !validDigest(value.reportSha)) return invalid()
 }
-export function archiveConfiguration(value: unknown): value is ArchiveEntry['configuration'] {
+export const WTPY_ARCHIVE_SCOPE = 'wtpy-native-backtest-v1'
+const archiveText = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0 && !/[\u0000-\u001f]/.test(v)
+
+export function archiveConfiguration(value: unknown, scope?: unknown): value is ArchiveEntry['configuration'] {
   if (!object(value)) return false
   exactKeys(value, ['label', 'name', 'start', 'end', 'session_sha256', 'max_seconds'])
-  return boundedText(value.label, 100) && value.label.length > 0 && boundedText(value.name, 31)
-    && /^[A-Za-z][A-Za-z0-9_-]{0,30}$/.test(value.name) && Number.isSafeInteger(value.start) && Number.isSafeInteger(value.end)
+  const wtpy = scope === WTPY_ARCHIVE_SCOPE
+  return (wtpy ? archiveText(value.label) && archiveText(value.name)
+    : boundedText(value.label, 100) && value.label.length > 0 && boundedText(value.name, 31) && /^[A-Za-z][A-Za-z0-9_-]{0,30}$/.test(value.name))
+    && Number.isSafeInteger(value.start) && Number.isSafeInteger(value.end)
     && (value.start as number) < (value.end as number) && validDigest(value.session_sha256)
-    && number(value.max_seconds) && (value.max_seconds as number) >= .1 && (value.max_seconds as number) <= 1800
+    && (scope === WTPY_ARCHIVE_SCOPE ? value.max_seconds === null
+      : number(value.max_seconds) && value.max_seconds >= .1 && value.max_seconds <= 1800)
 }
 export async function fetchBacktestArchive(signal?: AbortSignal): Promise<ArchiveIndex> {
   const value = await fetchBacktestReadJson<unknown>('/v1/ui/backtest/archive', '历史回测归档', signal)
@@ -327,9 +333,13 @@ function archiveIndex(value: unknown, summaries: boolean): ArchiveIndex | Archiv
   for (const entry of value.runs) {
     if (!object(entry)) return invalid()
     exactKeys(entry, ['run_id', 'owner_id', 'request_id', 'record_count', 'report_sha256', 'receipt_sha256', 'configuration', 'scope', ...(summaries ? ['summary'] : [])])
-    if (!validId(entry.run_id) || !validId(entry.owner_id) || !validId(entry.request_id) || ids.has(entry.run_id)
-      || !validDigest(entry.report_sha256) || !validDigest(entry.receipt_sha256) || !archiveConfiguration(entry.configuration)
-      || !Number.isInteger(entry.record_count) || (entry.record_count as number) < 0 || (entry.record_count as number) > 4096 || !boundedText(entry.scope)) return invalid()
+    const ownerValid = entry.scope === WTPY_ARCHIVE_SCOPE
+      ? entry.owner_id === null && entry.request_id === null
+      : validId(entry.owner_id) && validId(entry.request_id)
+    if (!validId(entry.run_id) || !ownerValid || ids.has(entry.run_id)
+      || !validDigest(entry.report_sha256) || !validDigest(entry.receipt_sha256) || !archiveConfiguration(entry.configuration, entry.scope)
+      || !Number.isSafeInteger(entry.record_count) || (entry.record_count as number) < 0
+      || entry.scope !== WTPY_ARCHIVE_SCOPE && (entry.record_count as number) > 4096 || !boundedText(entry.scope)) return invalid()
     ids.add(entry.run_id)
     if (summaries && entry.summary !== null) {
       if (!object(entry.summary) || !object(entry.summary.strategy)) return invalid()
@@ -337,8 +347,11 @@ function archiveIndex(value: unknown, summaries: boolean): ArchiveIndex | Archiv
       const preview = entry.summary.performance
       if (preview != null && !validPerformancePreview(preview, entry.record_count as number)) return invalid()
       if (entry.summary.evaluation_start !== undefined && !tradingDate(entry.summary.evaluation_start)) return invalid()
-      if (!boundedText(entry.summary.strategy.id, 256) || !entry.summary.strategy.id.length
-        || !boundedText(entry.summary.strategy.version, 256) || !entry.summary.strategy.version.length
+      const validStrategy = entry.scope === WTPY_ARCHIVE_SCOPE
+        ? archiveText(entry.summary.strategy.id) && archiveText(entry.summary.strategy.version)
+        : boundedText(entry.summary.strategy.id, 256) && entry.summary.strategy.id.length > 0
+          && boundedText(entry.summary.strategy.version, 256) && entry.summary.strategy.version.length > 0
+      if (!validStrategy
         || typeof entry.summary.initial_capital_cny !== 'string' || entry.summary.initial_capital_cny.length > 512
         || !/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(entry.summary.initial_capital_cny) || !/[1-9]/.test(entry.summary.initial_capital_cny)) return invalid()
     }

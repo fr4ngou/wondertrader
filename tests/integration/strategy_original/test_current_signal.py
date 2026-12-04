@@ -13,7 +13,7 @@ import subprocess
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / "apps/guanheng/strategy_original"))
+sys.path.insert(0, str(ROOT / "strategies/strategy_original"))
 from guanheng_strategy_original.current_signal import build_current_signal, normalize_facts
 from guanheng_strategy_original.reference import DAILY_FIELDS, digest
 
@@ -198,7 +198,7 @@ def test_invalid_fact_contract_rejected(facts, fault):
 
 
 def test_source_tamper_and_explicit_work_directory(source, facts, tmp_path):
-    package = ROOT / "apps/guanheng/strategy_original/guanheng_strategy_original"
+    package = ROOT / "strategies/strategy_original/guanheng_strategy_original"
     copy = tmp_path / "source"
     for manifest in ("source_manifest.json", "feature_source_manifest.json"):
         for name in json.loads((package / manifest).read_bytes())["files"]:
@@ -227,7 +227,7 @@ def test_identical_facts_keep_identity_across_worker_hash_seeds(source, facts, t
         packet['volume_unit'] = 'unknown'
     payload = dict(facts=normalize_facts(facts), facts_sha256=digest(facts), manifest_sha256='c'*64)
     incoming = tmp_path/'facts.json';incoming.write_text(json.dumps(payload), encoding='utf8')
-    worker = ROOT/'apps/guanheng/strategy_original/guanheng_strategy_original/current_signal_worker.py'
+    worker = ROOT/'strategies/strategy_original/guanheng_strategy_original/current_signal_worker.py'
     identities = []
     for seed in ('1', '2', '3', '4'):
         output = tmp_path/('result-'+seed+'.json')

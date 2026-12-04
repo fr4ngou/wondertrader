@@ -1,7 +1,6 @@
 """运行期只读组件换代使用原 Runtime 健康核查入口。"""
 import json
-from pathlib import Path
-from tempfile import TemporaryDirectory
+import os
 from threading import Event, Lock
 from time import monotonic
 from types import SimpleNamespace
@@ -10,7 +9,7 @@ from uuid import uuid4
 import pytest
 
 from guanheng_wt_runtime.analysis_window_process import AnalysisWindowProcess
-from guanheng_wt_runtime import __main__ as entry
+from guanheng_wt_runtime import __main__ as entry, managed_local_process
 from guanheng_wt_runtime.managed_local_process import ManagedLocalProcess
 from guanheng_wt_runtime.thread_owner import ThreadOwner
 from guanheng_wt_runtime.runtime import ComponentConfig, Runtime, RuntimeConfig
@@ -46,9 +45,14 @@ class Owner:
         return not self.pending
 
 
+def synthetic_config(name, kind):
+    # Owner 替身只核配置身份，描述文件保持 Windows 格式，磁盘上无需创建。
+    return ComponentConfig(kind, f'X:/synthetic-runtime/{name}.json', '0' * 64)
+
+
 @pytest.fixture
-def active_runtime(tmp_path):
-    configs = tuple((name, ComponentConfig(kind, str(tmp_path / name), '0' * 64))
+def active_runtime():
+    configs = tuple((name, synthetic_config(name, kind))
                     for name, kind in [('trade_host', 'qmt_trade'), ('account_host', 'qmt_read'),
                                        ('account_observation', 'native_account_observation'),
                                        ('execution', 'execution')])
@@ -186,8 +190,8 @@ def test_active_restart_does_not_block_stop(active_runtime, monkeypatch):
     ((('history', 'source_market'),), 'history', 'unexpected_exit'),
     ((('collection', 'quote_collection'),), 'collection', 'unexpected_exit'),
 ])
-def test_read_only_component_restarts_with_same_config(tmp_path, components, name, error):
-    configs = tuple((role, ComponentConfig(kind, str(tmp_path / role), '0' * 64))
+def test_read_only_component_restarts_with_same_config(components, name, error):
+    configs = tuple((role, synthetic_config(role, kind))
                     for role, kind in components)
     owners = {}
 
@@ -243,9 +247,10 @@ def test_execution_failure_does_not_use_read_only_restart(active_runtime):
     assert runtime.close(5)
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='独立 WT 入口使用 Windows 固定卷和实例锁')
 @pytest.mark.parametrize('stop_before_next_check', [False, True])
 def test_entry_keeps_independent_services_until_explicit_stop(tmp_path, monkeypatch, stop_before_next_check):
-    configs = tuple((name, ComponentConfig(kind, str(tmp_path / name), '0' * 64))
+    configs = tuple((name, synthetic_config(name, kind))
                     for name, kind in [('trade_host', 'qmt_trade'), ('account_host', 'qmt_read'),
                                        ('analysis_host', 'qmt_read'), ('account_observation', 'native_account_observation'),
                                        ('history', 'source_market'), ('analysis_window', 'analysis_window'),
@@ -258,36 +263,35 @@ def test_entry_keeps_independent_services_until_explicit_stop(tmp_path, monkeypa
     monkeypatch.setattr(entry, 'Runtime', lambda _: runtime)
     control, digest = str(uuid4()), 'a' * 64
     active, ticks = [], 0
-    build = Path(__file__).resolve().parents[3] / 'build'
-    build.mkdir(exist_ok=True)
-    with TemporaryDirectory(dir=build) as root:
-        directory = Path(root) / control
+    monkeypatch.setattr(managed_local_process, 'on_legacy_service_volume',
+                        lambda path: path.is_relative_to(tmp_path))
+    directory = tmp_path / control
 
-        def drive_stop_request(timeout):
-            nonlocal ticks
-            if timeout and not runtime._stop.is_set():
-                ticks += 1
-                if ticks == 1:
-                    execution.exit()
-                if ticks == (1 if stop_before_next_check else 3):
-                    active.append(runtime.status())
-                    assert not (directory / 'failure.json').exists()
-                    entry._publish(directory, 'stop.json', dict(schema='guanheng.wt-runtime-stop.v1',
-                                  control_id=control, instance_id=config.instance_id, configuration_sha256=digest))
-            return runtime._stop.is_set()
+    def drive_stop_request(timeout):
+        nonlocal ticks
+        if timeout and not runtime._stop.is_set():
+            ticks += 1
+            if ticks == 1:
+                execution.exit()
+            if ticks == (1 if stop_before_next_check else 3):
+                active.append(runtime.status())
+                assert not (directory / 'failure.json').exists()
+                entry._publish(directory, 'stop.json', dict(schema='guanheng.wt-runtime-stop.v1',
+                              control_id=control, instance_id=config.instance_id, configuration_sha256=digest))
+        return runtime._stop.is_set()
 
-        monkeypatch.setattr(runtime, 'wait_close_request', drive_stop_request)
-        assert entry.run(config, digest, directory, control) == 2
-        assert len(active) == 1
-        if not stop_before_next_check:
-            assert active[0]['error_code'] == 'component_runtime_execution'
-        assert all(active[0]['components'][name]['ready'] for name, _ in configs[:-1])
-        assert execution.starts == 1
-        failure = json.loads((directory / 'failure.json').read_bytes())
-        assert failure['error_code'] == 'component_runtime' and not failure['components_closed']
-        final = json.loads((directory / 'status.json').read_bytes())
-        assert final['error_code'] == 'component_runtime_execution'
-        assert not any(owner.ready for owner in owners.values())
+    monkeypatch.setattr(runtime, 'wait_close_request', drive_stop_request)
+    assert entry.run(config, digest, directory, control) == 2
+    assert len(active) == 1
+    if not stop_before_next_check:
+        assert active[0]['error_code'] == 'component_runtime_execution'
+    assert all(active[0]['components'][name]['ready'] for name, _ in configs[:-1])
+    assert execution.starts == 1
+    failure = json.loads((directory / 'failure.json').read_bytes())
+    assert failure['error_code'] == 'component_runtime' and not failure['components_closed']
+    final = json.loads((directory / 'status.json').read_bytes())
+    assert final['error_code'] == 'component_runtime_execution'
+    assert not any(owner.ready for owner in owners.values())
 
 
 def test_analysis_publisher_starting_allows_status_and_stop():
@@ -323,10 +327,10 @@ def test_analysis_publisher_starting_allows_status_and_stop():
     assert cancelled.is_set()
 
 
-def test_two_read_only_recoveries_are_independent(tmp_path):
+def test_two_read_only_recoveries_are_independent():
     components = (
-        ('analysis_host', ComponentConfig('qmt_read', str(tmp_path / 'source'), '0' * 64)),
-        ('history', ComponentConfig('source_market', str(tmp_path / 'history'), '1' * 64)),
+        ('analysis_host', synthetic_config('source', 'qmt_read')),
+        ('history', synthetic_config('history', 'source_market')),
     )
     created, entered, release = {}, Event(), Event()
 

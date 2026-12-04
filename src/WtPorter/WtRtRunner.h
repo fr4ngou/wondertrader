@@ -11,6 +11,7 @@
 #include <string>
 
 #include "PorterDefs.h"
+#include "../QmtAdapters/history/PorterHistory.h"
 
 #include "../Includes/ILogHandler.h"
 #include "../Includes/IDataReader.h"
@@ -95,6 +96,11 @@ public:
 
 	void		registerExtDataLoader(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader, FuncLoadAdjFactors fctLoader, FuncLoadRawTicks tickLoader = NULL)
 	{
+		if (_history.backend && (fnlBarLoader || rawBarLoader || fctLoader || tickLoader))
+		{
+			_history.rejected = true;
+			return;
+		}
 		_ext_fnl_bar_loader = fnlBarLoader;
 		_ext_raw_bar_loader = rawBarLoader;
 		_ext_adj_fct_loader = fctLoader;
@@ -184,6 +190,8 @@ public:
 	bool addSelFactories(const char* folder);
 
 private:
+	guanheng::qmt::HistoryRouting _history; // 本实例选择的历史源。
+
 	bool initTraders(WTSVariant* cfgTrader);
 	bool initParsers(WTSVariant* cfgParser);
 	bool initExecuters(WTSVariant* cfgExecuter);

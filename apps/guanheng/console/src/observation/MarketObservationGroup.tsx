@@ -106,6 +106,7 @@ export function MarketObservationGroup({catalog,metric,board,range,parameters,on
       })}))
   return <div className="observation-group" data-testid="market-observation-group" aria-busy={queries.some(query=>query.isFetching)}>
     {queries.some(query=>query.isLoading)&&<p role="status">正在读取本组基准与指标…</p>}
+    <ReadNotice label="上证指数导航" query={history} />
     {queries.map((query,index)=><ReadNotice key={ids[index]} label={catalog.datasets.find(item=>item.id===ids[index])?.label||metricName(ids[index])} query={query} />)}
     {ids.filter(id=>!registered.has(id)).map(id=><p key={id} role="status">{metricName(id)} 尚未取得可用结果。</p>)}
     {group?<div className="market-group-layout"><ObservationChart definition={group.definition} rows={group.rows} history={history.data} historyLabel="上证指数导航" range={range}

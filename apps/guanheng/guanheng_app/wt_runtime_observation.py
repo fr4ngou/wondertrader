@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 import re
-from time import monotonic, sleep
+from time import monotonic, sleep, time_ns
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -15,7 +15,10 @@ _STATES = {
     'disabled': '未配置', 'new': '待启动', 'starting': '启动中', 'ready': '已就绪',
     'stopping': '停止中', 'closed': '已停止', 'faulted': '失败',
 }
-_COMPONENTS = {'host': 'QMT通信', 'trade_host': '交易通信', 'account_host': '账户通信',
+# QMT 发布者只提供本进程可核实的状态；每五秒重新采样。
+_QMT_COMPONENTS = {'qmt_proxy': 'QMT Proxy 服务', 'qmt_agent_link': 'QMT Agent 共享内存',
+                   'qmt_report_source': '交易回报源追平', 'wtpy_channel': 'wtpy 只读交易通道'}
+_COMPONENTS = {**_QMT_COMPONENTS, 'host': 'QMT通信', 'trade_host': '交易通信', 'account_host': '账户通信',
                'analysis_host': '策略数据通信', 'analysis_batch_host': '市场数据通信',
                'account_observation': '账户结果更新',
                'history': '历史查询', 'collection': '行情采集', 'analysis_window': '策略数据更新',
@@ -296,6 +299,11 @@ def read_runtime_snapshot(configuration, deadline, *, check_health=False):
         raise ValueError('WT 状态发布格式或控制代无效')
     if not (all(type(name) is str and re.fullmatch('[a-z][a-z0-9_-]*', name) for name in components)):
         raise ValueError('WT 状态发布格式或控制代无效')
+    if _QMT_COMPONENTS.keys() & components.keys() and value['state'] not in ('faulted', 'closed'):
+        # 两轮 15 秒 Web 刷新均未见有效发布时，失活或被复制的旧文件不能继续报就绪。
+        stamp = value.get('published_at_ms')
+        if type(stamp) is not int or not 0 <= time_ns() // 1_000_000 - stamp <= 30_000:
+            raise ValueError('QMT 状态发布时钟无效或已过期')
     for component in components.values():
         _published_state(component,component=True)
     return snapshot

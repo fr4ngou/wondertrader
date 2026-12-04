@@ -5,7 +5,6 @@ from pathlib import Path
 import sys
 import time
 from .original_native_replay import build_input, _encode
-from .strategy_host import _bytes, _json
 
 
 class _Parser(argparse.ArgumentParser):
@@ -22,6 +21,7 @@ def main(argv=None):
     parser.add_argument('--fee-reserve-cny',default='5000')
     try:
         args=parser.parse_args(argv);deadline=time.monotonic()+60
+        from .strategy_host import _bytes, _json
         snapshot=_json(_bytes(args.snapshot,32*1024*1024,deadline),32*1024*1024,deadline)
         report=_json(_bytes(args.reference_report,16*1024*1024,deadline),16*1024*1024,deadline)
         value=build_input(snapshot,report,fee_reserve_cny=args.fee_reserve_cny)

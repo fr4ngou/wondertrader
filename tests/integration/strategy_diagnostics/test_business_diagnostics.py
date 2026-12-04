@@ -23,7 +23,7 @@ AUXILIARY = ('shares_delta_yi', 'share_probability', 'turnover_percentile', 'mar
 
 
 def sample():
-    value = json.loads((ROOT/'apps/guanheng/strategy_v1/examples/INPUT.json').read_text('utf8').replace('589000.SH', KC_SYMBOL))
+    value = json.loads((ROOT/'strategies/strategy_v1_wtpy/model_examples/INPUT.json').read_text('utf8').replace('589000.SH', KC_SYMBOL))
     raw = value['cases'][0]['request']
     raw['cycles'] = [dict(symbol=s, status='flat', quantity=0, source_sha256='1'*64) for s in SYMBOLS]
     return RetainedInput.from_dict(raw)

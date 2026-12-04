@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { ArchiveEntry, ArchiveSummary } from './backtestApi'
+import { WTPY_ARCHIVE_SCOPE, type ArchiveEntry, type ArchiveSummary } from './backtestApi'
 import BacktestReturnPreview from './BacktestReturnPreview'
 import { backtestMoney } from './backtestMoney'
 import { reportDate, reportPct } from './backtestPresentation'
@@ -19,7 +19,8 @@ export default function BacktestReportList({ reports, pending, unclassified = 0,
   const [mainId, setMainId] = useState('')
   const [compareId, setCompareId] = useState('')
   const main = reports.find(item => item.entry.run_id === mainId) ?? reports[0]
-  const compare = reports.find(item => item.entry.run_id === compareId && item !== main)
+  const canCompare = (item: ReportItem) => item !== main && (main.entry.scope === WTPY_ARCHIVE_SCOPE) === (item.entry.scope === WTPY_ARCHIVE_SCOPE)
+  const compare = reports.find(item => item.entry.run_id === compareId && canCompare(item))
   const label = (item: ReportItem) => `${backtestMoney(item.summary.initial_capital_cny)}元 · 至${reportDate(Math.floor(item.entry.configuration.end / 10000))}`
   return <>
     <p className="bt-list-count">当前策略的回测 · {unclassified ? `已识别 ${reports.length} 份` : `${reports.length} 份已完成报告`}</p>
@@ -40,7 +41,7 @@ export default function BacktestReportList({ reports, pending, unclassified = 0,
             </div></td>
             <td data-label="最大日末回撤">{reportPct(preview?.observed_max_drawdown_pct ?? null)}</td>
             <td><div className="bt-list-actions"><button onClick={() => onOpen(item.entry.run_id)}>查看分析</button>
-              <button aria-pressed={item === compare} disabled={item === main} onClick={() => setCompareId(item === compare ? '' : item.entry.run_id)}>{item === compare ? '取消对比' : '设为对比'}</button></div></td>
+              <button aria-pressed={item === compare} disabled={!canCompare(item)} onClick={() => setCompareId(item === compare ? '' : item.entry.run_id)}>{item === compare ? '取消对比' : '设为对比'}</button></div></td>
           </tr>
         })}</tbody>
       </table></div>

@@ -131,8 +131,8 @@ def run_check(root, output, settings):
                 # 源码回归优先导入本候选包，第三方依赖继续使用调用解释器的正常安装。
                 env = dict(os.environ)
                 source_roots = ('apps/guanheng', 'apps/wt_runtime', 'apps/analysis_window_producer',
-                                'apps/guanheng/strategy_core', 'apps/guanheng/strategy_v1',
-                                'apps/guanheng/strategy_native', 'apps/guanheng/strategy_original',
+                                'strategies/strategy_core', 'strategies/strategy_v1_wtpy',
+                                'strategies/strategy_native', 'strategies/strategy_original',
                                 'packages/native-analysis-core', 'packages/observer-read-side/wt_runtime',
                                 'packages/unified-daily-data', 'connectors/qmt_shm/host',
                                 'connectors/qmt_shm/agent', 'integrations')

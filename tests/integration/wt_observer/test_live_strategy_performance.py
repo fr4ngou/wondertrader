@@ -4,13 +4,14 @@ from contextlib import closing
 from datetime import datetime,timezone
 import json
 from pathlib import Path
+import tempfile
 from time import monotonic
 from types import SimpleNamespace
 import unittest
-import tempfile
 from unittest.mock import patch
 from uuid import uuid4
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from guanheng_app.live_strategy_performance import LiveStrategyPerformanceOwner, _deal_rows, _amount
@@ -71,8 +72,15 @@ def synthetic_account_publication():
 
 
 class LiveTests(unittest.TestCase):
+    # pytest 从 --basetemp 分配目录；直接用 unittest 时沿用系统的临时目录设置。
+    temp_parent = None
+
+    @pytest.fixture(autouse=True)
+    def configure_temp_parent(self, tmp_path_factory):
+        self.temp_parent = tmp_path_factory.getbasetemp()
+
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory(dir='E:/workspace')
+        self.temp=tempfile.TemporaryDirectory(dir=self.temp_parent)
         self.addCleanup(self.temp.cleanup)
         self.value=snapshot();self.owners=[]
         self.owner=self.new()

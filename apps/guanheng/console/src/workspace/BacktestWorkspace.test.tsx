@@ -6,11 +6,13 @@ import BacktestWorkspace from './BacktestWorkspace'
 import * as api from './backtestApi'
 import * as performance from './backtestPerformanceApi'
 import * as catalog from './strategyCatalogApi'
+import type { WtpyReportV2 } from './wtpyArchiveApi'
 import fixture from './backtest-performance.fixture.json'
 
 vi.mock('./backtestApi', async original => ({ ...await original<typeof api>(), fetchBacktestArchiveSummaries: vi.fn() }))
 vi.mock('./backtestPerformanceApi', async original => ({ ...await original<typeof performance>(), fetchBacktestPerformance: vi.fn() }))
 vi.mock('./strategyCatalogApi', async original => ({ ...await original<typeof catalog>(), fetchStrategyCatalog: vi.fn() }))
+vi.mock('./BacktestVisualChart', () => ({ default: () => <div aria-label="资金图" /> }))
 const analysisModule = vi.hoisted(() => ({ loads: 0 }))
 vi.mock('./BacktestPerformance', () => { analysisModule.loads++; return ({ default: ({entry, entries, mainSelector, initialComparison}: {entry: api.ArchiveEntry; entries:api.ArchiveEntry[];mainSelector:import('react').ReactNode;initialComparison:string}) =>
     <div><h1>回测分析</h1>{mainSelector}<span>可选{entries.length}</span><span>{entry.run_id}</span><span>对比{initialComparison}</span></div> }) })
@@ -148,4 +150,44 @@ test('没有活动策略时可从归属目录恢复历史报告；未知深链�
   await act(async()=>{client.setQueryData(['native-backtest-archive-summaries'],index([]))})
   expect(await screen.findByText('当前没有登记策略。')).toBeVisible()
   expect(screen.queryByRole('heading',{name:'回测分析'})).toBeNull()
+})
+
+test('未安装的普通 wtpy 策略仍由归档显示名称发现并列出报告', async () => {
+  const ordinary = { ...extra, scope: api.WTPY_ARCHIVE_SCOPE,
+    configuration: { ...extra.configuration, label: '普通 ETF 示例' }, summary: summary('1', 'ordinary-cta') }
+  vi.mocked(api.fetchBacktestArchiveSummaries).mockResolvedValue(index([ordinary]))
+  mount()
+  expect(await screen.findByText('当前策略的回测 · 1 份已完成报告')).toBeVisible()
+  expect(screen.getByRole('option', {name:'普通 ETF 示例'})).toBeInTheDocument()
+  expect(screen.getByLabelText('选择策略')).toHaveValue('ordinary-cta')
+})
+
+test('同一原版策略的新旧格式共享策略和版本，切换主报告进入对应的分析页', async () => {
+  const strategyId = 'resonance-original-wt-351f9d5-stable'
+  const version = '0.1.0a2'
+  const original = {...current, strategy_id: strategyId, strategy_version: version, display_name: '共振原版'}
+  const legacy = {...left, summary: summary(version, strategyId)}
+  const migrated = {...right, scope: api.WTPY_ARCHIVE_SCOPE, summary: summary(version, strategyId)}
+  vi.mocked(catalog.fetchStrategyCatalog).mockResolvedValue([original])
+  vi.mocked(api.fetchBacktestArchiveSummaries).mockResolvedValue(index([legacy, migrated]))
+  const client = new QueryClient({defaultOptions:{queries:{retry:false}}})
+  client.setQueryData(['wtpy-backtest', migrated.run_id, migrated.receipt_sha256, 0], {
+    schema:'guanheng.wtpy-backtest-view.v2', run_id:migrated.run_id, receipt_sha256:migrated.receipt_sha256,
+    strategy:migrated.summary.strategy, display_name:'原版共振', source:'wtpy_callback', initial_capital_cny:'10000',
+    funds:[{date:'20240103',closeprofit:'0',positionprofit:'0',dynbalance:'0',fee:'0'}],
+    points:[['20240103','10000']], trades:{total:0,offset:0,items:[]},
+    configuration:{start:202401030930,end:202401031500,porter_sha256:'c'.repeat(64)},
+    provenance:{kind:'local_csv',adjustment:'none',history_start:null,history_end:null,fees_sha256:null,snapshot_sha256:null,parameters:{}},
+    datasets:{positions:0,signals:0,closes:0,decisions:null},
+  } satisfies WtpyReportV2)
+  mount('/backtests?run='+legacy.run_id, client)
+  expect(await screen.findByRole('heading',{name:'回测分析'})).toBeVisible()
+  expect(screen.getByLabelText('选择策略')).toHaveValue(strategyId)
+  expect(screen.getAllByRole('option',{name:'共振原版'})).toHaveLength(1)
+  fireEvent.change(screen.getByLabelText('选择历史回测'),{target:{value:migrated.run_id}})
+  expect(await screen.findByRole('heading',{name:'wtpy 回测分析'})).toBeVisible()
+  expect(screen.getByText(/原版共振.*本地 CSV/)).toBeVisible()
+  expect(screen.getByLabelText('选择版本')).toHaveValue(strategyId+'@'+version)
+  fireEvent.change(screen.getByLabelText('选择历史回测'),{target:{value:legacy.run_id}})
+  expect(await screen.findByRole('heading',{name:'回测分析'})).toBeVisible()
 })

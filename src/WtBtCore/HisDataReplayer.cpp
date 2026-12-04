@@ -172,6 +172,9 @@ bool HisDataReplayer::init(WTSVariant* cfg, EventNotifier* notifier /* = NULL */
 	_bt_loader = dataLoader;
 
 	_mode = cfg->getCString("mode");
+	auto historyCfg = cfg->get("history_loader");
+	if (dataLoader && historyCfg && historyCfg->getString("source") == "qmt_proxy")
+		_mode = "qmt_proxy";
 	/*
 	 *	By Wesley @ 2022.01.11
 	 *	因为store可能会变复杂，所以这里做一个兼容处理
@@ -291,6 +294,7 @@ bool HisDataReplayer::init(WTSVariant* cfg, EventNotifier* notifier /* = NULL */
 	 */
 	bool bLoaded = loadStkAdjFactorsFromLoader();
 
+	if (!bLoaded && _mode == "qmt_proxy") return false;
 	if (!bLoaded && cfg->has("adjfactor"))
 		loadStkAdjFactorsFromFile(cfg->getCString("adjfactor"));
 
@@ -654,6 +658,7 @@ bool HisDataReplayer::prepare()
 
 	_running = true;
 	_terminated = false;
+	_qmt_history_tick_failed = false;
 	reset();
 
 	_cur_date = (uint32_t)(_begin_time / 10000);
@@ -665,6 +670,11 @@ bool HisDataReplayer::prepare()
 		_notifier->notifyEvent("BT_START");
 
 	_listener->handle_init();
+	if (_qmt_history_tick_failed)
+	{
+		_running = false;
+		return false;
+	}
 
 	if (!_tick_enabled)
 		checkUnbars();
@@ -745,7 +755,10 @@ void HisDataReplayer::run_by_ticks(bool bNeedDump /* = false */)
 
 	while (_cur_tdate <= end_tdate && !_terminated)
 	{
-		if (checkAllTicks(_cur_tdate))
+		const bool hasTicks = checkAllTicks(_cur_tdate);
+		if (_qmt_history_tick_failed)
+			return;
+		if (hasTicks)
 		{
 			WTSLogger::info("Start to replay tick data of {}...", _cur_tdate);
 			_listener->handle_session_begin(_cur_tdate);
@@ -760,6 +773,8 @@ void HisDataReplayer::run_by_ticks(bool bNeedDump /* = false */)
 	if (_terminated)
 		WTSLogger::debug("Replaying by ticks terminated forcely");
 
+	if (_qmt_history_tick_failed)
+		return;
 	WTSLogger::log_raw(LL_INFO, "All back data replayed, replaying done");
 	_listener->handle_replay_done();
 	if (_notifier)
@@ -770,8 +785,35 @@ void HisDataReplayer::run_by_bars(bool bNeedDump /* = false */)
 {
 	TimeUtils::Ticker ticker;
 
-	BarsListPtr barsList = _bars_cache[_main_key];
+	BarsListPtr barsList;
+	if (_mode == "qmt_proxy")
+	{
+		const auto main = _bars_cache.find(_main_key);
+		// Loader 失败不会缓存假数据，也不能留下一个供回放器解引用的空值。
+		if (main == _bars_cache.end() || !main->second || main->second->_cursor >= main->second->_bars.size())
+		{
+			WTSLogger::error("QMT main bar history is unavailable for {}; aborting replay", _main_key);
+			return;
+		}
+		barsList = main->second;
+	}
+	else
+		barsList = _bars_cache[_main_key];
+
 	WTSSessionInfo* sInfo = get_session_info(barsList->_code.c_str(), true);
+	if (_mode == "qmt_proxy")
+	{
+		if (!sInfo) return;
+		const auto& first = barsList->_bars[barsList->_cursor];
+		const auto firstClose = barsList->_period == KP_DAY
+			? uint64_t(first.date) * 10000 + sInfo->getCloseTime()
+			: uint64_t(first.time) + 199000000000;
+		if (firstClose > _end_time)
+		{
+			WTSLogger::error("No QMT main bar closes within the requested replay period");
+			return;
+		}
+	}
 	CodeHelper::CodeInfo codeInfo = CodeHelper::extractStdCode(barsList->_code.c_str(), NULL);
 	std::string commId = codeInfo.stdCommID();
 
@@ -841,6 +883,8 @@ void HisDataReplayer::run_by_bars(bool bNeedDump /* = false */)
 
 					WTSLogger::debug("Tradingday {} begins", nextTDate);
 					_listener->handle_session_begin(nextTDate);
+					if (_qmt_history_tick_failed)
+						return;
 					check_cache_days();
 					_opened_tdate = nextTDate;
 					_cur_tdate = nextTDate;
@@ -853,6 +897,10 @@ void HisDataReplayer::run_by_bars(bool bNeedDump /* = false */)
 				//如果开启了tick回放,则直接回放tick数据
 				//如果tick回放失败，说明tick数据不存在，则需要模拟tick
 				_tick_simulated = !replayHftDatas(curBarTime, nextBarTime);
+				if (_qmt_history_tick_failed)
+					return;
+				if (_mode == "qmt_proxy" && _tick_simulated)
+					WTSLogger::debug("No QMT Tick in replay interval [{},{}); simulating from bars", curBarTime, nextBarTime);
 			}
 
 			if (!_tick_enabled)
@@ -914,6 +962,8 @@ void HisDataReplayer::run_by_bars(bool bNeedDump /* = false */)
 		}
 	}
 
+	if (_qmt_history_tick_failed)
+		return;
 	if (_terminated)
 		WTSLogger::debug("Replaying by bars terminated forcely");
 
@@ -1074,6 +1124,8 @@ void HisDataReplayer::run_by_tasks(bool bNeedDump /* = false */)
 			uint64_t nextTime = (uint64_t)_cur_date * 10000 + _cur_time;
 			if (nextTime > _end_time)
 			{
+				if (_qmt_history_tick_failed)
+					return;
 				WTSLogger::log_raw(LL_INFO, "Backtesting with task frequency is done");
 				if (_listener)
 				{
@@ -1205,6 +1257,8 @@ void HisDataReplayer::run_by_tasks(bool bNeedDump /* = false */)
 			uint64_t nextTime = (uint64_t)_cur_date * 10000 + _cur_time;
 			if (nextTime > _end_time)
 			{
+				if (_qmt_history_tick_failed)
+					return;
 				WTSLogger::log_raw(LL_INFO, "Backtesting with task frequency is done");
 				if (_listener)
 				{
@@ -1567,7 +1621,9 @@ uint64_t HisDataReplayer::getNextTickTime(uint32_t curTDate, uint64_t stime /* =
 			}
 		}
 
-		if (tickList._cursor >= tickList._count)
+		// QMT Tick 的游标从 1 开始，等于 count 仍指向最后一条。
+		if (tickList._cursor > tickList._count
+			|| (_mode != "qmt_proxy" && tickList._cursor == tickList._count))
 			continue;
 
 		uint32_t nextActionTime = tickList._items[tickList._cursor - 1].action_time;
@@ -1752,6 +1808,8 @@ uint64_t HisDataReplayer::replayHftDatasByDay(uint32_t curTDate)
 	{
 		//先确定下一笔tick的时间
 		uint64_t nextTime = min(UINT64_MAX, getNextTickTime(curTDate));
+		if (_qmt_history_tick_failed)
+			break;
 		nextTime = min(nextTime, getNextOrdDtlTime(curTDate));
 		nextTime = min(nextTime, getNextOrdQueTime(curTDate));
 		nextTime = min(nextTime, getNextTransTime(curTDate));
@@ -1883,11 +1941,16 @@ uint64_t HisDataReplayer::replayHftDatasByDay(uint32_t curTDate)
 bool HisDataReplayer::replayHftDatas(uint64_t stime, uint64_t etime)
 {	
 	WTSLogger::log_raw(LL_DEBUG, "replaying hft data...");
+	bool replayedTick = false;
 	for (;;)
 	{
-		uint64_t nextTime = min(UINT64_MAX, getNextTickTime(_cur_tdate, stime));
-		if (nextTime == UINT64_MAX)
+		if (_qmt_history_tick_failed)
 			return false;
+		uint64_t nextTime = min(UINT64_MAX, getNextTickTime(_cur_tdate, stime));
+		if (_qmt_history_tick_failed)
+			return false;
+		if (nextTime == UINT64_MAX)
+			return _mode == "qmt_proxy" && replayedTick;
 
 		nextTime = min(nextTime, getNextOrdDtlTime(_cur_tdate, stime));
 		nextTime = min(nextTime, getNextOrdQueTime(_cur_tdate, stime));
@@ -1958,6 +2021,7 @@ bool HisDataReplayer::replayHftDatas(uint64_t stime, uint64_t etime)
 				WTSTickData* newData = WTSTickData::create(nextItem);
 				newData->setCode(stdCode);
 				_listener->handle_tick(stdCode, newData, 0);
+				replayedTick = true;
 				newData->release();
 
 				itemList._cursor++;
@@ -2180,7 +2244,7 @@ WTSKlineSlice* HisDataReplayer::get_kline_slice(const char* stdCode, const char*
 				if(NULL != _bt_loader)
 					bHasHisData = cacheFinalBarsFromLoader(rawKey, stdCode, kp);
 				
-				if(!bHasHisData)
+				if(!bHasHisData && _mode != "qmt_proxy")
 				{
 					if (_mode == "csv")
 					{
@@ -2209,7 +2273,7 @@ WTSKlineSlice* HisDataReplayer::get_kline_slice(const char* stdCode, const char*
 				bHasHisData = cacheFinalBarsFromLoader(key, stdCode, kp);
 			}
 
-			if(!bHasHisData)
+			if(!bHasHisData && _mode != "qmt_proxy")
 			{
 				if (_mode == "csv")
 				{
@@ -2276,6 +2340,29 @@ WTSKlineSlice* HisDataReplayer::get_kline_slice(const char* stdCode, const char*
 	}
 
 	_codes_in_subbed.insert(stdCode);
+
+	if (_mode == "qmt_proxy")
+	{
+		// 后端预取整窗，调用方只能看到模拟时钟以前已闭合的前缀。
+		const auto last = [&] {
+			auto& bars = kBlkPair->_bars;
+			// 沪深现货交易日与本地日一致，开盘回调中原生交易日尚可能是昨日前缀。
+			if (isDay && !isClosed)
+				return std::lower_bound(bars.begin(), bars.end(), _cur_date,
+					[](const WTSBarStruct& bar, uint32_t cutoff) { return bar.date < cutoff; });
+			const auto cutoff = isDay ? _cur_date : (uint64_t(_cur_date) - 19900000) * 10000 + _cur_time;
+			return std::upper_bound(bars.begin(), bars.end(), cutoff,
+				[isDay](uint64_t cutoff, const WTSBarStruct& bar) { return cutoff < (isDay ? bar.date : bar.time); });
+		}();
+		const auto visible = static_cast<uint32_t>(last - kBlkPair->_bars.begin());
+		// 回放游标可以从 0 启动；后续由原生时钟推进，读取切片不推进回放。
+		if (kBlkPair->_cursor == UINT_MAX)
+			kBlkPair->_cursor = visible;
+		const auto size = std::min(visible, count);
+		if (!size)
+			return NULL;
+		return WTSKlineSlice::create(stdCode, kp, 1, kBlkPair->_bars.data() + (visible - size), size);
+	}
 
 	if (kBlkPair->_cursor == UINT_MAX)
 	{
@@ -2768,7 +2855,7 @@ bool HisDataReplayer::checkTransactions(const char* stdCode, uint32_t uDate)
 
 bool HisDataReplayer::checkTicks(const char* stdCode, uint32_t uDate)
 {
-	if (strlen(stdCode) == 0)
+	if (_qmt_history_tick_failed || strlen(stdCode) == 0)
 		return false;
 
 	bool bNeedCache = false;
@@ -2805,6 +2892,12 @@ bool HisDataReplayer::checkTicks(const char* stdCode, uint32_t uDate)
 
 		if (!hasTicks)
 		{
+			// 失败的读取不能变成下次回放可复用的空 Tick 缓存。
+			if (_qmt_history_tick_failed)
+			{
+				_ticks_cache.erase(stdCode);
+				return false;
+			}
 			auto& ticksList = _ticks_cache[stdCode];
 			ticksList._items.resize(0);
 			ticksList._cursor = UINT_MAX;
@@ -3149,7 +3242,7 @@ void HisDataReplayer::checkUnbars()
 			bHasHisData = cacheFinalBarsFromLoader(key, stdCode.c_str(), kp, false);
 		}
 
-		if(!bHasHisData)
+		if(!bHasHisData && _mode != "qmt_proxy")
 		{
 			if (_mode == "csv")
 			{
@@ -3400,12 +3493,20 @@ bool HisDataReplayer::cacheRawTicksFromLoader(const std::string& key, const char
 	});
 
 	if (!bSucc)
+	{
+		if (_mode == "qmt_proxy")
+		{
+			_qmt_history_tick_failed = true;
+			_terminated = true;
+			WTSLogger::error("QMT historical Tick query failed for {} on {}; aborting replay", stdCode, uDate);
+		}
 		return false;
+	}
 
 	if (dataList._count > 0)
 		WTSLogger::info("{} items of back tick data of {} on {} loaded via extended loader", dataList._count, stdCode, uDate);
 
-	return true;
+	return _mode != "qmt_proxy" || dataList._count > 0;
 }
 
 bool HisDataReplayer::cacheRawTicksFromCSV(const std::string& key, const char* stdCode, uint32_t uDate)
@@ -3633,7 +3734,12 @@ bool HisDataReplayer::cacheFinalBarsFromLoader(const std::string& key, const cha
 		});
 
 		if (!bSucc)
+		{
+			// 只有成功批次才能成为缓存命中；失败后相同证券可重新读取。
+			if (bSubbed) _bars_cache.erase(key);
+			else _unbars_cache.erase(key);
 			return false;
+		}
 
 		bool isDay = (period == KP_DAY);
 

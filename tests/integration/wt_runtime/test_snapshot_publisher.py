@@ -14,7 +14,7 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'apps/wt_runtime'))
-from guanheng_wt_runtime import __main__ as entry
+from guanheng_wt_runtime import __main__ as entry, managed_local_process
 from guanheng_wt_runtime.runtime_diagnostics import flush_process_logs
 from guanheng_wt_runtime.snapshot_publisher import BackgroundSnapshotPublisher, MAX_SNAPSHOT_BYTES, SnapshotPublisher
 
@@ -65,11 +65,16 @@ class BoundedRuntime:
 @unittest.skipUnless(os.name == 'nt', '根因涉及Windows普通读句柄的共享删除规则')
 class SnapshotPublisherTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(dir=ROOT / 'build')
+        self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         # 测试直接调用入口，先等异步日志关闭句柄再清理Windows临时目录。
         self.addCleanup(lambda: self.assertTrue(flush_process_logs(5)))
         self.root = Path(self.temporary.name)
+        # 只将本用例的私有目录当作旧部署卷；锁和 Windows 文件共享语义均真实执行。
+        volume = patch.object(managed_local_process, 'on_legacy_service_volume',
+                              side_effect=lambda path: path.is_relative_to(self.root))
+        volume.start()
+        self.addCleanup(volume.stop)
 
     def test_sustained_lock_has_one_candidate_then_unlock_publishes_latest(self):
         publisher = SnapshotPublisher(self.root, replace=entry.replace_status)
