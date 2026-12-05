@@ -12,6 +12,8 @@ __pycache__/
 
 # QMT 本机运行目录保存环境、私有配置、密钥和生成的策略。
 /.qmt-runtime/
+/pair/
+/pair-status/
 # 旧部署目录。
 /.qmt-first-install/
 

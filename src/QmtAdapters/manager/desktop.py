@@ -14,7 +14,7 @@ from proxy.activity import read_activity
 from .install import digest, install_agent, model_path, _existing
 from . import network
 from .runtime import ProxyRuntime
-from .setup import ADAPTER, BASE_PROFILE, Instances, new_pair, summary
+from .setup import ADAPTER, BASE_PROFILE, ROOT, Instances, new_pair, summary
 
 
 def timestamp(ms):
@@ -343,11 +343,13 @@ class Manager:
     def wizard(self, reuse, existing=None):
         win,f = self.dialog('登记已有实例' if reuse else '新建配对实例')
         folder,file = filedialog.askdirectory,filedialog.askopenfilename
-        pair = self.field(f,0,'已有配对目录' if reuse else '新配对输出路径',str(existing or ''),folder if reuse else None)
+        default_pair = ROOT / 'pair'
+        initial_path = (existing or '') if reuse else default_pair
+        pair = self.field(f,0,'已有配对目录' if reuse else '新配对输出路径',str(initial_path),folder if reuse else None)
         if not reuse:
             def pick_parent():
                 parent = folder(parent=win,title='选择实例数据父目录')
-                if parent: pair.set(str(Path(parent)/'qmt-proxy-01'))
+                if parent: pair.set(str(Path(parent) / default_pair.name))
             ttk.Button(f,text='选择父目录…',command=pick_parent).grid(row=0,column=2)
         qmt = self.field(f,1,'QMT 安装根目录',str(self.qmt) if existing else '',folder)
         model = self.field(f,2,'QMT 模型名称',self.model if existing else 'WT_QMT_PROXY')
