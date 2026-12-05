@@ -1,0 +1,93 @@
+"""管理器可移植部署配置。只投影向导可编辑的字段，运行凭据与账号不进入导出文件。"""
+from copy import deepcopy
+import json
+from pathlib import Path
+
+from .capabilities import MARKET, PERIODS
+from .setup import ADAPTER, BASE_PROFILE
+
+SCHEMA = 'qmt.manager-settings.v2'
+LABELS = {'pair': '配对目录', 'qmt': 'QMT 安装目录', 'model': '模型名称', 'sdk': '配套解释器',
+          'license': 'CPython 许可证', 'listen': '监听地址', 'server': '客户端访问地址', 'port': '端口',
+          'market': '行情与历史接口', 'download': '补数周期', 'account_required': '绑定股票账户',
+          'environment': '账户环境'}
+
+
+def fields(root, row=None):
+    pair, qmt, model = row[:3] if row else (str(root/'pair'), '', 'WT_QMT_PROXY')
+    return dict(pair=pair, qmt=qmt, model=model,
+                sdk=(row[4] if row else '') or (str(Path(qmt)/'bin.x64/pythonw.exe') if qmt else ''),
+                license=(row[5] if row else '') or str(ADAPTER/'distribution/CPYTHON-3.6.8-LICENSE.txt'),
+                listen='127.0.0.1', server='localhost', port=18443)
+
+
+def portable(locations, profile):
+    binding = profile.get('trade_binding') or {}
+    ops = profile['operations']
+    return {k:locations[k] for k in ('pair','qmt','model','sdk','license','listen','server','port')} | dict(schema=SCHEMA,
+            market=sorted(set(MARKET).intersection(ops)),
+            download=sorted(set(PERIODS).intersection(profile.get('download_periods', []))) if 'PrepareHistory' in ops else [],
+            environment=binding.get('account_environment','simulation'),
+            account_required=bool(binding))
+
+
+def parse(raw):
+    obj = json.loads(raw)
+    if isinstance(obj, dict) and obj.get('schema') == 'qmt.manager-settings.v1':
+        if obj.pop('rules', None) != {}:
+            raise ValueError('旧配置缺少规则信息或包含证券限制，请沿用原配对或重新按账户配置。')
+        obj['schema'] = SCHEMA
+    if not isinstance(obj, dict) or set(obj) != set(LABELS) | {'schema'} or obj['schema'] != SCHEMA:
+        raise ValueError('请选择管理器导出的部署配置 JSON。')
+    for key in ('pair','qmt','model','sdk','license','listen','server'):
+        if not isinstance(obj[key], str):
+            raise ValueError('无效字段：'+LABELS[key])
+    if type(obj['port']) is not int or not 1 <= obj['port'] <= 65535:
+        raise ValueError('端口必须在 1–65535 之间。')
+    for key, available in [('market', MARKET), ('download', PERIODS)]:
+        if not isinstance(obj[key],list) or any(not isinstance(v,str) or v not in available for v in obj[key]):
+            raise ValueError('无效字段：'+LABELS[key])
+    if type(obj['account_required']) is not bool or obj['environment'] not in ('simulation','live'):
+        raise ValueError('账户配置格式无效。')
+    return obj
+
+
+def editor_profile(settings, base=None):
+    """把导入值投影到可编辑草稿。脱敏的账户绑定由用户在确认前补全。"""
+    profile = deepcopy(base) if base else json.loads(BASE_PROFILE.read_bytes())
+    ops = set(profile['operations']) - MARKET.keys() - {'PrepareHistory'}
+    profile['operations'] = sorted(ops | set(settings['market']) | ({'PrepareHistory'} if settings['download'] else set()))
+    profile['download_periods'] = settings['download']
+    return profile
+
+
+def difference(current, updated):
+    lines = []
+    for key, label in LABELS.items():
+        if current[key] == updated[key]:
+            continue
+        def show(value):
+            if isinstance(value, list):
+                return '、'.join(MARKET.get(k, PERIODS.get(k,k)) for k in value) or '无'
+            if type(value) is bool:
+                return '是' if value else '否'
+            return str(value) or '未设置'
+        lines.append(f'{label}：{show(current[key])} → {show(updated[key])}')
+    return lines
+
+
+def export_file(path, locations, profile):
+    from tempfile import NamedTemporaryFile
+    import os
+    if path.suffix.lower() != '.json' or any((parent/'pair.json').exists() for parent in path.resolve().parents):
+        raise ValueError('请在私有配对目录之外保存独立的配置 JSON。')
+    if (profile.get('trade_binding') or {}).get('symbol_rules'):
+        raise ValueError('当前配对含旧证券限制，请先在「账户与能力」确认迁移后再导出账户配置。')
+    data = json.dumps(portable(locations, profile), ensure_ascii=False, indent=2) + '\n'
+    with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        staged.write_text(data, encoding='utf-8')
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)

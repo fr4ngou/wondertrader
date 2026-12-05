@@ -14,6 +14,7 @@ __pycache__/
 /.qmt-runtime/
 /pair/
 /pair-status/
+/manager-data/
 # 旧部署目录。
 /.qmt-first-install/
 

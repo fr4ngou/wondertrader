@@ -15,7 +15,7 @@ from queue import Empty
 
 from benchmark import run_account_reads, run_quote_burst, run_stream, run_unary, latency_ms
 from test_contract import accounts
-from test_contract import ADAPTER, BINDING, CODE, Client, DEFAULTS, credentials, serve, uid
+from test_contract import ADAPTER, BINDING, Client, DEFAULTS, credentials, serve, uid
 from mock_terminal import AgentChannel
 from shm.channel import Channel
 from guanheng_qmt_shm_agent.protocol import canonical
@@ -111,8 +111,7 @@ def terminal_process(settings, stop, updates, byte_count, work, trace, cpu_ns, l
 def profile():
     market = json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes())
     trade = json.loads((ADAPTER/'proxy/account-reports.readonly.example.json').read_bytes())
-    trade['trade_binding'].update(schema_version='qmt.trade-binding.v1', binding_id=BINDING, strategy_name=BINDING,
-        account_id='simulated', symbol_rules={CODE:dict(price_tick='0.001',buy_min=100,buy_step=100,sell_min=100,sell_step=100)})
+    trade['trade_binding'].update(binding_id=BINDING, strategy_name=BINDING, account_id='simulated')
     trade['account_binding']['account_id'] = 'simulated'
     return dict(dict(market, **trade), writes_enabled=False, operations=market['operations']+trade['operations'])
 

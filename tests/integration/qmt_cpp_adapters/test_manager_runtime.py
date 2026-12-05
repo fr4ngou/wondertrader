@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -98,6 +98,45 @@ class RuntimeTests(unittest.TestCase):
         third.stop()
         self.wait(third,'stopped')
         self.assertEqual(third.stop()['state'],'stopped')
+
+    def test_close_dialog_stops_only_on_confirmation_and_closes_after_success(self):
+        from manager.desktop import Manager
+        for answer in (True, False):
+            with self.subTest(answer=answer):
+                ui = Mock(busy=False, pair=self.pair)
+                ui.runtime.status.return_value = dict(state='ready', pid=123, generation='observed')
+                with patch('manager.desktop.messagebox.askokcancel', return_value=answer):
+                    Manager.close(ui)
+                if answer is True:
+                    _, work, done = ui.job.call_args.args
+                    work()
+                    ui.runtime.stop_and_wait.assert_called_once_with('observed')
+                    ui.root.destroy.assert_not_called()
+                    done(None)
+                    ui.root.after_idle.assert_called_once_with(ui.root.destroy)
+                else:
+                    ui.job.assert_not_called()
+                    ui.root.destroy.assert_not_called()
+        ui = Mock(busy=False)
+        ui.runtime.status.side_effect = ValueError('fixture')
+        with patch('manager.desktop.messagebox.showerror') as error:
+            Manager.close(ui)
+            error.assert_called_once()
+        ui.job.assert_not_called()
+        ui.root.destroy.assert_not_called()
+        ui = Mock(busy=False)
+        ui.runtime.status.return_value = dict(state='stopped', pid=None)
+        Manager.close(ui)
+        ui.root.destroy.assert_called_once()
+
+    def test_close_waits_for_child_and_stale_confirmation_preserves_running_proxy(self):
+        rt = self.window()
+        started = rt.start()
+        with self.assertRaisesRegex(RuntimeError, '重新启动'):
+            rt.stop_and_wait(str(uuid4()))
+        self.assertEqual(self.wait(rt, 'ready')['generation'], started['generation'])
+        self.assertEqual(rt.stop_and_wait(started['generation'])['state'], 'stopped')
+        self.assertIsNotNone(self.children[0].poll())
 
     def test_venv_launcher_and_interpreter_can_have_different_pids(self):
         rt = self.window()

@@ -152,7 +152,7 @@ class PublicStateTests(unittest.TestCase):
         (source/'demos/hft_fut/logcfg.yaml').write_text('fixture: true')
         (build/'TraderQmtProxy.dll').touch()
         profile=json.loads((ADAPTER/'proxy/account-reports.readonly.example.json').read_bytes())
-        (pair/'proxy.json').write_text(json.dumps({'channel':{'profile':profile}}))
+        (pair/'proxy.json').write_text(json.dumps({'source_id':'fixture','channel':{'profile':profile}}))
         (pair/'client.json').write_text(json.dumps({'timeout_ms':500,'cert_file':'private-cert-sentinel'}))
         entry = ADAPTER/'examples/wtpy_channel.py'
         test = self

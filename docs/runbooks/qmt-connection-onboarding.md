@@ -237,7 +237,7 @@ $Service = "$Base\wt\Scripts\guanheng-wt-service.exe"
 & $Service status --service-config "$Root\service.json"
 ```
 
-在目标 QMT 的「模型研究」列表中选择「新建策略 → Python」，将名称设为配对命令的 `$Strategy`，保存条目并关闭编辑器。国金若先显示行情图，点击「返回列表界面」进入策略列表。下面的 `$Target` 使用国金的实测布局。国信或其他版本以客户端保存的新策略文件为准，按实际路径调整 `$Target`。先确认文件属于专用新条目，再备份模板、复制配对原件并核验摘要。策略含 IPC 密钥，文件权限沿源文件 ACL。
+在目标 QMT 的「模型研究」列表中选择「新建策略 → Python」，将名称设为配对命令的 `$Strategy`，保存并点击「编译」，确认编译成功后关闭编辑器。国金若先显示行情图，点击「返回列表界面」进入策略列表。下面的 `$Target` 使用国金的实测布局。国信或其他版本以客户端保存的新策略文件为准，按实际路径调整 `$Target`。先确认文件属于专用新条目，再备份模板、复制配对原件并核验摘要。策略含 IPC 密钥，文件权限沿源文件 ACL。
 
 ```powershell
 $Source = Join-Path $Pair 'strategy.py'

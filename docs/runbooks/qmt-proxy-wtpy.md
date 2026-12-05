@@ -31,7 +31,7 @@ $ProxyPython = Join-Path $Root 'proxy-python/Scripts/python.exe'
 & $ProxyPython -B "$Repo/src/QmtAdapters/qmt_proxy.py" serve --pair $Pair
 ```
 
-首次配对使用尚未创建的本机目录。保留运行 Proxy 的窗口。QMT 中进入「模型研究」，创建具有唯一名称的 Python 策略并关闭编辑器。按[QMT 模型安装步骤](qmt-connection-onboarding.md)将新目录下的 `strategy.py` 安装到刚创建的模型，使用这里的 `pair.json` 核对脚本 SHA-256。重开新模型编辑器，点击「运行」，使用终端内置 Python 模拟运行。以后开机复用同一目录运行 `serve` 并启动同一模型。Agent 与 Proxy 完成共享内存握手后才能查询历史。Proxy 开始监听仅说明 gRPC 端口已就绪。
+首次配对使用尚未创建的本机目录。保留运行 Proxy 的窗口。QMT 中进入「模型研究」，创建具有唯一名称的 Python 策略，保存并编译成功后关闭编辑器。按[QMT 模型安装步骤](qmt-connection-onboarding.md)将新目录下的 `strategy.py` 安装到刚创建的模型，使用这里的 `pair.json` 核对脚本 SHA-256。重开新模型编辑器，点击「运行」，使用终端内置 Python 模拟运行。以后开机复用同一目录运行 `serve` 并启动同一模型。Agent 与 Proxy 完成共享内存握手后才能查询历史。Proxy 开始监听仅说明 gRPC 端口已就绪。
 
 内置 `get_trading_calendar` 使用终端已下载的节假日资料。缺少此入口的券商版本会在 `after_init` 或首次 `handlebar` 用 `get_trading_dates` 读取上证综指、深证成指的日线日期；请在终端内准备目标区间的指数日线。请求中缺少应开市的日期时会报告覆盖不足。扩大 `calendar_coverage` 时同步按交易所公告填写 `calendar_weekday_closures`；日志仅显示入口、市场、日期区间及行数。[迅投内置日历](https://dict.thinktrader.net/dictionary/stock.html) · [指数交易日函数](https://dict.thinktrader.net/innerApi/data_function.html) · [上交所 2024 年休市公告](https://www.sse.com.cn/disclosure/announcement/general/c/c_20231226_5733939.shtml) · [深交所 2024 年休市公告](https://www.szse.cn/disclosure/notice/t20231226_605108.html)
 
@@ -65,7 +65,7 @@ if ($LASTEXITCODE) { throw '生成配对失败' }
 & $ProxyPython -B "$Repo/src/QmtAdapters/qmt_proxy.py" serve --pair $Pair
 ```
 
-保持 Proxy 窗口运行，按上一节的模型安装步骤加载这次生成的 Agent，在 QMT 模型研究中点击「运行」。以后重启复用该配对。另开 PowerShell，设置相同的路径，先核验账户读取。使用现有配对时，`--binding` 填其 `trade_binding.binding_id`，示例值为 `account-read-demo`。
+保持 Proxy 窗口运行，按上一节的模型安装步骤加载这次生成的 Agent，在 QMT 模型研究中点击「运行」。以后重启复用该配对。另开 PowerShell，设置相同的路径，先核验账户读取。使用现有配对时，`--binding` 填其 `trade_binding.binding_id`，新模板默认 `stock-account`。已有配对继续使用其原值（例如 `account-read-demo`），无需更名或重新配对。
 
 ```powershell
 $Report = Join-Path $Root ('accounts-' + (Get-Date -Format yyyyMMdd-HHmmss) + '.json')
@@ -158,6 +158,7 @@ $Adapters = Join-Path $Repo 'src/QmtAdapters'
 $SdkBin = Join-Path $Build 'sdk'
 $DepsBin = Join-Path $Tools 'Library/bin'
 $env:Path = "$SdkBin;$DepsBin;$env:Path"
+$ClientConfig = Join-Path $Pair 'client.json'  # 改过访问地址或轮换证书时，填实际使用的配置文件
 $Case = Join-Path $Pair ('observe-' + (Get-Date -Format yyyyMMdd-HHmmss))
 $Site = Join-Path $Case 'site'
 $Run = Join-Path $Case 'run'
@@ -167,7 +168,7 @@ if (Test-Path $Case) { throw '请选择新的观察目录' }
 New-Item -ItemType Directory -Path $Site -Force | Out-Null
 Copy-Item -Recurse -LiteralPath $Pkg -Destination (Join-Path $Site 'wtpy')
 Copy-Item -Force "$Build/WtPorter.dll" "$Site/wtpy/wrapper/x64/WtPorter.dll"
-& $WtPython -I -B "$Adapters/wtpy_windows.py" --site $Site --porter "$Build/WtPorter.dll" --dll-dir $SdkBin --dll-dir $DepsBin "$Adapters/examples/wtpy_channel.py" --pair $Pair --build $Build --wtpy-root $WtpyRoot --output $Run
+& $WtPython -I -B "$Adapters/wtpy_windows.py" --site $Site --porter "$Build/WtPorter.dll" --dll-dir $SdkBin --dll-dir $DepsBin "$Adapters/examples/wtpy_channel.py" --pair $Pair --client-config $ClientConfig --build $Build --wtpy-root $WtpyRoot --output $Run
 ```
 
 控制台出现 **`WT on_channel_ready`** 表示 Python 策略已收到原生通道就绪回调。观察持续至 Ctrl+C。定时验收可在末尾加 `--observe-seconds 20`。在另一窗口把 `$Run` 指向本次观察目录并检查原生日志：
@@ -184,7 +185,8 @@ Get-ChildItem "$Run/Logs/Trader" -File | Select-String 'Position data updated|Tr
 
 ```powershell
 $Binding = (Get-Content -Raw -Encoding UTF8 "$Pair/proxy.json" | ConvertFrom-Json).channel.profile.trade_binding.binding_id
-& $ProxyPython -I -B "$Repo/src/QmtAdapters/examples/report_heartbeat.py" --pair $Pair --binding $Binding
+$ClientConfig = Join-Path $Pair 'client.json'  # 在这个窗口也指定同一份实际连接配置
+& $ProxyPython -I -B "$Repo/src/QmtAdapters/examples/report_heartbeat.py" --pair $Pair --binding $Binding --client-config $ClientConfig
 if ($LASTEXITCODE) { throw '回报流心跳验收未通过' }
 ```
 
@@ -283,11 +285,17 @@ python -B scripts/project.py build qmt-proxy-manager
 
 在 QMT 主机解压 `QmtProxyManager-win-x64.zip` 到固定的程序目录。登录运行 QMT 的 Windows 用户，在含 Tcl/Tk 的 CPython 3.12 x64 环境中运行 `Start-QmtManager.cmd`。包内附带离线依赖。现场账户、客户端私钥和实例配对目录由部署者单独保存。
 
-1. 选择「新建实例」，填写 QMT 安装根、配套解释器、监听地址和证书名称。「新配对输出路径」默认是 `Start-QmtManager.cmd` 所在目录下的 `pair`，可直接编辑。新建第二个实例时，改填另一个尚不存在的子目录。默认配置读取行情与历史。若需账户读取，填入已核实的人民币现货账户与环境，或选择完整的私有能力配置。向导使用目标 SDK 采集元数据、生成并核验配对。已有实例用「登记已有配对」，沿用原客户端证书和模型。
-2. 在 QMT 创建一个专用的同名 Python 模型，保存并关闭编辑器。在管理器「QMT Agent」页确认目标为 `<QMT安装根>/python/<模型名>.py`，点击「安装 / 更新 QMT Agent」。目标不存在时创建；已有模型在确认后备份到配对目录的 `model-backup-*.bak`，并核验写入摘要。文件内容一致时可直接复用。备份可能含上一代私钥材料，保留在本机。恢复时先停止模型、关闭编辑器，从相应的原配对重新安装。
-3. 在管理器启动 Proxy，再在 QMT「模型研究」打开模型，使用终端内置 Python 点「运行」。管理器「运行状态」会分别显示进程、Agent 握手与业务成功时间。休市没有新 Tick 时，通过只读历史查询核验数据链路。关闭管理器窗口后可重新打开并继续管理原进程。
-4. 在远端 WT 机执行 SDK 的 `client-init`。把 CSR 交给管理员，在「客户端与权限」签发公有证书。WT 机带上证书及该配对的 `ca.pem` 执行 `client-activate`。需要查询账户时只授对应绑定；交易写入需单独授权。列表显示证书到期时间、流数量或最近活动。撤销或轮换前核对选中的指纹和受影响实例。[SDK 客户端操作](../../src/QmtAdapters/sdk/README.md)
-5. 登录自启只管理选中的 Proxy。QMT 登录、模型运行仍在终端内完成。在「网络设置」保存新地址或端口，核对受影响客户端后重启当前实例。管理器沿用同一个 CA、配对和交易日志；新 DNS 名称超出原服务端证书覆盖范围时会换发服务端证书。访问目标变更时，在各 WT 上更新 SDK 客户端配置的 `endpoint`。如使用配对中自带的 `client.json`，先复制到单独的私有运行目录再调整端点，保留证书路径和客户端 ID 路径。
+每份解压目录使用一个默认实例，本机登记在启动脚本旁的 `manager-data/instances.sqlite3`。原地升级保留该目录及原配对，唯一有效的旧登记自动沿用；多套旧登记只选择一次。若只有程序目录下的 `pair`，向导核验后让你补充模型位置；外部配对可通过「沿用已有配对」选择原目录。保留既有配对的绝对路径以复用其客户端凭据。
+
+1. 首次打开管理器，先选「创建新配对」或「沿用已有配对」，再在向导的「安装与模型」「账户与能力」「网络设置」核对部署参数，按所选方式点「保存并生成新配对」或「沿用配对并继续」，随后直接进入日常设置的「QMT Agent」页。完成模型安装并运行后，在首页查看握手。已有默认配对的管理器启动后直接进入运行状态。点右上角「设置」可进入配置页。「常规」提供配置导入、导出和登录自启，点左侧「← 运行状态」回到首页。换机可先从已配置的管理器「设置 → 常规 → 导出配置」，在新机「导入配置」预览差异，核对本机路径、补填账户。原有的私有 Agent 能力 JSON 也可以通过同一导入入口载入。导出的是部署参数；证书、密钥、资金账号和当前交易写入状态保留在原机器。
+2. 先在 QMT「模型研究」创建与管理器配置同名的专用 Python 模型，保存并点击「编译」。确认编译成功后关闭编辑器。更新已有且已编译的模型时，先停止模型并关闭编辑器。在管理器「设置 → QMT Agent」页确认目标为 `<QMT安装根>/python/<模型名>.py`，点击「安装 / 更新 QMT Agent」。替换已有模型文件时，管理器经确认后先将原文件备份到配对目录的 `model-backup-*.bak`，并核验写入摘要。文件内容一致时可直接复用。备份可能含上一代私钥材料，保留在本机。恢复时先停止模型、关闭编辑器，从相应的原配对重新安装。
+3. 在管理器启动 Proxy，再在 QMT「模型研究」打开模型，使用终端内置 Python 点「运行」。管理器「运行状态」会分别显示进程、Agent 握手与业务成功时间。休市没有新 Tick 时，通过只读历史查询核验数据链路。点窗口右上角 ×，当前实例已停止时直接退出。运行中点「确定」会等待当前 Proxy 停止后退出，点「取消」返回管理器。需要保留服务时可最小化窗口。
+4. 在远端 WT 机执行 SDK 的 `client-init`。把 CSR 交给管理员，在「设置 → 客户端与权限」签发公有证书。WT 机带上证书及该配对的 `ca.pem` 执行 `client-activate`。账户访问只授对应绑定。所有已获该账户授权的客户端共用实例交易模式。列表显示证书到期时间、流数量或最近活动。撤销或轮换前核对选中的指纹和受影响实例。[SDK 客户端操作](../../src/QmtAdapters/sdk/README.md)
+5. 登录自启只管理选中的 Proxy。QMT 登录、模型运行仍在终端内完成。运行状态页显示配对绑定的账户环境，纯行情实例显示「未绑定账户」。在首页启停 Proxy，在「设置 → 常规」切换登录自启；停止前提示受影响的活动流数。当前登录环境由 QMT 终端管理。打开「设置 → 网络设置」页签可编辑监听地址、端口和客户端访问地址。保存后会在页内显示结果。新地址或端口在下次启动时生效；如需马上应用，点「立即重启以应用」并确认断开当前连接。管理器沿用同一个 CA、配对和交易日志；新 DNS 名称超出原服务端证书覆盖范围时会换发服务端证书。访问目标变更时，在各 WT 上更新 SDK 客户端配置的 `endpoint`。上面的 wtpy 通道与回报心跳命令都支持 `--client-config`，省略时读取配对里的 `client.json`。如使用配对中自带的 `client.json`，先复制到单独的私有运行目录再调整端点，保留证书路径和客户端 ID 路径。
+
+在「设置 → 账户与能力」使用「交易写入」开关切换整个实例的下单和撤单权限，保存后对新受理命令立即生效，并在重启后保留。新实例默认只读。「账户与能力」中输入有效资金账号后即可预选「交易写入（新配对）」。更换账号或实盘／仿真环境会清除预选。选择读写时，保存会显示目标环境与账号尾号；新配对核验、登记后才应用，原配对保留原模式。保存后转到「QMT Agent」安装更新。同一份支持交易的 Agent 可反复切换，两种模式使用原有证书和模型。只订阅行情、没有账户绑定的客户端仍无法交易。历史下载权限独立设置。
+
+在「QMT Agent → 模型与部署路径」修改安装目录、模型名或下次采集用的解释器及许可证。在「账户与能力」填写资金账号、选择与 QMT 登录一致的环境；新配对按绑定账户范围交易。旧配对可继续沿用；若旧配对曾配置逐证券限制，保存账户配置时请核对取消限制的提示，点「解除旧证券限制并生成新配对」才执行。旧配置文件含有限制时请沿用原配对，或在向导中按账户重新配置。已绑定账户的旧查询 Agent 可在「账户与能力」页直接保存升级。账户或能力变更需要重新配对时，页面会提示安装 Agent 和更换客户端凭据，点「保存并生成新配对」执行。旧 Proxy 须先停止并关闭其登录自启，新配对核验通过后才设为默认。按提示安装并在 QMT 中运行新 Agent，客户端换用新配对凭据。仅切换已具备交易能力实例的只读/读写状态时，在「设置 → 账户与能力」操作即可。升级前先停止旧 Proxy，再用新版启动。新版首次使用旧配对时默认只读；旧证书保留账户范围，旧的逐客户端写入位不再参与鉴权。启用读写前核对所有已绑定账户的客户端。
 
 管理器默认将公开状态发布到配对的同级目录 `<配对目录名>-status/CURRENT.json`。要在观衡查看这台 Proxy，将前文观衡清单的 `wt_current_file` 指向该文件，确保 Web 进程可读取整个公开目录。Web 与 QMT 分机时，可以向 Web 机只读共享这个状态目录，保留 `CURRENT.json` 和各启动代子目录的相对结构。账户、证书登记、审计和启停操作留在 QMT 主机。关闭管理器或断开远程桌面后，可再次打开并查看当前实例；Windows 注销会结束该用户的交互进程。新向导生成的配对可由同一用户下次登录后复用，旧式固定会话配对继续依照生成时的会话约束运行。
 

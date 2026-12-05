@@ -130,8 +130,8 @@ def _fraction(value, code):
     return (numerator * 10 ** max(-scale, 0), 10 ** max(scale, 0))
 
 
-def validate_trade_binding(value):
-    """校验并深拷贝绑定；只保留普通 dict/精确标量，不保留外部配置别名。"""
+def validate_trade_binding(value, *, allow_simulation=False):
+    """校验并深拷贝绑定。支持仿真账户的宿主显式传入 allow_simulation，旧调用沿用实盘校验。"""
     schema = value.get('schema_version') if type(value) is dict else None
     if type(schema) is not str or schema not in (LEGACY_BINDING_SCHEMA, TRADE_BINDING_SCHEMA):
         _fail('invalid_binding')
@@ -140,7 +140,7 @@ def validate_trade_binding(value):
     if (any(type(value[name]) is not str for name in
             ('schema_version', 'account_type', 'account_environment'))
             or value['account_type'] != 'stock'
-            or value['account_environment'] != 'live'):
+            or value['account_environment'] not in (('live', 'simulation') if allow_simulation else ('live',))):
         _fail('invalid_binding')
     result = dict(value)
     _text(result['binding_id'], 128, 'invalid_binding', True)

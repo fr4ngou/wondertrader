@@ -16,6 +16,7 @@ ADAPTER = ROOT / 'src/QmtAdapters'
 sys.path[:0] = [str(HERE), str(ADAPTER), str(ROOT / 'connectors/qmt_shm/agent'), str(ROOT / 'connectors/qmt_shm/host')]
 from mock_terminal import AgentChannel, BINDING, CODE, DAY, MIDNIGHT, OPEN
 from proxy.generate import generate
+from proxy import trade_mode
 from proxy.identity import activate, credentials, initialize, issue
 
 STUBS = tempfile.TemporaryDirectory()
@@ -87,9 +88,9 @@ class MockQmt(unittest.TestCase):
         self.work = Path(tmp.name)
         base = json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes())
         extra = json.loads((ADAPTER/'proxy/account-reports.readonly.example.json').read_bytes())
-        extra['trade_binding'].update(schema_version='qmt.trade-binding.v1', account_id='simulated', binding_id=BINDING, strategy_name=BINDING,
-            symbol_rules={CODE:dict(price_tick='0.001', buy_min=100, buy_step=100, sell_min=100, sell_step=100)})
-        extra['account_binding']['account_id'] = 'simulated'
+        extra['trade_binding'].update(account_id='simulated', account_environment='simulation',
+                                      binding_id=BINDING, strategy_name=BINDING)
+        extra['account_binding'].update(account_id='simulated', account_environment='simulation')
         profile = dict(base, **extra)
         profile.update(writes_enabled=True, download_periods=['1d'],
                        operations=base['operations']+extra['operations']+['PlaceLimitOrder','CancelOrder','PrepareHistory'])
@@ -146,7 +147,7 @@ class MockQmt(unittest.TestCase):
         if not hasattr(self,'readonly'):
             directory = self.work/'readonly'
             issued = directory/'issued.pem'
-            issue(self.work,initialize(directory),issued,binding=BINDING)
+            issue(self.work,initialize(directory),issued)
             self.readonly = Client(activate(directory,issued,self.work/'ca.pem','127.0.0.1',self.port))
             self.addCleanup(self.readonly.close)
         return self.readonly
@@ -251,6 +252,18 @@ class MockQmt(unittest.TestCase):
             result = self.call(name,accounts.AccountListRequest(binding_id=BINDING))
             self.assertFalse(result.info.next_page_token)
             self.assertEqual(len(getattr(result,'orders' if name=='ListOrders' else 'fills')),0)
+        self.assert_rpc_error('PlaceLimitOrder',order_request(common.SIDE_BUY),DENIED)
+        directory = self.work/'bound-client'
+        issued = directory/'issued.pem'
+        issue(self.work, initialize(directory), issued, binding=BINDING)
+        remote = Client(activate(directory, issued, self.work/'ca.pem', '127.0.0.1', self.port))
+        self.addCleanup(remote.close)
+        self.assert_rpc_error('PlaceLimitOrder',order_request(common.SIDE_BUY),DENIED,remote.orders.PlaceLimitOrder)
+        trade_mode.change(self.work, 'offline', False, True)
+        # 两个账户客户端共用模式；过期命令仅记录拒绝回执，未进入模拟柜台。
+        expired = order_request(common.SIDE_BUY)
+        expired.expires_at_ms = 1
+        self.assertEqual(remote.orders.PlaceLimitOrder(expired,timeout=3).phase, 3)
         for side in (common.SIDE_BUY, common.SIDE_SELL):
             req = order_request(side)
             req.quantity = 200
@@ -264,6 +277,10 @@ class MockQmt(unittest.TestCase):
                 original_command_id=req.key.command_id,broker_order_id=self.term.orders[-1]['m_strOrderSysID'],
                 expires_at_ms=req.expires_at_ms)
             self.assert_rpc_error('CancelOrder',cancel,DENIED,self.readonly_client().orders.CancelOrder)
+            trade_mode.change(self.work, 'offline', True, False)
+            self.assert_rpc_error('CancelOrder',cancel,DENIED)
+            self.assertEqual(self.call('GetCommand',req.key),result)
+            trade_mode.change(self.work, 'offline', False, True)
             receipt = self.call('CancelOrder',cancel)
             self.assertEqual(receipt.phase,orders.COMMAND_PHASE_SDK_RETURNED)
             self.assertTrue(receipt.cancel_signal_sent)
@@ -302,9 +319,14 @@ class MockQmt(unittest.TestCase):
             self.assertEqual(next(resumed).event, fill)
         finally:
             resumed.cancel()
+        remote_req = order_request(common.SIDE_BUY)
+        self.assertEqual(remote.orders.PlaceLimitOrder(remote_req,timeout=3).phase, orders.COMMAND_PHASE_SDK_RETURNED)
+        trade_mode.change(self.work, 'offline', True, False)
+        self.assert_rpc_error('PlaceLimitOrder',order_request(),DENIED,remote.orders.PlaceLimitOrder)
 
     def test_each_request_field(self):
         """每个叶字段都有独立变体和可观察的期望，RPC/字段扩展时强制补例。"""
+        trade_mode.change(self.work, 'offline', False, True)
         handle = market.Subscription(client_id=self.sdk.identity, subscription_id=uid(), revision=1)
         sub = market.SetSubscriptionRequest(subscription=handle,instruments=[SYMBOL])
         self.call('SetSubscription',sub)
@@ -418,14 +440,16 @@ class MockQmt(unittest.TestCase):
         other.market.CloseSubscription(second,timeout=3)
         self.assertFalse(self.term.handles)
 
-    def test_order_rules_and_broker_callbacks(self):
-        for changes in (dict(quantity=99),dict(limit_price='2.1001')):
-            with self.subTest(changes=changes):
-                req = order_request()
-                for key,value in changes.items():
-                    setattr(req,key,value)
-                self.assertEqual(self.call('PlaceLimitOrder',req).phase,orders.COMMAND_PHASE_NOT_CALLED)
-        self.assertFalse(self.term.placed)
+    def test_account_scope_passes_price_and_quantity_to_terminal(self):
+        trade_mode.change(self.work, 'offline', False, True)
+        req = order_request()
+        req.quantity = 99
+        req.limit_price = '2.1001'
+        self.assertEqual(self.call('PlaceLimitOrder',req).phase, orders.COMMAND_PHASE_SDK_RETURNED)
+        self.assertEqual(self.term.placed[0][:4], (23,CODE,2.1001,99))
+
+    def test_order_and_broker_callbacks(self):
+        trade_mode.change(self.work, 'offline', False, True)
         req = order_request()
         req.ClearField('client_tag')
         self.assertEqual(self.call('PlaceLimitOrder',req).phase,orders.COMMAND_PHASE_SDK_RETURNED)

@@ -169,7 +169,7 @@ def _audit(db, action, fp, rights):
                (datetime.now(timezone.utc).isoformat(), actor, action, fp, rights))
 
 
-def issue(pair, request, destination, *, download=False, binding=None, writes=False, rotate=False,
+def issue(pair, request, destination, *, download=False, binding=None, rotate=False,
           expected_fingerprint=None, expected_csr_sha256=None):
     """签发并登记唯一授权；再次导出相同 CSR 使用已有证书，密钥轮换须显式授权。"""
     pair = pair.resolve()
@@ -183,14 +183,13 @@ def issue(pair, request, destination, *, download=False, binding=None, writes=Fa
     if any(v['client_id'] == identity for v in config['clients'].values()):
         raise ValueError('identity already bound by the paired local client')
     if (binding and binding != (profile.get('trade_binding') or {}).get('binding_id')
-            or writes and (not binding or profile.get('writes_enabled') is not True)
             or download and 'PrepareHistory' not in profile['operations']):
         raise ValueError('requested authority exceeds the paired capabilities')
     ca = x509.load_pem_x509_certificate((pair/'ca.pem').read_bytes())
     signer = serialization.load_pem_private_key((pair/'ca.key').read_bytes(),password=None)
     public = csr.public_key()
     claim = json.dumps(dict(client_id=identity,bindings=[binding] if binding else [],
-                            download=download,writes_enabled=writes), sort_keys=True)
+                            download=download,writes_enabled=False), sort_keys=True)
     public_digest = hashlib.sha256(public.public_bytes(serialization.Encoding.DER,
                 serialization.PublicFormat.SubjectPublicKeyInfo)).digest()
     with closing(sqlite3.connect(pair/'client-registry.sqlite3')) as db, db:
@@ -204,7 +203,9 @@ def issue(pair, request, destination, *, download=False, binding=None, writes=Fa
             if json.loads(old[2]).get('revoked'):
                 raise ValueError('selected certificate was revoked; explicit re-enrollment required')
         if old and not rotate:
-            if old[0] != public_digest or old[2] != claim:
+            previous_rights = json.loads(old[2])
+            previous_rights['writes_enabled'] = False  # 旧证书中的写入位已由实例模式接管。
+            if old[0] != public_digest or previous_rights != json.loads(claim):
                 raise ValueError('already registered; explicit rotation needed')
             raw = old[1]
         else:
@@ -334,11 +335,10 @@ def cli(action):
             p.add_argument('--'+name,type=Path,required=True)
         p.add_argument('--download',action='store_true')
         p.add_argument('--binding')
-        p.add_argument('--writes',action='store_true')
         p.add_argument('--rotate',action='store_true')
         args = p.parse_args()
         print(issue(args.pair,args.csr,args.out,download=args.download,binding=args.binding,
-                    writes=args.writes,rotate=args.rotate))
+                    rotate=args.rotate))
     else:
         p.add_argument('--directory',type=Path,required=True)
         if action == 'client-init':

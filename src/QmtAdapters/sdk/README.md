@@ -19,7 +19,7 @@ $client = '<本实例的私有目录>'
 & python $tool client-init --directory $client
 ```
 
-将客户端的 `client.csr` 交给 Proxy 管理员。在 Proxy 机上核实请求所属的客户端后签发，并把证书与实例 ID、权限一同登记。示例仅授予行情和历史读取。需要补历史时，可在源配对具备该能力的条件下加 `--download`。账户只读查询还需显式指定已配对的 `--binding <名称>`。私钥和账户绑定均留在生成材料的那台机器。配对目录内 `ca.key` 属于签发方，读权限与服务器私钥同级。
+将客户端的 `client.csr` 交给 Proxy 管理员。在 Proxy 机上核实请求所属的客户端后签发，并把证书与实例 ID、权限一同登记。示例仅授予行情和历史读取。需要补历史时，可在源配对具备该能力的条件下加 `--download`。授权访问账户时指定 `--binding <当前配对的 binding_id>`。该客户端可以查询此账户并订阅回报。支持交易的配对一旦开启全局「交易写入」，所有绑定该账户的 SDK 客户端也可以请求下单和撤单。升级旧版前请核对已登记的绑定，旧证书上的逐客户端写入位已由全局开关接管。行情研究机只需要行情时，签发时留空账户绑定。私钥和账户绑定均留在生成材料的那台机器。配对目录内 `ca.key` 属于签发方，读权限与服务器私钥同级。
 
 ```powershell
 & python .\src\QmtAdapters\qmt_proxy.py client-issue --pair '<私有配对目录>' --csr '<收到的client.csr>' --out '<颁发证书.pem>'
@@ -31,7 +31,7 @@ $client = '<本实例的私有目录>'
 & python $tool client-activate --directory $client --cert '<收到的证书.pem>' --ca '<收到的ca.pem>' --host '<服务端证书中的名称>' --port 18443
 ```
 
-其他 WT 按同一流程独立登记。签发后的登记立即对新 RPC 生效。同一 CSR 和权限可重新导出原证书。轮换密钥时，在新私有目录运行 `client-init --reuse-id <原UUID>`，管理员核准新公钥后执行 `client-issue --rotate`，再对新目录执行 `client-activate`。旧证书无法发起新的 RPC。切换前请停止旧客户端并保存其订阅状态，迁移时用 SQLite backup 复制数据库，以带走 WAL 中已提交的游标。
+其他 WT 按同一流程独立登记。签发后的登记立即对新 RPC 生效。同一 CSR 和权限可重新导出原证书。修改已有 WT 的账户绑定或历史补数授权，也使用证书轮换。先停止旧客户端，在新私有目录运行 `client-init --reuse-id <原UUID>`，管理员核准新公钥后执行 `client-issue --rotate`，再对新目录执行 `client-activate`。轮换成功即停用旧证书。把 WT 指向新目录的 `client.json` 再启动；原目录已有不同证书时，`client-activate` 会拒绝覆盖。需要继续订阅时，在旧客户端关闭后用 SQLite backup 迁移原订阅状态，再以相同 UUID 重连。同一配对内做上述调整可沿用正在运行的 QMT Agent。
 
 ## 独立 Python 程序
 

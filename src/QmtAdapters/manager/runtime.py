@@ -214,6 +214,7 @@ class ProxyRuntime:
         result = dict(state=state, pid=record.get('pid') if active else None, components={},
                       detail=descriptions.get(state, descriptions['unknown']), generation=generation,
                       public_dir=record.get('public_dir') or str(self.public_dir), log_file=str(self.log_file),
+                      trade_mode_scope=record.get('trade_mode_scope') if active else None,
                       public_control=record.get('public_control') if active and state == 'ready' else None,
                       endpoint=record.get('endpoint') if active and state == 'ready' else None)
         control = record.get('public_control')
@@ -292,29 +293,51 @@ class ProxyRuntime:
         with self._command():
             return self._stop()
 
-    def _stop(self):
+    def _stop(self, expected_generation=None):
         active, record = self._snapshot()
         if not active:
             return self.status()
         generation = _generation(record.get('generation'))
+        if expected_generation is not None and generation != expected_generation:
+            raise RuntimeError('Proxy 已重新启动，请核对当前实例后重试')
         marker = self.root / ('stop-' + generation)
         _regular(marker)
         marker.touch(exist_ok=True)
         # 停止为异步操作，UI 可继续观察。有在途 RPC 时允许它沿配对预算结束。
         return self.status()
 
+    def _shutdown_budget(self):
+        cfg = _load(self.pair / 'proxy.json')
+        return cfg['rpc_timeout_seconds'] + max(cfg['channel']['io_seconds'], cfg['channel']['connect_seconds']) + 5
+
+    def stop_and_wait(self, generation):
+        """等待已确认的运行代正常结束，超时交回界面，由操作人核实。"""
+        expected = _generation(generation)
+        with self._command():
+            deadline = time.monotonic() + self._shutdown_budget()
+            state = self._stop(expected)
+            while True:
+                if state['generation'] != expected:
+                    raise RuntimeError('Proxy 运行身份已变化，请核对当前实例后重试')
+                if state['state'] == 'stopped':
+                    return state
+                if state['state'] == 'faulted' and not state['pid']:
+                    raise RuntimeError('Proxy 异常结束，请检查私有日志')
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Proxy 仍在释放资源，请查看运行状态或私有日志')
+                time.sleep(.1)
+                state = self.status()
+
     def restart(self):
         """只等本次捕获的旧代交还资源；同时从命令行启动的新代不会被停止。"""
         from proxy.manifest import verify_manifest
         verify_manifest(self.pair)
-        cfg = _load(self.pair / 'proxy.json')
         with self._command():
             old = self._stop()
             if old['state'] in ('stopped', 'faulted') and old['pid'] is None:
                 return self._start()
             # 停服需允许已有 RPC 排空，再等待 SHM 线程的 I/O 和服务端释放句柄。
-            budget = cfg['rpc_timeout_seconds'] + max(cfg['channel']['io_seconds'], cfg['channel']['connect_seconds']) + 5
-            deadline = time.monotonic() + budget
+            deadline = time.monotonic() + self._shutdown_budget()
             while True:
                 active, record = self._snapshot()
                 if not active:

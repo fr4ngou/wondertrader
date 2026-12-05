@@ -68,6 +68,23 @@ class InstallTests(unittest.TestCase):
         store.save(self.pair,self.qmt,'B')
         self.assertEqual([(q,m) for _,q,m in setup.Instances(self.qmt.parent/'prefs').rows()], [(str(self.qmt),'B')])
 
+    def test_install_directory_isolation_and_missing_pair_recovery(self):
+        base = self.pair.parent
+        first = setup.Instances(base/'program-one'/'manager-data')
+        second = setup.Instances(base/'program-two'/'manager-data')
+        first.save(self.pair, self.qmt, 'Model')
+        registered = first.rows()
+        self.assertEqual(len(registered), 1)
+        self.assertEqual(second.rows(), [])
+        moved = self.pair.rename(base/'moved')
+        self.assertEqual(first.rows(), [])
+        self.pair.mkdir()
+        (self.pair/'pair.json').write_text('{}')
+        self.assertEqual(first.rows(), [])
+        self.pair.rename(base/'replacement')
+        moved.rename(self.pair)
+        self.assertEqual(first.rows(), registered)
+
     def test_restart_retains_first_handshake_and_different_route_starts_pending(self):
         home = self.qmt.parent/'prefs'
         store = setup.Instances(home)
@@ -91,13 +108,60 @@ class InstallTests(unittest.TestCase):
                            approved_profile=approved)
         self.assertEqual(run.call_count,2)
 
-    def test_extra_account_read_only(self):
+    def test_account_agent_has_writes_without_symbol_rules(self):
         config = setup.account_profile(setup.BASE_PROFILE,'test-account','simulation')
-        self.assertFalse(config['writes_enabled'])
+        self.assertTrue(config['writes_enabled'])
+        self.assertNotIn('symbol_rules',config['trade_binding'])
         self.assertIn('PollTradeReports', config['operations'])
-        self.assertNotIn('PlaceLimitOrder', config['operations'])
+        self.assertIn('PlaceLimitOrder', config['operations'])
         self.assertEqual(config['trade_binding']['account_id'],config['account_binding']['account_id'])
         self.assertEqual(config['account_binding']['account_environment'],'simulation')
+
+    def test_stock_account_preserves_environment_and_rejects_mismatch(self):
+        from agent.account_currency import configured_account_currency
+        from guanheng_qmt_shm_agent.trading_contract import validate_trade_binding
+        for env in ('live', 'simulation'):
+            profile = setup.account_profile(setup.BASE_PROFILE, 'sample', env)
+            self.assertNotIn('symbol_rules', validate_trade_binding(profile['trade_binding'], allow_simulation=True))
+            self.assertEqual(configured_account_currency(profile), 'CNY')
+            profile['account_binding']['account_environment'] = 'simulation' if env == 'live' else 'live'
+            with self.assertRaises(ValueError):
+                configured_account_currency(profile)
+
+
+class CapabilityTests(unittest.TestCase):
+    def test_default_and_all_supported_capabilities(self):
+        from manager.capabilities import MARKET, PERIODS, compose
+        base = json.loads(setup.BASE_PROFILE.read_bytes())
+        default = compose(base, MARKET, [], '', 'simulation')
+        self.assertEqual(set(default['operations']), set(base['operations']))
+        self.assertNotIn('trade_binding', default)
+        for env in ('simulation', 'live'):
+            full = compose(base, MARKET, PERIODS, 'sample', env)
+            self.assertTrue(full['writes_enabled'])
+            self.assertEqual(set(full['operations']) - set(default['operations']), {
+                'PrepareHistory', 'GetAccount', 'ListPositions', 'ListOrders', 'ListFills',
+                'PollTradeReports', 'PlaceLimitOrder', 'CancelOrder'})
+            self.assertEqual(full['trade_binding']['account_environment'], env)
+            self.assertNotIn('symbol_rules', full['trade_binding'])
+            self.assertEqual(full['download_periods'], list(PERIODS))
+            full['interactive_user_sid'] = 'old-session'
+            query = compose(full, MARKET, [], 'sample', env)
+            self.assertNotIn('interactive_user_sid', query)
+            self.assertTrue(query['writes_enabled'])
+            self.assertNotIn('symbol_rules', query['trade_binding'])
+            self.assertIn('PlaceLimitOrder', query['operations'])
+            self.assertIn('PollTradeReports', query['operations'])
+            self.assertNotIn('GetAccount', compose(query, MARKET, [], '', env)['operations'])
+            self.assertTrue(full['writes_enabled'])
+
+    def test_incomplete_capabilities_rejected(self):
+        from manager.capabilities import compose
+        base = json.loads(setup.BASE_PROFILE.read_bytes())
+        for market, periods in [(['QueryBars'], []), ([], ['1m']),
+                                       (['SetSymbols'], []), (['SetSymbols', 'PollQuotes'], [])]:
+            with self.subTest(market=market), self.assertRaises(ValueError):
+                compose(base, market, periods, '', 'simulation')
 
 
 class NetworkTests(unittest.TestCase):

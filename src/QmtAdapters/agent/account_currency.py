@@ -10,7 +10,7 @@ def configured_account_currency(profile):
     binding = profile['account_binding']
     if (not isinstance(trade, dict) or not isinstance(binding, dict)
             or not trade.get('account_id') or trade.get('account_type') != 'stock'
-            or trade.get('account_environment') != 'live'
+            or trade.get('account_environment') not in ('live', 'simulation')
             or binding != dict(account_id=trade['account_id'], account_environment=trade['account_environment'],
                                currency='CNY', financial_profile='cny_cash_shsz_v1')):
         raise ValueError('account_binding does not match the configured CNY cash account')

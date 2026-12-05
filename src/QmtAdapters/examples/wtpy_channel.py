@@ -8,6 +8,7 @@ import threading
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from proxy import trade_mode
 from proxy.public_status import PublicStatus, configuration_digest
 
 from wtpy import BaseHftStrategy, EngineType, WtEngine
@@ -36,6 +37,7 @@ class Observer(BaseHftStrategy):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pair', required=True, type=Path)
+    parser.add_argument('--client-config', type=Path, help='实际使用的客户端连接 JSON，默认读取配对中的 client.json')
     parser.add_argument('--build', required=True, type=Path)
     parser.add_argument('--wtpy-root', required=True, type=Path, help='含 demos 的 wtpy 源码目录')
     parser.add_argument('--output', required=True, type=Path, help='新的私有运行目录')
@@ -46,12 +48,14 @@ def main():
     if args.observe_seconds is not None and not (0 < args.observe_seconds < float('inf')):
         parser.error('--observe-seconds must be finite and positive')
     pair = args.pair.resolve(strict=True)
-    profile = json.loads((pair / 'proxy.json').read_bytes())['channel']['profile']
+    cfg = json.loads((pair / 'proxy.json').read_bytes())
+    profile = cfg['channel']['profile']
     required = {'GetAccount', 'ListPositions', 'ListOrders', 'ListFills', 'PollTradeReports'}
     ops = set(profile['operations'])
-    if profile.get('writes_enabled') is not False or not required <= ops or ops & {'PlaceLimitOrder', 'CancelOrder'}:
+    if not required <= ops or trade_mode.current(pair, cfg['source_id']):
         parser.error('expected a read-only pair with account queries and PollTradeReports')
-    client = json.loads((pair / 'client.json').read_bytes())
+    client_file = (args.client_config or pair / 'client.json').resolve(strict=True)
+    client = json.loads(client_file.read_bytes())
     demos = (args.wtpy_root / 'demos').resolve(strict=True)
     common = demos / 'common'
     plugin = (args.build / 'TraderQmtProxy.dll').resolve(strict=True)
@@ -73,7 +77,7 @@ def main():
     configuration = json.dumps(config, indent=2).encode('ascii')
     Path('wt.json').write_bytes(configuration)
     with PublicStatus(public_dir, 'wtpy_channel', configuration_sha256=configuration_digest(configuration),
-                      private_dirs=(pair, run)) as public:
+                      private_dirs=(pair, run, client_file.parent)) as public:
         engine = WtEngine(EngineType.ET_HFT, logCfg='logcfg.yaml', genDir=str(run / 'generated'))
         observer = Observer(public)
         try:

@@ -99,15 +99,18 @@ class WindowsManagerTests(unittest.TestCase):
                              and 'GetInstrument' in a.get('last_success_ms',{}))
                 self.assertNotEqual(*generations)
                 from unittest.mock import patch
-                with patch.dict(os.environ,LOCALAPPDATA=str(work/'test-user')):
+                with patch.dict(os.environ,LOCALAPPDATA=str(work/'test-user')), patch('manager.desktop.ROOT', work/'test-app'):
                     gui = tk.Tk()
                     try:
                         page = Manager(gui)
                         page.db.save(pair,terminal,'QASmoke')
-                        page.reload(pair)
+                        page.reload()
+                        self.assertEqual(page.overview.winfo_manager(), 'pack')
+                        self.assertFalse(page.settings_page.winfo_manager())
+                        self.assertIsNone(page.form)
                         gui.update_idletasks()
-                        self.assertIn('已握手', page.overview.get())
-                        self.assertIn('GetInstrument', page.overview.get())
+                        self.assertEqual(page.status_cards['QMT Agent'].cget('text'), '已握手')
+                        self.assertTrue(page.activity.exists('GetInstrument'))
                     finally:
                         gui.destroy()
             finally:

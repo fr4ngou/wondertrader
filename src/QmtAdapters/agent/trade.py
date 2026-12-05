@@ -104,12 +104,11 @@ class TradingSource(Source):
         self.report_limit = profile.get('max_trade_reports', 4096)
         require(type(self.report_limit) is int and self.report_limit > 0)
         if self.binding:
-            self.binding = validate_trade_binding(self.binding)
+            self.binding = validate_trade_binding(self.binding, allow_simulation=True)
             context.set_account(self.binding['account_id'])
             if profile.get('writes_enabled') is True:
-                require('symbol_rules' in self.binding, 'FAILED_PRECONDITION')
                 self.kernel = TradingKernel(context, binding=self.binding, passorder=injected['passorder'],
-                                            cancel=injected['cancel'], writes_enabled=True)
+                                            cancel=injected['cancel'], writes_enabled=True, allow_simulation=True)
 
     def handlers(self):
         handlers = super().handlers()

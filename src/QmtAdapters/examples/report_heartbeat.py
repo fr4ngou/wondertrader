@@ -9,6 +9,7 @@ import grpc
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pair', required=True, type=Path)
+    parser.add_argument('--client-config', type=Path, help='实际使用的客户端连接 JSON，默认读取配对中的 client.json')
     parser.add_argument('--binding', required=True)
     args = parser.parse_args()
     pair = args.pair.resolve(strict=True)
@@ -16,7 +17,7 @@ def main():
     from qmt.proxy.v1 import reports_pb2 as reports
     from sdk.python_client import Client
 
-    client = Client(pair / 'client.json')
+    client = Client(args.client_config or pair / 'client.json')
     request = reports.WatchTradeReportsRequest(binding_id=args.binding, initial=reports.REPLAY_START_EARLIEST_RETAINED)
     events = 0
     heartbeats = 0

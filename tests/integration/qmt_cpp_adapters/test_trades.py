@@ -18,6 +18,7 @@ sys.path.insert(0,generated.name)
 
 from proxy.services import Services
 from proxy.account_evidence import collect
+from proxy import trade_mode
 from proxy.trades import TradeServices
 from qmt.proxy.v1 import accounts_pb2 as acct, orders_pb2 as orders, reports_pb2 as reports
 from shm.channel import SourceError
@@ -99,6 +100,7 @@ class TradeTest(unittest.TestCase):
                                page_ttl_seconds=60,max_page_tokens=4,rpc_timeout_seconds=3,channel={'profile':self.cfg}))
         self.service.client = dict(bindings=['fixture'],client_id='test-client',writes_enabled=True)
         self.service.init_trades(self.tmp.name)
+        trade_mode.change(Path(self.tmp.name), 'fake', False, True)
 
     def tearDown(self):
         self.service.close_trades()
@@ -264,12 +266,47 @@ class TradeTest(unittest.TestCase):
         self.assertFalse(receipt.cancel_signal_sent)
         self.assertEqual(self.calls[-1][1][0:3],('broker-1','example','STOCK'))
 
+    def test_reused_legacy_pair_keeps_frozen_limits(self):
+        for code,quantity,price in [('159919.SZ',100,'2.1'),('510300.SH',99,'2.1'),('510300.SH',100,'2.1001')]:
+            request = self.order_req()
+            request.instrument.stock_code,request.quantity,request.limit_price = code,quantity,price
+            self.assertEqual(self.service.PlaceLimitOrder(request,self.ctx).phase,orders.COMMAND_PHASE_NOT_CALLED)
+        self.assertEqual(self.calls, [])
+
+    def test_account_scope_without_symbol_rules_obeys_global_mode(self):
+        binding = dict(self.cfg['trade_binding'], schema_version='qmt.trade-binding.v2')
+        del binding['symbol_rules']
+        self.cfg['trade_binding'] = binding
+        self.source = agent['TradingSource'](self.ctx, self.cfg, dict(
+            passorder=self.place, cancel=self.cancel, get_trade_detail_data=lambda acc,typ,kind:self.rows[kind]))
+        trade_mode.change(Path(self.tmp.name), 'fake', True, False)
+        request = self.order_req()
+        request.instrument.stock_code = '159919.SZ'
+        with self.assertRaisesRegex(SourceError, 'PERMISSION_DENIED'):
+            self.service.PlaceLimitOrder(request,self.ctx)
+        self.assertEqual(self.calls, [])
+        trade_mode.change(Path(self.tmp.name), 'fake', False, True)
+        self.assertEqual(self.service.PlaceLimitOrder(request,self.ctx).phase, 4)
+        self.assertEqual(self.calls[0][1][2:4], ('example', '159919.SZ'))
+        self.order.update(m_strInstrumentID='159919', m_strExchangeID='SZ')
+        cancel = orders.CancelOrderRequest(original_command_id=request.key.command_id,
+            broker_order_id='broker-1', expires_at_ms=request.expires_at_ms)
+        cancel.key.binding_id, cancel.key.command_id = 'fixture', str(uuid.uuid4())
+        trade_mode.change(Path(self.tmp.name), 'fake', True, False)
+        with self.assertRaisesRegex(SourceError, 'PERMISSION_DENIED'):
+            self.service.CancelOrder(cancel,self.ctx)
+        trade_mode.change(Path(self.tmp.name), 'fake', False, True)
+        self.assertEqual(self.service.CancelOrder(cancel,self.ctx).phase, 4)
+        self.assertEqual([name for name,_ in self.calls], ['place','cancel'])
+
     def test_writes_optin_expiry_unknown_and_reconciliation(self):
         req = self.order_req()
-        self.service.client['writes_enabled'] = False
+        self.service.client['writes_enabled'] = True
+        trade_mode.change(Path(self.tmp.name), 'fake', True, False)
         with self.assertRaisesRegex(SourceError,'PERMISSION_DENIED'):
             self.service.PlaceLimitOrder(req,self.ctx)
-        self.service.client['writes_enabled'] = True
+        trade_mode.change(Path(self.tmp.name), 'fake', False, True)
+        self.service.client['writes_enabled'] = False  # 客户端旧写入位不决定实例模式。
         expired = self.order_req()
         expired.expires_at_ms = 1
         self.assertEqual(self.service.PlaceLimitOrder(expired,self.ctx).phase,3)

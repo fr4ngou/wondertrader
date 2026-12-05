@@ -13,6 +13,7 @@ from guanheng_qmt_shm_agent.builtin_shm import (
     HEADER_BYTES, PIPELINED_PROFILE_SCHEMA, PROFILE_SCHEMA, mapped_sizes,
 )
 
+from proxy.trade_mode import WRITE_OPERATIONS
 from proxy.generate import generate
 from proxy.manifest import build_manifest
 from proxy.identity import address, credentials
@@ -83,11 +84,14 @@ def main():
     bindings = []
     if profile.get('trade_binding'):
         from guanheng_qmt_shm_agent.trading_contract import validate_trade_binding
-        binding = validate_trade_binding(profile['trade_binding'])
+        binding = validate_trade_binding(profile['trade_binding'], allow_simulation=True)
+        if 'symbol_rules' in binding:
+            p.error('旧配置包含逐证券限制。请沿用原配对，或在管理器中按账户生成新配对。')
         bindings.append(binding['binding_id'])
         sources.extend(('account_currency.py', 'trade.py'))
         injected.append('get_trade_detail_data')
         if profile.get('writes_enabled') is True:
+            profile['operations'] = list(dict.fromkeys(profile['operations'] + list(WRITE_OPERATIONS)))
             injected.extend(('passorder', 'cancel'))
         callbacks.extend(('order_callback', 'deal_callback', 'orderError_callback'))
     sources.append('entry.py')
@@ -112,7 +116,7 @@ def main():
         reconnect_grace=120,heartbeat_seconds=5,quote_poll_seconds=.15,trade_report_poll_seconds=.15,
         quote_retention_batches=512,quote_poll_count=128,
         max_page_tokens=256,page_ttl_seconds=300,page_size=512,
-        clients={fingerprint:dict(client_id=client_id,bindings=bindings,writes_enabled=profile.get('writes_enabled') is True,download='PrepareHistory' in profile['operations'])}))
+        clients={fingerprint:dict(client_id=client_id,bindings=bindings,writes_enabled=False,download='PrepareHistory' in profile['operations'])}))
     if generate(generated/'sdk') != 0:
         raise RuntimeError('failed to generate SDK')
     save('pair.json',build_manifest(generated, info['runtime_sha256']))

@@ -11,7 +11,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 ADAPTER = Path('src/QmtAdapters')
 DIST = ADAPTER / 'distribution'
 ARCHIVE = 'QmtProxyManager-win-x64.zip'
-MANAGER_MODULES = ('autostart.py', 'desktop.py', 'install.py', 'network.py', 'runtime.py', 'setup.py')
+MANAGER_MODULES = ('appearance.py', 'autostart.py', 'capabilities.py', 'configuration.py', 'onboarding.py', 'desktop.py', 'install.py', 'network.py', 'runtime.py', 'setup.py')
 CONNECTORS = ('connectors/qmt_shm/host/guanheng_qmt_shm',
               'connectors/qmt_shm/agent/guanheng_qmt_shm_agent')
 
@@ -32,7 +32,7 @@ def release_sources(root):
             raise ValueError(f'缺少发行源码 {prefix}')
         paths.extend(files)
     paths.extend(ADAPTER/'manager'/name for name in MANAGER_MODULES)
-    paths.extend((ADAPTER/'proxy/activity.py', ADAPTER/'shm/logon.py'))
+    paths.extend((ADAPTER/'proxy/activity.py', ADAPTER/'proxy/trade_mode.py', ADAPTER/'shm/logon.py'))
     names = subprocess.check_output(['git', 'ls-files', '-z', '--', 'proto/qmt/proxy/v1',
                                      *(ADAPTER / area for area in ('proxy', 'agent', 'shm'))], cwd=root)
     paths.extend(Path(name) for name in os.fsdecode(names).split('\0')

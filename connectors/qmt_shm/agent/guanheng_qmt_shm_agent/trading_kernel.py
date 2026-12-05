@@ -34,14 +34,14 @@ class TradingKernel(object):
     request_close 关闭后续准入，已经进入执行的调用仍由其原 D 收尾。
     """
     def __init__(self, context, *, binding, passorder, cancel,
-                 writes_enabled=False, clock=monotonic, reserve_call=None, release_call=None):
+                 writes_enabled=False, clock=monotonic, reserve_call=None, release_call=None, allow_simulation=False):
         if type(writes_enabled) is not bool or not all(
                 callable(item) for item in (passorder, cancel, clock)):
             _fail('invalid_configuration')
         if not ((reserve_call is None and release_call is None)
                 or (callable(reserve_call) and callable(release_call))):
             _fail('invalid_configuration')
-        self._binding = validate_trade_binding(binding)
+        self._binding = validate_trade_binding(binding, allow_simulation=allow_simulation)
         self._context = context
         self._passorder, self._cancel, self._clock = passorder, cancel, clock
         self._reserve_call, self._release_call = reserve_call, release_call

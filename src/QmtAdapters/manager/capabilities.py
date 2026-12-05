@@ -1,0 +1,113 @@
+"""Windows 管理器的配对能力编辑器。草稿只在内存中存在，提交时生成新的配对输入。"""
+from functools import lru_cache
+import copy
+import json
+import tkinter as tk
+from tkinter import ttk
+
+from guanheng_qmt_shm_agent.trading_contract import TradingKernelError, validate_trade_binding
+from proxy.trade_mode import WRITE_OPERATIONS
+from .setup import ADAPTER, BASE_PROFILE
+
+MARKET = {'GetSnapshot': '行情快照', 'SetSymbols': '订阅证券', 'PollQuotes': '读取推送',
+          'QueryBars': '历史 K 线', 'QueryTicks': '历史 Tick', 'QueryAdjustmentFactors': '复权因子',
+          'GetInstrument': '证券资料', 'GetTradingDays': '交易日历'}
+PERIODS = {'1m': '1 分钟', '5m': '5 分钟', '1d': '日线'}
+
+
+@lru_cache(maxsize=1)
+def _account_template():
+    """编辑时重复引用包内的公开账户模板。"""
+    return json.loads((ADAPTER/'proxy/account-reports.readonly.example.json').read_bytes())
+
+
+def compose(base, market, periods, account, environment):
+    """保留配对的行情口径和私有参数；新实例重新绑定登录会话及运行时读写开关。"""
+    value = copy.deepcopy(base)
+    value.pop('interactive_user_sid', None)
+    if periods and 'QueryBars' not in market:
+        raise ValueError('历史补数需要勾选「历史 K 线」。')
+    if 'QueryBars' in market and 'GetTradingDays' not in market:
+        raise ValueError('查询历史 K 线需要勾选「交易日历」。')
+    if ('SetSymbols' in market) != ('PollQuotes' in market):
+        raise ValueError('行情订阅需要同时选择「订阅证券」和「读取推送」。')
+    if 'SetSymbols' in market and 'GetSnapshot' not in market:
+        raise ValueError('订阅开始时需要发送基线快照，请勾选「行情快照」。')
+    template = _account_template()
+    operations = set(value['operations']) - MARKET.keys() - {'PrepareHistory'} - set(WRITE_OPERATIONS)
+    operations.update(market)
+    value['download_periods'] = list(periods)
+    if periods:
+        operations.add('PrepareHistory')
+    old_binding = value.pop('trade_binding', None)
+    old_currency = value.pop('account_binding', None)
+    value['writes_enabled'] = False
+    if account:
+        binding = dict(old_binding or template['trade_binding'], account_id=account, account_environment=environment)
+        binding.pop('symbol_rules', None)
+        binding['schema_version'] = 'qmt.trade-binding.v2'
+        operations.update(WRITE_OPERATIONS)
+        value['writes_enabled'] = True
+        try:
+            value['trade_binding'] = validate_trade_binding(binding, allow_simulation=True)
+        except TradingKernelError as exc:
+            raise ValueError('请核对资金账号及账户绑定配置。') from exc
+        if not old_binding:
+            operations.update(template['operations'])
+        if old_currency or not old_binding:
+            value['account_binding'] = dict(old_currency or template['account_binding'],
+                                            account_id=account, account_environment=environment)
+    else:
+        operations.difference_update(template['operations'])
+    value['operations'] = sorted(operations)
+    return value
+
+
+class CapabilityEditor:
+    def __init__(self, page, switch_images):
+        self.page = page
+        self.source = ttk.Label(page, style='Section.TLabel')
+        self.source.pack(anchor='w')
+        market = ttk.LabelFrame(page, text='行情与历史', padding=6)
+        market.pack(fill='x', pady=5)
+        self.market = {}
+        for i, (key, title) in enumerate(MARKET.items()):
+            var = tk.BooleanVar(master=page)
+            ttk.Checkbutton(market, text=title, variable=var).grid(row=i//4, column=i%4, sticky='w', padx=8)
+            self.market[key] = var
+        downloads = ttk.Frame(page)
+        downloads.pack(fill='x')
+        ttk.Label(downloads, text='允许缺 K 线时下载').pack(side='left', padx=(0,8))
+        self.periods = {}
+        for key, title in PERIODS.items():
+            var = tk.BooleanVar(master=page)
+            ttk.Checkbutton(downloads, text=title, variable=var).pack(side='left')
+            self.periods[key] = var
+        account = ttk.LabelFrame(page, text='资金、持仓、委托与成交回报', padding=7)
+        account.pack(fill='x', pady=6)
+        ttk.Label(account, text='股票资金账号').pack(side='left')
+        self.account = tk.StringVar(master=page)
+        ttk.Entry(account, textvariable=self.account, width=22, show='•').pack(side='left', padx=8)
+        self.environment = tk.StringVar(master=page)
+        self.env_text = tk.StringVar(master=page)
+        self.environment.trace_add('write', lambda *_: self.env_text.set('实盘' if self.environment.get() == 'live' else '仿真盘'))
+        ttk.Checkbutton(account, textvariable=self.env_text, variable=self.environment, onvalue='live',
+                        offvalue='simulation', image=switch_images, compound='left', style='TButton').pack(side='left')
+
+    def load(self, profile=None):
+        self.from_pair = profile is not None
+        self.base = profile if profile is not None else json.loads(BASE_PROFILE.read_bytes())
+        self.source.configure(text='当前实例的能力 · 编辑后生成新配对' if profile is not None else '新实例能力')
+        ops = self.base['operations']
+        for key, var in self.market.items():
+            var.set(key in ops)
+        for key, var in self.periods.items():
+            var.set('PrepareHistory' in ops and key in self.base.get('download_periods', []))
+        binding = self.base.get('trade_binding') or {}
+        self.account.set(binding.get('account_id', ''))
+        self.environment.set(binding.get('account_environment', 'simulation'))
+
+    def snapshot(self):
+        return compose(self.base, [k for k,v in self.market.items() if v.get()],
+                       [k for k,v in self.periods.items() if v.get()], self.account.get().strip(),
+                       self.environment.get())

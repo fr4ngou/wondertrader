@@ -16,6 +16,7 @@ from google.protobuf.json_format import ParseDict
 from qmt.proxy.v1 import accounts_pb2 as acct
 from qmt.proxy.v1 import orders_pb2 as orders
 from qmt.proxy.v1 import reports_pb2 as reports
+from proxy import trade_mode
 from proxy.polling import AdaptivePoll
 from proxy.services import check, rpc
 from shm.channel import SourceError, SourceNotDispatched
@@ -103,6 +104,7 @@ class TradeServices:
             """)
         # 单个运行中的 Proxy 独占配对的 SHM。上次未完成的派发可能已经到达柜台。
         with self.trade_db:
+            trade_mode.initialize(self.trade_db)
             # 老配对数据库没有业务号索引；旧记录保留，重开同一业务号不会新派单。
             if self.trade_db.execute('PRAGMA user_version').fetchone()[0] == 0:
                 for row in self.trade_db.execute('SELECT * FROM commands ORDER BY rowid'):
@@ -257,12 +259,13 @@ class TradeServices:
         encoded = encode(payload)
         owner = principal['client_id']
         with self.trade_lock, self.trade_db:
+            self.trade_db.execute('BEGIN IMMEDIATE')
             record = self._record(key)
             if record:
                 check(record['owner'] == owner and record['payload'] == encoded, 'ALREADY_EXISTS')
                 return self._receipt(key, record)
             self.authorize(principal, binding, op)
-            check(principal.get('writes_enabled') is True and self.trade_profile.get('writes_enabled') is True,
+            check(not trade_mode.unavailable_reason(self.trade_profile) and trade_mode.enabled(self.trade_db, self.cfg['source_id']),
                  'PERMISSION_DENIED')
             if op == 'CancelOrder':
                 old = self.trade_db.execute('SELECT * FROM commands WHERE binding=? AND id=?',

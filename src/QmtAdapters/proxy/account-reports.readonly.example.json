@@ -3,11 +3,11 @@
   "writes_enabled": false,
   "trade_binding": {
     "schema_version": "qmt.trade-binding.v2",
-    "binding_id": "account-read-demo",
+    "binding_id": "stock-account",
     "account_id": "<ACCOUNT_ID>",
     "account_type": "stock",
     "account_environment": "live",
-    "strategy_name": "account-read-demo",
+    "strategy_name": "stock-account",
     "max_commands": 32
   },
   "account_binding": {
