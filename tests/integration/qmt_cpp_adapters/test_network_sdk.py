@@ -1,6 +1,7 @@
 """两个独立实例使用自己的证书、意图库，跨真实 gRPC/TLS 验证重放及仅关闭本方。"""
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -8,6 +9,9 @@ import time
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import grpc
 
@@ -18,7 +22,7 @@ from proxy.generate import generate
 generated = tempfile.TemporaryDirectory()
 assert generate(Path(generated.name)) == 0
 sys.path.insert(0,generated.name)
-from proxy.identity import activate, initialize, issue
+from proxy.identity import activate, audit_events, initialize, issue, list_clients, registered, revoke
 from proxy.identity import credentials
 from proxy.market import MarketServices
 from proxy.services import Services
@@ -141,6 +145,9 @@ class TestNetwork(unittest.TestCase):
             self.assertEqual(len(set(requests)),1)
             csr = requests[0]
             old = local/'initial.pem'
+            with self.assertRaisesRegex(ValueError,'CSR changed'):
+                issue(pair,csr,old,expected_csr_sha256='0'*64)
+            self.assertFalse(old.exists())
             identity = issue(pair,csr,old)
             with self.assertRaisesRegex(ValueError,'exceeds'):
                 issue(pair,csr,base/'bad.pem',download=True)
@@ -157,6 +164,100 @@ class TestNetwork(unittest.TestCase):
             issue(pair,csr2,new/'new.pem',rotate=True)
             self.assertIsNone(registered(pair,oldfp))
             self.assertEqual(activate(new,new/'new.pem',pair/'ca.pem','localhost',1234),(new/'client.json').resolve())
+
+    def test_certificate_inventory_revocation_and_audit_transactions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pair = Path(temp)
+            ident = str(uuid.uuid4())
+            local_fp = credentials(lambda n,b: (pair/n).write_bytes(b), ident)
+            rights = dict(client_id=ident, bindings=['paper'], download=False, writes_enabled=False)
+            cfg = dict(clients={local_fp:rights}, channel=dict(profile=dict(operations=['GetSnapshot'])))
+            (pair/'proxy.json').write_text(json.dumps(cfg))
+            self.assertEqual(registered(pair,local_fp,rights), rights)
+            self.assertTrue(list_clients(pair)[0]['local'])
+            self.assertEqual(audit_events(pair), [])
+            requester = pair/'remote'
+            csr = initialize(requester)
+            cert = requester/'granted.pem'
+            remote = issue(pair,csr,cert)
+            issue(pair,csr,cert)
+            rows = {row['client_id']:row for row in list_clients(pair)}
+            remote_fp = rows[remote]['fingerprint']
+            self.assertFalse(rows[remote]['local'])
+            self.assertTrue(rows[remote]['expires_at'].endswith('+00:00'))
+            self.assertEqual(rows[ident]['bindings'], ['paper'])
+            renewed = pair/'renewed'
+            new_csr = initialize(renewed,reuse_id=remote)
+            with self.assertRaises(FileExistsError):
+                issue(pair,new_csr,cert,rotate=True)
+            self.assertEqual([r['action'] for r in audit_events(pair)], ['issue'])
+            with self.assertRaisesRegex(ValueError,'changed'):
+                issue(pair,new_csr,renewed/'issued.pem',rotate=True,expected_fingerprint=local_fp)
+            issue(pair,new_csr,renewed/'issued.pem',rotate=True,expected_fingerprint=remote_fp)
+            with self.assertRaisesRegex(ValueError,'changed'):
+                issue(pair,new_csr,renewed/'stale.pem',rotate=True,expected_fingerprint=remote_fp)
+            with self.assertRaisesRegex(ValueError,'changed'):
+                revoke(pair,remote,remote_fp)
+            with self.assertRaisesRegex(ValueError,'explicit revocation'):
+                revoke(pair,ident,local_fp)
+            revoke(pair,ident,local_fp,allow_paired=True)
+            revoke(pair,ident,local_fp,allow_paired=True)
+            self.assertIsNone(registered(pair,local_fp,rights))
+            self.assertIsNone(registered(pair,remote_fp))
+            latest = audit_events(pair,limit=1)
+            self.assertEqual(latest[0]['action'],'revoke')
+            self.assertTrue(latest[0]['actor'])
+            self.assertEqual([r['action'] for r in audit_events(pair,before=latest[0]['id'])], ['rotate','issue'])
+            rows = {r['client_id']:r for r in list_clients(pair)}
+            self.assertTrue(rows[ident]['revoked'])
+            self.assertEqual(registered(pair,rows[remote]['fingerprint'])['client_id'],remote)
+
+    def test_issuer_expiry_limits_certificate_lifetime_and_established_channel(self):
+        from cryptography import x509
+        from proxy.identity import PEM, certificate, common_name, key_pem, private_key
+        with tempfile.TemporaryDirectory() as tmp:
+            pair = Path(tmp)
+            ident = str(uuid.uuid4())
+            fingerprint = credentials(lambda name,data:(pair/name).write_bytes(data),ident)
+            ca_key = private_key()
+            name = common_name('fixture CA')
+            limit = datetime.now(timezone.utc) + timedelta(hours=2)
+            ca = certificate(name,ca_key.public_key(),name,ca_key,issuer_expires=limit)
+            (pair/'ca.pem').write_bytes(ca.public_bytes(PEM))
+            (pair/'ca.key').write_bytes(key_pem(ca_key))
+            cfg = dict(channel={'profile':{'operations':[]}},clients={fingerprint:{'client_id':ident}},
+                       max_page_tokens=2,page_ttl_seconds=1,workers=1)
+            (pair/'proxy.json').write_text(json.dumps(cfg))
+            cert = pair/'remote.pem'
+            issue(pair,initialize(pair/'client'),cert)
+            self.assertEqual(x509.load_pem_x509_certificate(cert.read_bytes()).not_valid_after_utc,ca.not_valid_after_utc)
+            self.assertTrue(all(row['expires_at']==ca.not_valid_after_utc.isoformat() for row in list_clients(pair)))
+            context = SimpleNamespace(auth_context=lambda:{'x509_pem_cert':[cert.read_bytes()]})
+            service = Services(Source(),cfg)
+            service.pair_directory = pair
+            self.assertTrue(service.principal(context))
+            with patch('proxy.services.time.time',return_value=limit.timestamp()+1):
+                with self.assertRaisesRegex(Exception,'UNAUTHENTICATED'):
+                    service.principal(context)
+            with self.assertRaisesRegex(ValueError,'CA has expired'):
+                certificate(name,ca_key.public_key(),name,ca_key,issuer_expires=limit-timedelta(days=1))
+
+    def test_legacy_registry_keeps_existing_grant_and_starts_audit_at_first_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pair = Path(tmp)
+            credentials(lambda n,b:(pair/n).write_bytes(b),str(uuid.uuid4()))
+            (pair/'proxy.json').write_text(json.dumps(dict(channel={'profile':{'operations':[]}},clients={})))
+            client = pair/'legacy'
+            issue(pair,initialize(client),client/'cert.pem')
+            with sqlite3.connect(pair/'client-registry.sqlite3') as db:
+                db.execute('DROP TABLE client_audit')
+            db.close()
+            row, = list_clients(pair)
+            self.assertEqual(audit_events(pair),[])
+            self.assertIsNotNone(registered(pair,row['fingerprint']))
+            revoke(pair,row['client_id'],row['fingerprint'])
+            self.assertIsNone(registered(pair,row['fingerprint']))
+            self.assertEqual([event['action'] for event in audit_events(pair)],['revoke'])
 
     def test_separate_clients_snapshot_resume_expiry_and_close(self):
         with tempfile.TemporaryDirectory() as name:
@@ -248,6 +349,8 @@ class TestNetwork(unittest.TestCase):
                     subscription_id=live,client_id=first.identity,revision=1))
                 frames = first.market.WatchTicks(request, timeout=4)
                 self.assertTrue(next(frames).batch.snapshot_complete)
+                self.assertGreaterEqual(service.activity.snapshot()['clients'][first.identity]['active_streams'],1)
+                self.assertNotIn('WatchTicks',service.activity.snapshot()['last_success_ms'])
                 fresh = root/'rotated-live'
                 replacement = initialize(fresh,reuse_id=first.identity)
                 issue(pair,replacement,fresh/'issued.pem',rotate=True)
@@ -255,6 +358,19 @@ class TestNetwork(unittest.TestCase):
                     for frame in frames:
                         self.assertTrue(frame.HasField('heartbeat'))
                 self.assertEqual(denied.exception.code(),grpc.StatusCode.PERMISSION_DENIED)
+                # 独立已登记的客户端仍能订阅；撤销在存续流上按帧重新鉴权。
+                live = second.subscribe(['510300.SH'])
+                request.subscription.subscription_id = live
+                request.subscription.client_id = second.identity
+                frames = second.market.WatchTicks(request,timeout=4)
+                self.assertTrue(next(frames).batch.snapshot_complete)
+                selected = next(r for r in list_clients(pair) if r['client_id']==second.identity)
+                revoke(pair,second.identity,selected['fingerprint'])
+                with self.assertRaises(grpc.RpcError) as denied:
+                    for frame in frames:
+                        self.assertTrue(frame.HasField('heartbeat'))
+                self.assertEqual(denied.exception.code(),grpc.StatusCode.PERMISSION_DENIED)
+                self.assertEqual(service.activity.snapshot()['clients'][second.identity]['active_streams'],0)
             finally:
                 for client in clients:
                     client.close()

@@ -1,0 +1,75 @@
+"""管理器交付物必须能脱离工作树校验；失败的离线构建保留上一发行包。"""
+from hashlib import sha256
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from project_support import qmt_manager_build as builder
+
+spec = importlib.util.spec_from_file_location('release_launch', ROOT / builder.DIST / 'launch.py')
+launcher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(launcher)
+
+
+class ManagerBuildTests(unittest.TestCase):
+    def test_source_allowlist_covers_offline_setup_and_never_packs_instances(self):
+        files = builder.release_sources(ROOT)
+        expected = {'launch.py', 'Start-QmtManager.cmd', 'src/QmtAdapters/manager/desktop.py',
+                    'src/QmtAdapters/proxy/pair.py', 'src/QmtAdapters/proxy/activity.py',
+                    'proto/qmt/proxy/v1/history.proto', 'scripts/qmt_sdk_manifest.py',
+                    'connectors/qmt_shm/host/guanheng_qmt_shm/memory_runtime.py'}
+        self.assertFalse(expected.difference(files))
+        license_data = files['src/QmtAdapters/distribution/CPYTHON-3.6.8-LICENSE.txt'].read_bytes()
+        self.assertEqual(sha256(license_data).hexdigest(),
+                         'b9a6d9320b8f2693e8d41e496ce56caadacaddcca9be2a64a61749278f425cf2')
+        for name in files:
+            self.assertNotIn('.qmt-runtime', name)
+            self.assertNotIn(Path(name).suffix, ('.key', '.pem', '.db'))
+            self.assertNotEqual(Path(name).name, 'strategy.py')
+            if Path(name).suffix == '.json':
+                self.assertTrue(name.endswith('.example.json'))
+
+    def test_offline_build_failure_preserves_previous_archive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            archive = output / builder.ARCHIVE
+            archive.write_bytes(b'prior release')
+            failure = subprocess.CalledProcessError(1, ['pip'])
+            with patch.object(subprocess, 'run', side_effect=failure) as install, \
+                    patch.object(builder, 'release_sources', return_value={}), \
+                    self.assertRaises(subprocess.CalledProcessError):
+                builder.build(ROOT, output, output)
+            self.assertIn('--no-index', install.call_args.args[0])
+            self.assertIn('--require-hashes', install.call_args.args[0])
+            self.assertEqual(list(output.iterdir()), [archive])
+            self.assertEqual(archive.read_bytes(), b'prior release')
+
+    def test_runtime_integrity_rejects_modified_or_external_payload(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            package = root / 'package'
+            package.mkdir()
+            source = package / 'module.py'
+            source.write_bytes(b'pass')
+            digest = sha256(source.read_bytes()).hexdigest()
+            manifest = package / 'SHA256.json'
+            manifest.write_text(json.dumps({'module.py': digest}), encoding='ascii')
+            self.assertEqual(launcher.verify(package), package / builder.DIST / 'windows-cp312.lock')
+            source.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, '校验失败'):
+                launcher.verify(package)
+            (root/'external.py').write_bytes(b'pass')
+            manifest.write_text(json.dumps({'../external.py': digest}), encoding='ascii')
+            with self.assertRaisesRegex(ValueError, '校验失败'):
+                launcher.verify(package)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import sys
+import subprocess
 from urllib.parse import unquote, urlsplit
 
 from project_support.skills import check_skills, migrate, record
@@ -115,11 +116,19 @@ def main(root: Path = ROOT) -> int:
     start = commands.add_parser("start")
     start.add_argument("--full", action="store_true", help="显式读取完整导航及当前工作历史")
     commands.add_parser("check")
+    products = commands.add_parser("build").add_subparsers(dest="product", required=True)
+    manager = products.add_parser("qmt-proxy-manager", help="构建 Windows x64 离线部署包")
+    manager.add_argument("--output", type=Path, default=root / "build/qmt-proxy-manager")
+    manager.add_argument("--wheelhouse", type=Path, help="从本地 wheel 目录离线构建")
     skills = commands.add_parser("skills").add_subparsers(dest="action", required=True)
     skills.add_parser("migrate")
     skills.add_parser("record").add_argument("--sources", type=Path, required=True)
     args = parser.parse_args()
     try:
+        if args.command == "build":
+            from project_support.qmt_manager_build import build
+            print(build(root, args.output, args.wheelhouse))
+            return 0
         if args.command == "start":
             for relative in ("docs/README.md", "docs/roadmap/NOW.md"):
                 text = start_document(root / relative, full=args.full, current=relative.endswith("NOW.md"))
@@ -133,7 +142,7 @@ def main(root: Path = ROOT) -> int:
         print("FAILED\n" + "\n".join(errors) if errors else "PASS: local document navigation and skill manifest integrity")
         print("Scope excludes application build, runtime, UI acceptance and publishing.")
         return int(bool(errors))
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 1
 

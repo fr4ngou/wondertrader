@@ -82,10 +82,13 @@ export default function OperationsWorkspace() {
       {instance.state === 'unavailable' ? <p role="alert">{instance.reason}{retained ? '以下保留上次成功结果和原发布时间；当前运行状态未知。' : ''}</p> : null}
       {published ? <><ul className="runtime-component-list">{published.components.map(item => <li key={item.name}>
         <div>{item.display_name}{item.data?.basis_date ? <small>数据交易日 {item.data.basis_date}</small> : null}
+          {item.activity ? <small>活动订阅流 {item.activity.active_streams}</small> : null}
           {item.name === 'execution' ? <small className="execution-control">WT 下单开关：{orderSwitchText(item.execution_control,
             runtime.isError || instance.state === 'unavailable', published.state !== 'ready' || item.state !== 'ready')}</small> : null}</div>
         <StatusBadge state={item.state} label={item.label} />
-        {item.issue || item.data || item.name === 'execution' ? <details className="compact-details"><summary>查看详情</summary><IssueDetail issue={item.issue} />
+        {item.issue || item.data || item.activity || item.name === 'execution' ? <details className="compact-details"><summary>查看详情</summary><IssueDetail issue={item.issue} />
+          {item.activity ? (item.activity.reads.length ? <ul>{item.activity.reads.map(read =>
+            <li key={read.operation}>{read.label}最近成功 · {time(read.at)}</li>)}</ul> : <p>本次启动后尚无成功的业务读取记录。</p>) : null}
           {item.data ? <p>{item.data.label}{item.data.ready === null ? ' · 数据状态未知' : item.data.ready ? ' · 保留最近发布数据' : ' · 尚未发布策略数据'}
             {item.data.published_at ? ` · ${time(item.data.published_at)}` : ''}</p> : null}
           {item.name === 'execution' ? <p>下单开关显示本代执行配置；实际委托由策略信号、账户权限和交易风控共同决定。</p> : null}</details> : null}

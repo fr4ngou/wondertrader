@@ -1,8 +1,6 @@
 """生成新 Proxy 实例的独立 SHM、私有策略和本机历史客户端证书。"""
 import argparse
-import ctypes
 import json
-import os
 import secrets
 import uuid
 from pathlib import Path
@@ -45,6 +43,7 @@ def main():
     p.add_argument('--port', type=int, default=18443)
     p.add_argument('--listen-host', default='127.0.0.1', help='服务端监听地址')
     p.add_argument('--server-name', default='localhost', help='远端 SDK 使用的 DNS 名或 IP，写入证书 SAN')
+    p.add_argument('--interactive-logon', action='store_true', help='绑定当前 Windows 用户，每次在该用户当前交互会话中启动')
     args = p.parse_args()
     listen = address(args.listen_host, args.port)
     if args.listen_host not in ('127.0.0.1', '::1', 'localhost') and args.server_name in ('localhost','127.0.0.1','::1','0.0.0.0','::'):
@@ -58,13 +57,19 @@ def main():
         p.error("agent_tick_ms must be a positive integer")
     configured_account_currency(profile)
     generated = args.out.resolve()
-    session = ctypes.c_uint()
-    if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session)):
-        raise ctypes.WinError()
+    from guanheng_qmt_shm_agent.windows_security import current_session, current_user, libraries
+    kernel, security = libraries()
+    session_id = current_session(kernel)
+    if 'interactive_user_sid' in profile:
+        p.error('interactive_user_sid is assigned only by --interactive-logon')
+    if args.interactive_logon:
+        if not session_id:
+            p.error('interactive-logon pairing requires an interactive Windows session')
+        _, profile['interactive_user_sid'] = current_user(kernel, security)
     rid, client_id = str(uuid.uuid4()), str(uuid.uuid4())
     max_frame = 2097152
     try:
-        transport = shm_transport(profile, rid, session.value, max_frame)
+        transport = shm_transport(profile, rid, session_id, max_frame)
     except ValueError as exc:
         p.error(str(exc))
     roots = ('guanheng_qmt_shm_agent.source_connection', 'guanheng_qmt_shm_agent.transport',

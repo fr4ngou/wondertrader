@@ -21,6 +21,8 @@ export type WtRuntimeObservation = {
     name: string; display_name: string; pending: boolean; forced: boolean; data?: PublishedData | null
     /** 本代执行配置开关；旧发布者省略时按未知处理。 */
     execution_control?: ExecutionControl | null
+    /** 当前发布代已打开的行情/回报流计数及读 RPC 最近成功 UTC 时刻。 */
+    activity?: {active_streams: number; reads: {operation: string; label: string; at: string}[]} | null
   })[] }) | null
 }
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
@@ -42,6 +44,13 @@ function publishedData(v: unknown) {
   if (v.state !== 'available' || typeof v.ready !== 'boolean') return false
   return v.ready ? typeof v.basis_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.basis_date)
     && time(v.published_at) : v.basis_date === null && v.published_at === null
+}
+
+function proxyActivity(v: unknown) {
+  if (v == null) return true
+  return object(v) && typeof v.active_streams === 'number' && Number.isSafeInteger(v.active_streams)
+    && v.active_streams >= 0 && Array.isArray(v.reads) && v.reads.every(row =>
+      object(row) && typeof row.operation === 'string' && typeof row.label === 'string' && time(row.at))
 }
 
 function executionControl(v: unknown) {
@@ -66,7 +75,7 @@ export function validateWtRuntime(data: unknown): WtRuntimeObservation {
       if (!published(c) || typeof c.name !== 'string' || !/^[a-z][a-z0-9_-]*$/.test(c.name)
         || names.has(String(c.name)) || typeof c.display_name !== 'string'
         || typeof c.pending !== 'boolean' || typeof c.forced !== 'boolean' || !publishedData(c.data)
-        || !executionControl(c.execution_control)) throw error()
+        || !proxyActivity(c.activity) || !executionControl(c.execution_control)) throw error()
       names.add(String(c.name))
     }
   } else throw error()

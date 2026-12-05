@@ -10,9 +10,12 @@ from datetime import datetime, timedelta, timezone
 from functools import wraps
 
 import grpc
+from cryptography import x509
 from google.protobuf.json_format import ParseDict
 from qmt.proxy.v1 import history_pb2 as hist
 from qmt.proxy.v1 import reference_pb2 as ref
+from proxy.activity import Activity
+from proxy.identity import registered
 from shm.channel import SourceError, SourceQueueFull
 
 SH = timezone(timedelta(hours=8))
@@ -26,7 +29,10 @@ def rpc(fn):
     def run(self, req, ctx):
         try:
             principal = self.principal(ctx)
-            return fn(self, req, ctx, principal)
+            self.activity.record(principal['client_id'])
+            result = fn(self, req, ctx, principal)
+            self.activity.record(principal['client_id'], fn.__name__)
+            return result
         except SourceError as err:
             ctx.abort(getattr(grpc.StatusCode, err.code, grpc.StatusCode.UNKNOWN), err.code)
         except (ValueError, OverflowError):
@@ -91,6 +97,9 @@ class Pages:
 class Services:
     def __init__(self, channel, cfg):
         self.channel, self.cfg = channel, cfg
+        self.activity = Activity()
+        self.credential_expiry = {}  # 每个已登记 UUID 的当前证书截止；授权及撤销每次另查。
+        self.ca_expiry = None        # 本实例握手使用的配对 CA，运行代内固定。
         self.pages = Pages(cfg['max_page_tokens'], cfg['page_ttl_seconds'])
         self.prepare_locks = [threading.Lock() for _ in range(cfg['workers'])]
 
@@ -98,11 +107,20 @@ class Services:
         certs = ctx.auth_context().get('x509_pem_cert', ())
         check(len(certs) == 1, 'UNAUTHENTICATED')
         fp = hashlib.sha256(certs[0].strip()).hexdigest()
-        principal = self.cfg['clients'].get(fp)
-        if principal is None:
-            from proxy.identity import registered
-            principal = registered(getattr(self, 'pair_directory', None), fp)
+        pair = getattr(self, 'pair_directory', None)
+        principal = registered(pair, fp, self.cfg['clients'].get(fp))
         check(principal is not None, 'PERMISSION_DENIED')
+        # TLS 握手只检查建连瞬间；长流在每次授权时也要遵守证书链的有效期。
+        ident = principal['client_id']
+        cached = self.credential_expiry.get(ident)
+        if cached is None or cached[0] != fp:
+            deadline = x509.load_pem_x509_certificate(certs[0]).not_valid_after_utc.timestamp()
+            if pair is not None:
+                if self.ca_expiry is None:
+                    self.ca_expiry = x509.load_pem_x509_certificate((pair/'ca.pem').read_bytes()).not_valid_after_utc.timestamp()
+                deadline = min(deadline, self.ca_expiry)
+            cached = self.credential_expiry[ident] = (fp,deadline)
+        check(time.time() < cached[1], 'UNAUTHENTICATED')
         return principal
 
     def deadline(self, ctx):

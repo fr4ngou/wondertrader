@@ -221,3 +221,13 @@
 | [docs/specs/README.md](../../docs/specs/README.md) | 修改 | 将 QMT C++ 接入规格接入仓库现有规格索引。 | 文档导航检查。 |
 | [docs/specs/qmt-cpp-adapters.md](../../docs/specs/qmt-cpp-adapters.md) | 新增 | 约定 WT 接口、RPC 迅投映射、分钟数据路径、交易恢复规则和实时及回测历史可见窗口。 | 本机接口回归及真实终端的部分能力已验，逐项边界见上表。 |
 | [docs/modules/qmt-cpp-adapters-files.md](../../docs/modules/qmt-cpp-adapters-files.md) | 新增 | 按仓库路径索引本分支的改动、用途与验证范围，便于逐文件评审。 | 与 master 以来的全部差异及本次新增文件、相对链接逐项比对。 |
+
+## Windows Proxy 管理器增量
+
+| 入口或目录 | 职责 |
+|---|---|
+| [管理器入口](../../src/QmtAdapters/qmt_manager.py)及 [manager](../../src/QmtAdapters/manager/) | `desktop.py` 提供本机向导及状态页，`setup.py` 采集 SDK 与登记实例，`install.py` 核验、备份并安装 Agent 模型，`network.py` 保存地址与服务端证书，`runtime.py` 管理进程，`autostart.py` 管理当前用户的登录快捷方式。 |
+| [Proxy](../../src/QmtAdapters/proxy/)及 [SHM](../../src/QmtAdapters/shm/) | `pair.py`、`channel.py`、`logon.py` 对新配对绑定登录用户和活动会话；`server.py` 接进程收据；`identity.py` 承担证书登记和授权审计；`activity.py`、`services.py`、`market.py`、`trades.py` 和 `public_status.py` 提供活动采样及有限的公开汇总。 |
+| [构建入口](../../scripts/project.py)、[发行构建器](../../scripts/project_support/qmt_manager_build.py)及 [发行原件](../../src/QmtAdapters/distribution/) | 生成 Windows x64 离线 ZIP，提供启动脚本、依赖锁、许可证及启动自检。 |
+| [观衡状态读取](../../apps/guanheng/guanheng_app/wt_runtime_observation.py)及 [运维工作区](../../apps/guanheng/console/src/workspace/OperationsWorkspace.tsx) | 将当前进程的活动流总数和最近业务成功时间投影到系统状态页。 |
+| [适配器集成测试](../../tests/integration/qmt_cpp_adapters/)及 [构建测试](../../tests/tools/test_qmt_manager_build.py) | 覆盖安装冲突、进程代际、授权、离线包和 Windows 受管实例。 |

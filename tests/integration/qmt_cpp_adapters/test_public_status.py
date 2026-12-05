@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[3]
 ADAPTER = ROOT/'src/QmtAdapters'
 sys.path.insert(0,str(ADAPTER))
 from proxy import public_status as ps
+from proxy.activity import Activity, read_activity
 
 
 def read_status(root):
@@ -71,6 +72,32 @@ class PublicStateTests(unittest.TestCase):
             self.assertEqual(json.loads(Path(first['wt_status_file']).read_bytes())['state'],'closed')
         with self.assertLogs(level='WARNING'), self.publisher('wtpy_channel'):
             self.assertEqual(read_status(self.root)[0],second)
+
+    def test_activity_separates_private_clients_public_reads_and_idle_heartbeats(self):
+        pair = self.root.parent/'private'
+        pair.mkdir()
+        activity = Activity()
+        activity.record('private-client',stream_delta=1)
+        activity.record('private-client')  # 心跳不会生成任何实际行情的成功记录。
+        self.assertEqual(activity.snapshot()['last_success_ms'],{})
+        activity.record('private-client','QueryBars')
+        activity.record('private-client','PlaceLimitOrder')
+        observer = ps.ProxyStatus(SimpleNamespace(connection_status=lambda:(1,True,True)),
+                                  SimpleNamespace(activity=activity,pair_directory=pair,trade_worker=None))
+        with self.publisher() as pub:
+            pub.update('ready',{'qmt_proxy':'ready'})
+            pub.observe(observer)
+            snapshot = wait_state(self.root,lambda v:'activity' in v['components']['qmt_proxy'])
+            public = snapshot['components']['qmt_proxy']['activity']
+            self.assertEqual(public['active_streams'],1)
+            self.assertEqual(set(public['last_success_ms']),{'QueryBars'})
+            self.assertNotIn('private-client',repr(snapshot))
+            private = read_activity(pair)
+            self.assertEqual(private['control_id'],snapshot['control_id'])
+            self.assertEqual(private['pid'],snapshot['pid'])
+            self.assertEqual(private['clients']['private-client']['active_streams'],1)
+            activity.record('private-client',stream_delta=-1)
+            self.assertEqual(observer.activity(pub.control)['active_streams'],0)
 
     def test_private_overlap_and_publication_failure_isolation(self):
         private = self.root/'pair'

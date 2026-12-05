@@ -1,0 +1,343 @@
+"""同机 Proxy 进程的受管启停。实例归配对私有目录，窗口重开可继续读写控制收据。"""
+from contextlib import contextmanager
+import errno
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+import time
+from uuid import UUID, uuid4
+
+
+ENTRY = Path(__file__).resolve().parents[1] / 'qmt_proxy.py'
+
+
+def _regular(path):
+    """已有控制文件必须是本目录的普通文件；Windows 联接同样属于重解析点。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, 'st_file_attributes', 0) & 0x400:
+        raise ValueError('控制文件必须是实例目录中的普通文件')
+
+
+def _control_root(pair):
+    root = pair / '.manager'
+    root.mkdir(exist_ok=True, mode=0o700)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+        raise ValueError('控制目录必须位于本配对内')
+    return root
+
+
+@contextmanager
+def _lease(path):
+    """同一文件上的非阻塞独占锁；打开者退出即释放，包括异常退出。"""
+    _regular(path)
+    with path.open('a+b') as file:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise
+            yield False
+        else:
+            yield True
+
+
+def _owner_db(root, timeout):
+    # 单独的 SQLite 锁文件。状态读者可以同时取共享锁，不会互相误报为活动进程。
+    path = root / 'owner.sqlite3'
+    _regular(path)
+    return sqlite3.connect(path, timeout=timeout, isolation_level=None)
+
+
+def _busy(error):
+    code = getattr(error, 'sqlite_errorcode', None)
+    if code is None:  # Python 3.10 尚未提供 sqlite_errorcode。
+        return str(error) in ('database is locked', 'database table is locked')
+    return code & 0xff in (5, 6)
+
+
+def _load(path):
+    _regular(path)
+    try:
+        return json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return {}
+
+
+def _save(path, data):
+    _regular(path)
+    temp = path.with_name(str(uuid4()) + '.tmp')
+    try:
+        with temp.open('x', encoding='utf8') as file:
+            json.dump(data, file, ensure_ascii=True)
+        # Windows 普通读者短时持有未授删除共享的句柄；只重试这种替换冲突。
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                os.replace(temp, path)
+                return
+            except PermissionError as exc:
+                if getattr(exc, 'winerror', None) not in (5, 32, 33) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(.02)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _generation(value):
+    if not isinstance(value, str) or str(UUID(value)) != value:
+        raise ValueError('实例启动身份无效')
+    return value
+
+
+class ProxyOwner:
+    """serve 在接触 SHM 前持锁，完成 gRPC、回报及 SHM 清理后才交回所有权。"""
+
+    def __init__(self, pair, public_dir, generation=None):
+        self.root = _control_root(pair)                  # 当前私有配对所有的管理目录。
+        self.generation = _generation(generation) if generation else str(uuid4())  # 本次启动身份。
+        self.run = dict(generation=self.generation, pid=os.getpid(), state='starting',
+                        public_dir=str(Path(public_dir).resolve()) if public_dir else None)
+        self.receipt = self.root / 'process.json'        # 当前代实际状态；不携带凭据。
+        self.stop_request = self.root / ('stop-' + self.generation)
+        self.lock = None  # 本配对独占事务；进程异常退出由内核释放。
+
+    def __enter__(self):
+        self.lock = _owner_db(self.root, 1)
+        try:
+            # 短时等待只用于避开 UI 正在读取的状态；整个运行期独占本配对。
+            self.lock.execute('BEGIN EXCLUSIVE')
+            _save(self.receipt, self.run)
+        except BaseException as exc:
+            self.lock.close()
+            if isinstance(exc, sqlite3.OperationalError) and _busy(exc):
+                raise RuntimeError('此配对已由另一个 Proxy 持有') from exc
+            raise
+        return self
+
+    def publish(self, state, **fields):
+        self.run.update(state=state, **fields)
+        _save(self.receipt, self.run)
+
+    @contextmanager
+    def watch_stop(self, shutdown):
+        """独立等待私有关闭收据；启动中提交的关闭请求也归原代处理。"""
+        end = threading.Event()
+
+        def watch():
+            while not end.is_set():
+                if self.stop_request.is_file():
+                    try:
+                        self.publish('stopping')
+                    finally:
+                        shutdown()
+                    return
+                end.wait(.5)
+
+        thread = threading.Thread(target=watch, name='proxy-stop-receipt', daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            end.set()
+            thread.join()
+
+    def __exit__(self, exc_type, exc, trace):
+        try:
+            state = 'faulted' if exc_type and exc_type is not KeyboardInterrupt else 'closed'
+            self.publish(state, error=exc_type.__name__ if state == 'faulted' else None)
+            self.stop_request.unlink(missing_ok=True)
+        finally:
+            self.lock.close()
+
+
+class ProxyRuntime:
+    """本机管理端只向持有本配对的具体进程代发送停止请求，从不凭 PID 结束进程。"""
+
+    def __init__(self, pair_directory, public_status_dir=None):
+        self.pair = Path(pair_directory).resolve(strict=True)
+        self.public_dir = (Path(public_status_dir).resolve() if public_status_dir is not None
+                           else self.pair.with_name(self.pair.name + '-status'))
+        if self.pair == self.public_dir or self.pair in self.public_dir.parents or self.public_dir in self.pair.parents:
+            raise ValueError('公开状态目录须与私有配对目录分开')
+        self.root = self.pair / '.manager'             # 生命周期与这一个配对绑定。
+        self.log_file = self.root / 'proxy.log'        # 只写本机私有目录。
+        self.last_child = None                        # 本窗口启动时可直接观察早退；其他窗口依赖实例锁。
+
+    def _snapshot(self):
+        file = self.root / 'process.json'
+        if not self.root.exists():
+            return False, {}
+        _control_root(self.pair)
+        probe = _owner_db(self.root, 0)
+        try:
+            probe.execute('BEGIN')
+            probe.execute('SELECT count(*) FROM sqlite_master').fetchone()
+            return False, _load(file)
+        except sqlite3.OperationalError as exc:
+            if not _busy(exc):
+                raise
+            return True, _load(file)
+        finally:
+            probe.close()
+
+    def status(self):
+        if self.last_child is not None and self.last_child.poll() is not None:
+            self.last_child = None
+        active, record = self._snapshot()
+        state = record.get('state', 'unknown') if active else 'stopped'
+        if not active and record and record.get('state') != 'closed':
+            state = 'faulted'
+        if not active and record.get('state') == 'closed' and self.last_child is not None:
+            # Windows venv 启动器可能比服务端晚释放重定向日志句柄。
+            state = 'stopping'
+        generation = record.get('generation')
+        if active and (state == 'closed' or generation and (self.root / ('stop-' + _generation(generation))).is_file()):
+            state = 'stopping'
+        descriptions = {'ready': 'Proxy 已监听', 'starting': 'Proxy 启动中', 'stopping': '正在等待本代资源关闭',
+                        'stopped': 'Proxy 已停止', 'faulted': '上次运行异常结束，请查看私有日志',
+                        'unknown': 'Proxy 已持锁，正在核对启动身份', 'closed': '资源已关闭，正在交回实例锁'}
+        result = dict(state=state, pid=record.get('pid') if active else None, components={},
+                      detail=descriptions.get(state, descriptions['unknown']), generation=generation,
+                      public_dir=record.get('public_dir') or str(self.public_dir), log_file=str(self.log_file),
+                      public_control=record.get('public_control') if active and state == 'ready' else None,
+                      endpoint=record.get('endpoint') if active and state == 'ready' else None)
+        control = record.get('public_control')
+        if active and control and state == 'ready' and record.get('public_dir'):
+            try:
+                node = Path(record['public_dir']) / _generation(control) / 'status.json'
+                publication = _load(node)
+                if (publication.get('control_id') == control and publication.get('pid') == result['pid']
+                        and publication.get('configuration_sha256') == record.get('digest')
+                        and 0 <= time.time() - publication['published_at_ms']/1000 <= 20):
+                    result['components'] = publication['components']
+            except (ValueError, OSError, KeyError):
+                pass  # 公开状态暂缺不会变成真实业务就绪。
+        return result
+
+    def _spawn(self, generation):
+        cmd = [sys.executable, '-I', '-B', str(ENTRY), 'serve', '--pair', str(self.pair),
+               '--run-id', generation, '--public-status-dir', str(self.public_dir)]
+        _regular(self.log_file)
+        with self.log_file.open('ab') as log:
+            return subprocess.Popen(cmd, cwd=self.pair, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                    close_fds=True, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+                                    start_new_session=os.name != 'nt')
+
+    @contextmanager
+    def _command(self):
+        _control_root(self.pair)
+        deadline = time.monotonic() + 10  # 与新进程确认启动所有权的预算一致。
+        while True:
+            with _lease(self.root / 'command.lock') as acquired:
+                if acquired:
+                    yield
+                    return
+            if time.monotonic() >= deadline:
+                raise TimeoutError('本实例正在处理另一项启停操作，请刷新状态')
+            time.sleep(.05)
+
+    def start(self):
+        from proxy.manifest import verify_manifest
+        verify_manifest(self.pair)
+        with self._command():
+            return self._start()
+
+    def _start(self):
+        running, _ = self._snapshot()
+        if running:
+            return self.status()
+        if self.last_child is not None:
+            # 旧服务已交回独占锁，还要收回本窗口持有的进程句柄再替换它。
+            try:
+                self.last_child.wait(timeout=10)
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError('上次启动器仍在退出，请刷新后重试') from exc
+            self.last_child = None
+        generation = str(uuid4())
+        child = self.last_child = self._spawn(generation)
+        # 只等启动所有权交接。端口、Agent、业务读取随后由状态窗口分别展示。
+        deadline = time.monotonic() + 10
+        while True:
+            value = self.status()
+            # Windows venv launcher 可以启动另一个 PID 承载解释器；以独占配对中
+            # 本次随机启动代和 owner 写入的 PID 为准，不能与 launcher PID 强行相等。
+            if value['generation'] == generation and value['pid'] is not None:
+                return value
+            exitcode = child.poll()
+            if exitcode is not None:
+                if value['pid'] is not None:
+                    return value  # 同时直接运行 serve，真正的锁持有人胜出。
+                if exitcode or value['generation'] == generation:
+                    raise RuntimeError('Proxy 启动失败，请查看 ' + str(self.log_file))
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Proxy 尚未确认启动，请刷新状态并查看 ' + str(self.log_file))
+            time.sleep(.05)
+
+    def stop(self):
+        with self._command():
+            return self._stop()
+
+    def _stop(self):
+        active, record = self._snapshot()
+        if not active:
+            return self.status()
+        generation = _generation(record.get('generation'))
+        marker = self.root / ('stop-' + generation)
+        _regular(marker)
+        marker.touch(exist_ok=True)
+        # 停止为异步操作，UI 可继续观察。有在途 RPC 时允许它沿配对预算结束。
+        return self.status()
+
+    def restart(self):
+        """只等本次捕获的旧代交还资源；同时从命令行启动的新代不会被停止。"""
+        from proxy.manifest import verify_manifest
+        verify_manifest(self.pair)
+        cfg = _load(self.pair / 'proxy.json')
+        with self._command():
+            old = self._stop()
+            if old['state'] in ('stopped', 'faulted') and old['pid'] is None:
+                return self._start()
+            # 停服需允许已有 RPC 排空，再等待 SHM 线程的 I/O 和服务端释放句柄。
+            budget = cfg['rpc_timeout_seconds'] + max(cfg['channel']['io_seconds'], cfg['channel']['connect_seconds']) + 5
+            deadline = time.monotonic() + budget
+            while True:
+                active, record = self._snapshot()
+                if not active:
+                    return self._start()
+                if record.get('generation') != old['generation']:
+                    return self.status()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('旧 Proxy 仍在释放资源，请查看私有日志并刷新状态')
+                time.sleep(.1)
+
+    def autostart_enabled(self):
+        from .autostart import enabled
+        return enabled(self.pair, self.public_dir)
+
+    def set_autostart(self, enabled):
+        from .autostart import configure
+        configure(self.pair, self.public_dir, enabled)
+
+
+def start_cli():
+    import argparse
+    parser = argparse.ArgumentParser(description='登录后启动已有 Proxy 实例')
+    parser.add_argument('--pair', required=True)
+    parser.add_argument('--public-status-dir')
+    args = parser.parse_args()
+    return ProxyRuntime(args.pair, args.public_status_dir).start()

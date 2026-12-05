@@ -107,6 +107,29 @@ def test_source_wait_reports_strategy_not_started(strategy_publication, phase, l
     assert {key: path.read_bytes() for key, path in files.items()} == original
 
 
+def test_qmt_proxy_public_reads_hide_client_identity_and_invalid_times(strategy_publication):
+    settings, values, _, write = strategy_publication
+    runtime = values['runtime']
+    from time import time_ns
+    now = time_ns() // 1_000_000
+    runtime['published_at_ms'] = now
+    runtime['components'] = dict(qmt_proxy=dict(state='ready',ready=True,pending=False,forced=False,
+        activity={'active_streams': 1, 'clients': {'private-test-id': {}},
+                  'last_success_ms': {'QueryBars':now-1000, 'WatchTicks':now+1000,
+                                      'private-test-id':now-3000}}))
+    write()
+    with TestClient(create_app(settings)) as app:
+        for route in ('/v1/ui/wt-runtime','/v1/ui/wt-instances'):
+            response = app.get(route)
+            assert response.status_code == 200
+            value = response.json()
+            row = value if route.endswith('wt-runtime') else value['instances'][0]
+            activity = row['runtime']['components'][0]['activity']
+            assert activity['active_streams'] == 1
+            assert [r['operation'] for r in activity['reads']] == ['QueryBars']
+            assert 'private-test-id' not in response.text
+
+
 def test_runtime_fault_takes_precedence_over_source_wait(strategy_publication):
     settings, values, _files, write = strategy_publication
     values['runtime'].update(state='faulted', ready=False)

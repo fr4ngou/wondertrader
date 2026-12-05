@@ -150,6 +150,8 @@ class PublicStatus:
                 components.update(self._filtered(sample()))
             rows = {role: dict(state=s, ready=s == 'ready', pending=s == 'starting', forced=False)
                     for role,s in components.items()}
+            if isinstance(sample, ProxyStatus) and 'qmt_proxy' in rows:
+                rows['qmt_proxy']['activity'] = sample.activity(self.control)
             _write(self.status_file, dict(schema='guanheng.wt-runtime-status.v1', control_id=self.control,
                    instance_id=self.instance, configuration_sha256=self.digest, pid=os.getpid(),
                    state=state, ready=state == 'ready', published_at_ms=time.time_ns()//1_000_000, components=rows))
@@ -186,7 +188,25 @@ class ProxyStatus:
 
     def __init__(self, channel, service):
         self.channel, self.service = channel, service
+        self.private_warned = False  # 私有发布失败按连续故障段报告。
         self.seen_reports = False  # 已观察到过成功追平，用于区别初次等待与失联。
+
+    def activity(self, control):
+        """发布私有实例活动和去身份的公开统计；两种发布故障互相隔离。"""
+        snapshot = self.service.activity.snapshot()
+        directory = getattr(self.service, 'pair_directory', None)
+        if directory:
+            try:
+                _write(Path(directory)/'client-activity.json', dict(snapshot, control_id=control))
+            except OSError:
+                # 公共服务与 Agent 生命周期仍应正常刷新，私有侧按时钟提示过期。
+                if not self.private_warned:
+                    logging.warning('Private client activity publication unavailable')
+                self.private_warned = True
+            else:
+                self.private_warned = False
+        return dict(active_streams=sum(row['active_streams'] for row in snapshot['clients'].values()),
+                    last_success_ms=snapshot['last_success_ms'])
 
     def __call__(self):
         channel, service = self.channel, self.service

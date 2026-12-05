@@ -9,6 +9,7 @@ from concurrent.futures import Future, TimeoutError as FutureTimeout
 from guanheng_qmt_shm_agent.transport import LocalTransport
 from guanheng_qmt_shm_agent.builtin_shm import READ_WINDOW_OPS, read_window_slots
 from guanheng_qmt_shm_agent.protocol import canonical
+from shm.logon import interactive_session, verify_pinned_session
 
 
 class SourceError(Exception):
@@ -96,7 +97,10 @@ class Channel:
     def __init__(self, settings):
         self.settings = settings
         # 在 serve 启动线程前校验终端版本、映射尺寸和布局，让部署错误直接可见。
-        LocalTransport(**transport_args(settings))
+        self.login_session = interactive_session(settings['profile'])
+        self._transport()
+        if self.login_session is None:
+            verify_pinned_session(settings['transport'])
         self.stop = threading.Event()
         self.ready = threading.Event()
         self.pending = _RequestQueue(maxsize=settings["max_pending"])
@@ -104,6 +108,13 @@ class Channel:
         self.worker = threading.Thread(target=self._run, name="qmt-proxy-shm")
         self.listener = None
         self.lock = threading.Lock()
+
+    def _transport(self):
+        transport = LocalTransport(**transport_args(self.settings))
+        if self.login_session is not None:
+            # 仅设置本机 listener 的会话准入。配对日的原始配置、路由、SID 与握手指纹仍然冻结。
+            transport.shm_profile.session_id = self.login_session
+        return transport
 
     def start(self):
         self.worker.start()
@@ -168,7 +179,7 @@ class Channel:
 
     def _run(self):
         while not self.stop.is_set():
-            transport = LocalTransport(**transport_args(self.settings))
+            transport = self._transport()
             listener = transport.listen(wait_for_peer=True)
             with self.lock:
                 if self.stop.is_set():

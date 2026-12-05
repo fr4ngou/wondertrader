@@ -9,6 +9,7 @@ import re
 import sqlite3
 import shutil
 import uuid
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 from cryptography import x509
@@ -48,11 +49,16 @@ def common_name(text):
     return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,text)])
 
 
-def certificate(subject, public, issuer, signing_key, purpose=None, server_names=()):
+def certificate(subject, public, issuer, signing_key, purpose=None, server_names=(), *, issuer_expires=None):
     now = datetime.now(timezone.utc)
+    expiry = now+timedelta(days=365)
+    if issuer_expires is not None:
+        if issuer_expires <= now:
+            raise ValueError('pair CA has expired; a new pairing authority is required')
+        expiry = min(expiry, issuer_expires)
     builder = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer).public_key(public)
                .serial_number(x509.random_serial_number()).not_valid_before(now-timedelta(minutes=5))
-               .not_valid_after(now+timedelta(days=365))
+               .not_valid_after(expiry)
                .add_extension(x509.BasicConstraints(ca=purpose is None,path_length=0 if purpose is None else None),critical=True))
     if purpose:
         builder = builder.add_extension(x509.ExtendedKeyUsage([purpose]),critical=False)
@@ -72,7 +78,8 @@ def credentials(write, client_id, server_name='localhost'):
             ('server','QMT Proxy',ExtendedKeyUsageOID.SERVER_AUTH,('localhost','127.0.0.1',server_name)),
             ('client',client_id,ExtendedKeyUsageOID.CLIENT_AUTH,())):
         key = private_key()
-        raw = certificate(common_name(name),key.public_key(),issuer,ca_key,purpose,names).public_bytes(PEM)
+        raw = certificate(common_name(name),key.public_key(),issuer,ca_key,purpose,names,
+                          issuer_expires=ca.not_valid_after_utc).public_bytes(PEM)
         write(role+'.pem',raw)
         write(role+'.key',key_pem(key))
     return hashlib.sha256(raw.strip()).hexdigest()
@@ -145,12 +152,33 @@ def csr_id(csr):
     return str(ident)
 
 
-def issue(pair, request, destination, *, download=False, binding=None, writes=False, rotate=False):
+def _registry_schema(db):
+    db.execute('CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, fp TEXT UNIQUE NOT NULL, '
+               'pub BLOB NOT NULL, cert BLOB NOT NULL, rights TEXT NOT NULL)')
+    db.execute('CREATE TABLE IF NOT EXISTS client_audit(id INTEGER PRIMARY KEY, at TEXT NOT NULL, '
+               'actor TEXT NOT NULL, action TEXT NOT NULL, fp TEXT NOT NULL, rights TEXT NOT NULL)')
+
+
+def _audit(db, action, fp, rights):
+    if os.name == 'nt':
+        actor = os.getlogin()
+    else:
+        import pwd
+        actor = pwd.getpwuid(os.getuid()).pw_name
+    db.execute('INSERT INTO client_audit(at,actor,action,fp,rights) VALUES(?,?,?,?,?)',
+               (datetime.now(timezone.utc).isoformat(), actor, action, fp, rights))
+
+
+def issue(pair, request, destination, *, download=False, binding=None, writes=False, rotate=False,
+          expected_fingerprint=None, expected_csr_sha256=None):
     """签发并登记唯一授权；再次导出相同 CSR 使用已有证书，密钥轮换须显式授权。"""
     pair = pair.resolve()
     config = json.loads((pair/'proxy.json').read_bytes())
     profile = config['channel']['profile']
-    csr = x509.load_pem_x509_csr(request.read_bytes())
+    raw_request = request.read_bytes()
+    if expected_csr_sha256 is not None and expected_csr_sha256 != hashlib.sha256(raw_request).hexdigest():
+        raise ValueError('CSR changed since confirmation')
+    csr = x509.load_pem_x509_csr(raw_request)
     identity = csr_id(csr)
     if any(v['client_id'] == identity for v in config['clients'].values()):
         raise ValueError('identity already bound by the paired local client')
@@ -165,19 +193,26 @@ def issue(pair, request, destination, *, download=False, binding=None, writes=Fa
                             download=download,writes_enabled=writes), sort_keys=True)
     public_digest = hashlib.sha256(public.public_bytes(serialization.Encoding.DER,
                 serialization.PublicFormat.SubjectPublicKeyInfo)).digest()
-    with sqlite3.connect(pair/'client-registry.sqlite3') as db:
-        db.execute('CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, fp TEXT UNIQUE NOT NULL, '
-                   'pub BLOB NOT NULL, cert BLOB NOT NULL, rights TEXT NOT NULL)')
+    with closing(sqlite3.connect(pair/'client-registry.sqlite3')) as db, db:
         db.execute('BEGIN IMMEDIATE')
+        _registry_schema(db)
         old = db.execute('SELECT pub,cert,rights FROM clients WHERE id=?',(identity,)).fetchone()
+        # 管理器选择行后至签发间，其他窗口可能已经轮换或撤销；旧选择不应覆盖新授权。
+        if expected_fingerprint is not None:
+            if not rotate or not old or hashlib.sha256(old[1].strip()).hexdigest() != expected_fingerprint:
+                raise ValueError('selected certificate changed or CSR belongs to another client; refresh before rotating')
+            if json.loads(old[2]).get('revoked'):
+                raise ValueError('selected certificate was revoked; explicit re-enrollment required')
         if old and not rotate:
             if old[0] != public_digest or old[2] != claim:
                 raise ValueError('already registered; explicit rotation needed')
             raw = old[1]
         else:
-            raw = certificate(common_name(identity),public,ca.subject,signer,ExtendedKeyUsageOID.CLIENT_AUTH).public_bytes(PEM)
-            db.execute('INSERT OR REPLACE INTO clients VALUES(?,?,?,?,?)',
-                       (identity,hashlib.sha256(raw.strip()).hexdigest(),public_digest,raw,claim))
+            raw = certificate(common_name(identity),public,ca.subject,signer,ExtendedKeyUsageOID.CLIENT_AUTH,
+                              issuer_expires=ca.not_valid_after_utc).public_bytes(PEM)
+            fp = hashlib.sha256(raw.strip()).hexdigest()
+            db.execute('INSERT OR REPLACE INTO clients VALUES(?,?,?,?,?)', (identity,fp,public_digest,raw,claim))
+            _audit(db, 'rotate' if old else 'issue', fp, claim)
         # 仅在证书已导出时提交登记或轮换；目标冲突时保留旧凭据。
         if destination.exists():
             if destination.read_bytes() != raw:
@@ -187,15 +222,87 @@ def issue(pair, request, destination, *, download=False, binding=None, writes=Fa
     return identity
 
 
-def registered(pair, fingerprint):
+def registered(pair, fingerprint, paired=None):
+    """每次鉴权使用当前登记；原配对自带身份也受同一撤销记录约束。"""
     if not pair:
-        return None
+        return paired
     path = Path(pair)/'client-registry.sqlite3'
     if not path.is_file():
-        return None
-    with sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True) as db:
-        row = db.execute('SELECT rights FROM clients WHERE fp=?',(fingerprint,)).fetchone()
-    return json.loads(row[0]) if row else None
+        return paired
+    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+        # 新库建立到首次提交之间，读者可能先于事务看到空文件。
+        try:
+            row = db.execute('SELECT rights FROM clients WHERE fp=?', (fingerprint,)).fetchone()
+        except sqlite3.OperationalError as exc:
+            if str(exc) != 'no such table: clients':
+                raise
+            return paired
+    if not row:
+        return paired
+    rights = json.loads(row[0])
+    return None if rights.get('revoked') else rights
+
+
+def list_clients(pair):
+    """列出当前配对证书和授权，证书有效期为 UTC，撤销记录保留可见。"""
+    pair = Path(pair)
+    cfg = json.loads((pair/'proxy.json').read_bytes())
+    rows = {}
+    for fp, rights in cfg['clients'].items():
+        rows[rights['client_id']] = (fp, (pair/'client.pem').read_bytes(), rights)
+    path = pair/'client-registry.sqlite3'
+    if path.exists():
+        with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='clients'").fetchone():
+                for ident, fp, raw, rights in db.execute('SELECT id,fp,cert,rights FROM clients'):
+                    rows[ident] = (fp, raw, json.loads(rights))
+    ca_expiry = x509.load_pem_x509_certificate((pair/'ca.pem').read_bytes()).not_valid_after_utc
+    return [dict(rights, fingerprint=fp, local=fp in cfg['clients'], revoked=bool(rights.get('revoked')),
+                 expires_at=min(ca_expiry, x509.load_pem_x509_certificate(raw).not_valid_after_utc).isoformat())
+            for fp, raw, rights in (rows[k] for k in sorted(rows))]
+
+
+def revoke(pair, client_id, fingerprint, *, allow_paired=False):
+    """原子撤销所选证书，保留历史命令及订阅身份；过时的界面选择不能撤销继任者。"""
+    pair = Path(pair)
+    cfg = json.loads((pair/'proxy.json').read_bytes())
+    if fingerprint in cfg['clients'] and not allow_paired:
+        raise ValueError('paired local certificate requires separate explicit revocation')
+    with closing(sqlite3.connect(pair/'client-registry.sqlite3')) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        _registry_schema(db)
+        row = db.execute('SELECT fp,rights FROM clients WHERE id=?', (client_id,)).fetchone()
+        if row:
+            rights = json.loads(row[1])
+            if row[0] != fingerprint:
+                raise ValueError('client certificate changed; refresh before revoking')
+            if rights.get('revoked'):
+                return
+        else:
+            rights = cfg['clients'].get(fingerprint)
+            if not rights or rights['client_id'] != client_id:
+                raise ValueError('unknown client certificate')
+            db.execute('INSERT INTO clients VALUES(?,?,?,?,?)',
+                       (client_id, fingerprint, b'', (pair/'client.pem').read_bytes(), json.dumps(rights)))
+        claim = json.dumps(dict(rights, revoked=True), sort_keys=True)
+        db.execute('UPDATE clients SET rights=? WHERE id=? AND fp=?', (claim, client_id, fingerprint))
+        _audit(db, 'revoke', fingerprint, claim)
+
+
+def audit_events(pair, before=None, limit=50):
+    """从新到旧读取本机操作，传上一页最小 id 可继续读取更早变更。"""
+    path = Path(pair)/'client-registry.sqlite3'
+    if not path.exists():
+        return []
+    if type(limit) is not int or limit < 1:
+        raise ValueError('positive audit page size required')
+    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='client_audit'").fetchone():
+            return []
+        rows = db.execute('SELECT id,at,actor,action,fp,rights FROM client_audit '
+                          'WHERE (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?', (before,before,limit))
+        return [dict(json.loads(rights), id=i, at=at, actor=actor, action=action, fingerprint=fp)
+                for i,at,actor,action,fp,rights in rows]
 
 
 def activate(directory, certificate_file, ca_file, server, port):

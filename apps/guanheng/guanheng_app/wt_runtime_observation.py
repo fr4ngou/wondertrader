@@ -204,6 +204,29 @@ def execution_startup_status(component):
                 reason='WT发布的执行启动阶段与就绪信息不一致，当前交易运行资格保持未知。')
 
 
+def _proxy_activity(value, published_at):
+    """仅允许已知 RPC 成功时间和流数进入 HTTP 投影，保留缺项语义。"""
+    labels = {'GetSnapshot':'快照', 'WatchTicks':'行情推送', 'QueryBars':'历史 K 线', 'QueryTicks':'历史 Tick',
+              'QueryAdjustmentFactors':'复权因子', 'GetInstrument':'证券资料', 'GetTradingDays':'交易日历',
+              'GetAccount':'资金查询', 'ListPositions':'持仓查询', 'ListOrders':'委托查询',
+              'ListFills':'成交查询', 'WatchTradeReports':'交易回报'}
+    if not isinstance(value, dict) or type(published_at) is not int:
+        return None
+    streams, success = value.get('active_streams'), value.get('last_success_ms')
+    if type(streams) is not int or streams < 0 or not isinstance(success, dict):
+        return None
+    reads = []
+    for op, label in labels.items():
+        stamp = success.get(op)
+        if type(stamp) is int and 0 < stamp <= published_at:
+            try:
+                at = datetime.fromtimestamp(stamp / 1000, timezone.utc).isoformat()
+            except (OverflowError, OSError, ValueError):
+                continue
+            reads.append(dict(operation=op, label=label, at=at))
+    return dict(active_streams=streams, reads=reads)
+
+
 def _analysis_data(value):
     """仅投影原发布者的阶段及最后成功时间；不由服务ready推导数据或新鲜度。
 
@@ -402,6 +425,8 @@ def observe_runtime(configuration, deadline):
     for index, name in enumerate(names):
         component = components[name]
         published = _published_state(component, component=True)
+        if name == 'qmt_proxy' and component['state'] == 'ready' and 'activity' in component:
+            published['activity'] = _proxy_activity(component['activity'], value.get('published_at_ms'))
         if name == 'execution' and value['state'] == 'ready':
             startup = execution_startup_status(component)
             if startup is not None:

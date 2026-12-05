@@ -300,6 +300,7 @@ class MarketServices:
                         check(seq <= state.sequence,'OUT_OF_RANGE')
                     state.watchers += 1
                     registered = True
+                    self.activity.record(key[0], stream_delta=1)
                 if not req.after_cursor:
                     snap = self.channel.call('GetSnapshot',dict(codes=sorted(state.symbols)),self.deadline(ctx))
             # 同毫秒保留源顺序，基线前的陈旧缓存更新不能将快照回滚。
@@ -311,6 +312,7 @@ class MarketServices:
                 batch.snapshot_complete = True
                 batch.cursor = generation + seq.to_bytes(8,'big')
                 subscription_key(req.subscription,self.principal(ctx))
+                self.activity.record(key[0], 'GetSnapshot')
                 yield market.QuoteFrame(batch=batch)
             next_heartbeat = time.monotonic() + self.cfg['heartbeat_seconds']
             while ctx.is_active() and not self.stop_market.is_set():
@@ -330,6 +332,7 @@ class MarketServices:
                     frame = market.QuoteFrame()
                     frame.heartbeat.proxy_time_ms = int(time.time()*1000)
                     subscription_key(req.subscription,self.principal(ctx))
+                    self.activity.record(key[0])
                     yield frame
                 for seq, values in updates:
                     subscription_key(req.subscription,self.principal(ctx))
@@ -337,11 +340,13 @@ class MarketServices:
                     frame.batch.ticks.extend(t for t in values if t.time_ms >= floor.get(t.instrument.stock_code, 0))
                     frame.batch.kind = market.QUOTE_BATCH_KIND_INCREMENTAL
                     frame.batch.cursor = generation + seq.to_bytes(8,'big')
+                    self.activity.record(key[0], 'WatchTicks' if frame.batch.ticks else None)
                     yield frame
         except SourceError as err:
             ctx.abort(getattr(grpc.StatusCode,err.code),err.code)
         finally:
             if registered:
+                self.activity.record(key[0], stream_delta=-1)
                 with self.lock:
                     state.watchers -= 1
                     if not state.watchers:

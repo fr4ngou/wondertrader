@@ -22,6 +22,17 @@ beforeEach(()=>{vi.mocked(fetchOperations).mockResolvedValue(operationsFixture);
 afterEach(()=>{cleanup();clients.splice(0).forEach(c=>c.clear());vi.resetAllMocks()})
 function mount(){const client=new QueryClient({defaultOptions:{queries:{retry:false,gcTime:0}}});clients.push(client);render(<QueryClientProvider client={client}><OperationsWorkspace/></QueryClientProvider>)}
 
+test('QMT 活动流与最近业务读取时间独立展示',async()=>{
+ const item={...runtime.runtime!.components[0],name:'qmt_proxy',display_name:'QMT Proxy 服务',
+  activity:{active_streams:0,reads:[{operation:'QueryBars',label:'历史 K 线',at:'2026-10-30T01:05:00Z'}]}}
+ vi.mocked(fetchWtRuntime).mockResolvedValue({...runtime,runtime:{...runtime.runtime!,components:[item]}})
+ mount()
+ const card=await screen.findByRole('region',{name:'WT运行状态'})
+ expect(card).toHaveTextContent('活动订阅流 0')
+ fireEvent.click(within(card).getByText('查看详情'))
+ expect(card).toHaveTextContent('历史 K 线最近成功 · 2026-10-30 09:05:00')
+})
+
 test('独立服务故障与主实例快照同时可见', async () => {
   vi.mocked(fetchOperations).mockResolvedValue({...operationsFixture, service_group: {
     state: 'faulted', counts: {total: 1, ready: 0, degraded: 0, faulted: 1},

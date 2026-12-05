@@ -24,3 +24,17 @@ python -B scripts/native.py all --jobs 4
 1. **先核后删**：确认目标路径属于本次任务创建的临时叶目录，核实无在运行进程占用且未包含独有未转存证据或目录联接目标。
 2. **转存必要收据**：先把后续追溯必需的源码摘要、`RESULT.json`、失败日志和回归报告转存到任务交付记录，再清理大体积构建缓存与中间文件。
 3. **验证清理结果**：使用 `Remove-Item -LiteralPath <已核实临时目录> -Recurse`，清理后核对目标目录已消失，并与 [工作树收尾](../development/workflow.md#worktree收尾) 同步完成交接。
+
+## Windows QMT Proxy 管理器
+
+在 Git 工作树根目录用 Python 3.10+ 和 pip 执行构建。构建机可以运行 Windows、macOS 或 Linux。默认下载 CPython 3.12 Windows x64 的固定 wheel，并与包内锁文件核对 SHA-256。
+
+```powershell
+python -B scripts/project.py build qmt-proxy-manager
+# 自定义输出目录，或使用已备齐的离线 Windows wheels
+python -B scripts/project.py build qmt-proxy-manager --output '<发布目录>' --wheelhouse '<wheel 目录>'
+```
+
+默认产物为 `build/qmt-proxy-manager/QmtProxyManager-win-x64.zip`。解压后包括 Windows 管理器、Proxy、Agent 生成器源码、共享内存组件、Protobuf 协议、SDK 采集工具、CPython 3.6.8 许可证、离线 wheels 和文件摘要清单。目标 Windows 须安装带 Tcl/Tk、venv 和 pip 的 CPython 3.12 x64，QMT 终端和它的 3.6.8 SDK 由部署机提供。包内 `README.txt` 给出启动和升级步骤。
+
+目标机解压后，先运行 `.\Start-QmtManager.cmd --check` 进行离线安装、校验原生依赖和生成一次临时 SDK，再双击 `Start-QmtManager.cmd`。当多个 Python 共存时，将 `QMT_MANAGER_PYTHON` 指向所选的 `python.exe`。运行环境归当前登录用户，升级在独立版本目录解压；账户、配对和生成的 Agent 存放在单独的私有目录中。[QMT Proxy 部署](qmt-proxy-wtpy.md)

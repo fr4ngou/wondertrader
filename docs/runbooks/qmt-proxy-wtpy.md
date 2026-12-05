@@ -272,3 +272,31 @@ $catalog = [ordered]@{schema='guanheng.wt-instance-catalog.v1'; instances=@(
 打开 `/operations`，在「WT 服务组健康」中展开对应服务。Proxy 就绪表示本地服务已监听；查看「QMT Agent 共享内存」可确认握手，查看「交易回报源追平」可确认当前连接已追平。「wtpy 只读交易通道」由 WT 的通道回调更新。示例观察时长结束后会发布已停止，收到通道断开回调后会退出并发布失败。
 
 本地浏览器验收使用两个脱敏状态发布者。首次加载显示「2 个服务，0 个不可用」，模拟 Agent 链路断开并点击「重新读取状态」后显示「2 个服务，1 个不可用」，独立发布的 wtpy 通道仍显示就绪。部署机可用同一页面核对实际启动的服务。
+
+## Windows 桌面管理器
+
+在工程根目录用 Python 3.10+ 构建 Windows 发行包。默认输出目录为 `build/qmt-proxy-manager`，可用 `--output "<其他目录>"` 指定位置。
+
+```powershell
+python -B scripts/project.py build qmt-proxy-manager
+```
+
+在 QMT 主机解压 `QmtProxyManager-win-x64.zip` 到固定的程序目录。登录运行 QMT 的 Windows 用户，在含 Tcl/Tk 的 CPython 3.12 x64 环境中运行 `Start-QmtManager.cmd`。包内附带离线依赖。现场账户、客户端私钥和实例配对目录由部署者单独保存。
+
+1. 选择「新建实例」，填写 QMT 安装根、配套解释器、全新配对目录、监听地址和证书名称。默认配置读取行情与历史。若需账户读取，填入已核实的人民币现货账户与环境，或选择完整的私有能力配置。向导使用目标 SDK 采集元数据、生成并核验配对。已有实例用「登记已有配对」，沿用原客户端证书和模型。
+2. 在 QMT 创建一个专用的同名 Python 模型，保存并关闭编辑器。在管理器「QMT Agent」页确认目标为 `<QMT安装根>/python/<模型名>.py`，点击「安装 / 更新 QMT Agent」。目标不存在时创建；已有模型在确认后备份到配对目录的 `model-backup-*.bak`，并核验写入摘要。文件内容一致时可直接复用。备份可能含上一代私钥材料，保留在本机。恢复时先停止模型、关闭编辑器，从相应的原配对重新安装。
+3. 在管理器启动 Proxy，再在 QMT「模型研究」打开模型，使用终端内置 Python 点「运行」。管理器「运行状态」会分别显示进程、Agent 握手与业务成功时间。休市没有新 Tick 时，通过只读历史查询核验数据链路。关闭管理器窗口后可重新打开并继续管理原进程。
+4. 在远端 WT 机执行 SDK 的 `client-init`。把 CSR 交给管理员，在「客户端与权限」签发公有证书。WT 机带上证书及该配对的 `ca.pem` 执行 `client-activate`。需要查询账户时只授对应绑定；交易写入需单独授权。列表显示证书到期时间、流数量或最近活动。撤销或轮换前核对选中的指纹和受影响实例。[SDK 客户端操作](../../src/QmtAdapters/sdk/README.md)
+5. 登录自启只管理选中的 Proxy。QMT 登录、模型运行仍在终端内完成。在「网络设置」保存新地址或端口，核对受影响客户端后重启当前实例。管理器沿用同一个 CA、配对和交易日志；新 DNS 名称超出原服务端证书覆盖范围时会换发服务端证书。访问目标变更时，在各 WT 上更新 SDK 客户端配置的 `endpoint`。如使用配对中自带的 `client.json`，先复制到单独的私有运行目录再调整端点，保留证书路径和客户端 ID 路径。
+
+管理器默认将公开状态发布到配对的同级目录 `<配对目录名>-status/CURRENT.json`。要在观衡查看这台 Proxy，将前文观衡清单的 `wt_current_file` 指向该文件，确保 Web 进程可读取整个公开目录。Web 与 QMT 分机时，可以向 Web 机只读共享这个状态目录，保留 `CURRENT.json` 和各启动代子目录的相对结构。账户、证书登记、审计和启停操作留在 QMT 主机。关闭管理器或断开远程桌面后，可再次打开并查看当前实例；Windows 注销会结束该用户的交互进程。新向导生成的配对可由同一用户下次登录后复用，旧式固定会话配对继续依照生成时的会话约束运行。
+
+在测试机可从开发工作树复验安装、监听、已安装 Agent 的共享内存握手及重启恢复。使用安装了 Proxy 依赖和 Tk 的 Python，指定配套 SDK 解释器。测试在临时模型目录启动冻结 Agent，用合成证券资料响应只读 RPC。
+
+```powershell
+$QmtRoot = Read-Host 'QMT 安装根目录'
+$env:QMT_MANAGER_TEST_SDK = Join-Path $QmtRoot 'bin.x64\pythonw.exe'
+python -B -m unittest discover -s tests/integration/qmt_cpp_adapters -p test_manager_windows.py -v
+```
+
+2026-12-05 Windows x64 隔离验收使用管理器 CPython 3.12.10 和现场 QMT SDK 3.6.8。离线安装、真实 SDK 采集、配对生成和模型文件逐字节核验通过。7 项运行时检查覆盖进程代、模拟异常、真实 gRPC 停止、Windows 快捷方式和跨会话互斥对象。另 1 项端到端检查在两次 Proxy 启动中均观察到已安装的冻结 Agent 通过 SHM 握手，并用同一 SDK 客户端成功读取合成证券资料。重启时原 HTTP/2 连接有一次暂时不可用，调用方重试了只读查询。Windows 桌面确认三个管理页签及模型核验结果。本次使用隔离模型目录和模拟 QMT 回调；生产终端内手工运行及整机重启后登录恢复留待现场验证。

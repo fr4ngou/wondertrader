@@ -416,6 +416,7 @@ class TradeServices:
             self.trade_updates.notify_all()
 
     def WatchTradeReports(self, req, ctx):
+        client = None
         try:
             principal = self.principal(ctx)
             self.authorize(principal, req.binding_id, 'PollTradeReports')
@@ -436,6 +437,8 @@ class TradeServices:
                     check(req.initial == reports.REPLAY_START_EARLIEST_RETAINED)
                     seq = self.trade_db.execute('SELECT coalesce(max(seq),0) FROM events WHERE binding=? AND payload=?',
                                                 (binding,encode({'gap':True}))).fetchone()[0]
+            client = principal['client_id']
+            self.activity.record(client, stream_delta=1)
             next_heartbeat = 0
             while True:
                 with self.trade_updates:
@@ -478,11 +481,16 @@ class TradeServices:
                     ParseDict(row, frame.event)
                     frame.event.cursor = item['cursor']
                     seq = item['seq']
+                    self.activity.record(client, 'WatchTradeReports')
                     yield frame
                 if not items:
                     self.authorize(self.principal(ctx), binding, 'PollTradeReports')
                     frame = reports.TradeFrame()
                     frame.heartbeat.proxy_time_ms = now_ms()
+                    self.activity.record(client)
                     yield frame
         except SourceError as exc:
             ctx.abort(getattr(grpc.StatusCode, exc.code, grpc.StatusCode.UNKNOWN), exc.code)
+        finally:
+            if client is not None:
+                self.activity.record(client, stream_delta=-1)
