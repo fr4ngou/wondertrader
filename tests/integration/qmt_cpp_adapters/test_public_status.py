@@ -33,6 +33,10 @@ def wait_state(root, predicate):
                 return value
         except FileNotFoundError:
             pass
+        except PermissionError:
+            # Windows 替换正在发布的快照时，重读同一代文件，沿用原等待期限。
+            if os.name != 'nt' or time.monotonic() >= until:
+                raise
         if time.monotonic() >= until:
             raise AssertionError('public status did not reach expected state')
         time.sleep(.01)

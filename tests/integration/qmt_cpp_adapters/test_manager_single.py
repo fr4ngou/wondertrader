@@ -1,4 +1,5 @@
 """单实例迁移、脱敏配置和初始化流程回归，全程使用本地临时配对。"""
+from contextlib import closing
 import json
 import sqlite3
 import sys
@@ -38,7 +39,7 @@ class SingleTests(unittest.TestCase):
         d.mkdir()
         pair = self.home/'pair'
         make_pair(pair,self.base)
-        with sqlite3.connect(d/'instances.sqlite3') as db:
+        with closing(sqlite3.connect(d/'instances.sqlite3')) as db, db:
             db.execute('CREATE TABLE instances(pair TEXT PRIMARY KEY,qmt TEXT,model TEXT)')
             db.execute('INSERT INTO instances VALUES(?,?,?)',(str(pair),str(self.qmt),'Model'))
         registry = setup.Instances(d)
@@ -64,7 +65,7 @@ class SingleTests(unittest.TestCase):
         make_pair(pair,self.base)
         global_dir = self.home/'appdata/Guanheng/QmtProxyManager'
         global_dir.mkdir(parents=True)
-        with sqlite3.connect(global_dir/'instances.sqlite3') as db:
+        with closing(sqlite3.connect(global_dir/'instances.sqlite3')) as db, db:
             db.execute('CREATE TABLE instances(pair TEXT PRIMARY KEY,qmt TEXT,model TEXT)')
             db.execute('INSERT INTO instances VALUES(?,?,?)',(str(pair),str(self.qmt),'Prior'))
         with patch.dict('os.environ',LOCALAPPDATA=str(self.home/'appdata')):
@@ -148,7 +149,7 @@ class SingleTests(unittest.TestCase):
             self.assertEqual(ui.sections['网络设置'].winfo_manager(),'pack')
             ui.toggle_settings()
             self.assertEqual(ui.overview.winfo_manager(),'pack')
-            self.assertEqual(ui.db.default()[0],str(pair))
+            self.assertEqual(Path(ui.db.default()[0]),pair)
             ui.reload()
             self.assertIsNone(ui.form)
             settings = self.home/'export.json'
@@ -164,7 +165,7 @@ class SingleTests(unittest.TestCase):
             with patch('manager.onboarding.confirm',side_effect=AssertionError('重复确认')):
                 ui.form.submit()
             self.assertEqual(ui.model,'Edited')
-            self.assertEqual(ui.db.default()[0],str(pair))
+            self.assertEqual(Path(ui.db.default()[0]),pair)
             self.assertEqual((pair/'strategy.py').read_bytes(),source)
 
     def test_dashboard_counts_streams_and_expires_stale_evidence(self):
