@@ -41,30 +41,9 @@ python -B scripts/project.py build qmt-proxy-manager --output '<发布目录>' -
 
 ## 观衡与 wtpy 的独立 Windows 发行包
 
-在无影 Windows x64 构建。构建机需要 Git、Visual Studio 2022 或更新版本的 C++ 桌面开发工具及 Windows SDK、CPython 3.12 x64、Node.js（含 npm）及独立的 wtpy 检出。下面在工程根目录使用 PowerShell，三个命令也可在 CMD 中分别执行。
+新机安装 Git、Python、Node.js 和 MSVC，克隆工程与 wtpy，然后编译、组包及检查产物的完整命令见[全新 Windows x64 打包观衡与 wtpy](windows-packaging.md)。默认运行包为 `build/dist/Guanheng-win-x64.zip`。
 
-```powershell
-python -B scripts/project.py build qmt-adapters
-python -B scripts/project.py build guanheng-apps --wtpy-root D:\wtpy
-python -B scripts/project.py package guanheng
-```
-
-首次运行 `build qmt-adapters` 时，脚本从 conda-forge 下载并校验固定版本的 micromamba，准备 win-64 的 gRPC、Protobuf、Boost、spdlog、RapidJSON、CMake 和 Ninja。依赖环境与包缓存保存在工程的 `build/qmt-deps/`。再次编译时直接复用完整环境，可离线运行。使用 `--build-root` 可将依赖缓存和构建产物一起放在其他目录。
-
-无影上已有依赖时，可直接指定原目录，跳过下载和环境创建：
-
-```powershell
-python -B scripts/project.py build qmt-adapters --dependency-prefix D:\qmt-proxy-build\deps
-```
-
-| 改动 | 重新执行 |
-|---|---|
-| C++、Protobuf、原生编译选项或工具链依赖 | `build qmt-adapters`，再组包 |
-| 观衡 Web 前后端、归档页 | `build guanheng-apps --only observer`，再组包 |
-| wtpy、八 ETF 策略、只读实盘入口 | `build guanheng-apps --only wtpy --wtpy-root D:\wtpy`，再组包 |
-| 启动脚本或配置模板 | `package guanheng` |
-
-三个组件分别保存到 `build/qmt-adapters/native.zip` 和 `build/guanheng-apps/{observer,wtpy}.zip`。原生快照含七个 DLL 及从依赖前缀解析到的运行库。工具链升级时使用新的 `--build-root` 目录，三个命令传入同一个目录。组包校验组件摘要与原生源码身份，成功后替换 `build/dist/Guanheng-win-x64.zip`。可把三个组件按原结构复制到 Mac，在相同源码版本上执行最后一步。已有 CMakeCache 绑定原检出的绝对路径，切换工作树时请使用新的构建目录。
+已有 C++ 依赖环境的构建机也可用 `build qmt-adapters --dependency-prefix <已有依赖目录>`。跨机器组包时，将三个组件 ZIP 按原结构放在同一构建根目录，在相同源码版本上执行 `package guanheng`。
 
 首次应用构建从包源准备依赖。离线构建可用 `--wheelhouse` 指定 wtpy 的 wheels（含 Flit 3.12.0 和模板中固定的 Windows CPython 3.12 依赖），用 `--backend`、`--observer-wheels`、`--node`、`--npm-cli`、`--npm-cache` 指定观衡原构建器的离线输入。运行包自带前端静态文件、应用 wheels、wtpy、启动脚本和示例配置。
 
