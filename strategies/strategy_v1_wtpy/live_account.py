@@ -1,13 +1,19 @@
-"""读取 SDK 账户快照并用交易插件的命令日志核对原委托归属。"""
+"""通过同一配对的 SDK 读取日线和账户，并用交易插件的命令日志核对原委托归属。"""
 from contextlib import closing
+from datetime import datetime, time as day_time, timedelta, timezone
+from math import isfinite
 import sqlite3
 import time
+
+
+SHANGHAI = timezone(timedelta(hours=8))
 
 
 class Broker:
     def __init__(self, client, binding, source, state_db, freshness):
         import grpc
-        from qmt.proxy.v1 import accounts_pb2, accounts_pb2_grpc
+        from qmt.proxy.v1 import accounts_pb2, accounts_pb2_grpc, history_pb2, history_pb2_grpc
+        from qmt.proxy.v1 import reference_pb2, reference_pb2_grpc
         from pathlib import Path
         credentials = grpc.ssl_channel_credentials(
             Path(client['ca_file']).read_bytes(), Path(client['key_file']).read_bytes(),
@@ -15,11 +21,87 @@ class Broker:
         self.channel = grpc.secure_channel(client['endpoint'], credentials)
         self.api = accounts_pb2_grpc.AccountQueryServiceStub(self.channel)
         self.messages = accounts_pb2
+        self.history = history_pb2_grpc.HistoryServiceStub(self.channel)
+        self.history_messages = history_pb2
+        self.reference = reference_pb2_grpc.ReferenceDataServiceStub(self.channel)
+        self.reference_messages = reference_pb2
         self.timeout = client['timeout_ms']/1000
         self.binding = binding
         self.source = source
         self.state_db = state_db
         self.freshness = freshness
+
+    def trading_days(self, start, end):
+        """查询八 ETF 共用的沪深日历；参数为上海日期 [start, end)，结果为升序 date 元组。"""
+        if end <= start:
+            raise ValueError('交易日历区间为空')
+        first = int(start.strftime('%Y%m%d'))
+        last = int((end - timedelta(days=1)).strftime('%Y%m%d'))
+        common = None
+        for exchange in ('SH', 'SZ'):
+            req = self.reference_messages.TradingDaysRequest(exchange=exchange, first_day=first, last_day=last)
+            days = self.reference.GetTradingDays(req, timeout=self.timeout).days
+            result = []
+            for value in days:
+                if not first <= value <= last:
+                    raise ValueError('交易日超出查询区间')
+                day = datetime.strptime(str(value), '%Y%m%d').date()
+                if result and result[-1] >= day:
+                    raise ValueError('交易日重复或失序')
+                result.append(day)
+            if common is not None and result != common:
+                raise ValueError('沪深交易日历不同，无法对齐八 ETF')
+            common = result
+        return tuple(common)
+
+    def daily_bars(self, symbol, start, end, adjustment):
+        """只读查询上海日期 [start, end) 的日线，返回不变来源版本和按日升序的 Bar 元组。"""
+        pb = self.history_messages
+        adjustments = {'raw': pb.ADJUSTMENT_RAW, 'front_ratio': pb.ADJUSTMENT_FORWARD_RATIO}
+        if start >= end or adjustment not in adjustments:
+            raise ValueError('日线查询日期或复权口径无效')
+        first_ms, end_ms = (int(datetime.combine(d, day_time.min, SHANGHAI).timestamp()) * 1000
+                            for d in (start, end))
+        request = pb.QueryBarsRequest(period=pb.BAR_PERIOD_DAY, adjustment=adjustments[adjustment],
+                                      allow_download_if_missing=False)
+        request.query.instrument.stock_code = symbol
+        request.query.range.start_ms, request.query.range.end_ms = first_ms, end_ms
+        deadline = time.monotonic() + self.timeout
+        through, version, tokens, bars = first_ms, None, set(), []
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'{symbol} 日线查询超时')
+            page = self.history.QueryBars(request, timeout=remaining)
+            info = page.info
+            if not info.source_version or (version is not None and version != info.source_version):
+                raise ValueError(f'{symbol} 日线分页来源版本不一致')
+            if info.gaps or info.scanned.start_ms != through or not through < info.scanned.end_ms <= end_ms:
+                raise ValueError(f'{symbol} 日线查询覆盖不完整')
+            version = info.source_version
+            for bar in page.bars:
+                stamp = bar.start_ms
+                if (not through <= stamp < info.scanned.end_ms or (stamp - first_ms) % 86_400_000
+                        or (bars and stamp <= bars[-1].start_ms)):
+                    raise ValueError(f'{symbol} 日线时间戳或顺序异常')
+                day = datetime.fromtimestamp(stamp // 1000, SHANGHAI).date()
+                if day.year * 10000 + day.month * 100 + day.day != bar.trading_day:
+                    raise ValueError(f'{symbol} 日线交易日与时间戳不一致')
+                if (not all(isfinite(v) for v in (bar.open, bar.high, bar.low, bar.close, bar.amount))
+                        or not 0 < bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high
+                        or bar.amount < 0):
+                    raise ValueError(f'{symbol} 日线价格或成交额无效')
+                bars.append(bar)
+            through = info.scanned.end_ms
+            token = info.next_page_token
+            if not token:
+                if through != end_ms:
+                    raise ValueError(f'{symbol} 日线查询提前结束')
+                return version, tuple(bars)
+            if token in tokens or through == end_ms:
+                raise ValueError(f'{symbol} 日线分页游标无效')
+            tokens.add(token)
+            request.query.page_token = token
 
     def snapshot(self, day):
         observed = []
@@ -80,4 +162,4 @@ class Broker:
 
         return dict(positions=positions, assets=balance.total_assets, cash=balance.available_cash,
                     day=day, working=any(o.status not in (4,6,7) for o in orders), fills=fills,
-                    lookup=lookup, boundary=boundary, oldest_ms=min(observed))
+                    lookup=lookup, boundary=boundary, oldest_ms=min(observed), newest_ms=max(observed))

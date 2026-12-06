@@ -196,11 +196,11 @@ $Tools = Join-Path $Data 'tools'
 
 1. 将包内的 `strategy.example.json` 复制到版本目录外，填入当前配对签发的 `client_config`、配套 Python SDK 目录 `sdk_dir`（配对中的 sdk 子目录）、`source_id`（Proxy 来源 ID）、`binding_id`（交易绑定）。使用当前 Proxy 账户所授权的客户端。运行机只需要客户端凭据。
 2. 此入口面向**从空仓启动且由该策略独占的账户**。填写策略最多投入的人民币金额 `capital_cny`，以及覆盖单笔费用的人民币预留 `fee_reserve_cny`。将 `state_dir` 指向该账户专用且跨版本保留的目录。升级、进程重启都沿用它。账户和策略资金的变更需要核对原持仓与未决委托。
-3. 填写 `basefiles`（一个包含 commodity、contract、session、holiday 四个路径的 JSON 对象，覆盖八只 ETF 和当前交易日历）、`storage`（WT 行情存储）和 `current_input`（实时发布的八 ETF 决策输入）。日线从 QMT 加载时填写 `history_loader`。配置路径相对各自配置文件解析；历史加载器内使用绝对路径。输入及成交量单位见[策略运行说明](../../strategies/strategy_v1_wtpy/README.md)。归档 input.json 属于研究回放输入。
+3. 填写 `basefiles`（commodity、contract、session、holiday 四个文件的路径，覆盖八只 ETF）和 `storage`（WT 工作存储）。确认策略预算比例 `budget_fraction`（模板为 0.8）。历史由同一 Proxy 的交易日历及 `QueryBars` 自动提供。首次默认从一年前开始预热；可用 `history_start` 指定首次历史起点（YYYY-MM-DD），至少覆盖 100 个已收盘的共同交易日。Proxy 的日历及终端日线需覆盖该区间。启动器将起点记入策略账本。
 4. 核实 QMT 终端的实际登录账户、Proxy 来源和 Agent 握手。在开盘时，从已安装的观衡目录启动。下例的配置文件名是部署约定，策略不会据此选择账户。
 
 ```powershell
 .\Run-Strategy.cmd --config D:\GuanhengData\simulation\strategy.json
 ```
 
-收到 `WT on_channel_ready` 后，八只 ETF 都有新鲜行情、实时输入有效且 WT 日线核对通过时，策略才推进委托。信号沿用共振策略求值，执行层使用 wtpy HFT 上下文和 TraderQmtProxy 提交限价单，先减仓再增仓。终端的委托返回表示 WT 已处理调用，交易回调打印 `WT on_trade`。最终以券商委托、成交编号和实际持仓核对。专用目录中的 strategy.sqlite 保留目标、意图、已核实的逐笔和持仓，commands.sqlite 由交易插件保存原命令。再次运行同一命令会沿用两者。跨日未决、命令未知或出现外部持仓时需要用券商记录对账。Ctrl+C 结束策略进程，已发出的限价委托可能仍有效。
+收到 `WT on_channel_ready` 后，策略接收八只 ETF 的新鲜 Tick，从 Proxy 读取最近已闭合交易日及以前的原价和等比前复权日线，逐次读取资金、持仓、委托和成交。缺日线、两种口径无法配对或账户过期时暂停本轮。申赎等独立辅助观测保持缺失，沿用原模型对相应信号的处理。信号沿用共振策略求值，执行层使用 wtpy HFT 上下文和 TraderQmtProxy 提交限价单，先减仓再增仓。终端的委托返回表示 WT 已处理调用，交易回调打印 `WT on_trade`。最终以券商委托、成交编号和实际持仓核对。专用目录中的 strategy.sqlite 保留目标、意图、已核实的逐笔和持仓，commands.sqlite 由交易插件保存原命令。再次运行同一命令会沿用两者。跨日未决、命令未知或出现外部持仓时需要用券商记录对账。Ctrl+C 结束策略进程，已发出的限价委托可能仍有效。

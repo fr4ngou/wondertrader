@@ -72,7 +72,7 @@ Get-Content "$out\result.json" -Raw
 
 ## 运行在线策略
 
-安装包中的 `Run-Strategy.cmd` 运行八 ETF 的实时求值、限价委托、逐笔对账和重启恢复。仿真与实盘由 QMT Proxy 的配对账户区分。配置、私有运行目录和启动步骤见[Windows 运行手册](../../docs/runbooks/windows-packaging.md#启动八-etf-在线策略)。
+安装包中的 `Run-Strategy.cmd` 运行八 ETF 的实时求值、限价委托、逐笔对账和重启恢复。WT 提供盘中 Tick，QMT Proxy 自动提供沪深交易日历、已闭合日线与账户数据。在线运行可直接使用包内策略配置模板，无需生成决策输入 JSON。策略从已对账的开仓成交恢复持仓周期和退出记忆；无法核实的持仓会阻止执行。仿真与实盘由 QMT Proxy 的配对账户区分。配置、私有运行目录和启动步骤见[Windows 运行手册](../../docs/runbooks/windows-packaging.md#启动八-etf-在线策略)。
 
 ## 在 wtpy 的实时上下文做只读验证
 

@@ -99,7 +99,7 @@ def wtpy_files(root, upstream):
     for p in tracked(root, strat):
         if p.parent == Path(strat) and p.name in {
             'run_archive.py', 'run_backtest.py', 'callbacks.py', 'daily_sample.py', 'resonance.py',
-            'result_archive.py', 'observe.py', 'live_account.py', 'live_execution.py', 'run_strategy.py',
+            'result_archive.py', 'observe.py', 'live_account.py', 'live_execution.py', 'live_input.py', 'run_strategy.py',
         }:
             files[p.as_posix()] = root/p
     for p in tracked(upstream, 'wtpy'):
@@ -196,8 +196,9 @@ def assemble(root, build, output):
                     rec = json.loads(src.read(RECEIPT))
                     if (rec['component'] != name or sorted(src.namelist()) != sorted([*rec['files'], RECEIPT])):
                         raise ValueError(f'{name} 组件清单不匹配')
-                    if name == 'wtpy' and 'strategies/strategy_v1_wtpy/run_strategy.py' not in rec['files']:
-                        raise ValueError('运行组件缺少在线策略入口，请重新 build guanheng-apps --only wtpy')
+                    if name == 'wtpy' and any('strategies/strategy_v1_wtpy/' + module not in rec['files']
+                                              for module in ('run_strategy.py', 'live_input.py')):
+                        raise ValueError('运行组件缺少在线策略入口或自动取数模块，请重新 build guanheng-apps --only wtpy')
                     if name == 'native' and (rec['native_inputs'] != native_identity(root) or
                                              not set(NATIVE) <= rec['files'].keys()):
                         raise ValueError('原生输入已变化或缺少 DLL，请重新 build qmt-adapters')

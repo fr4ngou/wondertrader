@@ -6,10 +6,9 @@
   "state_dir": "",
   "storage": "",
   "basefiles": "",
-  "history_loader": "",
-  "current_input": "",
   "capital_cny": "",
   "fee_reserve_cny": "",
   "freshness_seconds": 15,
-  "volume_unit": "share"
+  "budget_fraction": 0.8,
+  "history_start": ""
 }

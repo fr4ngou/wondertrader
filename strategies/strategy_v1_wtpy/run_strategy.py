@@ -1,6 +1,6 @@
 """八 ETF 在线运行。账户的仿真或实盘类型由 QMT Proxy 选择。"""
 import argparse
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -9,28 +9,31 @@ import sys
 import threading
 
 from wtpy import BaseHftStrategy, EngineType, WtEngine
-from guanheng_strategy_v1 import CycleExit, RetainedInput, SYMBOLS
+from guanheng_strategy_v1 import CycleExit, RetainedConfig, SYMBOLS, evaluate_current_view, validate_retained_configuration
 from live_account import Broker
 from live_execution import Execution, money
-from observe import ResonanceObserver, SHANGHAI, wt_symbol
+from live_input import LiveInputs
+from observe import SHANGHAI, wt_symbol
 
 
 class Online(BaseHftStrategy):
-    """复用八 ETF 的观察器和原价核验，通过同一 wtpy HFT 上下文接收通道与委托事件。"""
-    def __init__(self, journal, broker, source, freshness, unit):
+    """WT 推送盘中行情并执行委托；策略用同一配对的日线和交易观测组装当前决策。"""
+    def __init__(self, journal, broker, configuration, freshness, history_start=None, *, clock=None):
         super().__init__('resonance_v1')
         self.journal = journal
         self.broker = broker
-        self.source = source
         self.freshness = freshness
-        self.observer = ResonanceObserver(self.read_input, self.decide, self.issue, volume_unit=unit)
-        prior = journal.get('decision')
-        if prior:
-            self.observer.last_cutoff = datetime.fromisoformat(prior['decision_cutoff'])
-            self.observer.last_digest = prior['input_sha256']
-            self.observer.previous_exits = tuple(CycleExit(e['symbol'], e['cycle_id'],
-                date.fromisoformat(e['trade_date']), e['path']) for e in prior['next_exits'])
+        self.clock = clock or (lambda: datetime.now(SHANGHAI))
+        self.inputs = LiveInputs(broker, configuration)
+        anchor = journal.get('history_start')
+        if anchor and history_start and date.fromisoformat(anchor) != history_start:
+            raise ValueError('历史起点与已有策略账本不同')
+        self.history_start = date.fromisoformat(anchor) if anchor else history_start
+        self.history_day = None
+        self.market = None
         self.ready = threading.Event()
+        self.channel_generation = 0
+        self.quote_generation = 0
         self.codes = {wt_symbol(s): s for s in SYMBOLS}
         self.quotes = {}
         self.tick_lock = threading.Lock()
@@ -38,7 +41,6 @@ class Online(BaseHftStrategy):
         self.last_issue = None
 
     def on_init(self, ctx):
-        self.observer.context = ctx
         for code in self.codes:
             ctx.stra_sub_ticks(code)
 
@@ -48,25 +50,38 @@ class Online(BaseHftStrategy):
 
     def on_channel_lost(self, ctx):
         self.ready.clear()
+        self.channel_generation += 1
         print('WT on_channel_lost', flush=True)
 
     def issue(self, reason):
-        if reason == 'observer_callback_failed' and self.last_issue:
-            return
         if self.last_issue != reason:
             print(reason, flush=True)
             self.last_issue = reason
 
-    def read_input(self):
-        return self.input
+    def market_for(self, day, cycles):
+        if self.history_day != day:
+            # 从一年的交易日预热百日均线及后续信号。首次成功后固定起点，重启继续同一段历史。
+            origin = self.history_start or day - timedelta(days=365)
+            if self.history_start is None:
+                for cycle in cycles:
+                    if cycle.opened_at:
+                        origin = min(origin, cycle.opened_at.astimezone(SHANGHAI).date())
+            days = self.broker.trading_days(origin, day + timedelta(days=1))
+            if len(days) < 2 or days[-1] != day:
+                raise ValueError('等待沪深共同交易日')
+            market = self.inputs.history(days[:-1], self.clock)
+            with self.journal.db:
+                self.journal.put('history_start', origin.isoformat())
+            self.history_start, self.history_day, self.market = origin, day, market
+        return self.market
 
-    def decide(self, decision):
-        try:
-            self.journal.plan(decision, {c.symbol:c.quantity for c in self.request.cycles},
-                              self.prices, self.snapshot)
-        except ValueError as exc:
-            self.issue(str(exc))
-            raise
+    @staticmethod
+    def previous_exits(prior, cycles):
+        if not prior:
+            return ()
+        active = {(c.symbol, c.cycle_id) for c in cycles if c.quantity}
+        return tuple(CycleExit(e['symbol'], e['cycle_id'], date.fromisoformat(e['trade_date']), e['path'])
+                     for e in prior['next_exits'] if (e['symbol'], e['cycle_id']) in active)
 
     def on_tick(self, ctx, code, tick):
         if code not in self.codes or not self.ready.is_set():
@@ -74,10 +89,14 @@ class Online(BaseHftStrategy):
         if not self.tick_lock.acquire(blocking=False):
             return
         try:
+            generation = self.channel_generation
+            if generation != self.quote_generation:
+                self.quotes.clear()
+                self.quote_generation = generation
             stamp = datetime.strptime(f"{tick['action_date']:08d}{tick['action_time']:09d}",
                                       '%Y%m%d%H%M%S%f').replace(tzinfo=SHANGHAI)
             price = money(tick['price'])
-            now = datetime.now(SHANGHAI)
+            now = self.clock()
             if price <= 0 or not 0 <= (now-stamp).total_seconds() <= self.freshness:
                 return
             self.quotes[self.codes[code]] = (price, stamp)
@@ -90,30 +109,45 @@ class Online(BaseHftStrategy):
             if not session or not session.isInTradingTime(now.hour*100+now.minute, True):
                 return
             self.minute = minute
-            self.snapshot = self.broker.snapshot(int(now.strftime('%Y%m%d')))
-            if not self.journal.reconcile(self.snapshot):
+            snapshot = self.broker.snapshot(int(now.strftime('%Y%m%d')))
+            if not self.journal.reconcile(snapshot):
                 self.issue('等待原委托、逐笔成交和持仓一致')
                 return
-            self.input = json.loads(self.source.read_bytes())
-            self.request = RetainedInput.from_dict(self.input)
-            self.prices = {s:q[0] for s,q in self.quotes.items()}
-            # 每次恢复均重新核验输入，即使本进程已见过相同的决策时刻。
-            if not self.observer.evaluate(ctx, recheck=True):
+            cycles = self.journal.cycles(snapshot)
+            market = self.market_for(now.date(), cycles)
+            cutoff = self.clock()
+            valid_until = datetime.fromtimestamp(snapshot['oldest_ms'] / 1000, SHANGHAI) + timedelta(seconds=self.freshness)
+            prior = self.journal.get('decision')
+            if cutoff >= valid_until:
+                self.issue('账户快照已过期，下一轮重新查询')
                 return
-            now = datetime.now(SHANGHAI)
-            if (now >= self.request.cycles_valid_until
-                    or now.timestamp()-self.snapshot['oldest_ms']/1000 > self.freshness
+            if prior and cutoff <= datetime.fromisoformat(prior['decision_cutoff']):
+                self.issue('等待晚于上次决策的观测')
+                return
+            if int(cutoff.strftime('%Y%m%d%H%M')) > ctx.stra_get_date() * 10000 + ctx.stra_get_time():
+                self.issue('等待 WT 时钟追上决策时刻')
+                return
+            request = self.inputs.request(market, cycles, self.previous_exits(prior, cycles),
+                captured_at=datetime.fromtimestamp(snapshot['newest_ms'] / 1000, SHANGHAI),
+                valid_until=valid_until, cutoff=cutoff)
+            decision = evaluate_current_view(request).to_dict()
+            now = self.clock()
+            if (not self.ready.is_set() or self.channel_generation != generation
+                    or now >= valid_until or now.date() != stamp.date()
                     or not session.isInTradingTime(now.hour*100+now.minute, True)
-                    or any((now-ts).total_seconds() > self.freshness for _,ts in self.quotes.values())):
+                    or any(not 0 <= (now-ts).total_seconds() <= self.freshness for _,ts in self.quotes.values())):
                 return
+            prices = {s: quote[0] for s, quote in self.quotes.items()}
+            self.journal.plan(decision, {c.symbol: c.quantity for c in cycles}, prices, snapshot)
 
             def submit(symbol, delta, limit):
-                if not self.ready.is_set():
+                if not self.ready.is_set() or self.channel_generation != generation:
                     raise ValueError("提交前通道断开，需要核查")
                 action = ctx.stra_buy if delta > 0 else ctx.stra_sell
                 ids = action(wt_symbol(symbol),float(limit),abs(delta),'resonance_v1')
                 print('WT 委托返回', symbol, ids, flush=True)
-            self.journal.dispatch(self.snapshot,self.prices,submit)
+            self.journal.dispatch(snapshot, prices, submit)
+            self.last_issue = None
         except Exception as exc:
             self.issue(f'暂停本轮 {type(exc).__name__}: {exc}')
 
@@ -172,8 +206,6 @@ def main():
         base = {k:str((basefile.parent/base[k]).resolve(strict=True))
                 for k in ('contract','commodity','session','holiday')}
         data = {'store':{'path':str(path('storage'))}}
-        if cfg.get('history_loader'):
-            data['history_loader'] = json.loads(path('history_loader').read_bytes())
         config = dict(basefiles=base, env=dict(name='hft',mode='product',product=dict(session='TRADING')),
                       bspolicy=str(demo/'hft_fut/actpolicy.yaml'), data=data,
                       parsers=[dict(active=True,id='quotes',module='ParserQmtProxy',proxy=client,
@@ -184,7 +216,11 @@ def main():
         engine = WtEngine(EngineType.ET_HFT,logCfg='logcfg.yaml',genDir=str(root/'generated'))
         engine.init(str(basefile.parent),'wt.json')
         engine.commitConfig()
-        strategy = Online(journal,broker,path('current_input'),freshness,cfg['volume_unit'])
+        prior = journal.get('decision') or {}
+        configuration = RetainedConfig('wtpy-online-v1', cfg.get('budget_fraction', prior.get('budget_fraction', 0.8)))
+        validate_retained_configuration(configuration)
+        history_start = date.fromisoformat(cfg['history_start']) if cfg.get('history_start') else None
+        strategy = Online(journal, broker, configuration, freshness, history_start)
         engine.add_hft_strategy(strategy,trader='resonance')
         engine.run(True)
         try:

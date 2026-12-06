@@ -21,8 +21,9 @@ class ReleaseTest(unittest.TestCase):
             with patch.object(release, 'native_identity', return_value='native-one'):
                 release.publish(ROOT, build, 'native', dict.fromkeys(release.NATIVE, sample), native_inputs='native-one')
                 for role in ('wtpy', 'observer'):
-                    key = 'strategies/strategy_v1_wtpy/run_strategy.py' if role == 'wtpy' else 'fixture'
-                    release.publish(ROOT, build, role, {key: sample})
+                    files = ({'strategies/strategy_v1_wtpy/'+name: sample for name in ('run_strategy.py', 'live_input.py')}
+                             if role == 'wtpy' else {'fixture': sample})
+                    release.publish(ROOT, build, role, files)
                 target = release.assemble(ROOT, build, build / 'dist')
                 before = target.read_bytes()
                 with ZipFile(target) as package:
@@ -31,7 +32,10 @@ class ReleaseTest(unittest.TestCase):
                     self.assertEqual(package.read('native/sdk/QmtProxySdk.dll'), b'example')
                     self.assertIn('Backtest.cmd', package.namelist())
                     self.assertIn(b'launch.py" strategy %*', package.read('Run-Strategy.cmd'))
-                    self.assertEqual(json.loads(package.read('strategy.example.json'))['binding_id'], '')
+                    config = json.loads(package.read('strategy.example.json'))
+                    self.assertEqual(config['binding_id'], '')
+                    self.assertNotIn('current_input', config)
+                    self.assertIn('wtpy/strategies/strategy_v1_wtpy/live_input.py', package.namelist())
             with patch.object(release, 'native_identity', return_value='native-two'):
                 with self.assertRaisesRegex(ValueError, '原生输入'):
                     release.assemble(ROOT, build, target.parent)

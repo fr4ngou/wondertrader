@@ -388,7 +388,8 @@ def _evaluate_current_view(request: RetainedInput, *, budget, historical_model=N
         and _hash(history.source_revision) and _hash(history.factor_revision)
         and analysis.source_revision == view.dataset_sha256 == history.source_revision
         and analysis.factor_revision == history.factor_revision and analysis.adjustment == 'front_ratio'
-        and analysis.source_kind in ('synthetic-model', 'qmt-native-verified')
+        and (analysis.source_kind in ('synthetic-model', 'qmt-native-verified')
+             or (historical_model is None and analysis.source_kind == 'qmt-proxy-front-ratio'))
         and type(analysis.basis_date) is date,
         'source_mismatch', '历史版本、前复权基准或来源声明不一致')
     _require(type(history.observations) is tuple and type(analysis.bars) is tuple
