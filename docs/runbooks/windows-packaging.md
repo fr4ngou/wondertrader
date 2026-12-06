@@ -113,7 +113,7 @@ Get-FileHash -Algorithm SHA256 $Zip
 |---|---|---|
 | 看观衡页面或已有回测归档 | 观衡运行包的 `.\Observer.cmd` | 浏览器可打开观衡首页。浏览已有归档可单独启动 Web。 |
 | 用真实 QMT 取行情、历史或账户数据 | QMT 电脑上的 `.\Start-QmtManager.cmd` 和 QMT 终端里的 Agent 模型 | 管理器首页同时显示 Proxy「运行中」和 Agent「已握手」。 |
-| 跑一次八 ETF 回测并归档 | 观衡运行包的 `.\Backtest.cmd` | 历史后端可访问且输入已备齐。回测完成后进程退出，结果可在观衡查看。 |
+| 跑一次八 ETF 回测并归档 | 观衡运行包的 `.\Backtest.cmd` | 在设置中填写起止日期，确认授权的历史后端可访问。回测完成后进程退出，结果可在观衡查看。 |
 | 验证 wtpy 实盘或仿真账户通道 | 观衡运行包的 `.\Observe-Live.cmd --observe-seconds 30` | 收到 `WT on_channel_ready`，随后观察 30 秒并退出。该观察进程只读。 |
 | 运行八 ETF 在线策略 | `.\Run-Strategy.cmd --config <策略配置路径>` | 策略核对输入和账户后经 Trader 插件执行，见[启动八 ETF 在线策略](#启动八-etf-在线策略)。 |
 
@@ -163,20 +163,26 @@ $Tools = Join-Path $Data 'tools'
 
 ### 运行八 ETF 回测并查看结果
 
-在运行机编辑安装时创建的外部 `settings.json`。相对路径按该配置文件的目录解析。首次使用真实 QMT 历史时先准备以下输入：
+在安装时指定的外部 `settings.json` 中填写起止日期。例如把这两个字段设为：
 
-| 配置项 | 应填写的内容 |
-|---|---|
-| `frozen_archive` | 本次八 ETF 的输入目录，含 `input.json`、`sessions.json`、`commodities.json`、`contracts.json`、`holidays.json`、`fees.json`。 |
-| `history_loader` | 可访问当前 QMT Proxy 的历史加载器 JSON 文件路径，文件内 `source` 为 `qmt_proxy`。本入口按只读方式查询，先在 QMT 备齐回放区间的日线。 |
-| `history_origin` | 实际来自 QMT 终端历史时填写 `qmt_terminal`，供归档标注来源。 |
-| `archive_root`、`runs` | 默认分别为 `data/archives` 和 `data/runs`，用于存放可视化归档及每次独立的原始输出。 |
+```json
+{
+  "backtest_start": "2025-03-03",
+  "backtest_end": "2025-03-14"
+}
+```
 
-输入归档与历史加载器的准备示例见[八 ETF 策略运行说明](../../strategies/strategy_v1_wtpy/README.md)。在第二个 PowerShell 窗口进入观衡运行包目录：
+日期包含首尾。首次部署在同一文件配置一次 `history_loader`，也可以沿用已有的 `client_config` 或 `pair`。三者按此顺序选用；连接文件和配对路径相对 `settings.json` 解析。使用真实终端历史时，将 `history_origin` 设为 `qmt_terminal`。日线由 WT 加载器只读获取。终端须已有八只 ETF 的日线，覆盖回测区间及预热期。窗口默认向前取一年；使用包内基础资料时，最早从其日历覆盖起点取数。共振策略至少需要 100 根已闭合的共同交易日日线。
+
+在解压并安装好的观衡运行目录执行：
 
 ```powershell
 .\Backtest.cmd
 ```
+
+- 包内提供八 ETF 合约、品种、交易时段、模拟费率和覆盖 2024 至 2026 年的休市日历。其他年份可用 `backtest_base_dir` 指定含 `sessions.json`、`commodities.json`、`contracts.json`、`holidays.json`、`fees.json` 的目录。
+- 模板的模拟本金 `initial_capital_cny` 为 100 万元，`budget_fraction` 为 0.8，单笔费用预留 `fee_reserve_cny` 为 5 元。策略使用 WT 的模拟持仓、损益和成交，可用份额服从对应品种的交易规则。
+- 结果位置由 `runs` 与 `archive_root` 配置，默认分别为 `data/runs` 与 `data/archives`。旧设置只指定 `frozen_archive` 时仍走原冻结回放流程。
 
 终端打印 `PASS` 和本次 `result.json` 路径即表示完成。打开或刷新观衡「策略 → 回测」即可核对资金曲线和逐笔成交。Web 与回测可各自启动，通过同一 `archive_root` 读取和写入报告。
 

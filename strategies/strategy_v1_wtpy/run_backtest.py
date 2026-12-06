@@ -122,6 +122,32 @@ def history_provenance(args, replayer, reference, frozen, frozen_input, referenc
                 fees_sha256=fees_hash, parameters=parameters)
 
 
+def verify_porter(built_porter):
+    from wtpy.wrapper.PlatformHelper import PlatformHelper
+    from importlib.util import find_spec
+    wrapper = Path(find_spec("wtpy.wrapper.WtBtWrapper").origin).parent
+    library = wrapper / PlatformHelper.getModule("WtBtPorter")
+    expected_hash = hashlib.sha256(built_porter.read_bytes()).hexdigest()
+    if hashlib.sha256(library.read_bytes()).hexdigest() != expected_hash:
+        raise ValueError("当前 wtpy 环境所加载的 WtBtPorter 与指定构建不一致")
+    return expected_hash
+
+
+def run_cta_engine(root, config, log, strategy, diagnostic=None):
+    """同步运行一个独立 CTA 回测并传播原生回调中的异常。"""
+    engine = WtBtEngine(EngineType.ET_CTA, logCfg=log, outDir=str(root / "outputs_bt"))
+    try:
+        engine.init_with_config(str(root), config)
+        if diagnostic is not None:
+            engine.set_extended_data_loader(diagnostic, bAutoTrans=False)
+        engine.commitBTConfig()
+        engine.set_cta_strategy(strategy)
+        engine.run_backtest(bAsync=False)
+    finally:
+        engine.release_backtest()
+    strategy.check_end()
+
+
 def run(args):
     config = load_config(args.config.resolve(strict=True))
     replayer = config["replayer"]
@@ -157,13 +183,7 @@ def run(args):
     frozen = args.retained.read_bytes() if args.retained else None
     frozen_input = json.loads(frozen) if frozen is not None else None
     log = str(args.log.resolve(strict=True))
-    from wtpy.wrapper.PlatformHelper import PlatformHelper
-    from importlib.util import find_spec
-    wrapper = Path(find_spec("wtpy.wrapper.WtBtWrapper").origin).parent
-    library = wrapper / PlatformHelper.getModule("WtBtPorter")
-    expected_hash = hashlib.sha256(args.built_porter.read_bytes()).hexdigest()
-    if hashlib.sha256(library.read_bytes()).hexdigest() != expected_hash:
-        raise ValueError("当前 wtpy 环境所加载的 WtBtPorter 与指定构建不一致")
+    expected_hash = verify_porter(args.built_porter)
     root.mkdir(parents=True, exist_ok=False)
     prior = Path.cwd()
     try:
@@ -177,18 +197,8 @@ def run(args):
             from resonance import ResonanceStrategy
             strategy = ResonanceStrategy(frozen_input, config, root)
         fees_hash = hashlib.sha256(Path(replayer["fees"]).read_bytes()).hexdigest()
-        engine = WtBtEngine(EngineType.ET_CTA, logCfg=log, outDir=str(root / "outputs_bt"))
-        try:
-            engine.init_with_config(str(root), config)
-            if args.callback_diagnostic:
-                diagnostic = DiagnosticLoader(args.symbol, reference)
-                engine.set_extended_data_loader(diagnostic, bAutoTrans=False)
-            engine.commitBTConfig()
-            engine.set_cta_strategy(strategy)
-            engine.run_backtest(bAsync=False)
-        finally:
-            engine.release_backtest()
-        strategy.check_end()
+        diagnostic = DiagnosticLoader(args.symbol, reference) if args.callback_diagnostic else None
+        run_cta_engine(root, config, log, strategy, diagnostic)
         if args.callback_diagnostic and not diagnostic.calls:
             raise RuntimeError("回放没有调用 wtpy 历史回调")
         if frozen is None:

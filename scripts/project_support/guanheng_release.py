@@ -1,4 +1,5 @@
 """构建独立的 Windows 组件快照；组包只读取经核对的快照。"""
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -20,6 +21,12 @@ DEMO = ('common/etf_comms.json', 'common/etfs.json', 'common/sessions.json', 'co
         'hft_fut/logcfg.yaml', 'hft_fut/actpolicy.yaml')
 TEMPLATES = Path('scripts/runtime_templates/guanheng')
 RECEIPT = 'COMPONENT.json'
+STRATEGY_DIR = 'strategies/strategy_v1_wtpy'
+DATE_BASE = 'backtest/basefiles'
+ETF_FILES = ('commodities.json', 'contracts.json', 'fees.json', 'sessions.json')
+DATE_FILES = tuple(f'{DATE_BASE}/{name}' for name in (*ETF_FILES, 'holidays.json', 'calendar_coverage.json'))
+REQUIRED_STRATEGY = tuple(f'{STRATEGY_DIR}/{name}' for name in
+                          ('run_strategy.py', 'live_input.py', 'run_date_backtest.py', 'date_replay.py'))
 
 
 def tracked(root, *paths, include_new=False):
@@ -95,11 +102,11 @@ def _compile_native(root, build, prefix):
 
 def wtpy_files(root, upstream):
     files = {name: root/name for name in WT_FILES}
-    strat = 'strategies/strategy_v1_wtpy'
-    for p in tracked(root, strat):
-        if p.parent == Path(strat) and p.name in {
+    for p in tracked(root, STRATEGY_DIR):
+        if p.parent == Path(STRATEGY_DIR) and p.name in {
             'run_archive.py', 'run_backtest.py', 'callbacks.py', 'daily_sample.py', 'resonance.py',
             'result_archive.py', 'observe.py', 'live_account.py', 'live_execution.py', 'live_input.py', 'run_strategy.py',
+            'date_replay.py', 'run_date_backtest.py',
         }:
             files[p.as_posix()] = root/p
     for p in tracked(upstream, 'wtpy'):
@@ -113,6 +120,25 @@ def wtpy_files(root, upstream):
     return files
 
 
+def date_basefiles(root, generated):
+    """把八 ETF 的交易资料和已登记覆盖范围的沪深休市日作为同一份 WT 配置发布。"""
+    base = root / STRATEGY_DIR / 'example'
+    files = {f'{DATE_BASE}/{name}': base/name for name in ETF_FILES}
+    profile = json.loads((root/'src/QmtAdapters/proxy/readonly.example.json').read_bytes())
+    closures = profile['calendar_weekday_closures']
+    coverage = profile['calendar_coverage']
+    if coverage['SH'] != coverage['SZ'] or set(closures['SH']) != set(closures['SZ']):
+        raise ValueError('八 ETF 共同交易日历需要核对沪深休市日及覆盖区间')
+    first, last = [datetime.strptime(str(day), '%Y%m%d').date() for day in coverage['SH']]
+    holidays = generated/'holidays.json'
+    holidays.write_text(json.dumps({'CHINA': sorted({str(day) for day in closures['SH']})}), encoding='utf-8')
+    bounds = generated/'calendar_coverage.json'
+    bounds.write_text(json.dumps({'first_day': first.isoformat(), 'last_day': last.isoformat()}), encoding='utf-8')
+    files[f'{DATE_BASE}/holidays.json'] = holidays
+    files[f'{DATE_BASE}/calendar_coverage.json'] = bounds
+    return files
+
+
 def build_wtpy(root, build, args):
     from native_support.account_runtime_install import _project
 
@@ -120,6 +146,7 @@ def build_wtpy(root, build, args):
     files = wtpy_files(root, upstream)
     with tempfile.TemporaryDirectory() as temp:
         tmp = Path(temp)
+        files.update(date_basefiles(root, tmp))
         wheels = tmp/'wheels'
         wheels.mkdir()
         pip = [str(args.python), '-I', '-m', 'pip', '--disable-pip-version-check']
@@ -196,9 +223,8 @@ def assemble(root, build, output):
                     rec = json.loads(src.read(RECEIPT))
                     if (rec['component'] != name or sorted(src.namelist()) != sorted([*rec['files'], RECEIPT])):
                         raise ValueError(f'{name} 组件清单不匹配')
-                    if name == 'wtpy' and any('strategies/strategy_v1_wtpy/' + module not in rec['files']
-                                              for module in ('run_strategy.py', 'live_input.py')):
-                        raise ValueError('运行组件缺少在线策略入口或自动取数模块，请重新 build guanheng-apps --only wtpy')
+                    if name == 'wtpy' and not set((*REQUIRED_STRATEGY, *DATE_FILES)) <= rec['files'].keys():
+                        raise ValueError('运行组件缺少策略入口或八 ETF 回测资料，请重新 build guanheng-apps --only wtpy')
                     if name == 'native' and (rec['native_inputs'] != native_identity(root) or
                                              not set(NATIVE) <= rec['files'].keys()):
                         raise ValueError('原生输入已变化或缺少 DLL，请重新 build qmt-adapters')

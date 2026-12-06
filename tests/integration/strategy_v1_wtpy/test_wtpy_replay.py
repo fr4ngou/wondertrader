@@ -97,6 +97,29 @@ def retained_fixture():
 
 
 class AdapterTests(unittest.TestCase):
+    def test_date_replay_rejects_unaligned_and_future_wt_windows_before_target(self):
+        from date_replay import DateReplayStrategy
+
+        day = 20240909
+        for other_days in ((20240905, day), (20240906, day, 20240910)):
+            with self.subTest(other_days=other_days):
+                strategy = DateReplayStrategy(day, day, "100000", "0", .95)
+                ctx = ReplayContext({}, day)
+                ctx.stra_prepare_bars = lambda *args, **kwargs: None
+                altered = next(iter(strategy.mapping.values())) + "-"
+
+                def get_bars(code, period, count):
+                    dates = other_days if code == altered else (20240906, day)
+                    return SimpleNamespace(ndarray=[dict(date=d, open=1, high=1, low=1,
+                        close=1, volume=1000, turnover=1000) for d in dates])
+
+                ctx.stra_get_bars = get_bars
+                strategy.on_init(ctx)
+                strategy.on_calculate(ctx)
+                self.assertRegex(str(strategy.failure), "原价或前复权日期与收盘时点不符")
+                self.assertEqual(ctx.targets, {})
+                self.assertEqual(strategy.days, [])
+
     def test_diagnostic_native_buffer_and_filter(self):
         rows = read_reference(EXAMPLE / "synthetic-days.csv")
         loader = DiagnosticLoader("SSE.ETF.510300", rows)

@@ -1,11 +1,19 @@
 {
   "archive_root": "data/archives",
   "runs": "data/runs",
-  "frozen_archive": "",
+  "backtest_start": "",
+  "backtest_end": "",
+  "backtest_base_dir": "",
+  "initial_capital_cny": "1000000",
+  "fee_reserve_cny": "5",
+  "budget_fraction": 0.8,
   "history_origin": "unspecified",
   "history_loader": "",
   "quote_code": "SSE.510300",
   "pair": "",
   "client_config": "",
-  "web": {"host": "127.0.0.1", "port": 18143}
+  "web": {
+    "host": "127.0.0.1",
+    "port": 18143
+  }
 }

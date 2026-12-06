@@ -106,9 +106,31 @@ def start(role, seconds):
     native = ROOT/'native'
     if role == 'backtest':
         porter = native/'WtBtPorter.dll'
-        args = [wt/'strategies/strategy_v1_wtpy/run_archive.py', '--archive', path('frozen_archive'),
-                '--loader', path('history_loader'), '--history-origin', cfg.get('history_origin', 'unspecified'), '--built-porter', porter,
-                '--log', wt/'dist/WtBtRunner/logcfgbt.yaml', '--archive-root', archives, '--output', out]
+        strategy_dir = wt/'strategies/strategy_v1_wtpy'
+        start_day, end_day = cfg.get('backtest_start'), cfg.get('backtest_end')
+        legacy = not (start_day or end_day) and cfg.get('frozen_archive')
+        if legacy:
+            # 已部署的冻结回放配置继续使用其原输入和回放区间。
+            args = [strategy_dir/'run_archive.py', '--archive', path('frozen_archive')]
+        else:
+            if not start_day or not end_day:
+                raise ValueError(f'请在 {cfg_path} 填写 backtest_start 和 backtest_end（YYYY-MM-DD）')
+            base = path('backtest_base_dir') if cfg.get('backtest_base_dir') else wt/'backtest/basefiles'
+            args = [strategy_dir/'run_date_backtest.py', '--start', start_day, '--end', end_day,
+                    '--base-dir', base, '--initial-capital-cny', str(cfg.get('initial_capital_cny', '1000000')),
+                    '--fee-reserve-cny', str(cfg.get('fee_reserve_cny', '5')),
+                    '--budget-fraction', str(cfg.get('budget_fraction', 0.8))]
+        if legacy or cfg.get('history_loader'):
+            args.extend(['--loader', path('history_loader')])
+        elif cfg.get('client_config'):
+            args.extend(['--client-config', path('client_config')])
+        elif cfg.get('pair'):
+            args.extend(['--client-config', path('pair')/'client.json'])
+        else:
+            raise ValueError(f'请在 {cfg_path} 配置历史加载器或当前 Proxy 的客户端连接')
+        args.extend(['--history-origin', cfg.get('history_origin', 'unspecified'),
+                     '--built-porter', porter, '--log', wt/'dist/WtBtRunner/logcfgbt.yaml',
+                     '--archive-root', archives, '--output', out])
     else:
         porter = native/'WtPorter.dll'
         args = [adapters/'examples/wtpy_channel.py', '--build', native, '--wtpy-root', wt/'upstream',

@@ -112,6 +112,23 @@ def capture_native(self, porter, day, minute, input_sha, *, check=None):
     if not self._initialized:
         raise SessionError("原生初始flat资格未取得")
 
+    closes = {native: next((bar.close for bar in self._series[native] if bar.date == day), None)
+              for native in self._mapping.values()}
+    capture = capture_wt_account(porter, self._clock(day, minute), input_sha,
+        mapping={s: self._mapping[s] for s in self._execution}, closes=closes,
+        session_id=self._session_id, sequence=self._sequence + 1,
+        initial_capital_cny=self._inputs.policy.initial_capital_cny,
+        fee_reserve_cny=self._inputs.fee_reserve_cny, fee_source=self._inputs.fee_source,
+        market_source=self._inputs.market_manifest_source, check=check)
+    self._sequence += 1
+    return capture
+
+
+def capture_wt_account(porter, cutoff, input_sha, *, mapping, closes, session_id, sequence,
+                       initial_capital_cny, fee_reserve_cny, fee_source, market_source, check=None):
+    """在同一次 WT 收盘回调内核对持仓、待成交目标、日线原价及原生损益。"""
+    day, minute = int(cutoff.strftime("%Y%m%d")), int(cutoff.strftime("%H%M"))
+
     def read(operation, *args):
         # 读取本身遵循原生同步契约；返回后到期就停止，保留同一回调截止。
         if check is not None:
@@ -124,13 +141,13 @@ def capture_native(self, porter, day, minute, input_sha, *, check=None):
     before = read(porter.targets)
     if type(before) is not tuple or len(dict(before)) != len(before):
         raise SessionError("原生枚举重复或类型异常")
-    allowed = {self._mapping[symbol] for symbol in self._execution}
+    allowed = set(mapping.values())
     if any(symbol not in allowed or _quantity(quantity) != quantity for symbol, quantity in before):
         raise SessionError("原生枚举存在额外持仓/目标")
     projection = dict(before)
     positions, raw_positions, prices, raw_prices = [], [], [], []
-    for symbol in self._execution:
-        native = self._mapping[symbol]
+    for symbol in mapping:
+        native = mapping[symbol]
         raw = read(porter.position, native)
         if type(raw) is not Position or raw.symbol != native:
             raise SessionError("原生持仓证券/类型失配")
@@ -143,7 +160,7 @@ def capture_native(self, porter, day, minute, input_sha, *, check=None):
             for entry in (raw.first_entry, raw.last_entry):
                 if len(str(entry)) != 12 or entry > day * 10000 + minute:
                     raise SessionError("原生entry日期未知或越截止")
-                self._clock(entry // 10000, entry % 10000)
+                datetime.strptime(str(entry), "%Y%m%d%H%M")
             if total == 0 or valid > total:
                 raise SessionError("原生持仓entry/可卖与总量不一致")
         elif total != projection.get(native, 0) or valid > total:
@@ -158,30 +175,28 @@ def capture_native(self, porter, day, minute, input_sha, *, check=None):
         price = read(porter.get_price, native)
         if type(price) not in (int, float) or not math.isfinite(price) or price <= 0:
             raise SessionError("原生raw价格未知")
-        expected = next((bar for bar in self._series[native] if bar.date == day), None)
-        if expected is None or price != expected.close:
+        if price != closes.get(native):
             raise SessionError("原生raw价格与本帧冻结执行原价失配")
         raw_prices.append((native, price))
-        prices.append(Price(symbol, repr(float(price)), self._inputs.market_manifest_source))
+        prices.append(Price(symbol, repr(float(price)), market_source))
     funds = read(porter.funds)
     if type(funds) is not Funds or any(type(v) not in (int, float) or not math.isfinite(v) for v in asdict(funds).values()):
         raise SessionError("原生资金字段未知")
     if funds.fees < 0 or read(porter.targets) != before:
         raise SessionError("采集期间原生枚举变化或费用无效")
-    self._sequence += 1
-    raw_identity = (self._session_id, self._sequence, day, minute, before,
+    raw_identity = (session_id, sequence, day, minute, before,
                     tuple(raw_positions), tuple(raw_prices), funds)
     identity = _digest(raw_identity)
-    nav = Fraction(self._inputs.policy.initial_capital_cny) + Fraction(repr(float(funds.net)))
+    nav = Fraction(initial_capital_cny) + Fraction(repr(float(funds.net)))
     cash = nav - sum((position.actual * Fraction(price.raw_cny_per_share)
                      for position, price in zip(positions, prices, strict=True)), Fraction(0))
-    observed_at = self._clock(day, minute).isoformat()
+    observed_at = cutoff.isoformat()
     observation = Observation(observed_at, _MODEL, tuple(positions), True, identity)
     basis = Basis(observed_at, input_sha, _decimal(nav), repr(float(funds.net)), _decimal(cash),
-                  self._inputs.fee_reserve_cny, _MODEL + ":genesis+flag0",
-                  "same-capture:NAV-minus-complete-actual-raw-market-value", self._inputs.fee_source,
+                  fee_reserve_cny, _MODEL + ":genesis+flag0",
+                  "same-capture:NAV-minus-complete-actual-raw-market-value", fee_source,
                   tuple(prices), True, identity)
-    return NativeCapture(self._session_id, self._sequence, day, minute, before,
+    return NativeCapture(session_id, sequence, day, minute, before,
                          tuple(raw_positions), tuple(raw_prices), funds, observation, basis)
 
 

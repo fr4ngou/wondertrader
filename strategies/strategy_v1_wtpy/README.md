@@ -1,5 +1,7 @@
 # wtpy 的 QMT 历史回测
 
+日常八 ETF 回测在运行包设置中填写 `backtest_start`、`backtest_end`，运行 `Backtest.cmd`。策略通过 `stra_get_bars` 读取 WT 模拟时钟下已闭合的原价与等比前复权日线，使用 WT 模拟账户并向观衡归档结果。此入口无需 `input.json`。见[按日期启动八 ETF 回测](../../docs/runbooks/windows-packaging.md#运行八-etf-回测并查看结果)。
+
 `run_backtest.py` 通过 wtpy 的 `WtBtEngine` 和 `BaseCtaStrategy` 运行。缺省策略用一只 ETF 的闭合日线验证一次模拟买入和平仓。指定 `--retained` 时改用八 ETF 共振 1.2.2。该脚本的两种模式都只接受回测上下文；`observe.py` 提供单独的实时只读观察策略。
 
 Mac 读取本机冻结行情、运行八 ETF 并在观衡查看结果，见[Mac 本地历史回测教程](macos-local-history.md)。下面的 PowerShell 示例用于 Windows QMT。
