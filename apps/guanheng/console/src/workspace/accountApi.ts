@@ -30,7 +30,15 @@ type Group<Source> = {
 export type AccountGroupV1 = Group<AccountSourceV1>
 export type AccountGroupV2 = Group<ShmAccountSource>
 export type NativeAccountSource = { kind: 'wt_native_observation'; scope_id: string }
-export type AccountGroupV3 = Group<NativeAccountSource> & { received_at: string | null; published_at: string | null; revision: number | null }
+export type ProxyAccountSource = {
+  /** 来源为配对的 QMT Proxy。 */
+  kind: 'qmt_proxy_observation'
+  /** 采集器启动代。 */
+  scope_id: string
+  /** 配对的账户环境。 */
+  environment: 'simulation' | 'live'
+}
+export type AccountGroupV3 = Group<NativeAccountSource | ProxyAccountSource> & { received_at: string | null; published_at: string | null; revision: number | null }
 export type AccountGroup = AccountGroupV1 | AccountGroupV2 | AccountGroupV3
 
 type Overview = {
@@ -146,6 +154,8 @@ export function validateAccountOverview(value: unknown): AccountOverview {
     || !Number.isInteger(close.queued) || (close.queued as number) < 0
     || !(close.exit_code === null || Number.isInteger(close.exit_code)) || typeof close.error_code !== 'string') return invalid()
   let completeGroups = 0
+  let proxyGroups = 0
+  const proxyScopes = new Set<string>()
   for (const kind of accountKinds) {
     const group = value.groups[kind]
     if (!keys(group, ['datatype', 'status', 'rows', 'source', 'execution_started_at', 'execution_finished_at', 'request_id', 'result_sha256', 'reason', ...(native ? ['received_at','published_at','revision'] : [])])
@@ -157,11 +167,17 @@ export function validateAccountOverview(value: unknown): AccountOverview {
     if (group.status === 'complete') completeGroups += 1
     const source = group.source
     if (native) {
-      if (source !== null && !(keys(source,['kind','scope_id']) && source.kind==='wt_native_observation'
+      const proxy = keys(source, ['kind','scope_id','environment']) && source.kind === 'qmt_proxy_observation'
+        && hex(source.scope_id, 32) && oneOf(source.environment, ['simulation','live'])
+      if (proxy) {
+        proxyGroups += 1
+        proxyScopes.add(JSON.stringify([source.scope_id, source.environment]))
+      }
+      if (source !== null && !proxy && !(keys(source,['kind','scope_id']) && source.kind==='wt_native_observation'
         && typeof source.scope_id === 'string' && source.scope_id.length > 0)) return invalid()
       if (['execution_started_at','execution_finished_at','request_id','result_sha256'].some(k=>group[k]!==null)) return invalid()
       if (group.status==='complete') {
-        if (kind==='order' || kind==='deal' || source===null || !stamp(group.received_at) || !stamp(group.published_at)
+        if ((!proxy && (kind==='order' || kind==='deal')) || source===null || !stamp(group.received_at) || !stamp(group.published_at)
           || Date.parse(group.received_at)>Date.parse(group.published_at) || Date.parse(group.published_at)>Date.parse(String(value.observed_at))
           || !Number.isSafeInteger(group.revision) || Number(group.revision)<=0) return invalid()
       } else if (group.received_at!==null || group.published_at!==null || group.revision!==null) return invalid()
@@ -177,8 +193,9 @@ export function validateAccountOverview(value: unknown): AccountOverview {
     }
   }
   // 全轮完成来自四批和关闭证明；空完整批仍计完成，失败批保持不可用。
-  if (value.status === 'complete' && (completeGroups !== 4 || close.status !== 'complete'
-    || !close.closed || !close.joined || close.worker_live || close.queued !== 0 || close.exit_code !== 0 || close.error_code !== 'ok')
+  if (proxyGroups > 0 && (proxyGroups !== accountKinds.length || proxyScopes.size !== 1)) return invalid()
+  if (value.status === 'complete' && (completeGroups !== 4 || proxyGroups === 0 && (close.status !== 'complete'
+    || !close.closed || !close.joined || close.worker_live || close.queued !== 0 || close.exit_code !== 0 || close.error_code !== 'ok'))
     || value.status === 'partial' && completeGroups === 0
     || value.status === 'unavailable' && completeGroups !== 0) return invalid()
   return value as AccountOverview

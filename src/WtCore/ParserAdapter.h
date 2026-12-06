@@ -8,6 +8,7 @@
  * \brief 
  */
 #pragma once
+#include <atomic>
 #include <memory>
 #include <boost/core/noncopyable.hpp>
 
@@ -84,7 +85,7 @@ private:
 	IParserApi*			_parser_api;
 	FuncDeleteParser	_remover;
 
-	bool				_stopped;
+	std::atomic<bool>	_stopped;
 
 	/*
 	 *	检查时间设置项

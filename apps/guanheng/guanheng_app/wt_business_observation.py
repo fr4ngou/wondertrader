@@ -192,9 +192,12 @@ def router(settings, securities=None, market_client_factory=None):
             raise HTTPException(422,'业务观察查询参数无效')
         future=None;deadline=monotonic()+2
         try:
-            if invalid:raise ValueError('invalid WT reading configuration')
-            strategy=request.url.path.endswith('strategy-runtime')
+            if invalid and (strategy or settings.account_source != 'qmt_proxy'):
+                raise ValueError('invalid WT reading configuration')
             if strategy:operation=lambda config,cutoff:observe_strategy(config,cutoff,selected)
+            elif settings.account_source == 'qmt_proxy':
+                from .qmt_account_observation import observe_proxy_account
+                operation = lambda _config, cutoff: observe_proxy_account(settings.qmt_account_snapshot_file, cutoff)
             elif settings.account_source=='wt_account_publication':
                 from .account_publication import observe_published_account
                 operation=observe_published_account

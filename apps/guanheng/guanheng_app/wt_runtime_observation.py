@@ -22,7 +22,7 @@ _COMPONENTS = {**_QMT_COMPONENTS, 'host': 'QMT通信', 'trade_host': '交易通�
                'analysis_host': '策略数据通信', 'analysis_batch_host': '市场数据通信',
                'account_observation': '账户结果更新',
                'history': '历史查询', 'collection': '行情采集', 'analysis_window': '策略数据更新',
-               'execution': '策略执行'}
+               'execution': '策略执行', 'wtpy_execution': 'wtpy 策略执行'}
 _DATA_PHASES = {'constructed': '数据更新尚未开始', 'waiting_source': '等待策略数据通信',
                 'reading_source': '正在读取策略数据', 'native_refresh': '正在更新策略数据',
                 'published': '策略数据已发布', 'failed': '策略数据更新失败', 'stopped': '策略数据更新已停止'}
@@ -425,6 +425,9 @@ def observe_runtime(configuration, deadline):
     for index, name in enumerate(names):
         component = components[name]
         published = _published_state(component, component=True)
+        if name == 'wtpy_execution' and published['ready']:
+            published['label'] = {'connected': '交易通道已就绪', 'waiting': '等待交易通道',
+                                  'disconnected': '交易通道已断开'}.get(component.get('channel_state'), '通道状态未知')
         if name == 'qmt_proxy' and component['state'] == 'ready' and 'activity' in component:
             published['activity'] = _proxy_activity(component['activity'], value.get('published_at_ms'))
         if name == 'execution' and value['state'] == 'ready':

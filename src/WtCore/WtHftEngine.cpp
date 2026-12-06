@@ -40,13 +40,19 @@ WtHftEngine::~WtHftEngine()
 {
 	if (_tm_ticker)
 	{
-		_tm_ticker->stop();
+		stopTicker();
 		delete _tm_ticker;
 		_tm_ticker = NULL;
 	}
 
 	if (_cfg)
 		_cfg->release();
+}
+
+void WtHftEngine::stopTicker()
+{
+	if (_tm_ticker)
+		_tm_ticker->stop();
 }
 
 void WtHftEngine::init(WTSVariant* cfg, IBaseDataMgr* bdMgr, WtDtMgr* dataMgr, IHotMgr* hotMgr, EventNotifier* notifier /* = NULL */)

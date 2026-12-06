@@ -8,7 +8,7 @@ import shutil
 import struct
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent
@@ -63,7 +63,11 @@ def install_components(config, uv, release):
     print(f'已安装，运行配置 {config}')
 
 
-def start_strategy(config):
+def start_strategy(config, action="start"):
+    if action != "foreground":
+        return subprocess.call([INSTALL/"wtpy/Scripts/python.exe", "-I", "-B", "-m",
+                                "guanheng_wt_runtime.wtpy_service", action,
+                                "--config", config.resolve(), "--installation", ROOT])
     wt = ROOT/'wtpy'
     native = ROOT/'native'
     config = config.resolve(strict=True)
@@ -74,6 +78,17 @@ def start_strategy(config):
                             '--config', config, '--native', native, '--demo', wt/'upstream/demos'],
                            env=dict(os.environ, PATH=os.pathsep.join(
                                [str(native/'sdk'), str(native/'deps'), os.environ['PATH']])))
+
+
+def run_observer(app, cfg_path, web):
+    # 与原配置同目录，保持其他相对路径的语义。
+    with NamedTemporaryFile('w', encoding='utf-8', dir=cfg_path.parent, delete=False) as config:
+        json.dump(web, config)
+    try:
+        return subprocess.call([app/'runtime/app/venv/Scripts/python.exe', '-I', '-B',
+                                app/'payload/observer-web.py', 'run', '--config', config.name])
+    finally:
+        Path(config.name).unlink(missing_ok=True)
 
 
 def start(role, seconds):
@@ -90,14 +105,30 @@ def start(role, seconds):
     if role == 'observer':
         app = INSTALL/'observer'
         web = dict(cfg['web'], backtest_archive_root=str(archives), static_directory=str(app/'payload/spa'))
-        # 和原配置同目录，确保 observer-web 按既有规则解释其余相对路径。
-        with NamedTemporaryFile('w', encoding='utf-8', dir=cfg_path.parent, delete=False) as f:
-            json.dump(web, f)
-        try:
-            return subprocess.call([app/'runtime/app/venv/Scripts/python.exe', '-I', '-B',
-                                    app/'payload/observer-web.py', 'run', '--config', f.name])
-        finally:
-            Path(f.name).unlink(missing_ok=True)
+        monitor_client = cfg.get('account_monitor_client_config')
+        if not monitor_client:
+            return run_observer(app, cfg_path, web)
+        pair, client = path('pair'), path('account_monitor_client_config')
+        # 本次启动独享快照目录；文件与凭据同处于用户指定的受控部署路径。
+        with TemporaryDirectory(prefix='qmt-account-', dir=cfg_path.parent) as directory:
+            output = Path(directory)/'snapshot.json'
+            web.update(account_source='qmt_proxy', qmt_account_snapshot_file=str(output))
+            adapter = ROOT/'wtpy/src/QmtAdapters/examples/account_monitor.py'
+            command = [INSTALL/'wtpy/Scripts/python.exe', '-I', '-B', adapter,
+                       '--pair', pair, '--client', client, '--output', output]
+            # Observer 负责 Ctrl+C；采集子进程通过管道完成退出。
+            flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
+            with subprocess.Popen(command, stdin=subprocess.PIPE, creationflags=flags) as collector:
+                try:
+                    return run_observer(app, cfg_path, web)
+                finally:
+                    # 关闭管道也覆盖 launcher 异常退出；正常退出允许当前查询结束。
+                    collector.stdin.close()
+                    try:
+                        collector.wait(timeout=12)
+                    except subprocess.TimeoutExpired:
+                        collector.kill()
+                        collector.wait()
     runs = path('runs')
     runs.mkdir(parents=True, exist_ok=True)
     out = runs/(role+'-'+uuid4().hex)
@@ -156,7 +187,10 @@ def main():
     setup.add_argument('--uv', default=shutil.which('uv'))
     sub.add_parser('observer')
     sub.add_parser('backtest')
-    sub.add_parser('strategy').add_argument('--config', required=True, type=Path)
+    strategy = sub.add_parser('strategy')
+    strategy.add_argument('action', nargs='?', default='start',
+                          choices=('start', 'status', 'stop', 'adopt', 'foreground'))
+    strategy.add_argument('--config', required=True, type=Path)
     sub.add_parser('observe-live').add_argument('--observe-seconds', type=float)
     args = p.parse_args()
     try:
@@ -167,7 +201,7 @@ def main():
             install(config, args.uv)
             return 0
         if args.role == 'strategy':
-            return start_strategy(args.config)
+            return start_strategy(args.config, args.action)
         return start(args.role, getattr(args, 'observe_seconds', None))
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         p.exit(1, str(exc)+'\n')

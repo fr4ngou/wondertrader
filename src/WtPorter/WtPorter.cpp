@@ -124,6 +124,11 @@ void release_porter()
 	getRunner().release();
 }
 
+bool shutdown_hft_porter()
+{
+	return getRunner().shutdownHft();
+}
+
 const char* get_version()
 {
 	static std::string _ver;

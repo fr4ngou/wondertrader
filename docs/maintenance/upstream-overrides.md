@@ -68,3 +68,7 @@ QMT 独立构建入口也使用同一份已登记补丁，在构建目录生成 
 `WtCore/TraderAdapter.cpp::run` 在交易配置 `module: TraderQmtProxy` 下先置登录中，再调用连接并检查同步回调完成后的就绪状态。重复启动已就绪通道返回成功。登录或初始查询失败时断开该通道并返回失败。原生通道管理器会继续启动其他通道，应以该通道的就绪状态核对成功。插件在查明挂单归属或日切时重新发布四项基线。该模块在再次登录时清理旧持仓数量、订单、成交引用和未决统计，随后由完整查询重建。空持仓快照也可进入初始化流程，发布此前持有而当前已无的证券的零持仓。类布局和导出 ABI 保持兼容，其他模块沿原启动和回报路径。标准入口覆盖拒绝、重复启动和旧模块，跨日及同日基线重建使用 mTLS 替身验证。[交易宿主启停探针](../../tests/integration/qmt_cpp_adapters/trader_host.cpp) · [交易回报恢复探针](../../tests/integration/qmt_cpp_adapters/trader_recovery_rpc.py)
 
 上游具备等价的同步回调及完整基线重建契约后可退出覆盖。维护者为 QMT 接入。
+
+### wtpy HFT 受管停机
+
+`WtPorter` 增加显式 `shutdown_hft_porter` 入口。在线策略停止派发后由自身控制线程调用，依序回收行情接收、HFT 时钟和 Trader 回报线程。旧 `release_porter` 行为沿用；没有使用受管入口的宿主仍按原调用运行。此覆盖需要重新构建 `WtPorter.dll`。

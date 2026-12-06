@@ -14,6 +14,7 @@ export function accountReadView(current: AccountOverview, previous?: AccountRead
   const sources = [...new Set(accountKinds.flatMap(kind => {
     const source = current.groups[kind].source
     if (!source) return []
+    if (source.kind === 'qmt_proxy_observation') return [JSON.stringify([source.kind, source.scope_id, source.environment])]
     if (source.kind === 'wt_native_observation') return [JSON.stringify([source.kind, source.scope_id])]
     const identity = source.kind === 'qmt_shm_bound'
       ? [source.transport.host_instance_id, source.transport.transport_generation, source.transport.route.route_id,

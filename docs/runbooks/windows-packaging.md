@@ -143,6 +143,12 @@ $Tools = Join-Path $Data 'tools'
 
 保持窗口打开，在本机浏览器访问 `http://127.0.0.1:18143/`。从「策略」进入「回测」查看归档。端口由外部配置的 `web.port` 决定，归档目录由 `archive_root` 决定。新安装的归档页可以为空。回到启动窗口按 **Ctrl+C** 可停止 Web。
 
+### 在观衡查看 QMT 账户
+
+外部运行配置的 \`pair\` 指向当前 QMT Proxy 的配对目录，\`account_monitor_client_config\` 指向获该绑定查询授权的客户端 JSON。两项路径均相对于外部配置文件，也可以填写绝对路径。为按需启用，默认留空。现有配对和客户端凭据可按其授权复用。凭据和快照保存在受控的本地部署目录，观衡 Web 使用回环地址。
+
+运行 \`Observer.cmd\`，在「账户」和「交易记录」核对来源环境及各类记录的时间。资金、持仓、当日委托和成交每 15 秒分别从 QMT Proxy 查询，运行策略和休市不改变采集周期。账户页的「刷新账户」读最新快照。超过 45 秒未发布即提示超时。切换配对后重启 Observer，以新配对重新采集。
+
 ### 启动 QMT Proxy 和 Agent
 
 在**安装了券商 QMT 终端的 Windows 电脑**上解压 `QmtProxyManager-win-x64.zip`，使用运行 QMT 的同一 Windows 用户。从含 `Start-QmtManager.cmd` 的目录执行：
@@ -203,10 +209,19 @@ $Tools = Join-Path $Data 'tools'
 1. 将包内的 `strategy.example.json` 复制到版本目录外，填入当前配对签发的 `client_config`、配套 Python SDK 目录 `sdk_dir`（配对中的 sdk 子目录）、`source_id`（Proxy 来源 ID）、`binding_id`（交易绑定）。使用当前 Proxy 账户所授权的客户端。运行机只需要客户端凭据。
 2. 此入口面向**从空仓启动且由该策略独占的账户**。填写策略最多投入的人民币金额 `capital_cny`，以及覆盖单笔费用的人民币预留 `fee_reserve_cny`。将 `state_dir` 指向该账户专用且跨版本保留的目录。升级、进程重启都沿用它。账户和策略资金的变更需要核对原持仓与未决委托。
 3. 填写 `basefiles`（commodity、contract、session、holiday 四个文件的路径，覆盖八只 ETF）和 `storage`（WT 工作存储）。确认策略预算比例 `budget_fraction`（模板为 0.8）。历史由同一 Proxy 的交易日历及 `QueryBars` 自动提供。首次默认从一年前开始预热；可用 `history_start` 指定首次历史起点（YYYY-MM-DD），至少覆盖 100 个已收盘的共同交易日。Proxy 的日历及终端日线需覆盖该区间。启动器将起点记入策略账本。
-4. 核实 QMT 终端的实际登录账户、Proxy 来源和 Agent 握手。在开盘时，从已安装的观衡目录启动。下例的配置文件名是部署约定，策略不会据此选择账户。
+4. 核实 QMT 终端的实际登录账户、Proxy 来源和 Agent 握手。首次纳管既有实例时，先从原启动窗口正常退出，并确认原 Python 进程已经结束。沿用原 `strategy.json` 和 `state_dir`。
 
 ```powershell
-.\Run-Strategy.cmd --config D:\GuanhengData\simulation\strategy.json
+$Strategy = 'D:\GuanhengData\simulation\strategy.json'
+.\Run-Strategy.cmd start --config $Strategy
+.\Run-Strategy.cmd status --config $Strategy
+.\Run-Strategy.cmd stop --config $Strategy
 ```
 
-收到 `WT on_channel_ready` 后，策略接收八只 ETF 的新鲜 Tick，从 Proxy 读取最近已闭合交易日及以前的原价和等比前复权日线，逐次读取资金、持仓、委托和成交。缺日线、两种口径无法配对或账户过期时暂停本轮。申赎等独立辅助观测保持缺失，沿用原模型对相应信号的处理。信号沿用共振策略求值，执行层使用 wtpy HFT 上下文和 TraderQmtProxy 提交限价单，先减仓再增仓。终端的委托返回表示 WT 已处理调用，交易回调打印 `WT on_trade`。最终以券商委托、成交编号和实际持仓核对。专用目录中的 strategy.sqlite 保留目标、意图、已核实的逐笔和持仓，commands.sqlite 由交易插件保存原命令。再次运行同一命令会沿用两者。跨日未决、命令未知或出现外部持仓时需要用券商记录对账。Ctrl+C 结束策略进程，已发出的限价委托可能仍有效。
+省略 `start` 也会进入受管启动。控制记录留在配置旁边的 `strategy.service`。启动状态 `ready` 表示策略进程已进入运行循环，`components.wtpy_execution.channel_state` 表示交易通道是否已连接。观衡 `web.wt_instance_catalog` 可以登记该目录下的 `public/CURRENT.json`，同机同时显示现有 Proxy 与策略状态。
+
+修改策略配置或升级安装包后，先正常停止旧代，再用新运行包执行 `.\Run-Strategy.cmd adopt --config $Strategy` 采用当前配置并启动。受管启动需要新版 WtPorter，构建时先更新原生组件。手动排查可以使用 `foreground`，正常运行只启动同一实例一次。
+
+在观衡配置的 `web.wt_current_file` 填入同一目录下的 `strategy.service/public/CURRENT.json`（`strategy` 对应策略配置文件名），运行状态即可显示 wtpy 进程和交易通道的就绪情况。
+
+收到 `WT on_channel_ready` 后，策略接收八只 ETF 的新鲜 Tick，从 Proxy 读取最近已闭合交易日及以前的原价和等比前复权日线，逐次读取资金、持仓、委托和成交。缺日线、两种口径无法配对或账户过期时暂停本轮。申赎等独立辅助观测保持缺失，沿用原模型对相应信号的处理。信号沿用共振策略求值，执行层使用 wtpy HFT 上下文和 TraderQmtProxy 提交限价单，先减仓再增仓。终端的委托返回表示 WT 已处理调用，交易回调打印 `WT on_trade`。最终以券商委托、成交编号和实际持仓核对。专用目录中的 strategy.sqlite 保留目标、意图、已核实的逐笔和持仓，commands.sqlite 由交易插件保存原命令。再次运行同一命令会沿用两者。跨日未决、命令未知或出现外部持仓时需要用券商记录对账。`stop` 等待策略停止和进程树回收。已发出的限价委托可能仍有效，接续时按原账本对账。

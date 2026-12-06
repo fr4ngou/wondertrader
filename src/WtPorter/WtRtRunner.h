@@ -81,6 +81,8 @@ public:
 	void run(bool bAsync = false);
 
 	void release();
+	// HFT 受管宿主从控制线程请求，一次停止本实例的原生回调生产者。
+	bool shutdownHft();
 
 	void registerCtaCallbacks(FuncStraInitCallback cbInit, FuncStraTickCallback cbTick, FuncStraCalcCallback cbCalc, FuncStraBarCallback cbBar, FuncSessionEvtCallback cbSessEvt, FuncStraCondTriggerCallback cbCondTrigger = NULL);
 	void registerSelCallbacks(FuncStraInitCallback cbInit, FuncStraTickCallback cbTick, FuncStraCalcCallback cbCalc, FuncStraBarCallback cbBar, FuncSessionEvtCallback cbSessEvt);
@@ -242,6 +244,7 @@ private:
 
 	WTSVariant*			_config;
 	TraderAdapterMgr	_traders;
+	bool				_hft_shutdown = false; // 由调用 shutdownHft 的同一控制线程持有。
 	ParserAdapterMgr	_parsers;
 	WtExecuterFactory	_exe_factory;
 

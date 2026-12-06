@@ -17,7 +17,7 @@ from .thread_owner import ThreadOwner
 
 
 _ORDER = ('host', 'trade_host', 'account_host', 'analysis_host', 'analysis_batch_host', 'account_observation',
-          'history', 'collection', 'analysis_window', 'execution')
+          'history', 'collection', 'analysis_window', 'execution', 'wtpy_execution')
 _KINDS = {'host': ('qmt_read', 'qmt_history_preparation'),
           'trade_host': ('qmt_trade',),
           # HPR与账户查询各用原Host；同一WT拥有它们，观衡只消费账户结果。
@@ -28,7 +28,8 @@ _KINDS = {'host': ('qmt_read', 'qmt_history_preparation'),
           'account_observation': ('native_account_observation',),
           'history': ('source_market',), 'collection': ('quote_collection',),
           'analysis_window': ('analysis_window',),
-          'execution': ('execution',)}
+          'execution': ('execution',),
+          'wtpy_execution': ('wtpy_execution',)}
 
 # 仅原只读进程的已退出故障可用资源回收证明换代；交易组件保留各自恢复协议。
 _READ_ONLY_PROCESSES = frozenset(('qmt_read', 'qmt_history_preparation', 'source_market', 'quote_collection'))
@@ -75,6 +76,7 @@ class RuntimeConfig:
         _require('account_observation' not in names or 'account_host' in names)
         # 策略窗口的来源通信也归本 WT；页面和执行器只消费已发布窗口。
         _require('analysis_window' not in names or 'analysis_host' in names)
+        _require('wtpy_execution' not in names or names == ['wtpy_execution'])
         _require(not any(component.wait_for_source for _, component in self.components)
                  or 'trade_host' in names)
 
@@ -104,6 +106,9 @@ def create_process(component):
     if component.kind == 'execution':
         from .execution_process import create_process as execution_process
         return execution_process(component.descriptor, component.sha256)
+    if component.kind == 'wtpy_execution':
+        from .wtpy_process import create_process as wtpy_process
+        return wtpy_process(component.descriptor, component.sha256)
     if component.kind == 'qmt_read':
         from .qmt_host_process import HostProcessConfig, QmtHostProcess
         return QmtHostProcess(HostProcessConfig.from_path(component.descriptor, component.sha256))
@@ -127,6 +132,16 @@ def create_process(component):
         from .analysis_window_process import create_process as analysis_window_process
         return analysis_window_process(component.descriptor, component.sha256)
     raise ValueError('invalid WT component kind')
+
+
+def validate_standalone_component(components, control_root):
+    """分别复用独立 Host 和 wtpy 实例的固定卷准入。"""
+    if components[0][0] == 'wtpy_execution':
+        from .wtpy_process import validate_standalone_wtpy
+        validate_standalone_wtpy(components, control_root)
+    else:
+        from .trade_host_process import validate_standalone_trade_host
+        validate_standalone_trade_host(components, control_root)
 
 
 class Runtime:

@@ -122,8 +122,18 @@ class NativeAccountSource(AccountModel):
     scope_id: str  # WT 发布控制代，用于隔离账户观察。
 
 
+class ProxyAccountSource(AccountModel):
+    # 来源为配对的 QMT Proxy 账户查询。
+    kind: Literal['qmt_proxy_observation'] = 'qmt_proxy_observation'
+    # 采集器启动代，前端按此隔离上次成功展示。
+    scope_id: str = Field(pattern=r'^[a-f0-9]{32}$')
+    # 当前配对登记的账户环境。
+    environment: Literal['simulation', 'live']
+
+
 class AccountGroupV3(AccountGroup):
-    source: NativeAccountSource | None = None
+    # 已核实的批次来源，未配置时可为空。
+    source: NativeAccountSource | ProxyAccountSource | None = None
     received_at: str | None = None
     published_at: str | None = None
     revision: int | None = None

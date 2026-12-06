@@ -224,13 +224,14 @@ class ServiceConfig:
             == self.environment_sha256
         )
         runtime = RuntimeConfig.from_path(str(self.bootstrap_configuration), self.bootstrap_configuration_sha256)
-        paths = (self.pythonw, self.bootstrap_configuration, self.environment_file,
-                 self.generation_root, self.current_file)
+        paths = (self.bootstrap_configuration, self.environment_file, self.generation_root, self.current_file)
+        if tuple(name for name, _ in runtime.components) != ('wtpy_execution',):
+            paths += (self.pythonw,)
         _require(all(path.drive.casefold() == self.control_root.drive.casefold() for path in paths))
         if not managed_local_process.on_legacy_service_volume(self.control_root):
             _require(self.private_control_root is None)
-            from .trade_host_process import validate_standalone_trade_host
-            validate_standalone_trade_host(runtime.components, self.control_root)
+            from .runtime import validate_standalone_component
+            validate_standalone_component(runtime.components, self.control_root)
 
 
 class _ServiceLease:
@@ -341,7 +342,7 @@ def _safe_projection(action: str, current: dict | None, status: dict | None, sta
             if type(name) is str and type(value) is dict:
                 components[name] = {
                     key: value.get(key)
-                    for key in ("state", "ready", "error_code", "pid", "quote_input_state")
+                    for key in ("state", "ready", "error_code", "pid", "quote_input_state", "channel_state")
                     if key in value
                 }
     return {
@@ -760,7 +761,10 @@ class ServiceController:
         _require(old_components.keys() == new_components.keys())
         components = status.get("components")
         _require(type(components) is dict and components.keys() == old_components.keys())
-        if "execution" in old_components:
+        if tuple(old_components) == ("wtpy_execution",):
+            # wtpy 自己以原账本核对交易责任；更新程序须先核实原 Job 正常关闭。
+            _require(closed is not None and new_components["wtpy_execution"].kind == "wtpy_execution")
+        elif "execution" in old_components:
             # 正常关闭后，只读依赖可沿其既有角色采用后继描述符。
             # 金融组件仍由下游同账恢复校验；故障代的依赖保持原件用于退出核查。
             _require(all(new_components[name] == old

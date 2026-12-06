@@ -67,6 +67,10 @@ def _health(name, value, alive):
     elif alive is None:
         issues['pid_unverified'] = '无法确认进程存活'
     ready = not issues
+    channel = value.get('channel_state')
+    if channel in ('waiting', 'disconnected', 'unknown'):
+        issues['wtpy_trade_channel'] = {'waiting': '等待 wtpy 交易通道', 'disconnected': 'wtpy 交易通道已断开',
+                                        'unknown': 'wtpy 通道状态未知'}[channel]
     warnings = value.get('warning_codes', [])
     for code, label in _WARNINGS.items():
         if error == code or isinstance(warnings, list) and code in warnings:

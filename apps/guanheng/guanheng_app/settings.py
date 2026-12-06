@@ -42,7 +42,10 @@ class ConsoleSettings(BaseModel):
     wt_instance_id: str = ""
     # 固定模式转接的 WT 发布摘要，允许缺省。
     wt_configuration_sha256: str = ""
-    account_source: Literal['wt_strategy','wt_account_publication'] = 'wt_strategy'
+    # 账户页的只读来源，默认沿 WT 策略发布。
+    account_source: Literal['wt_strategy','wt_account_publication','qmt_proxy'] = 'wt_strategy'
+    # 当次 Observer 启动的账户快照文件绝对路径。
+    qmt_account_snapshot_file: str = ''
     # 仅读已发布归档，不加载回测运行绑定或会话执行配置。
     backtest_archive_root: str = ""
     # 个人观察偏好根，安装目录之外显式准备；空值关闭，不影响行情或交易配置。

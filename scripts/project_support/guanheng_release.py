@@ -14,7 +14,8 @@ NATIVE = ('WtPorter.dll', 'WtBtPorter.dll', 'ParserQmtProxy.dll', 'TraderQmtProx
           'ReaderQmtHistory.dll', 'WtDataStorageLifecycle.dll', 'sdk/QmtProxySdk.dll')
 PROJECTS = ('integrations', 'strategies/strategy_core', 'strategies/strategy_native',
             'strategies/strategy_v1_wtpy', 'apps/wt_runtime')
-WT_FILES = ('src/QmtAdapters/wtpy_windows.py', 'src/QmtAdapters/examples/wtpy_channel.py',
+ACCOUNT_MONITOR = 'src/QmtAdapters/examples/account_monitor.py'
+WT_FILES = (ACCOUNT_MONITOR, 'src/QmtAdapters/wtpy_windows.py', 'src/QmtAdapters/examples/wtpy_channel.py',
             'src/QmtAdapters/proxy/trade_mode.py', 'src/QmtAdapters/proxy/public_status.py',
             'strategies/wtpy_backtest_archive.py', 'dist/WtBtRunner/logcfgbt.yaml')
 DEMO = ('common/etf_comms.json', 'common/etfs.json', 'common/sessions.json', 'common/holidays.json',
@@ -167,7 +168,7 @@ def build_wtpy(root, build, args):
                         '--python-version', '3.12', '--implementation', 'cp', '--abi', 'cp312',
                         '-d', str(wheels), *offline, '-r', str(root/TEMPLATES/'wtpy-requirements.txt')], check=True)
         files.update({'wheels/'+p.name:p for p in wheels.glob('*.whl')})
-        return publish(root, build, 'wtpy', files, wtpy_commit=subprocess.check_output(
+        return publish(root, build, 'wtpy', files, managed_wtpy=True, wtpy_commit=subprocess.check_output(
             ['git', 'rev-parse', 'HEAD'], cwd=upstream, text=True).strip())
 
 
@@ -223,8 +224,9 @@ def assemble(root, build, output):
                     rec = json.loads(src.read(RECEIPT))
                     if (rec['component'] != name or sorted(src.namelist()) != sorted([*rec['files'], RECEIPT])):
                         raise ValueError(f'{name} 组件清单不匹配')
-                    if name == 'wtpy' and not set((*REQUIRED_STRATEGY, *DATE_FILES)) <= rec['files'].keys():
-                        raise ValueError('运行组件缺少策略入口或八 ETF 回测资料，请重新 build guanheng-apps --only wtpy')
+                    if name == 'wtpy' and (rec.get('managed_wtpy') is not True
+                                           or not set((*REQUIRED_STRATEGY, *DATE_FILES, ACCOUNT_MONITOR)) <= rec['files'].keys()):
+                        raise ValueError('运行组件缺少受管策略入口、账户采集器或八 ETF 回测资料，请重新 build guanheng-apps --only wtpy')
                     if name == 'native' and (rec['native_inputs'] != native_identity(root) or
                                              not set(NATIVE) <= rec['files'].keys()):
                         raise ValueError('原生输入已变化或缺少 DLL，请重新 build qmt-adapters')

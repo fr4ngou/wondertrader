@@ -17,6 +17,40 @@ from pytest import MonkeyPatch
 
 
 class DetailsAcceptance(unittest.TestCase):
+    def test_proxy_account_page_without_any_wt_runtime(self):
+        from time import time_ns
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'snapshot.json'
+            settings = ConsoleSettings(account_source='qmt_proxy', qmt_account_snapshot_file=str(path))
+            with TestClient(create_app(settings)) as client:
+                self.assertTrue(client.get('/v1/ui/capabilities').json()['features']['account']['available'])
+                endpoint = '/v1/ui/account/overview'
+                self.assertEqual(client.get(endpoint).json()['runtime_state'], 'starting')
+                now = time_ns()//1_000_000
+                groups = {kind: dict(received_ms=now, trading_day='2026-11-27', rows=[])
+                          for kind in ('position','account','order','deal')}
+                groups['account']['rows'] = [dict(identity={}, fields={'available': '0', 'total_asset': '1500.50'})]
+                frame = dict(schema='guanheng.qmt-proxy-account.v1', scope='a'*32, environment='simulation',
+                             revision=1, published_ms=now, groups=groups)
+                path.write_text(json.dumps(frame))
+                data = client.get(endpoint).json()
+                self.assertEqual(data['status'], 'complete')
+                self.assertEqual(data['trade_date']['value'], '2026-11-27')
+                self.assertEqual(data['groups']['deal']['rows'], [])
+                self.assertEqual(data['groups']['account']['rows'][0]['fields']['available']['value'], '0')
+                self.assertEqual(data['groups']['account']['rows'][0]['fields']['commission']['availability'], 'unknown')
+                groups['order'] = dict(error='PERMISSION_DENIED')
+                path.write_text(json.dumps(frame))
+                data = client.get(endpoint).json()
+                self.assertEqual(data['status'], 'partial')
+                self.assertEqual(data['groups']['order']['status'], 'unavailable')
+                self.assertIsNone(data['trade_date']['value'])
+                frame['published_ms'] -= 46_000
+                path.write_text(json.dumps(frame))
+                data = client.get(endpoint).json()
+                self.assertEqual(data['status'], 'unavailable')
+                self.assertEqual(data['runtime_state'], 'faulted')
+
     def test_strategy_details_without_execution_keep_display_identity_and_unknown_version(self):
         with TestClient(create_app(ConsoleSettings())) as client:
             response = client.get('/v1/ui/strategy-details')

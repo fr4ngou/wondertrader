@@ -254,6 +254,6 @@ void WtHftRtTicker::run()
 void WtHftRtTicker::stop()
 {
 	_stopped = true;
-	if (_thrd)
+	if (_thrd && _thrd->joinable())
 		_thrd->join();
 }

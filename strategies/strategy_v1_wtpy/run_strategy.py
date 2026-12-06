@@ -1,5 +1,6 @@
 """八 ETF 在线运行。账户的仿真或实盘类型由 QMT Proxy 选择。"""
 import argparse
+import ctypes
 from datetime import date, datetime, timedelta
 import json
 import os
@@ -32,6 +33,7 @@ class Online(BaseHftStrategy):
         self.history_day = None
         self.market = None
         self.ready = threading.Event()
+        self.stopping = threading.Event()
         self.channel_generation = 0
         self.quote_generation = 0
         self.codes = {wt_symbol(s): s for s in SYMBOLS}
@@ -84,11 +86,13 @@ class Online(BaseHftStrategy):
                      for e in prior['next_exits'] if (e['symbol'], e['cycle_id']) in active)
 
     def on_tick(self, ctx, code, tick):
-        if code not in self.codes or not self.ready.is_set():
+        if code not in self.codes or self.stopping.is_set() or not self.ready.is_set():
             return
         if not self.tick_lock.acquire(blocking=False):
             return
         try:
+            if self.stopping.is_set():
+                return
             generation = self.channel_generation
             if generation != self.quote_generation:
                 self.quotes.clear()
@@ -132,7 +136,7 @@ class Online(BaseHftStrategy):
                 valid_until=valid_until, cutoff=cutoff)
             decision = evaluate_current_view(request).to_dict()
             now = self.clock()
-            if (not self.ready.is_set() or self.channel_generation != generation
+            if (self.stopping.is_set() or not self.ready.is_set() or self.channel_generation != generation
                     or now >= valid_until or now.date() != stamp.date()
                     or not session.isInTradingTime(now.hour*100+now.minute, True)
                     or any(not 0 <= (now-ts).total_seconds() <= self.freshness for _,ts in self.quotes.values())):
@@ -141,7 +145,7 @@ class Online(BaseHftStrategy):
             self.journal.plan(decision, {c.symbol: c.quantity for c in cycles}, prices, snapshot)
 
             def submit(symbol, delta, limit):
-                if not self.ready.is_set() or self.channel_generation != generation:
+                if self.stopping.is_set() or not self.ready.is_set() or self.channel_generation != generation:
                     raise ValueError("提交前通道断开，需要核查")
                 action = ctx.stra_buy if delta > 0 else ctx.stra_sell
                 ids = action(wt_symbol(symbol),float(limit),abs(delta),'resonance_v1')
@@ -162,9 +166,19 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for key in ('config','native','demo'):
         p.add_argument('--'+key, type=Path, required=True)
+    p.add_argument('--managed-directory', type=Path)
+    p.add_argument('--control-id')
+    p.add_argument('--configuration-sha256')
     a = p.parse_args()
     cfgpath = a.config.resolve(strict=True)
-    cfg = json.loads(cfgpath.read_bytes())
+    data = cfgpath.read_bytes()
+    control = None
+    if any((a.managed_directory, a.control_id, a.configuration_sha256)):
+        if not all((a.managed_directory, a.control_id, a.configuration_sha256)):
+            p.error('受管运行需要控制目录、启动代和配置摘要')
+        from guanheng_wt_runtime.wtpy_control import WtpyControl
+        control = WtpyControl(a.managed_directory, a.control_id, data, a.configuration_sha256)
+    cfg = json.loads(data)
     def path(key):
         if not cfg.get(key):
             raise ValueError('请填写 '+key)
@@ -190,7 +204,8 @@ def main():
     journal = Execution(root, identity)
     sys.path.insert(0,str(path('sdk_dir')))
     broker = None
-    engine = None
+    engine = strategy = shutdown_hft = None
+    stop_deadline = None
     try:
         state_db = root/'commands.sqlite'
         broker = Broker(client, identity['binding'], identity['source'], state_db, freshness)
@@ -216,6 +231,12 @@ def main():
         engine = WtEngine(EngineType.ET_HFT,logCfg='logcfg.yaml',genDir=str(root/'generated'))
         engine.init(str(basefile.parent),'wt.json')
         engine.commitConfig()
+        # 使用 wtpy 已装载的同一 Porter 模块，避免不同绝对路径得到第二个 runner。
+        shutdown_hft = getattr(engine.__wrapper__.api, 'shutdown_hft_porter', None)
+        if shutdown_hft is not None:
+            shutdown_hft.argtypes, shutdown_hft.restype = [], ctypes.c_bool
+        if control and shutdown_hft is None:
+            raise RuntimeError('受管运行需要重新编译的 WtPorter.dll')
         prior = journal.get('decision') or {}
         configuration = RetainedConfig('wtpy-online-v1', cfg.get('budget_fraction', prior.get('budget_fraction', 0.8)))
         validate_retained_configuration(configuration)
@@ -223,17 +244,36 @@ def main():
         strategy = Online(journal, broker, configuration, freshness, history_start)
         engine.add_hft_strategy(strategy,trader='resonance')
         engine.run(True)
+        if control:
+            control.ready()
         try:
             while True:
-                threading.Event().wait(1)
+                if control:
+                    stop_deadline = control.stop_deadline()
+                    if stop_deadline is not None:
+                        break
+                    state = 'connected' if strategy.ready.is_set() else (
+                        'disconnected' if strategy.channel_generation else 'waiting')
+                    control.channel(state)
+                strategy.stopping.wait(.2 if control else 1)
         except KeyboardInterrupt:
             pass
     finally:
-        if engine is not None:
-            engine.release()
-        if broker is not None:
-            broker.channel.close()
-        journal.close()
+        if strategy is not None:
+            strategy.stopping.set()
+        try:
+            if broker is not None:
+                # 先唤醒可能正在获取账户或历史的回调。交易插件独占自己的回报连接。
+                broker.channel.close()
+            if shutdown_hft is not None:
+                if not shutdown_hft():
+                    raise RuntimeError('WT HFT 未确认正常停机')
+            elif engine is not None:
+                engine.release()
+        finally:
+            journal.close()
+    if control and stop_deadline is not None:
+        control.closed(stop_deadline)
 
 
 if __name__ == '__main__':

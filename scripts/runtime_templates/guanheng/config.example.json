@@ -12,6 +12,7 @@
   "quote_code": "SSE.510300",
   "pair": "",
   "client_config": "",
+  "account_monitor_client_config": "",
   "web": {
     "host": "127.0.0.1",
     "port": 18143

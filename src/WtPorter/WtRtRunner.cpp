@@ -1172,6 +1172,22 @@ void WtRtRunner::release()
 	WTSLogger::stop();
 }
 
+bool WtRtRunner::shutdownHft()
+{
+	if (!_is_hft)
+		return false;
+	if (!_hft_shutdown)
+	{
+		// 先收行情及会话回调，再回收其可能访问的交易通道。
+		_parsers.release();
+		_hft_engine.stopTicker();
+		_traders.release();
+		release();
+		_hft_shutdown = true;
+	}
+	return true;
+}
+
 bool WtRtRunner::initActionPolicy()
 {
 	const char* action_file = _config->getCString("bspolicy");

@@ -217,12 +217,13 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
     async def capabilities():
         available=bool(configured.wondertrader_market_url and configured.wondertrader_market_token.get_secret_value())
         business=bool(configured.wt_current_file) or all((configured.wt_status_file,configured.wt_control_id,configured.wt_instance_id))
+        account = bool(configured.qmt_account_snapshot_file) if configured.account_source == "qmt_proxy" else business
         return {"read_only":True,"features":{
             "minute_chart":{"available":available,"periods":["1m","1d","1w","1mo"] if configured.wondertrader_history_semantics=="source" else ["1m","5m"],"timeout_seconds":configured.wondertrader_market_timeout_seconds,"reason":None if available else "尚未配置WT行情读取连接"},
             "daily_chart":{"available":available and configured.wondertrader_history_semantics=="source","periods":["1d","1w","1mo"],"read_only":True,"reason":None if available else "尚未配置WT日线读取连接"},
             "backtest":{"available":bool(configured.backtest_archive_root),"read_only":True,"reason":None if configured.backtest_archive_root else "尚未配置WT已保存的回测报告"},
             "personal_watchlist":application.state.watchlist_owner.capability() if application.state.watchlist_owner else {"available":False,"editable":False,"max_items":WATCHLIST_MAX_ITEMS,"scope":"personal-observation","affects_strategy":False,"reason":UNCONFIGURED},
-            "account":{"available":business,"read_only":True,"scope":"account","datatypes":["position","order","deal","account"],"timeout_seconds":2,"reason":None if business else "尚未配置WT账户观察读取连接"},
+            "account":{"available":account,"read_only":True,"scope":"account","datatypes":["position","order","deal","account"],"timeout_seconds":2,"reason":None if account else "尚未配置账户观察读取连接"},
             "operations":{"available":True,"read_only":True,"reason":None},
             "market_observation":{"available":application.state.observation_owner is not None,"read_only":True,"scope":"independent-observation","executable":False,"reason":None if application.state.observation_owner else "尚未配置独立市场观察数据"},
             "security_search":securities.capability(),

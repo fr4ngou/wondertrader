@@ -2,6 +2,7 @@
 import importlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -244,6 +245,38 @@ class MockQmt(unittest.TestCase):
         self.call('CloseSubscription',req.subscription)
         self.call('CloseSubscription',req.subscription)
         self.assertFalse(self.term.handles)
+
+    def test_observer_collects_account_through_the_packaged_process(self):
+        # 先在替身终端放入一笔委托和成交；采集进程只能查询。
+        self.channel.worker.submit(self.term.place, 23, 1101, 'simulated', CODE, 11, 2.1, 200,
+                                   BINDING, 1, 'observation-fixture', self.term).result()
+        self.channel.worker.submit(self.term.report_fill, self.channel.namespace).result()
+        snapshot = self.work/'snapshot.json'
+        args = [sys.executable, '-I', '-B', ADAPTER/'examples/account_monitor.py',
+                '--pair', self.work, '--client', self.work/'client.json', '--output', snapshot]
+        with subprocess.Popen(args, stdin=subprocess.PIPE) as collector:
+            try:
+                deadline = time.monotonic()+8
+                while not snapshot.is_file() and collector.poll() is None and time.monotonic() < deadline:
+                    time.sleep(.02)
+                frame = json.loads(snapshot.read_bytes())
+            finally:
+                collector.stdin.close()
+                try:
+                    collector.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    collector.kill()
+                    raise
+        self.assertEqual(collector.returncode, 0)
+        self.assertEqual(frame['environment'], 'simulation')
+        groups = frame['groups']
+        self.assertEqual(groups['account']['rows'][0]['fields']['available'], '0')
+        self.assertEqual(len(groups['position']['rows']), 2)
+        self.assertEqual(groups['order']['rows'][0]['fields']['side'], 48)
+        self.assertEqual(groups['deal']['rows'][0]['identity']['m_strTradeID'], 'fill-1')
+        self.assertNotIn('simulated', json.dumps(frame))
+        self.assertEqual(len(self.term.placed), 1)
+        self.assertEqual(self.term.cancelled, [])
 
     def test_simulated_execution_and_reports(self):
         account = self.call('GetAccount',accounts.AccountRequest(binding_id=BINDING))

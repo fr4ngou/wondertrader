@@ -11,7 +11,7 @@ from pathlib import Path
 PATH_SETTINGS = (
     'observation_root', 'wt_current_file', 'wt_status_file', 'wt_instance_catalog',
     'backtest_archive_root', 'watchlist_root', 'live_strategy_history_root',
-    'security_catalog_file', 'static_directory', 'log_file',
+    'security_catalog_file', 'static_directory', 'log_file', 'qmt_account_snapshot_file',
 )
 
 

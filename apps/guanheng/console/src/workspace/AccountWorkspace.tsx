@@ -105,16 +105,20 @@ export default function AccountWorkspace({ capability, view = 'account' }: {
   const state = query.isFetching ? 'refreshing' : !capability.available ? 'unconfigured' : publication?.state ?? data?.status ?? 'waiting'
   const stateLabel = ({ refreshing: '正在更新', ready: '已发布', stopped: '已停止', degraded: '更新失败',
     unconfigured: '未配置', waiting: '等待数据', complete: '读取完成', partial: '部分可用', unavailable: '不可用' } as Record<string,string>)[state] ?? state
+  const accountSource = data?.groups.account.source
+  const proxyLabel = accountSource?.kind === 'qmt_proxy_observation'
+    ? `QMT Proxy · ${accountSource.environment === 'simulation' ? '仿真盘' : '实盘'}` : null
   const fundsAt = groupTime(funds)
   const latest = publication?.last_success_at ?? fundsAt
   const positionGroup = query.data?.complete.position ?? data?.groups.position
-  const holdingValue = positionTotal(positionGroup, 'market_value')
+  const holdingValue = numericField(fundRow?.fields.market_value) ?? positionTotal(positionGroup, 'market_value')
   const accountProfit = numericField(fundRow?.fields.float_profit)
   const floatingProfit = accountProfit ?? positionTotal(positionGroup, 'float_profit')
   const positionsAt = groupTime(positionGroup)
   const accountStatus = (overview: boolean) => <div className="account-heading-meta">
     <div className="account-heading-status" role="status" aria-label="账户状态">
       <StatusBadge state={state} label={`账户 · ${stateLabel}`} />
+      {proxyLabel ? <small>{proxyLabel}</small> : null}
       {publication?.state === 'degraded' ? <small>最近发布 {timeText(publication.updated_at)} · 上次成功 {timeText(publication.last_success_at)}</small>
         : <small>{latest ? `${overview ? '账户更新于' : '数据时间'} ${timeText(latest)}` : capability.reason ?? (overview ? '等待账户数据' : '等待首轮数据')}</small>}
     </div>
@@ -130,7 +134,8 @@ export default function AccountWorkspace({ capability, view = 'account' }: {
       primary={<><section className="overview-financials" aria-label="账户金额">
       <div className="overview-amounts">
         <article className="surface-card"><h2>总持仓金额（元）</h2><strong>{holdingValue === null ? '未知' : <FinancialValue value={holdingValue} />}</strong>
-          {positionsAt ? <small>持仓 {timeText(positionsAt)}</small> : null}</article>
+          {numericField(fundRow?.fields.market_value) !== null ? <small>账户证券市值 · {timeText(fundsAt)}</small>
+            : positionsAt ? <small>持仓 {timeText(positionsAt)}</small> : null}</article>
         <article className="surface-card"><h2>总金额（元）</h2><strong>{fieldText(fundRow?.fields.total_asset, false, true)}</strong>
           {fundsAt ? <small>账户总资产 · {timeText(fundsAt)}</small> : null}</article>
         <article className="surface-card"><h2>浮动盈亏（元）</h2><strong className={floatingProfit === null ? undefined : floatingProfit > 0 ? 'financial-gain' : floatingProfit < 0 ? 'financial-loss' : undefined}>

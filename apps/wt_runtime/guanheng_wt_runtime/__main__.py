@@ -75,8 +75,8 @@ def _control_directory(config, directory, lease_root):
     if managed_local_process.on_legacy_service_volume(path) or (path.drive.casefold() == 'd:' and lease_root is not None):
         return path
     _require(lease_root is None)
-    from .trade_host_process import validate_standalone_trade_host
-    validate_standalone_trade_host(config.components, path)
+    from .runtime import validate_standalone_component
+    validate_standalone_component(config.components, path)
     return path
 
 

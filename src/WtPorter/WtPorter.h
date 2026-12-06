@@ -57,6 +57,9 @@ extern "C"
 
 	EXPORT_FLAG	void		release_porter();
 
+// 受管 HFT 进入退出后调用。等待原生回调生产者退出，返回本模式是否支持关闭。
+EXPORT_FLAG	bool		shutdown_hft_porter();
+
 	EXPORT_FLAG	bool		create_ext_parser(const char* id);
 
 	EXPORT_FLAG	bool		create_ext_executer(const char* id);

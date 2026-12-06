@@ -28,9 +28,9 @@ class ReleaseTest(unittest.TestCase):
                 for role in ('wtpy', 'observer'):
                     files = {'fixture': sample}
                     if role == 'wtpy':
-                        files = dict.fromkeys(release.REQUIRED_STRATEGY, sample)
+                        files = dict.fromkeys((*release.REQUIRED_STRATEGY, release.ACCOUNT_MONITOR), sample)
                         files.update(release.date_basefiles(ROOT, build))
-                    release.publish(ROOT, build, role, files)
+                    release.publish(ROOT, build, role, files, managed_wtpy=role == 'wtpy')
                 target = release.assemble(ROOT, build, build / 'dist')
                 before = target.read_bytes()
                 with ZipFile(target) as package:
@@ -42,7 +42,7 @@ class ReleaseTest(unittest.TestCase):
                     config = json.loads(package.read('strategy.example.json'))
                     self.assertEqual(config['binding_id'], '')
                     self.assertNotIn('current_input', config)
-                    for entry in (*release.REQUIRED_STRATEGY, *release.DATE_FILES):
+                    for entry in (*release.REQUIRED_STRATEGY, *release.DATE_FILES, release.ACCOUNT_MONITOR):
                         self.assertIn('wtpy/' + entry, package.namelist())
                     self.assertIn('20250204', json.loads(package.read('wtpy/backtest/basefiles/holidays.json'))['CHINA'])
                     self.assertEqual(json.loads(package.read('wtpy/backtest/basefiles/calendar_coverage.json'))['last_day'],
@@ -107,6 +107,34 @@ class ReleaseTest(unittest.TestCase):
                 settings.write_text(json.dumps(cfg), encoding='utf8')
                 launch.start('backtest', None)
                 self.assertIn(root/'wtpy/strategies/strategy_v1_wtpy/run_archive.py', call.call_args.args[0])
+
+    def test_observer_starts_collector_without_passing_credentials_to_web(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            settings = root/'settings.json'
+            pointer = root/'settings-path.txt'
+            pointer.write_text(str(settings), encoding='utf8')
+            cfg = {'archive_root': 'archives', 'pair': 'proxy-pair',
+                   'account_monitor_client_config': 'private/client.json', 'web': {'port': 19001}}
+            settings.write_text(json.dumps(cfg), encoding='utf8')
+            with (
+                patch.multiple(launch, ROOT=root, INSTALL=root/'installed', SETTINGS=pointer),
+                patch.object(launch.subprocess, 'Popen') as spawn,
+                patch.object(launch, 'run_observer', return_value=0) as web,
+            ):
+                self.assertEqual(launch.start('observer', None), 0)
+                command = spawn.call_args.args[0]
+                self.assertEqual(command[command.index('--client')+1], root/'private/client.json')
+                self.assertEqual(command[command.index('--pair')+1], root/'proxy-pair')
+                config = web.call_args.args[-1]
+                self.assertEqual(config['account_source'], 'qmt_proxy')
+                path = Path(config['qmt_account_snapshot_file'])
+                self.assertEqual(command[command.index('--output')+1], path)
+                self.assertNotIn('private/client.json', json.dumps(config))
+                self.assertFalse(path.parent.exists())
+                collector = spawn.return_value.__enter__.return_value
+                collector.stdin.close.assert_called_once()
+                collector.wait.assert_called_once()
 
     def test_console_build_includes_current_typescript_sources(self):
         declaration = json.loads((ROOT / 'config/observer-source.json').read_bytes())['frontend']

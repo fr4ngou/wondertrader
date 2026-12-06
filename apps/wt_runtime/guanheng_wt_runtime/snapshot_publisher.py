@@ -32,9 +32,9 @@ class SnapshotPublisher:
     只有WinError32/33表示本轮暂缺；既有status保留原字节，下一正常周期提交最新值。
     其它编码/文件异常由调用者按观察或控制职责处理。
     """
-    def __init__(self, directory, *, replace):
-        self.target = Path(directory) / 'status.json'  # 可重建展示投影；严格控制收据由原入口独立发布。
-        self._candidate = Path(directory) / ('.status.json.' + str(uuid4()))  # 本owner唯一候选路径，首次独占创建。
+    def __init__(self, directory, *, replace, name='status.json'):
+        self.target = Path(directory) / name  # 可重建展示投影；严格控制收据由原入口独立发布。
+        self._candidate = Path(directory) / ('.' + name + '.' + str(uuid4()))  # 本owner唯一候选路径，首次独占创建。
         self._pending = False  # True表示已创建但尚未提交的自有候选；成功替换后恢复False。
         self._candidate_identity = None  # 自有候选句柄的设备/文件身份；复用前核同一文件，拒绝覆盖被换入的文件。
         self._replace = replace  # 已有SDK原子替换接缝，由调用者注入；不拥有其它文件或控制权限。
