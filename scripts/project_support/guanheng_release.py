@@ -70,10 +70,15 @@ def publish(root, build, name, files, **metadata):
     return dest
 
 
-def build_native(root, build, prefix):
+def build_native(root, build, prefix=None):
     if sys.platform != 'win32':
         raise ValueError('请在 Windows x64 编译，然后可将 native.zip 拷到其他组包机')
-    prefix = prefix.resolve(strict=True)
+    from .qmt_build_deps import dependency_prefix, native_build_lock
+    with native_build_lock(build):
+        return _compile_native(root, build, dependency_prefix(build, prefix))
+
+
+def _compile_native(root, build, prefix):
     out = build/'qmt-adapters'
     identity = native_identity(root)
     with tempfile.TemporaryDirectory() as temp:

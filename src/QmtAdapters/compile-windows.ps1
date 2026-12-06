@@ -74,7 +74,14 @@ Write-Host "MSVC $env:VCToolsVersion ($compiler), CMake $cmake, Ninja $ninja"
 $build = [IO.Path]::GetFullPath($BuildDirectory)
 $plugins = if ($PortersOnly) { 'OFF' } else { 'ON' }
 $probes = if ($RegressionProbes) { 'ON' } else { 'OFF' }
-& $cmake -S $PSScriptRoot -B $build -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_PREFIX_PATH=$deps" `
+# Imported package paths persist in CMakeCache when switching dependency prefixes.
+$fresh = @()
+$cache = Join-Path $build 'CMakeCache.txt'
+if (Test-Path -LiteralPath $cache -PathType Leaf) {
+    $entry = Get-Content -LiteralPath $cache | Where-Object { $_ -match '^CMAKE_PREFIX_PATH:[^=]+=' } | Select-Object -First 1
+    if (-not $entry -or ($entry -split '=', 2)[1].Replace('/', '\') -ne $deps) { $fresh += '--fresh' }
+}
+& $cmake @fresh -S $PSScriptRoot -B $build -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_PREFIX_PATH=$deps" `
     "-DQMT_SPDLOG_INCLUDE=$SpdlogInclude" "-DQMT_RAPIDJSON_INCLUDE=$RapidJsonInclude" `
     '-DCMAKE_BUILD_TYPE=Release' "-DQMT_BUILD_PLUGINS=$plugins" '-DQMT_BUILD_PORTERS=ON' `
     "-DQMT_BUILD_PLUGIN_PROBE=$probes" "-DQMT_BUILD_TRADER_HOST_PROBE=$probes" "-DQMT_BUILD_HISTORY_PROBE=$probes"

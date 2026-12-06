@@ -41,12 +41,20 @@ python -B scripts/project.py build qmt-proxy-manager --output '<发布目录>' -
 
 ## 观衡与 wtpy 的独立 Windows 发行包
 
-在无影 Windows x64 构建。构建机需要 Git、Visual Studio C++、QMT 适配器的 CMake 依赖前缀、CPython 3.12 x64、Node.js（含 npm）及独立的 wtpy 检出。下面在工程根目录使用 PowerShell，三个命令也可在 CMD 中分别执行。
+在无影 Windows x64 构建。构建机需要 Git、Visual Studio 2022 或更新版本的 C++ 桌面开发工具及 Windows SDK、CPython 3.12 x64、Node.js（含 npm）及独立的 wtpy 检出。下面在工程根目录使用 PowerShell，三个命令也可在 CMD 中分别执行。
+
+```powershell
+python -B scripts/project.py build qmt-adapters
+python -B scripts/project.py build guanheng-apps --wtpy-root D:\wtpy
+python -B scripts/project.py package guanheng
+```
+
+首次运行 `build qmt-adapters` 时，脚本从 conda-forge 下载并校验固定版本的 micromamba，准备 win-64 的 gRPC、Protobuf、Boost、spdlog、RapidJSON、CMake 和 Ninja。依赖环境与包缓存保存在工程的 `build/qmt-deps/`。再次编译时直接复用完整环境，可离线运行。使用 `--build-root` 可将依赖缓存和构建产物一起放在其他目录。
+
+无影上已有依赖时，可直接指定原目录，跳过下载和环境创建：
 
 ```powershell
 python -B scripts/project.py build qmt-adapters --dependency-prefix D:\qmt-proxy-build\deps
-python -B scripts/project.py build guanheng-apps --wtpy-root D:\wtpy
-python -B scripts/project.py package guanheng
 ```
 
 | 改动 | 重新执行 |

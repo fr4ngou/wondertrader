@@ -97,7 +97,9 @@ $Process = Start-Process $Setup -Wait -PassThru -ArgumentList '--passive --wait 
 $Process.ExitCode
 ```
 
-安装器退出码 0 表示成功，3010 表示安装完成后需要重启。在新开的普通 64 位 PowerShell 中设置仓库与运行目录变量，再运行下列命令。`$Mamba` 为本机 micromamba.exe 的完整路径，`$Build` 为本次工具集的构建目录；更换编译器时选用新目录。
+安装器退出码 0 表示成功，3010 表示安装完成后需要重启。在工程根目录运行 `python -B scripts/project.py build qmt-adapters` 即可自动准备依赖并编译七个 DLL，默认输出至 `build/qmt-adapters`。缓存与已有依赖目录的用法见[构建手册](build.md#观衡与-wtpy-的独立-windows-发行包)。
+
+单独构建探针或自行管理依赖时，可在新开的普通 64 位 PowerShell 中设置仓库与运行目录变量，再运行下列命令。`$Mamba` 为本机 micromamba.exe 的完整路径，`$Build` 为本次工具集的构建目录；更换编译器时选用新目录。
 
 ```powershell
 $Tools = Join-Path $Root 'cpp-tools'

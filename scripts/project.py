@@ -121,7 +121,7 @@ def main(root: Path = ROOT) -> int:
     manager.add_argument("--output", type=Path, default=root / "build/qmt-proxy-manager")
     manager.add_argument("--wheelhouse", type=Path, help="从本地 wheel 目录离线构建")
     native = products.add_parser("qmt-adapters", help="在 Windows 增量编译并冻结原生 DLL")
-    native.add_argument("--dependency-prefix", required=True, type=Path)
+    native.add_argument("--dependency-prefix", type=Path, help="使用已有依赖目录，省略时自动准备并复用 build-root/qmt-deps")
     native.add_argument("--build-root", type=Path, default=root / "build")
     apps = products.add_parser("guanheng-apps", help="独立构建观衡或 wtpy 组件")
     apps.add_argument("--only", choices=("observer", "wtpy", "all"), default="all")
