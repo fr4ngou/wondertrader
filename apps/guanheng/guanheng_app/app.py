@@ -1,5 +1,6 @@
 """观衡只读HTTP入口；WT运行生命周期独立，个人观察偏好由本应用拥有。"""
 import asyncio
+import mimetypes
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -339,6 +340,8 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
     directory = Path(static_directory) if static_directory is not None else Path(__file__).parent / "static"
     if directory.is_dir() and (directory / "index.html").is_file():
         if (directory / "assets").is_dir():
+            # Windows 可将 .js 登记为 text/plain，模块脚本需显式提供 JavaScript MIME 类型。
+            mimetypes.add_type("text/javascript", ".js")
             application.mount("/assets", StaticFiles(directory=directory / "assets"), name="assets")
 
         @application.get("/{path:path}", include_in_schema=False)
