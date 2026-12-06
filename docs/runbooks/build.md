@@ -38,3 +38,39 @@ python -B scripts/project.py build qmt-proxy-manager --output '<发布目录>' -
 默认产物为 `build/qmt-proxy-manager/QmtProxyManager-win-x64.zip`。解压后包括 Windows 管理器、Proxy、Agent 生成器源码、共享内存组件、Protobuf 协议、SDK 采集工具、CPython 3.6.8 许可证、离线 wheels 和文件摘要清单。目标 Windows 须安装带 Tcl/Tk、venv 和 pip 的 CPython 3.12 x64，QMT 终端和它的 3.6.8 SDK 由部署机提供。包内 `README.txt` 给出启动和升级步骤。
 
 目标机解压后，先运行 `.\Start-QmtManager.cmd --check` 进行离线安装、校验原生依赖和生成一次临时 SDK，再双击 `Start-QmtManager.cmd`。当多个 Python 共存时，将 `QMT_MANAGER_PYTHON` 指向所选的 `python.exe`。运行环境归当前登录用户，升级在独立版本目录解压；账户、配对和生成的 Agent 存放在单独的私有目录中。[QMT Proxy 部署](qmt-proxy-wtpy.md)
+
+## 观衡与 wtpy 的独立 Windows 发行包
+
+在无影 Windows x64 构建。构建机需要 Git、Visual Studio C++、QMT 适配器的 CMake 依赖前缀、CPython 3.12 x64、Node.js（含 npm）及独立的 wtpy 检出。下面在工程根目录使用 PowerShell，三个命令也可在 CMD 中分别执行。
+
+```powershell
+python -B scripts/project.py build qmt-adapters --dependency-prefix D:\qmt-proxy-build\deps
+python -B scripts/project.py build guanheng-apps --wtpy-root D:\wtpy
+python -B scripts/project.py package guanheng
+```
+
+| 改动 | 重新执行 |
+|---|---|
+| C++、Protobuf、原生编译选项或工具链依赖 | `build qmt-adapters`，再组包 |
+| 观衡 Web 前后端、归档页 | `build guanheng-apps --only observer`，再组包 |
+| wtpy、八 ETF 策略、只读实盘入口 | `build guanheng-apps --only wtpy --wtpy-root D:\wtpy`，再组包 |
+| 启动脚本或配置模板 | `package guanheng` |
+
+三个组件分别保存到 `build/qmt-adapters/native.zip` 和 `build/guanheng-apps/{observer,wtpy}.zip`。原生快照含七个 DLL 及从依赖前缀解析到的运行库。工具链升级时使用新的 `--build-root` 目录，三个命令传入同一个目录。组包校验组件摘要与原生源码身份，成功后替换 `build/dist/Guanheng-win-x64.zip`。可把三个组件按原结构复制到 Mac，在相同源码版本上执行最后一步。已有 CMakeCache 绑定原检出的绝对路径，切换工作树时请使用新的构建目录。
+
+首次应用构建从包源准备依赖。离线构建可用 `--wheelhouse` 指定 wtpy 的 wheels（含 Flit 3.12.0 和模板中固定的 Windows CPython 3.12 依赖），用 `--backend`、`--observer-wheels`、`--node`、`--npm-cli`、`--npm-cache` 指定观衡原构建器的离线输入。运行包自带前端静态文件、应用 wheels、wtpy、启动脚本和示例配置。
+
+### 解压到工程以外运行
+
+在运行机准备 CPython 3.12 x64、uv 和对应的 Microsoft VC++ x64 运行库。将 ZIP 解压到新的版本目录，在该目录运行如下命令。如果默认 Python 是其他版本，先将 `GUANHENG_PYTHON` 设为 3.12 的 python.exe 完整路径。安装后的虚拟环境绑定本次解压路径。
+
+```powershell
+.\Install.cmd --config D:\GuanhengData\settings.json
+.\Observer.cmd
+```
+
+首次安装会在指定位置生成配置。以后版本可指向同一个配置文件。默认浏览器地址为 `http://127.0.0.1:18143`。配置中的相对路径按 settings.json 所在目录解析。
+
+- **八 ETF 回测**　在配置里填写 `frozen_archive`（含 input.json 和 WT 基础文件的输入目录）、`history_loader`（可用的 QMT 历史 loader.json），真实终端历史可设 `history_origin` 为 `qmt_terminal`。运行 `.\Backtest.cmd`，每次单独生成结果并发布到 `archive_root`。观衡 Web 读取同一个归档目录。
+- **实盘通道只读观察**　在配置里填写当前只读 `pair` 目录。可用 `client_config` 指定单独签发的客户端配置。`quote_code` 指定行情代码，留空只观察交易通道。运行 `.\Observe-Live.cmd --observe-seconds 30`，通过终端的 `WT on_channel_ready` 和本次运行目录中的 WT 日志查看通道状态。
+- **版本升级**　解压到另一个版本目录，运行 Install.cmd 并指定原 settings.json。配对、私钥、生产配置、行情输入、归档及运行日志由部署机保存。

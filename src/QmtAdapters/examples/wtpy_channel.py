@@ -42,8 +42,13 @@ def main():
     parser.add_argument('--wtpy-root', required=True, type=Path, help='含 demos 的 wtpy 源码目录')
     parser.add_argument('--output', required=True, type=Path, help='新的私有运行目录')
     parser.add_argument('--observe-seconds', type=float, help='就绪后观察时长，省略时持续至 Ctrl+C')
+    parser.add_argument('--quote-code', help='可选，同时启动行情插件，格式 SSE.510300 或 SZSE.159780')
     parser.add_argument('--public-status-dir', type=Path, help='可选，此服务独占且与配对及运行数据分开的公开状态目录')
     args = parser.parse_args()
+    if args.quote_code:
+        import re
+        if not re.fullmatch(r'(SSE|SZSE)\.[0-9]{6}', args.quote_code):
+            parser.error('--quote-code 需要 SSE.510300 或 SZSE.159780 格式')
     public_dir = args.public_status_dir.absolute() if args.public_status_dir is not None else None
     if args.observe_seconds is not None and not (0 < args.observe_seconds < float('inf')):
         parser.error('--observe-seconds must be finite and positive')
@@ -58,7 +63,8 @@ def main():
     client = json.loads(client_file.read_bytes())
     demos = (args.wtpy_root / 'demos').resolve(strict=True)
     common = demos / 'common'
-    plugin = (args.build / 'TraderQmtProxy.dll').resolve(strict=True)
+    build = args.build.resolve(strict=True)
+    plugin = (build / 'TraderQmtProxy.dll').resolve(strict=True)
     run = args.output.resolve()
     run.mkdir()
     os.chdir(run)
@@ -74,6 +80,11 @@ def main():
                   env=dict(name='hft', mode='product', product=dict(session='TRADING')),
                   bspolicy=str(demos / 'hft_fut/actpolicy.yaml'), data=dict(store=dict(path=str(run / 'storage'))),
                   parsers=[], traders=[trader])
+    if args.quote_code:
+        Path('parsers').mkdir()
+        shutil.copy2(build / 'ParserQmtProxy.dll', 'parsers')
+        config['parsers'].append(dict(active=True, id='qmt_quote', module='ParserQmtProxy',
+                                      code=args.quote_code, proxy=client))
     configuration = json.dumps(config, indent=2).encode('ascii')
     Path('wt.json').write_bytes(configuration)
     with PublicStatus(public_dir, 'wtpy_channel', configuration_sha256=configuration_digest(configuration),

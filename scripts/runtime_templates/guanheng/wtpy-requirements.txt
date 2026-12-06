@@ -1,0 +1,9 @@
+# Windows x64 CPython 3.12. Private Guanheng wheels are built separately.
+numpy==1.26.4
+pandas==2.2.3
+PyYAML==6.0.2
+chardet==5.2.0
+python-dateutil==2.9.0.post0
+six==1.17.0
+pytz==2024.2
+tzdata==2026.3

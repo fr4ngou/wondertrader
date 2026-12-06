@@ -16,6 +16,7 @@
 param(
     [Parameter(Mandatory)][string]$DependencyPrefix,
     [Parameter(Mandatory)][string]$BuildDirectory,
+    [string]$RuntimeOutput,
     [string]$SpdlogInclude,
     [string]$RapidJsonInclude,
     [switch]$PortersOnly,
@@ -90,3 +91,37 @@ foreach ($target in $targets) {
     Get-FileHash -LiteralPath (Join-Path $dir "$target.$extension") -Algorithm SHA256
 }
 Write-Host "Dependency DLL directories: $build\sdk and $bin"
+
+# Freeze imported third-party DLLs from the same dependency prefix. System
+# libraries remain provided by Windows. dumpbin also lists delay-load imports.
+if ($RuntimeOutput) {
+    New-Item -ItemType Directory -Path $RuntimeOutput -ErrorAction Stop | Out-Null
+    $pending = [Collections.Generic.Queue[string]]::new()
+    $seen = @{}
+    $owned = @{}
+    foreach ($name in $targets) {
+        if ($name -like '*Smoke' -or $name -like '*Probe') { continue }
+        $folder = if ($name -eq 'QmtProxySdk') { Join-Path $build 'sdk' } else { $build }
+        $owned["$name.dll"] = $true
+        $pending.Enqueue((Join-Path $folder "$name.dll"))
+    }
+    while ($pending.Count) {
+        $current = $pending.Dequeue()
+        $imports = & dumpbin.exe /nologo /dependents $current
+        if ($LASTEXITCODE) { throw 'Cannot read native imports.' }
+        foreach ($line in $imports) {
+            if ($line -notmatch '^\s*([\w.+-]+\.dll)\s*$') { continue }
+            $name = $Matches[1]
+            if ($seen[$name] -or $owned[$name]) { continue }
+            $seen[$name] = $true
+            $file = Join-Path $bin $name
+            if (Test-Path -LiteralPath $file -PathType Leaf) {
+                Copy-Item -LiteralPath $file -Destination $RuntimeOutput
+                $pending.Enqueue($file)
+            } elseif ($name -notmatch '^(api|ext)-ms-' -and
+                      -not (Test-Path -LiteralPath (Join-Path ([Environment]::SystemDirectory) $name))) {
+                throw "Missing runtime dependency: $name"
+            }
+        }
+    }
+}

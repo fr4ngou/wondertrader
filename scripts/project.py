@@ -120,11 +120,38 @@ def main(root: Path = ROOT) -> int:
     manager = products.add_parser("qmt-proxy-manager", help="构建 Windows x64 离线部署包")
     manager.add_argument("--output", type=Path, default=root / "build/qmt-proxy-manager")
     manager.add_argument("--wheelhouse", type=Path, help="从本地 wheel 目录离线构建")
+    native = products.add_parser("qmt-adapters", help="在 Windows 增量编译并冻结原生 DLL")
+    native.add_argument("--dependency-prefix", required=True, type=Path)
+    native.add_argument("--build-root", type=Path, default=root / "build")
+    apps = products.add_parser("guanheng-apps", help="独立构建观衡或 wtpy 组件")
+    apps.add_argument("--only", choices=("observer", "wtpy", "all"), default="all")
+    apps.add_argument("--build-root", type=Path, default=root / "build")
+    apps.add_argument("--wtpy-root", type=Path, default=root.parent / "wtpy")
+    apps.add_argument("--python", type=Path, default=Path(sys.executable))
+    for option in ("wheelhouse", "backend", "observer-wheels", "node", "npm-cli", "npm-cache"):
+        apps.add_argument("--" + option, type=Path)
+    package = commands.add_parser("package").add_subparsers(dest="product", required=True)
+    release = package.add_parser("guanheng", help="仅组装三个已构建组件")
+    release.add_argument("--build-root", type=Path, default=root / "build")
+    release.add_argument("--output", type=Path)
     skills = commands.add_parser("skills").add_subparsers(dest="action", required=True)
     skills.add_parser("migrate")
     skills.add_parser("record").add_argument("--sources", type=Path, required=True)
     args = parser.parse_args()
     try:
+        if args.command == "package" or (args.command == "build" and args.product != "qmt-proxy-manager"):
+            from project_support import guanheng_release as release
+            build_root = args.build_root.resolve()
+            if args.command == "package":
+                print(release.assemble(root, build_root, args.output or build_root / "dist"))
+            elif args.product == "qmt-adapters":
+                print(release.build_native(root, build_root, args.dependency_prefix))
+            else:
+                if args.only in ("observer", "all"):
+                    print(release.build_observer(root, build_root, args))
+                if args.only in ("wtpy", "all"):
+                    print(release.build_wtpy(root, build_root, args))
+            return 0
         if args.command == "build":
             from project_support.qmt_manager_build import build
             print(build(root, args.output, args.wheelhouse))
