@@ -49,15 +49,4 @@ python -B scripts/project.py build qmt-proxy-manager --output '<发布目录>' -
 
 ### 解压到工程以外运行
 
-在运行机准备 CPython 3.12 x64、uv 和对应的 Microsoft VC++ x64 运行库。将 ZIP 解压到新的版本目录，在该目录运行如下命令。如果默认 Python 是其他版本，先将 `GUANHENG_PYTHON` 设为 3.12 的 python.exe 完整路径。安装后的虚拟环境绑定本次解压路径。
-
-```powershell
-.\Install.cmd --config D:\GuanhengData\settings.json
-.\Observer.cmd
-```
-
-首次安装会在指定位置生成配置。以后版本可指向同一个配置文件。默认浏览器地址为 `http://127.0.0.1:18143`。配置中的相对路径按 settings.json 所在目录解析。
-
-- **八 ETF 回测**　在配置里填写 `frozen_archive`（含 input.json 和 WT 基础文件的输入目录）、`history_loader`（可用的 QMT 历史 loader.json），真实终端历史可设 `history_origin` 为 `qmt_terminal`。运行 `.\Backtest.cmd`，每次单独生成结果并发布到 `archive_root`。观衡 Web 读取同一个归档目录。
-- **实盘通道只读观察**　在配置里填写当前只读 `pair` 目录。可用 `client_config` 指定单独签发的客户端配置。`quote_code` 指定行情代码，留空只观察交易通道。运行 `.\Observe-Live.cmd --observe-seconds 30`，通过终端的 `WT on_channel_ready` 和本次运行目录中的 WT 日志查看通道状态。
-- **版本升级**　解压到另一个版本目录，运行 Install.cmd 并指定原 settings.json。配对、私钥、生产配置、行情输入、归档及运行日志由部署机保存。
+首次安装、启动观衡 Web、运行 QMT Proxy 与 Agent、回测归档及只读账户观察的 PowerShell 命令见[安装并启动各服务](windows-packaging.md#安装并启动各服务)。

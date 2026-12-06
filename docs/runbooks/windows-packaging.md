@@ -82,7 +82,7 @@ if ($LASTEXITCODE -ne 0) { throw '发行包内容检查失败' }
 Get-FileHash -Algorithm SHA256 $Zip
 ```
 
-将最终 ZIP 拷到运行机后，按[解压到工程以外运行](build.md#解压到工程以外运行)安装。运行机使用 CPython 3.12 x64、uv 和 VC++ x64 运行库，源码仓库和 MSVC 只用于构建。
+将最终 ZIP 拷到运行机后，按下文[安装并启动各服务](#安装并启动各服务)操作。运行机使用 CPython 3.12 x64、uv 和 VC++ x64 运行库，源码仓库和 MSVC 只用于构建。
 
 ## 4. 后续改动怎样重打包
 
@@ -106,3 +106,85 @@ Get-FileHash -Algorithm SHA256 $Zip
 ```
 
 产物为 `build\qmt-proxy-manager\QmtProxyManager-win-x64.zip`。部署和启动见[Windows QMT Proxy 管理器](build.md#windows-qmt-proxy-管理器)。
+
+## 安装并启动各服务
+
+| 我要做什么 | 从哪里启动 | 何时可以使用 |
+|---|---|---|
+| 看观衡页面或已有回测归档 | 观衡运行包的 `.\Observer.cmd` | 浏览器可打开观衡首页。浏览已有归档可单独启动 Web。 |
+| 用真实 QMT 取行情、历史或账户数据 | QMT 电脑上的 `.\Start-QmtManager.cmd` 和 QMT 终端里的 Agent 模型 | 管理器首页同时显示 Proxy「运行中」和 Agent「已握手」。 |
+| 跑一次八 ETF 回测并归档 | 观衡运行包的 `.\Backtest.cmd` | 历史后端可访问且输入已备齐。回测完成后进程退出，结果可在观衡查看。 |
+| 验证 wtpy 实盘或仿真账户通道 | 观衡运行包的 `.\Observe-Live.cmd --observe-seconds 30` | 收到 `WT on_channel_ready`，随后观察 30 秒并退出。此入口只读；发行包目前没有自动下单策略的启动命令。 |
+
+### 首次安装观衡运行包
+
+将 `Guanheng-win-x64.zip` 复制到运行机，解压到一个新的版本目录。在**有 Install.cmd 的目录**打开 PowerShell。运行机准备 CPython 3.12 x64（含 venv、pip）、Microsoft VC++ x64 运行库和 uv。以下示例使用当前用户的 `GuanhengData` 保存外部配置，在其中的独立工具环境安装 uv。
+
+```powershell
+$env:GUANHENG_PYTHON = (py -3.12 -c "import sys; print(sys.executable)")
+$Data = Join-Path $HOME 'GuanhengData'
+$Settings = Join-Path $Data 'settings.json'
+$Tools = Join-Path $Data 'tools'
+& $env:GUANHENG_PYTHON -m venv $Tools
+& "$Tools\Scripts\python.exe" -m pip install uv
+.\Install.cmd --config $Settings --uv "$Tools\Scripts\uv.exe"
+```
+
+如果没有 `py` 命令，将第一行设为 Python 3.12 x64 的 `python.exe` 完整路径。如果 `uv --version` 已可用，直接执行 `.\Install.cmd --config $Settings` 即可。看到“已安装，运行配置 …”后，日常启动直接使用下列命令。每个命令从解压目录运行；如果系统默认 Python 另有用途，在每个新开的 PowerShell 窗口设置 `GUANHENG_PYTHON`。升级时解压到新版本目录，并在安装时传入同一个外部 `settings.json`。
+
+### 启动观衡 Web
+
+在运行包目录的第一个 PowerShell 窗口运行：
+
+```powershell
+.\Observer.cmd
+```
+
+保持窗口打开，在本机浏览器访问 `http://127.0.0.1:18143/`。从「策略」进入「回测」查看归档。端口由外部配置的 `web.port` 决定，归档目录由 `archive_root` 决定。新安装的归档页可以为空。回到启动窗口按 **Ctrl+C** 可停止 Web。
+
+### 启动 QMT Proxy 和 Agent
+
+在**安装了券商 QMT 终端的 Windows 电脑**上解压 `QmtProxyManager-win-x64.zip`，使用运行 QMT 的同一 Windows 用户。从含 `Start-QmtManager.cmd` 的目录执行：
+
+```powershell
+# 首次部署检查 Python、离线依赖和 SDK
+.\Start-QmtManager.cmd --check
+# 打开管理器
+.\Start-QmtManager.cmd
+```
+
+1. **首次配对。** 在向导中填写实际 QMT 安装目录、模型名称和网络设置。若要查账户，在「账户与能力」填写资金账户并选择与终端一致的实盘或仿真环境。做只读验证时关闭「交易写入」。
+2. **首次安装模型。** 登录 QMT，在「模型研究」新建与管理器中**同名**的 Python 模型，保存、编译成功并关闭编辑器。回到管理器「设置 → QMT Agent」，点「安装 / 更新 QMT Agent」。
+3. **日常启动。** 在管理器「运行状态」点「启动 Proxy」。在 QMT 中重新打开已安装的同名模型，选择终端内置 Python，点「运行」。两端使用同一套配对，首页应显示「运行中」和「已握手」。此时可启动读取真实 QMT 数据的任务。
+4. **停止。** 先结束依赖该通道的客户端任务，然后在管理器点「停止 Proxy」，在 QMT 中停止模型。如需保留后台 Proxy，最小化管理器即可。「登录自启」仅启动 Proxy，QMT 的登录和模型运行仍需在终端完成。
+
+管理器使用带 Tk 的 CPython 3.12 x64，多版本环境可设 `QMT_MANAGER_PYTHON`。配对更新、远程客户端证书和网络配置见 [QMT Proxy 部署手册](qmt-proxy-wtpy.md)。
+
+### 运行八 ETF 回测并查看结果
+
+在运行机编辑安装时创建的外部 `settings.json`。相对路径按该配置文件的目录解析。首次使用真实 QMT 历史时先准备以下输入：
+
+| 配置项 | 应填写的内容 |
+|---|---|
+| `frozen_archive` | 本次八 ETF 的输入目录，含 `input.json`、`sessions.json`、`commodities.json`、`contracts.json`、`holidays.json`、`fees.json`。 |
+| `history_loader` | 可访问当前 QMT Proxy 的历史加载器 JSON 文件路径，文件内 `source` 为 `qmt_proxy`。本入口按只读方式查询，先在 QMT 备齐回放区间的日线。 |
+| `history_origin` | 实际来自 QMT 终端历史时填写 `qmt_terminal`，供归档标注来源。 |
+| `archive_root`、`runs` | 默认分别为 `data/archives` 和 `data/runs`，用于存放可视化归档及每次独立的原始输出。 |
+
+输入归档与历史加载器的准备示例见[八 ETF 策略运行说明](../../strategies/strategy_v1_wtpy/README.md)。在第二个 PowerShell 窗口进入观衡运行包目录：
+
+```powershell
+.\Backtest.cmd
+```
+
+终端打印 `PASS` 和本次 `result.json` 路径即表示完成。打开或刷新观衡「策略 → 回测」即可核对资金曲线和逐笔成交。Web 与回测可各自启动，通过同一 `archive_root` 读取和写入报告。
+
+### 启动 wtpy 只读通道观察
+
+在外部 `settings.json` 填写 `pair`（当前只读配对目录）。观察程序会读取其中的 `proxy.json`；默认使用同目录的 `client.json`，若使用单独签发的客户端配置则填写 `client_config`。配对需有账户、持仓、委托、成交查询及交易回报权限。保留 `quote_code`（如 `SSE.510300`）可同时加载行情插件，填空字符串只观察交易通道。
+
+```powershell
+.\Observe-Live.cmd --observe-seconds 30
+```
+
+终端打印 `WT on_channel_ready` 表示策略收到 WT 交易通道就绪回调。可在终端提示的本次运行目录核对 Trader 日志和 `rtdata.json` 中的资金、持仓。行情推送需有实际行情更新；交易通道就绪本身只证明交易侧已就绪。要持续观察，运行 `.\Observe-Live.cmd`，按 **Ctrl+C** 结束。wtpy 入口会自行加载对应的 WT 引擎 DLL。
