@@ -60,6 +60,10 @@ class ResonanceObserver(BaseCtaStrategy):
         return True
 
     def on_calculate(self, context):
+        self.evaluate(context)
+
+    def evaluate(self, context, *, recheck=False):
+        """执行端可要求重新核验同一决策的行情、有效期与持仓。成功交付返回 True。"""
         if context is not self.context:
             self.on_issue("invalid_observer_context")
             return
@@ -92,7 +96,9 @@ class ResonanceObserver(BaseCtaStrategy):
             if cutoff == self.last_cutoff:
                 if digest != self.last_digest:
                     self.on_issue("conflicting_input_at_cutoff")
-                return
+                    return
+                if not recheck:
+                    return
             if not self._market_matches(context, request):
                 self.on_issue("wt_history_mismatch")
                 return
@@ -104,6 +110,7 @@ class ResonanceObserver(BaseCtaStrategy):
             self.on_decision(payload)
             self.previous_exits = exits
             self.last_cutoff, self.last_digest = cutoff, digest
+            return True
         except RetainedValidationError as exc:
             self.on_issue(exc.code)
         except Exception:

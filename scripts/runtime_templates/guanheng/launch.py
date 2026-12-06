@@ -63,6 +63,19 @@ def install_components(config, uv, release):
     print(f'已安装，运行配置 {config}')
 
 
+def start_strategy(config):
+    wt = ROOT/'wtpy'
+    native = ROOT/'native'
+    config = config.resolve(strict=True)
+    return subprocess.call([INSTALL/'wtpy/Scripts/python.exe', '-I', '-B',
+                            wt/'src/QmtAdapters/wtpy_windows.py', '--site', INSTALL/'site',
+                            '--porter', native/'WtPorter.dll', '--dll-dir', native/'sdk',
+                            '--dll-dir', native/'deps', wt/'strategies/strategy_v1_wtpy/run_strategy.py',
+                            '--config', config, '--native', native, '--demo', wt/'upstream/demos'],
+                           env=dict(os.environ, PATH=os.pathsep.join(
+                               [str(native/'sdk'), str(native/'deps'), os.environ['PATH']])))
+
+
 def start(role, seconds):
     cfg_path = Path(SETTINGS.read_text(encoding='utf-8'))
     cfg = json.loads(cfg_path.read_text(encoding='utf-8-sig'))
@@ -121,6 +134,7 @@ def main():
     setup.add_argument('--uv', default=shutil.which('uv'))
     sub.add_parser('observer')
     sub.add_parser('backtest')
+    sub.add_parser('strategy').add_argument('--config', required=True, type=Path)
     sub.add_parser('observe-live').add_argument('--observe-seconds', type=float)
     args = p.parse_args()
     try:
@@ -130,6 +144,8 @@ def main():
                 raise ValueError('运行配置应位于版本目录之外，以便升级复用')
             install(config, args.uv)
             return 0
+        if args.role == 'strategy':
+            return start_strategy(args.config)
         return start(args.role, getattr(args, 'observe_seconds', None))
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         p.exit(1, str(exc)+'\n')

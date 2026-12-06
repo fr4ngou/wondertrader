@@ -1,0 +1,15 @@
+{
+  "client_config": "",
+  "sdk_dir": "",
+  "binding_id": "",
+  "source_id": "",
+  "state_dir": "",
+  "storage": "",
+  "basefiles": "",
+  "history_loader": "",
+  "current_input": "",
+  "capital_cny": "",
+  "fee_reserve_cny": "",
+  "freshness_seconds": 15,
+  "volume_unit": "share"
+}
