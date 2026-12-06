@@ -106,6 +106,8 @@ class Execution:
         return True
 
     def plan(self, decision, cycle_quantities, prices, snapshot):
+        if decision.get('source_allocation_date') is None:
+            raise ValueError("等待已定日期的配置权重")
         if set(decision['targets']) != set(self.symbols):
             raise ValueError("策略目标没有完整覆盖八 ETF")
         if not self.reconcile(snapshot):
@@ -123,6 +125,7 @@ class Execution:
         # 专用账户以配置资金为上限；亏损时同时受当前真实净资产约束。
         budget = min(money(self.get('identity')['capital']), money(snapshot['assets']))
         targets = (self.get('targets') if previous and previous['targets'] == decision['targets']
+                   and previous['configuration_sha256'] == decision['configuration_sha256']
                    else quantities(decision['targets'], prices, budget))
         with self.db:
             self.put('decision', decision)

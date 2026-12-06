@@ -92,7 +92,7 @@ Get-FileHash -Algorithm SHA256 $Zip
 |---|---|
 | C++、Protobuf 或原生编译选项 | `& $Python -B scripts/project.py build qmt-adapters` |
 | 观衡客户端、Web 前后端 | `& $Python -B scripts/project.py build guanheng-apps --only observer` |
-| wtpy 策略、回测或只读实盘入口 | `& $Python -B scripts/project.py build guanheng-apps --only wtpy --wtpy-root ..\wtpy` |
+| wtpy 策略、回测或在线运行入口 | `& $Python -B scripts/project.py build guanheng-apps --only wtpy --wtpy-root ..\wtpy` |
 | 仅修改发行包启动脚本或外部配置模板 | 直接执行组包命令 |
 
 如要指定其他构建位置，在三个命令中传入相同的 `--build-root`。切换源码工作树或编译工具链时使用新的构建目录。构建目录包含 CMake 记录的绝对路径。
@@ -114,7 +114,8 @@ Get-FileHash -Algorithm SHA256 $Zip
 | 看观衡页面或已有回测归档 | 观衡运行包的 `.\Observer.cmd` | 浏览器可打开观衡首页。浏览已有归档可单独启动 Web。 |
 | 用真实 QMT 取行情、历史或账户数据 | QMT 电脑上的 `.\Start-QmtManager.cmd` 和 QMT 终端里的 Agent 模型 | 管理器首页同时显示 Proxy「运行中」和 Agent「已握手」。 |
 | 跑一次八 ETF 回测并归档 | 观衡运行包的 `.\Backtest.cmd` | 历史后端可访问且输入已备齐。回测完成后进程退出，结果可在观衡查看。 |
-| 验证 wtpy 实盘或仿真账户通道 | 观衡运行包的 `.\Observe-Live.cmd --observe-seconds 30` | 收到 `WT on_channel_ready`，随后观察 30 秒并退出。此入口只读；发行包目前没有自动下单策略的启动命令。 |
+| 验证 wtpy 实盘或仿真账户通道 | 观衡运行包的 `.\Observe-Live.cmd --observe-seconds 30` | 收到 `WT on_channel_ready`，随后观察 30 秒并退出。该观察进程只读。 |
+| 运行八 ETF 在线策略 | `.\Run-Strategy.cmd --config <策略配置路径>` | 策略核对输入和账户后经 Trader 插件执行，见[启动八 ETF 在线策略](#启动八-etf-在线策略)。 |
 
 ### 首次安装观衡运行包
 

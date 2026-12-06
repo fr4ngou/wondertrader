@@ -20,7 +20,7 @@ class ExecutionTest(unittest.TestCase):
         self.journal = Execution(self.directory,self.identity)
         self.addCleanup(lambda: self.journal.close())
         self.prices = {self.symbol: '2'}
-        self.decision = dict(targets={self.symbol:.8},decision_cutoff='2026-12-04T02:00:00+00:00',input_sha256='a'*64)
+        self.decision = dict(configuration_sha256='c'*64, source_allocation_date='2026-12-04',targets={self.symbol:.8},decision_cutoff='2026-12-04T02:00:00+00:00',input_sha256='a'*64)
         self.snap = dict(positions={},assets='1000',cash='1000',day=20261204,
                          working=False,lookup=lambda *args:None,fills=[],boundary=0)
         self.calls = []
@@ -82,6 +82,12 @@ class ExecutionTest(unittest.TestCase):
         self.snap['cash'] = '800'
         self.dispatch()
         self.assertFalse(self.calls)
+
+    def test_warmup_does_not_liquidate(self):
+        self.decision.update(source_allocation_date=None, targets={self.symbol:0})
+        with self.assertRaisesRegex(ValueError, "权重"):
+            self.plan()
+        self.assertIsNone(self.journal.get('targets'))
 
     def test_duplicate_input_and_conflict(self):
         self.plan()

@@ -70,6 +70,10 @@ Get-Content "$out\result.json" -Raw
 
 `--archive` 读取已冻结的输入。`--archive-root` 指定结果发布目录，与私有运行目录 `--output` 分开。八 ETF 的 `run_backtest.py --retained` 也支持同一发布选项。省略 `--archive-root` 时，原生回测输出保存在 `--output`。发布成功后用终端 `ARCHIVE` 行中的运行 ID 打开观衡回测归档，在 `$out\outputs_bt\resonance_v1` 查看原件。归档内的资金和逐笔成交 CSV 保留原始字节，`wtpy-completed.json` 记录每张表的 SHA-256、行数及实际行情来源；v2 同时发布已有的持仓、信号、平仓和逐日策略决策；只有表头的成交文件代表该次回测零成交。页面资金净值按输入中的初始本金加原生 `dynbalance` 计算。
 
+## 运行在线策略
+
+安装包中的 `Run-Strategy.cmd` 运行八 ETF 的实时求值、限价委托、逐笔对账和重启恢复。仿真与实盘由 QMT Proxy 的配对账户区分。配置、私有运行目录和启动步骤见[Windows 运行手册](../../docs/runbooks/windows-packaging.md#启动八-etf-在线策略)。
+
 ## 在 wtpy 的实时上下文做只读验证
 
 `observe.ResonanceObserver` 可注册到只配置了行情的标准 `WtEngine`。它在沪深 300 ETF 的分钟调度上读取最新输入，按 WT 的八证券未复权日线逐日核对 OHLCV 和成交额，再以 1.2.2 的 `evaluate_current_view` 计算当时可知的目标权重与退出结果。观察器只读取 WT 行情，没有目标仓位 setter、交易客户端或模拟成交。

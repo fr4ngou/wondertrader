@@ -218,6 +218,7 @@ def assemble(root, build, output):
                     out.writestr(key, template.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
                 else:
                     out.write(template, key)
+            out.write(root/'docs/runbooks/windows-packaging.md', 'Windows-Startup.md')
             out.write(root/'LICENSE', 'LICENSE')
             out.writestr('RELEASE.json', json.dumps(release, indent=2))
         os.replace(candidate, dest)
