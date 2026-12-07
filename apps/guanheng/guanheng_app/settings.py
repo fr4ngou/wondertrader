@@ -21,6 +21,10 @@ class ConsoleSettings(BaseModel):
     wondertrader_market_url: str = ""
     wondertrader_market_token: SecretStr = SecretStr("")
     wondertrader_market_connect_ip: str = ""
+    # 观衡行情的 QMT 配对目录，包含生成的 stubs 和已登记日历范围。
+    qmt_market_pair_dir: str = ""
+    # 行情客户端的现有 mTLS 连接配置；与配对目录同时提供时启用。
+    qmt_market_client_config: str = ""
     # 策略持仓表使用的独立 WT 只读最近报价连接。
     position_quote_url: str = ""
     position_quote_token: SecretStr = SecretStr("")
@@ -56,6 +60,11 @@ class ConsoleSettings(BaseModel):
     # 证券目录是部署时发布的只读制品；名称、拼音和规范证券身份在同一制品中闭合。
     security_catalog_file: str = ""
 
+    @property
+    def uses_qmt_market(self):
+        """任一 QMT 配置表示选择该来源；遗漏字段在运行状态报告配置错误。"""
+        return bool(self.qmt_market_pair_dir or self.qmt_market_client_config)
+
     @classmethod
     def from_environment(cls, overrides=None):
         """环境提供缺省值，启动文件显式配置优先。"""
@@ -64,6 +73,8 @@ class ConsoleSettings(BaseModel):
             wondertrader_market_url=os.environ.get("GUANHENG_MARKET_URL", ""),
             wondertrader_market_token=os.environ.get("GUANHENG_MARKET_TOKEN", ""),
             wondertrader_market_connect_ip=os.environ.get("GUANHENG_MARKET_CONNECT_IP", ""),
+            qmt_market_pair_dir=os.environ.get("GUANHENG_QMT_MARKET_PAIR_DIR", ""),
+            qmt_market_client_config=os.environ.get("GUANHENG_QMT_MARKET_CLIENT_CONFIG", ""),
             position_quote_url=os.environ.get("GUANHENG_POSITION_QUOTE_URL", ""),
             position_quote_token=os.environ.get("GUANHENG_POSITION_QUOTE_TOKEN", ""),
             wondertrader_market_timeout_seconds=os.environ.get("GUANHENG_MARKET_TIMEOUT_SECONDS", "2"),

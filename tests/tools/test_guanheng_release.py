@@ -30,7 +30,7 @@ class ReleaseTest(unittest.TestCase):
                     if role == 'wtpy':
                         files = dict.fromkeys((*release.REQUIRED_STRATEGY, release.ACCOUNT_MONITOR), sample)
                         files.update(release.date_basefiles(ROOT, build))
-                    release.publish(ROOT, build, role, files, managed_wtpy=role == 'wtpy')
+                    release.publish(ROOT, build, role, files, managed_wtpy=role == 'wtpy', qmt_market=role == 'observer')
                 target = release.assemble(ROOT, build, build / 'dist')
                 before = target.read_bytes()
                 with ZipFile(target) as package:
@@ -107,6 +107,26 @@ class ReleaseTest(unittest.TestCase):
                 settings.write_text(json.dumps(cfg), encoding='utf8')
                 launch.start('backtest', None)
                 self.assertIn(root/'wtpy/strategies/strategy_v1_wtpy/run_archive.py', call.call_args.args[0])
+
+    def test_observer_receives_qmt_market_settings_without_starting_strategy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            settings = root/'settings.json'
+            pointer = root/'settings-path.txt'
+            pointer.write_text(str(settings), encoding='utf8')
+            cfg = {'archive_root': 'archives', 'pair': 'proxy-pair',
+                   'market_client_config': 'private/quote-client.json', 'web': {'port': 19001}}
+            settings.write_text(json.dumps(cfg), encoding='utf8')
+            with (
+                patch.multiple(launch, ROOT=root, INSTALL=root/'installed', SETTINGS=pointer),
+                patch.object(launch, 'run_observer', return_value=0) as web,
+                patch.object(launch.subprocess, 'Popen') as spawn,
+            ):
+                self.assertEqual(launch.start('observer', None), 0)
+                runtime = web.call_args.args[-1]
+                self.assertEqual(runtime['qmt_market_pair_dir'], str(root/'proxy-pair'))
+                self.assertEqual(runtime['qmt_market_client_config'], str(root/'private/quote-client.json'))
+                spawn.assert_not_called()
 
     def test_observer_starts_collector_without_passing_credentials_to_web(self):
         with tempfile.TemporaryDirectory() as temp:

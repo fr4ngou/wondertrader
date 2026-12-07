@@ -9,7 +9,8 @@
     "packages/observer-read-side/wt_runtime"
   ],
   "extras": [
-    "observation-collection"
+    "observation-collection",
+    "qmt-market"
   ],
   "registry_lock": "config/observer-runtime-registry.lock",
   "frontend": {

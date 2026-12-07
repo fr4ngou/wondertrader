@@ -71,7 +71,16 @@ def router(settings, client_factory=None):
         if settings.wt_instance_catalog:
             sources['service_group'] = source(lambda _: observe_service_group(settings.wt_instance_catalog, deadline,
                                               primary=configuration, primary_invalid=invalid), service_group_summary([], unavailable=True))
-        sources['query'] = source(lambda remaining: query_status(settings, remaining, client_factory),
+        def market_status(remaining):
+            if not settings.uses_qmt_market:
+                return query_status(settings, remaining, client_factory)
+            qmt = request.app.state.qmt_market
+            if qmt is not None:
+                return qmt.status(deadline)
+            return dict(state='unavailable', reason='QMT Proxy 行情配置不可用',
+                        history_supported=None, snapshot_supported=None, source='QMT')
+
+        sources['query'] = source(market_status,
                                   dict(state='unavailable',reason='行情查询状态暂不可读取，请重新读取',
                                        history_supported=None,snapshot_supported=None,source=None))
         # 本机故障检测与行情网络查询共享读池和原截止，慢查询不会吞掉已取得的本机证据。

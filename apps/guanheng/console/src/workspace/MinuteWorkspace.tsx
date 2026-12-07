@@ -4,7 +4,7 @@ import { useQuery } from '@tanstack/react-query'
 import SourceHistoryStatus from '../components/SourceHistoryStatus'
 import { Keyboard, RefreshCw, Star } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
-import { fetchMarketChart, INTERACTIVE_STATUS_TIMEOUT_MS } from '../api'
+import { fetchMarketChart, fetchMarketQuote, INTERACTIVE_STATUS_TIMEOUT_MS } from '../api'
 import { MarketCandlestickChart } from '../components/MarketCandlestickChart'
 import { ChartHistoryTrack } from '../components/ChartHistoryTrack'
 import type { Capabilities } from './IndependentApp'
@@ -37,7 +37,8 @@ export default function MinuteWorkspace({ capability, capabilityPending = false,
   const watchlist = usePersonalWatchlist(watchlistCapability)
   const account = useAccountReadView(accountCapability)
   const held = useMemo(() => heldAccountSymbols(account.data?.complete.position), [account.data?.complete.position])
-  const firstSymbol = watchlist.symbols[0] ?? held[0]
+  const proxy = capability.source === 'qmt_proxy'
+  const firstSymbol = watchlist.symbols[0] ?? held[0] ?? (proxy && capability.available ? '000300.SH' : '')
   const [defaultSymbol, setDefaultSymbol] = useState('')
   useEffect(() => {
     // 晚到自选只补默认图表，不导航、不覆盖搜索草稿；移出也保留当前图。
@@ -72,7 +73,15 @@ export default function MinuteWorkspace({ capability, capabilityPending = false,
   const queryRange = intraday ? undefined : range ? { fromDate: range.start } : period === '1d' ? undefined : { dailyLimit: 60 }
   const chart = useQuery({ queryKey: ['independent-market-chart', symbol, period, limit, before, queryRange],
     queryFn: ({ signal }) => fetchMarketChart(symbol, period, undefined, signal, limit, before, timeoutMs, queryRange),
-    enabled: Boolean(symbol) && !capabilityPending, staleTime: intraday ? 15_000 : 60_000, retry: false, refetchOnWindowFocus: false })
+    enabled: Boolean(symbol) && !capabilityPending, staleTime: intraday ? 15_000 : 60_000, retry: false, refetchOnWindowFocus: false,
+    refetchInterval: proxy && intraday && !activeMinute ? 60_000 : false })
+  const snapshot = useQuery({
+    queryKey: ['qmt-market-snapshot', symbol],
+    queryFn: ({ signal }) => fetchMarketQuote(symbol, signal),
+    enabled: Boolean(symbol && proxy && capability.available),
+    refetchInterval: 3_000, retry: false,
+  })
+  const quote = snapshot.data?.quote
   const bundle = chart.data
   const archive = useQuery({ queryKey: ['market-chart-archive', symbol],
     queryFn: ({ signal }) => fetchMarketChart(symbol, '1d', undefined, signal, 1, undefined, timeoutMs, { archiveBounds: true, preview: true }),
@@ -102,8 +111,9 @@ export default function MinuteWorkspace({ capability, capabilityPending = false,
   }, [availablePeriods])
   const last = displayedBundle?.data_available ? displayedBundle.candles.at(-1) : undefined
   const prior = displayedBundle?.candles.at(-2)
-  const change = last && prior && prior.close !== 0 ? (last.close / prior.close - 1) * 100 : undefined
-  const price = (value?: number) => value?.toLocaleString('zh-CN', { maximumFractionDigits: 3 }) ?? '—'
+  const change = quote ? quote.previous_close ? (quote.last_price / quote.previous_close - 1) * 100 : undefined
+    : last && prior && prior.close !== 0 ? (last.close / prior.close - 1) * 100 : undefined
+  const price = (value?: number | null) => value?.toLocaleString('zh-CN', { maximumFractionDigits: 3 }) ?? '—'
   const type = identity.data?.security_type
   const present = watchlist.symbols.includes(symbol)
   const isHeld = held.includes(symbol)
@@ -148,10 +158,13 @@ export default function MinuteWorkspace({ capability, capabilityPending = false,
         aria-pressed={present} onClick={() => void watchlist.toggle(symbol)}>
         <Star size={18} fill={present || isHeld ? 'currentColor' : 'none'} />{present ? '已加入自选' : isHeld ? watchlist.canEdit ? '收藏持仓标的' : '持仓已加入自选' : '加入自选'}</button></header>
       <div className="market-price-strip"><div className={change === undefined ? '' : change >= 0 ? 'market-up' : 'market-down'}>
-        <strong>{price(last?.close)}</strong><small>{change === undefined ? '收盘价' : `${change >= 0 ? '+' : ''}${change.toFixed(2)}% · ${period === '1d' ? '较上一交易日' : period === '1w' ? '较上周' : period === '1mo' ? '较上月' : '较上一分钟'}`}</small></div>
-        <dl><div><dt>开盘</dt><dd>{price(last?.open)}</dd></div><div><dt>最高</dt><dd>{price(last?.high)}</dd></div>
-          <div><dt>最低</dt><dd>{price(last?.low)}</dd></div><div><dt>成交量</dt><dd>{last?.volume?.toLocaleString('zh-CN', { maximumFractionDigits: 0 }) ?? '—'}
-          {last?.volume != null ? bundle?.native_source?.volume_unit === 'share' ? ' 股' : bundle?.native_source?.volume_unit === 'lot' ? ' 手' : '' : ''}</dd></div></dl>
+        <strong>{price(quote?.last_price ?? last?.close)}</strong><small>{quote
+          ? `${quote.stale || snapshot.isError ? '最近快照' : '最新价'} · ${absoluteChinaTime(quote.captured_at)}`
+          : change === undefined ? '收盘价' : `${change >= 0 ? '+' : ''}${change.toFixed(2)}% · ${period === '1d' ? '较上一交易日' : period === '1w' ? '较上周' : period === '1mo' ? '较上月' : '较上一分钟'}`}</small></div>
+        <dl><div><dt>开盘</dt><dd>{price(quote ? quote.open : last?.open)}</dd></div><div><dt>最高</dt><dd>{price(quote ? quote.high : last?.high)}</dd></div>
+          <div><dt>最低</dt><dd>{price(quote ? quote.low : last?.low)}</dd></div><div><dt>成交量</dt><dd>{(quote ? quote.volume : last?.volume)?.toLocaleString('zh-CN', { maximumFractionDigits: 0 }) ?? '—'}
+          {quote ? ' 股/份' : last?.volume != null ? bundle?.native_source?.volume_unit === 'share' ? ' 股' : bundle?.native_source?.volume_unit === 'lot' ? ' 手' : '' : ''}</dd></div>
+          {quote ? <><div><dt>买一</dt><dd>{price(quote.bid_price_1)}</dd></div><div><dt>卖一</dt><dd>{price(quote.ask_price_1)}</dd></div></> : null}</dl>
       </div>
       <div className="market-controls"><div className="market-periods" aria-label="K 线周期">
         {availablePeriods.includes('1m') ? <button aria-pressed={view === 'timeline'} onClick={() => setView('timeline')}>分时</button> : null}
@@ -181,6 +194,9 @@ export default function MinuteWorkspace({ capability, capabilityPending = false,
         {archive.isError ? <small className="market-history-status">日线归档范围暂不可用</small> : null}
       </div>
       <footer className="market-data-footer"><span role="status">{busy ? '正在更新…' : last ? `数据截至 ${intraday ? absoluteChinaTime(last.occurred_at) : sourceChartDate(last.occurred_at)} · ${displayedBundle?.candles.length} 根` : '等待行情'}</span>
+        {proxy && symbol && snapshot.data?.missing_reason ? <span>{snapshot.data.missing_reason}</span> : null}
+        {proxy && symbol && snapshot.isError ? <span>QMT 报价暂时无法更新</span> : null}
+        {bundle?.native_source?.transport === 'qmt_proxy' ? <span>QMT Proxy · {bundle.native_source.coverage === 'Partial' ? '历史有缺口' : '不复权'}</span> : null}
         {dealGroup && last ? <span>买卖点来自账户已发布成交</span> : null}
         {last && sourceCurrentDayNotice(bundle?.native_source) ? <span>{sourceCurrentDayNotice(bundle?.native_source)}</span> : null}</footer>
       {bundle ? <SourceHistoryStatus bundle={bundle} /> : null}

@@ -1234,8 +1234,9 @@ export interface MarketChartNativeSource {
   provider: 'Qmt' | 'Tdx' | 'BaoStock' | 'Tencent' | 'CSI' | 'CNI' | 'Mixed'
   dataset_version: string
   content_id: string
-  qualification: 'DevelopmentVerified' | 'NativeVerified' | 'ProductionQualified'
-  coverage: 'Unknown'
+  qualification?: 'DevelopmentVerified' | 'NativeVerified' | 'ProductionQualified'
+  transport?: 'qmt_proxy' // 独立 QMT 行情查询。
+  coverage: 'Unknown' | 'Scanned' | 'Partial'
   adjustment: 'none'
   source_minute_boundary: 'left' | 'right' | 'unknown'
   chart_minute_boundary: 'left' | 'source_label' | 'source_date'
@@ -1262,13 +1263,13 @@ export interface MarketChartBundle {
   data_available: boolean
   as_of?: string | null
   missing_reason?: string | null
-  source_period?: '1m' | '1d' | null
+  source_period?: '1m' | '5m' | '1d' | null
   source_bar_count?: number | null
   /** 周月图首个参与聚合的上海交易日零点。 */
   first_source_at?: string
   /** 已验证的日线归档首末日期标签。 */
   archive_window?: { from_at: string; to_at: string }
-  source_kind?: 'market_bars' | 'resonance_daily' | 'mixed' | 'quote_observations' | 'wondertrader' | null
+  source_kind?: 'market_bars' | 'resonance_daily' | 'mixed' | 'quote_observations' | 'wondertrader' | 'qmt_proxy' | null
   native_source?: MarketChartNativeSource | null
   source_observation?: {
     source_schema: 'qmt.source-selection-observation.v1'
@@ -1578,7 +1579,13 @@ export interface MarketQuoteView {
   last_price: number
   bid_price_1?: number | null
   ask_price_1?: number | null
-  tick_size: number
+  tick_size?: number
+  source?: 'qmt_proxy' // 原快照源。
+  open?: number | null // 当日开盘价，元/股或份。
+  high?: number | null // 当日最高价，元/股或份。
+  low?: number | null // 当日最低价，元/股或份。
+  previous_close?: number | null // 原快照前收价，元/股或份。
+  volume?: number // 截至源快照时刻的累计股数或份额。
   exchange_timestamp?: string | null
   trading_date?: string | null
   market_phase?: 'continuous' | 'closing_auction' | 'after_hours_waiting' | 'after_hours_fixed_price' | 'closed' | 'unknown'

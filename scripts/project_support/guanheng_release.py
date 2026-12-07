@@ -208,7 +208,7 @@ def build_observer(root, build, args):
                         '--npm-cli', str(npm_cli), '--npm-cache', str(npm_cache.resolve())], check=True)
         package = work/'package'
         files = {p.relative_to(package).as_posix(): p for p in package.rglob('*') if p.is_file()}
-        return publish(root, build, 'observer', files)
+        return publish(root, build, 'observer', files, qmt_market=True)
 
 
 def assemble(root, build, output):
@@ -227,6 +227,8 @@ def assemble(root, build, output):
                     if name == 'wtpy' and (rec.get('managed_wtpy') is not True
                                            or not set((*REQUIRED_STRATEGY, *DATE_FILES, ACCOUNT_MONITOR)) <= rec['files'].keys()):
                         raise ValueError('运行组件缺少受管策略入口、账户采集器或八 ETF 回测资料，请重新 build guanheng-apps --only wtpy')
+                    if name == 'observer' and rec.get('qmt_market') is not True:
+                        raise ValueError('观衡组件缺少 QMT 行情读取，请重新 build guanheng-apps --only observer')
                     if name == 'native' and (rec['native_inputs'] != native_identity(root) or
                                              not set(NATIVE) <= rec['files'].keys()):
                         raise ValueError('原生输入已变化或缺少 DLL，请重新 build qmt-adapters')

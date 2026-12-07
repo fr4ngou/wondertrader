@@ -51,3 +51,27 @@ test('canonical分钟来源以已声明周期启动，保留5分钟入口',async
   return [query.get('period'),query.get('limit')]
  })).toEqual([['1m','30'],['5m','6'],['5m','3']])
 })
+
+test('QMT 行情在没有策略标的或自选时仍显示快照和历史', async () => {
+  const visited: string[] = []
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    visited.push(url)
+    if (url.includes('/market/quote/')) return Response.json({symbol:'000300.SH', data_available:true,
+      quote:{source:'qmt_proxy', last_price:4.26, stale:false, captured_at:'2026-10-23T10:11:12+08:00',
+        high:4.27, volume:1000, ask_price_1:4.28, bid_price_1:4.25}})
+    if (url.includes('/market/chart/')) return Response.json({...daily, symbol:'000300.SH', source_kind:'qmt_proxy',
+      native_source:{...daily.native_source, transport:'qmt_proxy', coverage:'Scanned'}})
+    return new Response('', {status:503})
+  }))
+  const client = new QueryClient({defaultOptions:{queries:{retry:false}}})
+  clients.push(client)
+  render(<QueryClientProvider client={client}><MemoryRouter>
+    <MinuteWorkspace capability={{source:'qmt_proxy', available:true, periods:['1m','5m','1d','1w','1mo'], reason:null}} />
+  </MemoryRouter></QueryClientProvider>)
+  expect(await screen.findByRole('img', {name:'000300.SH 1d'})).toBeVisible()
+  expect(await screen.findByText('4.26')).toBeVisible()
+  expect(screen.getByText('QMT Proxy · 不复权')).toBeVisible()
+  expect(screen.getByText('买一')).toBeVisible()
+  expect(visited.some(url => url.includes('/market/quote/000300.SH'))).toBe(true)
+})

@@ -192,6 +192,10 @@ $Tools = Join-Path $Data 'tools'
 
 终端打印 `PASS` 和本次 `result.json` 路径即表示完成。打开或刷新观衡「策略 → 回测」即可核对资金曲线和逐笔成交。Web 与回测可各自启动，通过同一 `archive_root` 读取和写入报告。
 
+### 让观衡独立读取 QMT 行情
+
+在外部设置文件填写 `pair`（QMT 配对目录）和 `market_client_config`（该配对签发的行情客户端 JSON 路径，例如 `pair/client.json`）。重新启动 `Observer.cmd` 后，行情页可读取当前报价和沪深历史 K 线。K 线范围沿用配对的日历，缺失历史由 QMT 侧准备。该入口只调用快照与历史的读操作；策略可独立启停。安装包需要重新构建 `guanheng-apps --only observer` 并重新组装，以安装锁定的 gRPC 与 Protobuf wheels。单独运行观衡时，也可在 Web JSON 里设置 `qmt_market_pair_dir`、`qmt_market_client_config`。
+
 ### 启动 wtpy 只读通道观察
 
 在外部 `settings.json` 填写 `pair`（当前只读配对目录）。观察程序会读取其中的 `proxy.json`；默认使用同目录的 `client.json`，若使用单独签发的客户端配置则填写 `client_config`。配对需有账户、持仓、委托、成交查询及交易回报权限。保留 `quote_code`（如 `SSE.510300`）可同时加载行情插件，填空字符串只观察交易通道。

@@ -41,7 +41,7 @@ function publicSourceName(source?: string | null) {
 }
 
 function chartSourceName(source?: MarketChartBundle['source_kind']) {
-  return source ? ({ wondertrader: 'WonderTrader 原生行情', market_bars: '已采集行情', resonance_daily: '共振日线', mixed: '混合来源', quote_observations: '报价观察' }[source]) : '来源待确认'
+  return source ? ({ wondertrader: 'WonderTrader 原生行情', qmt_proxy: 'QMT Proxy', market_bars: '已采集行情', resonance_daily: '共振日线', mixed: '混合来源', quote_observations: '报价观察' }[source]) : '来源待确认'
 }
 
 function quoteFreshnessLabel(quote?: MarketQuoteView | null) {

@@ -86,6 +86,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
 
     @asynccontextmanager
     async def lifespan(application):
+        application.state.qmt_market = None
         application.state.reader = BoundedReader()
         # 切换报告时，原两项读取可能仍在收尾；为新绩效和记录各留等待位。
         # 继续单线程读取原件，避免与行情/账户共用读取线程。
@@ -106,6 +107,14 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
             application.state.reader.start()
             application.state.backtest_reader.start()
             application.state.position_quotes.start()
+            if configured.uses_qmt_market and configured.qmt_market_pair_dir and configured.qmt_market_client_config:
+                from .qmt_market import QmtMarket
+                try:
+                    application.state.qmt_market = QmtMarket(
+                        configured.qmt_market_pair_dir, configured.qmt_market_client_config)
+                except (OSError, ImportError, KeyError, TypeError, ValueError, RuntimeError):
+                    # 行情连接初始化失败时，账户、策略状态和回测继续可用。
+                    pass
             if configured.observation_root:
                 try:
                     application.state.observation_owner = observation_reader(configured.observation_root)
@@ -152,10 +161,12 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
                  application.state.position_quotes, application.state.watchlist_owner)]
             # 原读池退出后才关闭观察租约，保留任何未回收worker的责任。
             if results[0]:
-                try:
-                    application.state.live_strategy_performance.close()
-                except BaseException as error:
-                    errors.append(error)
+                for owner in (application.state.qmt_market, application.state.live_strategy_performance):
+                    if owner is not None:
+                        try:
+                            owner.close()
+                        except BaseException as error:
+                            errors.append(error)
             application.state.shutdown_errors = tuple(errors)
             application.state.shutdown_complete = all(results) and not errors
             if errors:
@@ -215,12 +226,19 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
 
     @application.get("/v1/ui/capabilities")
     async def capabilities():
-        available=bool(configured.wondertrader_market_url and configured.wondertrader_market_token.get_secret_value())
+        proxy = configured.uses_qmt_market
+        available = (application.state.qmt_market is not None if proxy else
+                     bool(configured.wondertrader_market_url and configured.wondertrader_market_token.get_secret_value()))
+        source_settings = {"source": "qmt_proxy"} if proxy else {}
+        periods = (["1m","5m","1d","1w","1mo"] if proxy else
+                   ["1m","1d","1w","1mo"] if configured.wondertrader_history_semantics == "source" else ["1m","5m"])
         business=bool(configured.wt_current_file) or all((configured.wt_status_file,configured.wt_control_id,configured.wt_instance_id))
         account = bool(configured.qmt_account_snapshot_file) if configured.account_source == "qmt_proxy" else business
         return {"read_only":True,"features":{
-            "minute_chart":{"available":available,"periods":["1m","1d","1w","1mo"] if configured.wondertrader_history_semantics=="source" else ["1m","5m"],"timeout_seconds":configured.wondertrader_market_timeout_seconds,"reason":None if available else "尚未配置WT行情读取连接"},
-            "daily_chart":{"available":available and configured.wondertrader_history_semantics=="source","periods":["1d","1w","1mo"],"read_only":True,"reason":None if available else "尚未配置WT日线读取连接"},
+            "minute_chart":{"available":available,"periods":periods,"timeout_seconds":configured.wondertrader_market_timeout_seconds,
+                            "reason":None if available else "QMT Proxy 行情配置不可用" if proxy else "尚未配置WT行情读取连接",
+                            **source_settings},
+            "daily_chart":{"available":available and (proxy or configured.wondertrader_history_semantics=="source"),"periods":["1d","1w","1mo"],"read_only":True,"reason":None if available else "尚未配置WT日线读取连接"},
             "backtest":{"available":bool(configured.backtest_archive_root),"read_only":True,"reason":None if configured.backtest_archive_root else "尚未配置WT已保存的回测报告"},
             "personal_watchlist":application.state.watchlist_owner.capability() if application.state.watchlist_owner else {"available":False,"editable":False,"max_items":WATCHLIST_MAX_ITEMS,"scope":"personal-observation","affects_strategy":False,"reason":UNCONFIGURED},
             "account":{"available":account,"read_only":True,"scope":"account","datatypes":["position","order","deal","account"],"timeout_seconds":2,"reason":None if account else "尚未配置账户观察读取连接"},
@@ -231,7 +249,47 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
             "strategy":{"available":True,"read_only":True,"reason":None},
             "execution":{"available":business,"read_only":True,"reason":None if business else "尚未配置WT策略观察读取连接"}}}
 
+    async def _market_read(operation, deadline):
+        future = None
+        try:
+            future = application.state.reader.submit(operation, deadline)
+            wrapped = asyncio.wrap_future(future)
+            wrapped.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            return await asyncio.wait_for(asyncio.shield(wrapped), max(0, deadline - monotonic()))
+        except (ReadCapacityError, TimeoutError):
+            return None
+        finally:
+            if future is not None:
+                future.cancel()
+
+    @application.get("/v1/ui/market/quote/{symbol}")
+    async def market_quote(symbol: str):
+        try:
+            symbol = normalize_chart_symbol(symbol)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        qmt = application.state.qmt_market
+        if qmt is None:
+            if not configured.uses_qmt_market:
+                raise HTTPException(501, UNMIGRATED_REASON)
+            raise HTTPException(503, "QMT Proxy 行情配置不可用")
+        deadline = monotonic() + configured.wondertrader_market_timeout_seconds
+        result = await _market_read(lambda _: qmt.quote(symbol, deadline), deadline)
+        if result is None:
+            raise HTTPException(503, "QMT Proxy 报价读取繁忙或超时")
+        return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
     async def read_chart(symbol, period, limit, before, daily_limit, years, deadline, calendar_days=None, calendar_months=None, from_date=None, archive_bounds=False):
+        if configured.uses_qmt_market:
+            from .qmt_market import empty_chart
+            qmt = application.state.qmt_market
+            if qmt is None:
+                return empty_chart(symbol, period, "QMT Proxy 行情配置不可用")
+            result = await _market_read(
+                lambda _: qmt.chart(symbol, period, limit, before, deadline, daily_limit=daily_limit,
+                                         years=years, calendar_days=calendar_days, calendar_months=calendar_months,
+                                         from_date=from_date, archive_bounds=archive_bounds), deadline)
+            return result if result is not None else empty_chart(symbol, period, "QMT Proxy 行情读取繁忙或超时")
         remaining = deadline - monotonic()
         if remaining <= 0:
             return unavailable_native_chart(symbol, period, "WonderTrader 行情读取预算已耗尽")

@@ -132,6 +132,23 @@ class MarketChartSourceDateSource(MarketChartSourceLabelSource):
     current_day: MarketChartCurrentDay | None = None  # 末根来自原Writer时提供，已归档日线为None。
 
 
+class MarketChartQmtProxySource(MarketModel):
+    """Proxy 已归一化的 OHLC，保留同一次历史查询的版本。"""
+    transport: Literal["qmt_proxy"] = "qmt_proxy"  # 由观衡读取的 gRPC 来源。
+    provider: Literal["Qmt"] = "Qmt"  # QMT 终端是价格来源。
+    dataset_version: str = Field(pattern=r"^[0-9a-f]{64}$")  # QueryBars 分页的固定来源版本。
+    content_id: str = Field(pattern=r"^[0-9a-f]{64}$")  # Proxy 对窗口、记录和缺口的摘要。
+    coverage: Literal["Scanned", "Partial"]  # 扫描完成或来源报告存在缺口。
+    adjustment: Literal["none"] = "none"  # 不复权。
+    timezone: Literal["Asia/Shanghai"] = "Asia/Shanghai"  # 交易日及图表显示时区。
+    source_minute_boundary: Literal["left", "unknown"]  # 源分钟起点；日线无分钟边界。
+    chart_minute_boundary: Literal["left", "source_date"]  # 分钟起点或日线交易日标签。
+    timestamp_semantics: Literal["source_label", "source_date"]  # 具体分钟起点或上海交易日期。
+    price_unit: Literal["CNY"] = "CNY"  # 人民币元/股或份。
+    volume_unit: Literal["share"] = "share"  # 源协议已规范化为股或 ETF 份。
+    amount_unit: Literal["CNY"] = "CNY"  # 源金额单位为人民币元。
+
+
 class MarketChartSourceWindow(MarketModel):
     from_at: datetime
     to_at: datetime
@@ -195,12 +212,12 @@ class MarketChartBundle(MarketModel):
     data_available: bool
     as_of: datetime | None = None
     missing_reason: str | None = Field(default=None, max_length=500)
-    source_period: Literal["1m", "1d"] = "1m"
+    source_period: Literal["1m", "5m", "1d"] = "1m"
     source_bar_count: int | None = Field(default=None, ge=0)
     first_source_at: datetime | None = None  # 周月图首个参与聚合的上海交易日零点，保留首周期的实际起点。
     archive_window: MarketChartSourceWindow | None = None  # 来源日线归档实际首末日期，不声明区间连续。
-    source_kind: Literal["wondertrader"] = "wondertrader"
-    native_source: MarketChartNativeSource | MarketChartSourceLabelSource | MarketChartSourceDateSource | None = None
+    source_kind: Literal["wondertrader", "qmt_proxy"] = "wondertrader"  # 查询入口及其公开名称。
+    native_source: MarketChartNativeSource | MarketChartSourceLabelSource | MarketChartSourceDateSource | MarketChartQmtProxySource | None = None
     source_observation: MarketChartSourceObservation | None = None
     source_provenance: list[MarketChartSourceProvenance] = Field(default_factory=list, max_length=2000)
     observation_count: None = None
@@ -215,7 +232,12 @@ class MarketChartBundle(MarketModel):
 
     @model_validator(mode="after")
     def consistent(self):
-        source_dates = isinstance(self.native_source, MarketChartSourceDateSource)
+        proxy = self.source_kind == "qmt_proxy"
+        proxy_source = isinstance(self.native_source, MarketChartQmtProxySource)
+        if self.native_source is not None and proxy_source != proxy:
+            raise ValueError("行情入口与来源版本不一致")
+        source_dates = isinstance(self.native_source, MarketChartSourceDateSource) or (
+            proxy_source and self.native_source.timestamp_semantics == "source_date")
         source_labels = isinstance(self.native_source, MarketChartSourceLabelSource) and not source_dates
         calendar_derived = self.period in ("1w", "1mo")
         if (self.schema_version in ("1.6", "1.8") or self.period in ("1d", "1w", "1mo")
@@ -252,10 +274,12 @@ class MarketChartBundle(MarketModel):
             raise ValueError("来源观测及分段须显式使用1.7")
         if self.data_available != bool(self.candles) or self.data_available == bool(self.missing_reason):
             raise ValueError("图表可用性与数据不一致")
-        if self.derived != (self.period in ("5m", "1w", "1mo")):
+        if self.derived != (calendar_derived or self.period == "5m" and not proxy):
             raise ValueError("周期推导身份不一致")
-        if self.period == "5m" and self.source_bar_count is not None:
+        if not proxy and self.period == "5m" and self.source_bar_count is not None:
             raise ValueError("5分钟推导不声明原分钟数量")
+        if proxy and not calendar_derived and self.source_period != self.period:
+            raise ValueError("QMT 图表必须保留原周期")
         if self.data_available and (self.native_source is None or self.as_of != self.candles[-1].occurred_at):
             raise ValueError("图表缺少有效来源或观察时间")
         if self.as_of is not None and self.as_of.utcoffset() is None:

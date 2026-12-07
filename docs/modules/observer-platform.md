@@ -9,6 +9,10 @@
 - **前端工作台（`console`）**：基于 React、Vite、Apache ECharts 与 Dockview 构建桌面/移动端自适应布局，详细视觉qa基线见 [design-qa.md](../../apps/guanheng/console/design-qa.md)。
 - **只读运行体包（`packages/observer-read-side`）**：向展示后端提供独立隔离的策略状态与分账归属只读投影解析，不持有写权限或执行命令入口。
 
+### 行情页直连 QMT Proxy
+
+观衡行情页可通过显式连接使用 QMT Proxy。观衡 Web 后端持有独立的只读行情连接，策略的运行、停止及 WT 状态读取与这条连接独立。最新报价按选中的证券调用 `GetSnapshot`，使用 QMT 报价原时点和买卖盘。历史使用 `QueryBars`，只读 QMT 已具备的历史，分页沿同一次来源版本。展示 1 分钟、5 分钟和日线，周线及月线按上海交易日期聚合日线。缺数据、无配对访问权限和服务不可达各自提示，页面保留可用报价或图表。历史窗口限定在已配置的沪深日历内，当前查询窗口之外的日期可按日期或向前翻页读取。现有 WT HTTP 行情配置继续被原部署使用。
+
 ## WT 服务组健康状态
 
 `GET /v1/ui/operations/status` 保留 `guanheng.operations.v2` 的主实例字段。`collection` 表示主实例发布的采集组件。跨实例值班看可选的 `service_group`。

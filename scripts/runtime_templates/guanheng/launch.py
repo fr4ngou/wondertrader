@@ -105,6 +105,8 @@ def start(role, seconds):
     if role == 'observer':
         app = INSTALL/'observer'
         web = dict(cfg['web'], backtest_archive_root=str(archives), static_directory=str(app/'payload/spa'))
+        if cfg.get('market_client_config'):
+            web.update(qmt_market_pair_dir=str(path('pair')), qmt_market_client_config=str(path('market_client_config')))
         monitor_client = cfg.get('account_monitor_client_config')
         if not monitor_client:
             return run_observer(app, cfg_path, web)

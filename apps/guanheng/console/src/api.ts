@@ -496,7 +496,7 @@ export async function fetchMarketChart(
   )
   // 原生失败投影没有来源metadata；真实成功空查询仍携带metadata。
   // 将业务不可用归入读取错误，React Query保留同条件上次成功值。
-  if (bundle.source_kind === 'wondertrader' && !bundle.data_available && bundle.native_source == null) {
+  if ((bundle.source_kind === 'wondertrader' || bundle.source_kind === 'qmt_proxy') && !bundle.data_available && bundle.native_source == null) {
     throw new Error(bundle.missing_reason || '行情暂时无法更新，请稍后重试')
   }
   return bundle

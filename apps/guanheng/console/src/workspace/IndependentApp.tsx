@@ -18,7 +18,7 @@ const navigation = [
 ] as const
 
 export type Capabilities = { read_only: boolean; features: Record<string, {
-  available: boolean; periods?: string[]; timeout_seconds?: number; reason: string | null
+  available: boolean; periods?: string[]; timeout_seconds?: number; reason: string | null; source?: 'qmt_proxy'
 }> }
 
 const unknownFeatures: Capabilities['features'] = {

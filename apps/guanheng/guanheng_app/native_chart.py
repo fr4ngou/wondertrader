@@ -90,6 +90,15 @@ def _calendar_year_cutoff(stamp, years):
         return stamp.replace(year=stamp.year - years, day=28)
 
 
+def _calendar_date_cutoff(last, days=None, months=None):
+    if days is not None:
+        return last - timedelta(days=days - 1)
+    month_index = last.year * 12 + last.month - 1 - months
+    year, month = divmod(month_index, 12)
+    month += 1
+    return date(year, month, min(last.day, monthrange(year, month)[1]))
+
+
 def _daily_projection(response, request, symbol, period, limit, years, calendar_days, calendar_months):
     """复用SDK0.17来源协议及CNI身份；图表层另核OHLC和日期标签。"""
     from guanheng_market_client.source_history import validate_source_daily_data
@@ -105,13 +114,8 @@ def _daily_projection(response, request, symbol, period, limit, years, calendar_
         last = candles[-1].occurred_at.astimezone(SHANGHAI_TIME_ZONE).date()
         if years is not None:
             cutoff = _calendar_year_cutoff(last, years)
-        elif calendar_days is not None:
-            cutoff = last - timedelta(days=calendar_days - 1)
         else:
-            month_index = last.year * 12 + last.month - 1 - calendar_months
-            year, month = divmod(month_index, 12)
-            month += 1
-            cutoff = last.replace(year=year, month=month, day=min(last.day, monthrange(year, month)[1]))
+            cutoff = _calendar_date_cutoff(last, calendar_days, calendar_months)
         candles = [row for row in candles
                    if row.occurred_at.astimezone(SHANGHAI_TIME_ZONE).date() >= cutoff]
     native_source = {key: metadata[key] for key in (

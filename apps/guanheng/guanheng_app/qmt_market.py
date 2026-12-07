@@ -1,0 +1,264 @@
+"""观衡独立的 QMT 只读行情连接，只使用快照及已闭合 K 线。"""
+from collections import deque
+from datetime import date, datetime, time, timedelta, timezone
+import json
+from math import isfinite
+from pathlib import Path
+import re
+import sys
+from time import monotonic, time as epoch_time
+
+from .contracts.market import (
+    MarketChartBundle, MarketChartCandle, MarketChartQmtProxySource, SHANGHAI_TIME_ZONE as SH,
+)
+from .native_chart import _calendar_projection
+
+# 图表定期刷新。查询窗口按沪深两个交易时段估算，额外覆盖休市；用户可向前翻页。
+SESSION_ROWS = {'1m': 240, '5m': 48}
+QUOTE_FRESH_SECONDS = 15
+DAILY = ('1d', '1w', '1mo')
+ERRORS = {
+    'PERMISSION_DENIED': 'QMT Proxy 拒绝当前行情客户端，请核对客户端证书与配对授权',
+    'UNAUTHENTICATED': 'QMT Proxy 行情客户端鉴权失败',
+    'DEADLINE_EXCEEDED': 'QMT Proxy 行情查询超时',
+    'FAILED_PRECONDITION': 'QMT 当前配对未提供请求的行情或交易日范围',
+    'INVALID_ARGUMENT': 'QMT Proxy 拒绝了行情查询参数',
+    'RESOURCE_EXHAUSTED': 'QMT Proxy 行情查询暂时繁忙',
+}
+
+def instant(ms):
+    return datetime.fromtimestamp(ms / 1000, timezone.utc)
+
+
+def midnight(day):
+    return datetime.combine(day, time.min, SH)
+
+
+def to_ms(stamp):
+    return int(stamp.timestamp() * 1000)
+
+
+def date_number(value):
+    return datetime.strptime(str(value), '%Y%m%d').date()
+
+
+def empty_chart(symbol, period, reason):
+    daily = period in DAILY
+    return MarketChartBundle(
+        schema_version='1.8' if period in ('1w', '1mo') else '1.6' if daily else '1.4',
+        symbol=symbol, period=period, source_kind='qmt_proxy',
+        source_period='1d' if daily else period, source_bar_count=0,
+        data_available=False, missing_reason=reason, derived=period in ('1w', '1mo'))
+
+
+class QmtMarket:
+    """Web 生命周期拥有一个可重连的 mTLS 连接。所有查询复用请求原截止。"""
+
+    def __init__(self, directory, client_config):
+        import grpc
+
+        pair = Path(directory).resolve(strict=True)
+        sdk = (pair / 'sdk').resolve(strict=True)
+        # 仅从安装者配置的配对目录导入生成的 wire stubs，不加载策略。
+        if str(sdk) not in sys.path:
+            sys.path.append(str(sdk))
+        from qmt.proxy.v1 import history_pb2, history_pb2_grpc, market_pb2, market_pb2_grpc
+
+        profile = json.loads((pair / 'proxy.json').read_bytes())['channel']['profile']
+        operations = profile['operations']
+        self.history_supported = 'QueryBars' in operations and 'GetTradingDays' in operations
+        self.snapshot_supported = 'GetSnapshot' in operations
+        self.coverage = {market: tuple(map(date_number, profile['calendar_coverage'][market]))
+                         for market in ('SH', 'SZ')}
+        if any(first > last for first, last in self.coverage.values()):
+            raise ValueError('invalid QMT calendar window')
+        config_path = Path(client_config).resolve(strict=True)
+        config = json.loads(config_path.read_bytes())
+        timeout_ms = config['timeout_ms']
+        if type(timeout_ms) is not int or timeout_ms < 1:
+            raise ValueError('invalid QMT client timeout')
+        self.timeout = timeout_ms / 1000
+        self.grpc = grpc
+        self.history_pb, self.market_pb = history_pb2, market_pb2
+        credentials = grpc.ssl_channel_credentials(*(
+            (config_path.parent / config[key]).read_bytes() for key in ('ca_file', 'key_file', 'cert_file')))
+        self.channel = grpc.secure_channel(config['endpoint'], credentials)
+        self.history = history_pb2_grpc.HistoryServiceStub(self.channel)
+        self.market = market_pb2_grpc.MarketDataServiceStub(self.channel)
+
+    def close(self):
+        self.channel.close()
+
+    def remaining(self, deadline):
+        seconds = min(self.timeout, deadline - monotonic())
+        if seconds <= 0:
+            raise TimeoutError
+        return seconds
+
+    def error(self, error):
+        if isinstance(error, self.grpc.RpcError):
+            return ERRORS.get(error.code().name, 'QMT Proxy 行情暂不可用')
+        if isinstance(error, TimeoutError):
+            return 'QMT Proxy 行情查询超时'
+        return 'QMT Proxy 返回的行情格式无效'
+
+    def status(self, deadline):
+        reachable = False
+        probe = self.grpc.channel_ready_future(self.channel)
+        try:
+            probe.result(timeout=self.remaining(deadline))
+            reachable = True
+        except (self.grpc.FutureTimeoutError, TimeoutError):
+            pass
+        finally:
+            probe.cancel()
+        return dict(state='responding' if reachable else 'unavailable', source='QMT',
+                    history_supported=self.history_supported if reachable else None,
+                    snapshot_supported=self.snapshot_supported if reachable else None,
+                    reason=('QMT Proxy 行情连接已建立，数据可用性以实际查询为准' if reachable else
+                            'QMT Proxy 行情连接暂不可用'))
+
+    def quote(self, symbol, deadline):
+        result = dict(schema_version='1.0', symbol=symbol, quote=None,
+                      data_available=False, missing_reason='QMT 暂无此证券的行情快照')
+        if symbol.endswith('.BJ'):
+            return dict(result, missing_reason='当前 QMT Proxy 行情支持沪深证券')
+        if not self.snapshot_supported:
+            return dict(result, missing_reason='当前 QMT 配对未启用报价快照')
+        try:
+            request = self.market_pb.GetSnapshotRequest(instruments=[dict(stock_code=symbol)])
+            response = self.market.GetSnapshot(request, timeout=self.remaining(deadline))
+            if not response.ticks:
+                return result
+            tick, = response.ticks
+            if tick.instrument.stock_code != symbol or not isfinite(tick.last) or tick.last <= 0:
+                raise ValueError('invalid snapshot')
+            stamp = instant(tick.time_ms)
+            trading_day = date_number(tick.trading_day)
+            age = epoch_time() - stamp.timestamp()
+            if tick.time_ms <= 0 or age < 0 or stamp.astimezone(SH).date() != trading_day:
+                raise ValueError('invalid snapshot source clock')
+            def price(side):
+                if not side.levels:
+                    return None
+                value = side.levels[0].price
+                if not isfinite(value) or value <= 0:
+                    raise ValueError('invalid level price')
+                return value
+            prices = {key: getattr(tick, key) for key in ('open', 'high', 'low', 'previous_close')}
+            prices = {key: value if isfinite(value) and value > 0 else None for key, value in prices.items()}
+            stale = age > QUOTE_FRESH_SECONDS
+            return dict(result, data_available=True, missing_reason=None, quote=dict(
+                schema_version='1.0', symbol=symbol, source='qmt_proxy', captured_at=stamp.isoformat(),
+                exchange_timestamp=stamp.isoformat(), trading_date=trading_day.isoformat(), last_price=tick.last,
+                bid_price_1=price(tick.bids), ask_price_1=price(tick.asks), market_phase='unknown',
+                stale=stale, freshness_state='expired' if stale else 'verified', age_seconds=round(age, 3),
+                volume=tick.volume, **prices))
+        except (self.grpc.RpcError, TimeoutError, ValueError, OverflowError, OSError) as error:
+            return dict(result, missing_reason=self.error(error))
+
+    def chart(self, symbol, period, limit, before, deadline, *, daily_limit=None, years=None,
+              calendar_days=None, calendar_months=None, from_date=None, archive_bounds=False):
+        if symbol.endswith('.BJ'):
+            return empty_chart(symbol, period, '当前 QMT Proxy 历史支持沪深证券')
+        if not self.history_supported:
+            return empty_chart(symbol, period, '当前 QMT 配对未启用历史 K 线读取')
+        daily = period in DAILY
+        source_period = '1d' if daily else period
+        floor, ceiling = self.coverage[symbol[-2:]]
+        now = datetime.now(timezone.utc)
+        end = min(now, before + timedelta(milliseconds=1) if before and before < now else now,
+                  midnight(ceiling + timedelta(days=1)))
+        if end <= midnight(floor):
+            return empty_chart(symbol, period, '日期超出 QMT 配对的交易日历范围')
+        last = (end - timedelta(milliseconds=1)).astimezone(SH).date()
+        if period == '1w':
+            samples = min(2000, daily_limit or (limit * 5 + 5))
+        elif period == '1mo':
+            samples = min(2000, daily_limit or (limit * 23 + 23))
+        else:
+            samples = limit
+        if archive_bounds:
+            first = floor
+        elif from_date is not None:
+            first = max(floor, from_date)
+        else:
+            if years is not None:
+                days = years * 366
+            elif calendar_days is not None:
+                days = calendar_days
+            elif calendar_months is not None:
+                days = calendar_months * 31
+            elif daily:
+                days = samples * 2 + 14
+            else:
+                days = (samples // SESSION_ROWS[period] + 1) * 2 + 7
+            first = last - timedelta(days=min((last-floor).days, days-1))
+        if first > last:
+            return empty_chart(symbol, period, '起始日期超出本次行情范围')
+        pb = self.history_pb
+        wire_period = {'1m': pb.BAR_PERIOD_MINUTE, '5m': pb.BAR_PERIOD_MINUTE_5,
+                       '1d': pb.BAR_PERIOD_DAY}[source_period]
+        lo, hi = to_ms(midnight(first)), to_ms(end)
+        # 原日期查询仅限制显示条数。累计只保留图表消费的尾部，仍检查全部页的身份。
+        tail = deque(maxlen=(2000 if years or calendar_days or calendar_months or from_date else samples))
+        request = pb.QueryBarsRequest(period=wire_period, adjustment=pb.ADJUSTMENT_RAW,
+            query=dict(instrument=dict(stock_code=symbol), range=dict(start_ms=lo, end_ms=hi), page_size=512))
+        try:
+            version, earliest, previous = None, None, lo - 1
+            seen_tokens, partial = set(), False
+            while True:
+                page = self.history.QueryBars(request, timeout=self.remaining(deadline))
+                info = page.info
+                if (not re.fullmatch(r'[a-f0-9]{64}', info.source_version)
+                        or version is not None and version != info.source_version):
+                    raise ValueError('history version changed')
+                version = info.source_version
+                partial = partial or bool(info.gaps)
+                for row in page.bars:
+                    if not previous < row.start_ms < hi:
+                        raise ValueError('unexpected history time')
+                    previous = row.start_ms
+                    stamp = instant(row.start_ms)
+                    if daily and stamp.astimezone(SH) != midnight(date_number(row.trading_day)):
+                        raise ValueError('unexpected daily bar label')
+                    earliest = earliest or stamp
+                    tail.append(MarketChartCandle(occurred_at=stamp, open=row.open, high=row.high,
+                                                low=row.low, close=row.close, volume=row.volume))
+                token = info.next_page_token
+                if not token:
+                    break
+                if not page.bars or token in seen_tokens:
+                    raise ValueError('bad history page cursor')
+                seen_tokens.add(token)
+                request.query.page_token = token
+        except (self.grpc.RpcError, TimeoutError, ValueError, OverflowError, OSError) as error:
+            return empty_chart(symbol, period, self.error(error))
+        if not tail:
+            return empty_chart(symbol, period, '所选区间暂无 QMT 已缓存 K 线')
+        candles = list(tail)
+        if years is not None:
+            from .native_chart import _calendar_year_cutoff
+            cutoff = _calendar_year_cutoff(candles[-1].occurred_at.astimezone(SH).date(), min(years, candles[-1].occurred_at.astimezone(SH).year - 1))
+            candles = [bar for bar in candles if bar.occurred_at.astimezone(SH).date() >= cutoff]
+        elif calendar_days is not None or calendar_months is not None:
+            from .native_chart import _calendar_date_cutoff
+            cutoff = _calendar_date_cutoff(candles[-1].occurred_at.astimezone(SH).date(), calendar_days, calendar_months)
+            candles = [bar for bar in candles if bar.occurred_at.astimezone(SH).date() >= cutoff]
+        count, first_source = len(candles), None
+        if period in ('1w', '1mo'):
+            candles, count, first_source = _calendar_projection(candles, period, limit)
+        else:
+            candles = candles[-limit:]
+            count = len(candles)
+        return MarketChartBundle(
+            symbol=symbol, period=period, source_kind='qmt_proxy', source_period=source_period,
+            schema_version='1.8' if period in ('1w', '1mo') else '1.6' if daily else '1.4',
+            candles=candles, as_of=candles[-1].occurred_at, data_available=True, source_bar_count=count,
+            derived=period in ('1w', '1mo'), first_source_at=first_source,
+            archive_window=dict(from_at=earliest, to_at=candles[-1].occurred_at) if archive_bounds else None,
+            native_source=MarketChartQmtProxySource(
+                dataset_version=version, content_id=version, coverage='Partial' if partial else 'Scanned',
+                source_minute_boundary='unknown' if daily else 'left',
+                chart_minute_boundary='source_date' if daily else 'left',
+                timestamp_semantics='source_date' if daily else 'source_label'))
