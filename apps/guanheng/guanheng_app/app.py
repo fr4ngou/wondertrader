@@ -227,7 +227,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
                 wrapped=asyncio.wrap_future(future)
                 wrapped.add_done_callback(lambda done:None if done.cancelled()else done.exception())
                 published=await asyncio.wait_for(asyncio.shield(wrapped),max(0,deadline-monotonic()))
-                rows = published.get('strategies', [published['strategy']])
+                rows = published['strategies'] if 'strategies' in published else [published['strategy']]
                 catalog = strategy_catalog(rows, registered=configured.strategy_registrations, running=published.get('running'))
         except Exception:
             if not configured.strategy_registrations:
@@ -264,6 +264,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
         periods = (["1m","5m","1d","1w","1mo"] if proxy else
                    ["1m","1d","1w","1mo"] if configured.wondertrader_history_semantics == "source" else ["1m","5m"])
         business=bool(configured.wt_current_file) or all((configured.wt_status_file,configured.wt_control_id,configured.wt_instance_id))
+        execution = business or native_monitor is not None
         account = bool(configured.qmt_account_snapshot_file) if configured.account_source == "qmt_proxy" else business
         return {"read_only":True,"features":{
             "minute_chart":{"available":available,"periods":periods,"timeout_seconds":configured.wondertrader_market_timeout_seconds,
@@ -279,7 +280,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
             "strategy_configuration":{"available":False,"editable":False,"max_versions":CONFIGURATION_MAX_VERSIONS,"scope":"wt-configuration-observation","runtime_effect":False,"reason":"实际配置由WT入口维护"},
             "strategy":{"available":True,"read_only":True,"reason":None},
             "native_wt_monitor":{"available":native_monitor is not None,"read_only":True,"reason":None},
-            "execution":{"available":business or native_monitor is not None,"read_only":True,"reason":None if business else "尚未配置WT策略观察读取连接"}}}
+            "execution":{"available":execution,"read_only":True,"reason":None if execution else "尚未配置WT策略观察读取连接"}}}
 
     async def _market_read(operation, deadline):
         future = None

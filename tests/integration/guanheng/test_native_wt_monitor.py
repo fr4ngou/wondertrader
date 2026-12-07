@@ -91,7 +91,10 @@ class MonitorTest(unittest.TestCase):
                         schema='guanheng.qmt-proxy-account.v1', scope='5' * 32, environment='simulation',
                         revision=1, published_ms=timestamp, groups=groups)))
                     with TestClient(create_app()) as client:
-                        self.assertTrue(client.get('/v1/ui/capabilities').json()['features']['account']['available'])
+                        features = client.get('/v1/ui/capabilities').json()['features']
+                        self.assertTrue(features['account']['available'])
+                        self.assertTrue(features['execution']['available'])
+                        self.assertIsNone(features['execution']['reason'])
                         overview = client.get('/v1/ui/account/overview').json()
                         self.assertEqual(overview['status'], 'complete')
                         self.assertEqual(overview['groups']['account']['rows'][0]['fields']['available']['value'], '700.00')

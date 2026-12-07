@@ -75,7 +75,7 @@ if result.complete:
 
 观衡使用 Python 3.12 和锁定的 Python、Node 依赖。应用根目录是 `apps/guanheng`。Windows 需要 uv、Node.js 22.19 或更新的受支持 LTS 版本，以及 npm，先用 `uv --version`、`node --version`、`npm.cmd --version` 检查。Windows PowerShell 限制脚本执行时，npm 命令可使用 `npm.cmd`。在此运行 `uv sync --locked --extra qmt-market`，在其 `console` 目录运行 `npm ci`、`npm run build`。用 `uv run --locked --extra qmt-market guanheng-console --static-directory console/dist` 启动。默认页面地址为 `http://127.0.0.1:18120/`，沿用已有书签时可通过 `--port` 指定部署端口。
 
-将环境变量 `GUANHENG_NATIVE_WT_MONITOR_CONFIG` 指向工作树之外的私有 JSON，字段为 `endpoint`、`group_id`、`loginid`、`password`。启动原版 WtMonSvr 时显式传入 `run(host='127.0.0.1', port=8080)`。在 WtMonSvr 注册策略组，独立启动进程时按需登记同组 ID 的 WatchDog 观察项，缺少进程观察时状态显示「未监测」。`endpoint` 使用本机地址，例如 `http://127.0.0.1:8080`。观衡系统状态页展示该组的进程、策略和已登记通道。已登记通道代表配置范围，通道连通性仍由 WT 的回调确认。
+将环境变量 `GUANHENG_NATIVE_WT_MONITOR_CONFIG` 指向工作树之外的私有 JSON，字段为 `endpoint`、`group_id`、`loginid`、`password`。在 wtpy 环境安装监控使用的依赖（`python -m pip install itsdangerous python-multipart`），再用 `python -c "from wtpy.monitor import WtMonSvr"` 检查。启动原版 WtMonSvr 时显式传入 `run(host='127.0.0.1', port=8080)`。在 WtMonSvr 注册策略组，独立启动进程时按需登记同组 ID 的 WatchDog 观察项，缺少进程观察时状态显示「未监测」。`endpoint` 使用本机地址，例如 `http://127.0.0.1:8080`。观衡系统状态页展示该组的进程、策略和已登记通道。已登记通道代表配置范围，通道连通性仍由 WT 的回调确认。
 
 观衡的券商行情和账户各自使用有对应权限的 QMT Proxy 客户端证书。异机部署时，用上面的生成命令准备协议模块，两台机器无需共享服务端配对文件。配置以下变量，文件路径使用绝对路径。
 
