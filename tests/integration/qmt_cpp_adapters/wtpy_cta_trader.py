@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -56,8 +57,10 @@ def run_engine(sdk_library):
         for path in Path('Logs').rglob('*.log'):
             if strategy.history_loaded and 'Trading channel ready' in path.read_text(encoding='utf-8', errors='replace'):
                 print('CTA QMT trader ready', flush=True)
-                # 原版在线进程的 ticker 在此只读探针结束时随隔离子进程关闭。
-                os._exit(0)
+                # 原版在线 CTA 没有独立停机接口，隔离探针由启动它的父进程回收。
+                Path('probe.ready').touch()
+                Event().wait()
+
         sleep(.05)
     raise RuntimeError('CTA trader did not become ready')
 
@@ -153,14 +156,27 @@ def run_mock(library, sdk_library, parser_library):
                           parsers=[dict(active=True, id='qmt', module='ParserQmtProxy', code='SSE.510300,CFFEX.IF2601', proxy=proxy)], executers=[], traders=[dict(active=True, id='readonly', module='TraderQmtProxy',
                           binding_id='offline-test', state_db=str(work/'trader-state.db'), proxy=proxy, writes_enabled=False)])
             (work/'wt.json').write_text(json.dumps(config), encoding='ascii')
-            outcome = subprocess.run([sys.executable, '-B', str(Path(__file__).resolve()), '--engine',
-                                      '--sdk-library', str(sdk_library)],
-                                     cwd=work, capture_output=True, text=True, timeout=25)
-            print(outcome.stdout, outcome.stderr, sep='')
-            if outcome.returncode or 'CTA QMT trader ready' not in outcome.stdout:
+            log = work / 'engine-output.log'
+            command = [sys.executable, '-B', str(Path(__file__).resolve()), '--engine',
+                       '--sdk-library', str(sdk_library)]
+            with log.open('wb') as output, subprocess.Popen(
+                    command, cwd=work, stdout=output, stderr=subprocess.STDOUT) as child:
+                try:
+                    deadline = monotonic() + 25
+                    while child.poll() is None and monotonic() < deadline:
+                        if (work / 'probe.ready').is_file():
+                            break
+                        sleep(.05)
+                    ready = (work / 'probe.ready').is_file() and child.poll() is None
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait(timeout=10)
+            print(log.read_text(encoding='utf-8', errors='replace'))
+            if not ready:
                 for path in (work/'Logs').rglob('*.log'):
                     print(path.read_text(encoding='utf-8', errors='replace'))
-                raise RuntimeError('original wtpy trader probe failed')
+                raise RuntimeError('original wtpy trader probe failed before readiness')
             assert source.host_queries[:7] == ['account', 'positions', 'account', 'positions', 'orders', 'fills', 'account'], source.host_queries
             assert source.sets, 'original WT Parser did not subscribe to the ETF'
             assert not source.dispatches, source.dispatches
