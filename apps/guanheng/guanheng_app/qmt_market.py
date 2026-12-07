@@ -11,7 +11,7 @@ from time import monotonic, time as epoch_time
 from .contracts.market import (
     MarketChartBundle, MarketChartCandle, MarketChartQmtProxySource, SHANGHAI_TIME_ZONE as SH,
 )
-from .native_chart import _calendar_projection
+from .native_chart import _calendar_projection, utc_now
 
 # 图表定期刷新。查询窗口按沪深两个交易时段估算，额外覆盖休市；用户可向前翻页。
 SESSION_ROWS = {'1m': 240, '5m': 48}
@@ -166,7 +166,7 @@ class QmtMarket:
         daily = period in DAILY
         source_period = '1d' if daily else period
         floor, ceiling = self.coverage[symbol[-2:]]
-        now = datetime.now(timezone.utc)
+        now = utc_now()
         end = min(now, before + timedelta(milliseconds=1) if before and before < now else now,
                   midnight(ceiling + timedelta(days=1)))
         if end <= midnight(floor):
@@ -205,10 +205,11 @@ class QmtMarket:
         request = pb.QueryBarsRequest(period=wire_period, adjustment=pb.ADJUSTMENT_RAW,
             query=dict(instrument=dict(stock_code=symbol), range=dict(start_ms=lo, end_ms=hi), page_size=512))
         try:
+            page, partial = self._first_history_page(request, to_ms(midnight(now.astimezone(SH).date())), deadline)
+            hi = request.query.range.end_ms
             version, earliest, previous = None, None, lo - 1
-            seen_tokens, partial = set(), False
+            seen_tokens = set()
             while True:
-                page = self.history.QueryBars(request, timeout=self.remaining(deadline))
                 info = page.info
                 if (not re.fullmatch(r'[a-f0-9]{64}', info.source_version)
                         or version is not None and version != info.source_version):
@@ -232,6 +233,7 @@ class QmtMarket:
                     raise ValueError('bad history page cursor')
                 seen_tokens.add(token)
                 request.query.page_token = token
+                page = self.history.QueryBars(request, timeout=self.remaining(deadline))
         except (self.grpc.RpcError, TimeoutError, ValueError, OverflowError, OSError) as error:
             return empty_chart(symbol, period, self.error(error))
         if not tail:
@@ -262,3 +264,15 @@ class QmtMarket:
                 source_minute_boundary='unknown' if daily else 'left',
                 chart_minute_boundary='source_date' if daily else 'left',
                 timestamp_semantics='source_date' if daily else 'source_label'))
+
+    def _first_history_page(self, request, today_ms, deadline):
+        """当日尚未进入 Agent 的日历时，仍可查询当日以前的已闭合历史。"""
+        try:
+            return self.history.QueryBars(request, timeout=self.remaining(deadline)), False
+        except self.grpc.RpcError as error:
+            bounds = request.query.range
+            if (error.code() != self.grpc.StatusCode.FAILED_PRECONDITION
+                    or not bounds.start_ms < today_ms < bounds.end_ms):
+                raise
+        bounds.end_ms = today_ms
+        return self.history.QueryBars(request, timeout=self.remaining(deadline)), True

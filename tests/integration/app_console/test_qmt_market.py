@@ -1,9 +1,11 @@
 """实际观衡 HTTP 路由经过 mTLS Proxy 到模拟 QMT Agent，无需 WT 进程。"""
+from datetime import datetime
 from pathlib import Path
 import sys
 
 from fastapi.testclient import TestClient
 
+from guanheng_app import qmt_market
 from guanheng_app.app import create_app
 from guanheng_app.settings import ConsoleSettings
 
@@ -67,3 +69,35 @@ def test_bad_market_configuration_degrades_only_market_routes(tmp_path):
         assert browser.get('/v1/ui/market/quote/510300.SH').status_code == 503
         status = browser.get('/v1/ui/operations/status').json()['query']
         assert status['state'] == 'unavailable'
+
+
+def test_history_keeps_previous_sessions_if_agent_calendar_excludes_today(monkeypatch):
+    now = datetime.fromisoformat('2024-01-05T12:00:00+08:00')
+    monkeypatch.setattr(qmt_market, 'utc_now', lambda: now)
+    qmt = qmt_fixture.MockQmt('test_history_and_reference')
+    try:
+        qmt.setUp()
+        original = qmt.term.get_trading_calendar
+        requested_ends = []
+
+        def calendar(market, start, end):
+            requested_ends.append(int(end))
+            if int(end) >= 20240105:
+                raise qmt.channel.namespace['SourceFault']('FAILED_PRECONDITION')
+            return original(market, start, end)
+
+        qmt.term.get_trading_calendar = calendar
+        with TestClient(create_app(ConsoleSettings(
+            qmt_market_pair_dir=str(qmt.work), qmt_market_client_config=str(qmt.work/'client.json'),
+            wondertrader_market_timeout_seconds=3,
+        ))) as browser:
+            for period in ('1d', '1m'):
+                output = browser.get('/v1/ui/market/chart/510300.SH', params={'period': period}).json()
+                assert output['data_available'], output['missing_reason']
+                assert output['native_source']['coverage'] == 'Partial'
+                assert all(datetime.fromisoformat(row['occurred_at']) < now.replace(hour=0)
+                           for row in output['candles'])
+        assert requested_ends == [20240105, 20240104, 20240105, 20240104]
+        assert not qmt.term.downloads
+    finally:
+        qmt.doCleanups()

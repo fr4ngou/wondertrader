@@ -194,7 +194,7 @@ $Tools = Join-Path $Data 'tools'
 
 ### 让观衡独立读取 QMT 行情
 
-在外部设置文件填写 `pair`（QMT 配对目录）和 `market_client_config`（该配对签发的行情客户端 JSON 路径，例如 `pair/client.json`）。重新启动 `Observer.cmd` 后，行情页可读取当前报价和沪深历史 K 线。K 线范围沿用配对的日历，缺失历史由 QMT 侧准备。该入口只调用快照与历史的读操作；策略可独立启停。安装包需要重新构建 `guanheng-apps --only observer` 并重新组装，以安装锁定的 gRPC 与 Protobuf wheels。单独运行观衡时，也可在 Web JSON 里设置 `qmt_market_pair_dir`、`qmt_market_client_config`。
+在外部设置文件填写 `pair`（QMT 配对目录）和 `market_client_config`（该配对签发的行情客户端 JSON 路径，例如 `pair/client.json`）。重新启动 `Observer.cmd` 后，行情页可读取当前报价和沪深历史 K 线。K 线范围沿用配对的日历，缺失历史由 QMT 侧准备。若当前 Agent 的日历尚未覆盖当天，行情页仍可展示此前的 K 线，并标注历史有缺口。该入口只调用快照与历史的读操作；策略可独立启停。安装包需要重新构建 `guanheng-apps --only observer` 并重新组装，以安装锁定的 gRPC 与 Protobuf wheels。单独运行观衡时，也可在 Web JSON 里设置 `qmt_market_pair_dir`、`qmt_market_client_config`。
 
 ### 启动 wtpy 只读通道观察
 
