@@ -101,6 +101,18 @@ python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <协�
 
 [CTA 和 HFT 实盘引擎与回测示例](../strategies/wtpy_demos/README.md)各自共用一份策略。在线默认使用 WT 本地模拟柜台，回测样本随示例提供。
 
+### 观衡的自选与市场观察
+
+行情页的自选列表使用 `GUANHENG_WATCHLIST_ROOT`。在 Windows 本地盘上先建好专用目录，再把绝对路径传给 Web 进程。市场观察页另读 `GUANHENG_OBSERVATION_ROOT`，应指向观察任务发布的目录，内含 `catalog_meta.json`、`state.sqlite3` 和 `datasets`。升级已有部署时复用原数据目录。
+
+首次部署若要采集观察指标，在私有 JSON 中填写 `data_root`，其绝对路径与 Web 配置的观察目录一致。从 `apps/guanheng` 执行下面的命令。单轮采集会登记随包指标定义，再运行启用的数据源任务。持续更新使用同一配置运行 `--daemon`。
+
+```powershell
+uv run --locked --extra qmt-market --extra observation-collection guanheng-observation --once --config D:/GuanhengData/observation.json
+```
+
+Web 重启后，访问 `/v1/ui/market-observation/catalog` 核对指标目录，访问 `/v1/ui/market-observation/updates` 查看采集状态。目录可读只说明指标已登记，具体指标的覆盖日期和行数取决于采集结果。QMT 证券行情页可以独立使用。
+
 ## 验证入口
 
 ```text
