@@ -31,15 +31,27 @@ class Journal:
 
 
 def run(deployment, settings):
-    from wtpy import EngineType, WtEngine
-    from online import Online, SHANGHAI, check_recovery
-    from online_account import Account
     cfg = json.loads(deployment.read_bytes())
     home = deployment.resolve().parent
 
     def locate(key):
         return (home/cfg[key]).resolve(strict=True)
 
+    # Windows 会按名称复用已加载的 DLL。先解析本次部署的原生依赖，再导入 wtpy 和 gRPC。
+    with ExitStack() as libraries:
+        sdk_library = locate('sdk_library')
+        if sys.platform == 'win32':
+            libraries.enter_context(os.add_dll_directory(str(sdk_library.parent)))
+            if cfg.get('dependency_dir'):
+                libraries.enter_context(os.add_dll_directory(str(locate('dependency_dir'))))
+        sdk_handle = ctypes.CDLL(str(sdk_library))
+        return run_engine(cfg, home, locate, settings)
+
+
+def run_engine(cfg, home, locate, settings):
+    from wtpy import EngineType, WtEngine
+    from online import Online, SHANGHAI, check_recovery
+    from online_account import Account
     sys.path[:0] = [str(HERE.parents[1]/'src/QmtAdapters'), str(locate('stubs'))]
     from sdk.python_client import Client
     from history.bars import HistorySource
@@ -71,12 +83,6 @@ def run(deployment, settings):
         clock = lambda: datetime.now(SHANGHAI)
         check_recovery(home, journal.read(), account.snapshot(int(clock().strftime('%Y%m%d'))))
         os.chdir(private)
-        sdk_library = locate('sdk_library')
-        if sys.platform == 'win32':
-            stack.enter_context(os.add_dll_directory(str(sdk_library.parent)))
-            if cfg.get('dependency_dir'):
-                stack.enter_context(os.add_dll_directory(str(locate('dependency_dir'))))
-        sdk_handle = ctypes.CDLL(str(sdk_library))
         for key, sub in [('parser_library', 'parsers'), ('trader_library','traders')]:
             lib = locate(key)
             Path(sub).mkdir(exist_ok=True)
