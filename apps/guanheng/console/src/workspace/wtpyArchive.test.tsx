@@ -1,0 +1,123 @@
+import { QueryClientProvider, QueryClient } from '@tanstack/react-query'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { afterEach, expect, test, vi } from 'vitest'
+import { fetchReadJson } from '../api'
+import { fetchBacktestArchiveSummaries, WTPY_ARCHIVE_SCOPE } from './backtestApi'
+import { fetchWtpyArchive } from './wtpyArchiveApi'
+import WtpyArchiveReport from './WtpyArchiveReport'
+
+vi.mock('../api', () => ({ fetchReadJson: vi.fn() }))
+vi.mock('./BacktestVisualChart', () => ({ default: () => <div>资金图</div> }))
+afterEach(() => { cleanup(); vi.resetAllMocks() })
+const entry = { run_id: '1'.repeat(32), owner_id: null, request_id: null, receipt_sha256: 'a'.repeat(64),
+  report_sha256: 'a'.repeat(64), record_count: 2, scope: WTPY_ARCHIVE_SCOPE,
+  configuration: {label: 'wtpy 研究回测', name: 'wtpy', start: 202401020930, end: 202401031500, session_sha256: 'c'.repeat(64), max_seconds: null},
+  summary: {strategy: {id: 'demo', version: '1'}, initial_capital_cny: '10000'} }
+const report = { schema: 'guanheng.wtpy-backtest-view.v1', run_id: entry.run_id, receipt_sha256: entry.receipt_sha256,
+  strategy: entry.summary.strategy, initial_capital_cny: '10000', source: 'qmt_proxy', points: [['20240102', '10000'], ['20240103', '9999.550']],
+  funds: [{date:'20240102',closeprofit:'0',positionprofit:'0',dynbalance:'0',fee:'0'},
+    {date:'20240103',closeprofit:'0',positionprofit:'0',dynbalance:'-0.450',fee:'0.450'}],
+  trades: {total:1,offset:0,items:[{index:0,date:'20240103',time:'202401030930',symbol:'SSE.ETF.510300',
+    side:'BUY', direction:'LONG', action:'OPEN', price:'3.10350', quantity:'100', fee_cny:'0.450', tag:'test', barno:'103'}]} }
+
+test('无安装所有者的条目仅可进入 wtpy 目录', async () => {
+  const index = {schema:'nbw-archive-summary-index-v1',runs:[entry],invalid_receipts:0,unarchived_runs:0,scope:'backtest'}
+  vi.mocked(fetchReadJson).mockResolvedValueOnce(index).mockResolvedValueOnce({...index, runs:[{...entry,scope:'isolated-raw-BT'}]})
+  expect((await fetchBacktestArchiveSummaries()).runs).toEqual([entry])
+  await expect(fetchBacktestArchiveSummaries()).rejects.toThrow('格式或身份无效')
+})
+
+test('展示原值并可选择日末资金和翻页查看同收据全部成交', async () => {
+  const row = report.trades.items[0]
+  vi.mocked(fetchReadJson).mockResolvedValueOnce({...report, trades:{offset:0,total:51,items:
+    Array.from({length:50}, (_, index) => ({...row, index}))}})
+    .mockResolvedValueOnce({...report,trades:{offset:50,total:51,items:[{...row,index:50,tag:'last'}]}})
+  const client = new QueryClient()
+  render(<QueryClientProvider client={client}><WtpyArchiveReport entry={entry} mainSelector={null} /></QueryClientProvider>)
+  const funds = await screen.findByRole('region',{name:'原生资金明细'})
+  expect(within(funds).getByText('9999.550')).toBeVisible()
+  fireEvent.change(screen.getByLabelText('选择资金日期'), {target:{value:'20240102'}})
+  expect(within(funds).getByText('10000')).toBeVisible()
+  const table = screen.getByRole('region',{name:'原生逐笔成交表'})
+  expect(screen.queryByText('正在读取成交…')).toBeNull()
+  expect(within(table).getAllByText('3.10350')).toHaveLength(50)
+  fireEvent.click(screen.getByRole('button',{name:'成交下一页'}))
+  expect(await screen.findByText('last')).toBeVisible()
+  expect(vi.mocked(fetchReadJson).mock.calls.at(-1)?.[0]).toContain('offset=50&limit=50')
+  client.clear()
+})
+
+test('拒绝其它收据、错日及错序成交', async () => {
+  for (const result of [{...report,receipt_sha256:'b'.repeat(64)}, {...report,points:[...report.points].reverse()},
+    {...report,trades:{...report.trades,items:[{...report.trades.items[0],index:1}]}}]) {
+    vi.mocked(fetchReadJson).mockResolvedValueOnce(result)
+    await expect(fetchWtpyArchive(entry,0)).rejects.toThrow('格式或身份无效')
+  }
+})
+
+const v2 = {
+  ...report, schema: 'guanheng.wtpy-backtest-view.v2', display_name: '普通单 ETF 策略', source: 'wtpy_callback',
+  provenance: { kind: 'local_csv', adjustment: 'none', history_start: 20231220, history_end: 20240103,
+    snapshot_sha256: 'd'.repeat(64), fees_sha256: 'e'.repeat(64), parameters: { period: 'd1' } },
+  configuration: { start: entry.configuration.start, end: entry.configuration.end, porter_sha256: 'f'.repeat(64) },
+  datasets: { positions: 1, closes: 0, signals: 1, decisions: 1 },
+}
+const dataPage = (dataset: string, items: object[]) => ({ run_id: entry.run_id, receipt_sha256: entry.receipt_sha256,
+  dataset, offset: 0, total: items.length, items })
+const pos = {date: '20240103', code: 'SSE.ETF.510300', volume: '100', closeprofit: '0', dynprofit: '8.22'}
+const signal = {gentime: '202401021500', code: 'SSE.ETF.510300', target: '100', sigprice: '3.103500', usertag: 'entry'}
+const close = {code:'SSE.ETF.510300',direct:'LONG',opentime:'202401020930',openprice:'3.2',closetime:'202401031500',
+  closeprice:'3.3',qty:'100',profit:'10',maxprofit:'12',maxloss:'-4',totalprofit:'10',entertag:'first',exittag:'sell',openbarno:'1',closebarno:'2'}
+
+test('普通策略显示本地行情口径和原生明细，缺少的决策区别于空表', async () => {
+  vi.mocked(fetchReadJson).mockResolvedValueOnce({...v2, datasets: {...v2.datasets, decisions: null}})
+    .mockResolvedValueOnce(dataPage('positions', [pos])).mockResolvedValueOnce(dataPage('signals', [signal]))
+  const client = new QueryClient()
+  render(<QueryClientProvider client={client}><WtpyArchiveReport entry={entry} mainSelector={null} /></QueryClientProvider>)
+  expect(await screen.findByText(/普通单 ETF 策略.*本地 CSV/)).toBeVisible()
+  fireEvent.click(screen.getByText('行情来源与运行参数'))
+  expect(screen.getByText('wtpy 回调')).toBeVisible()
+  expect(screen.getByText('2023-12-20 至 2024-01-03')).toBeVisible()
+  expect(await screen.findByText('8.22')).toBeVisible()
+  fireEvent.click(screen.getByRole('button',{name:'信号（1）'}))
+  expect(await screen.findByText('3.103500')).toBeVisible()
+  fireEvent.click(screen.getByRole('button',{name:'平仓明细（0）'}))
+  expect(screen.getByText('已归档，平仓明细共 0 条。')).toBeVisible()
+  fireEvent.click(screen.getByRole('button',{name:'策略决策'}))
+  expect(screen.getByText('本报告未提供策略决策。')).toBeVisible()
+  expect(vi.mocked(fetchReadJson)).toHaveBeenCalledTimes(3)
+  client.clear()
+})
+
+test('有平仓和决策时完整显示原始成交周期及策略公开记录', async () => {
+  vi.mocked(fetchReadJson).mockResolvedValueOnce({...v2,datasets:{...v2.datasets,positions:null,closes:1}})
+    .mockResolvedValueOnce(dataPage('closes',[close]))
+    .mockResolvedValueOnce(dataPage('decisions',[{trading_date:20240103,status:'ready',reason:'突破',
+      result:{targets:{'510300.SH':0.20},exit_paths:{'510050.SH':'trailing_exit'}}}]))
+  const client = new QueryClient()
+  render(<QueryClientProvider client={client}><WtpyArchiveReport entry={entry} mainSelector={null} /></QueryClientProvider>)
+  fireEvent.click(await screen.findByRole('button',{name:'平仓明细（1）'}))
+  expect(await screen.findByText('sell')).toBeVisible()
+  fireEvent.click(screen.getByRole('button',{name:'策略决策（1）'}))
+  expect(await screen.findByText('20%')).toBeVisible()
+  expect(screen.getByText(/退出路径.*trailing_exit/)).toBeVisible()
+  expect(screen.getByText(/原因.*突破/)).toBeVisible()
+  client.clear()
+})
+
+test('新报告可与旧 wtpy 报告按各自来源和本金比对', async () => {
+  const other = {...entry,run_id:'3'.repeat(32),receipt_sha256:'4'.repeat(64)}
+  vi.mocked(fetchReadJson).mockImplementation(async input => {
+    if (String(input).includes(other.run_id)) return {...report,run_id:other.run_id,receipt_sha256:other.receipt_sha256}
+    if (String(input).includes('/positions?')) return dataPage('positions',[pos])
+    return v2
+  })
+  const client = new QueryClient()
+  render(<QueryClientProvider client={client}><WtpyArchiveReport entry={entry} comparison={other} mainSelector={null} /></QueryClientProvider>)
+  expect(await screen.findByRole('heading',{name:'累计收益率对比'})).toBeVisible()
+  expect(screen.getByText('主报告与对比报告的运行条件')).toBeVisible()
+  const origins = screen.getByRole('rowheader',{name:'行情来源'}).closest('tr')!
+  expect(within(origins).getByText('本地 CSV')).toBeVisible()
+  expect(within(origins).getByText('未记录')).toBeVisible()
+  client.clear()
+})

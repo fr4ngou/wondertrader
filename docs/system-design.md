@@ -1,0 +1,91 @@
+# 观衡交易系统设计
+
+策略在 WonderTrader 中运行，QMT 提供券商行情和交易通道，观衡用来查看运行状态、账户和回测结果。三者可以分开部署。比如关掉策略后，只要 QMT、Proxy 和账户采集器还在运行，观衡仍能查行情，也能显示新采集的账户快照。
+
+## 一笔数据怎样到达策略
+
+以沪深 ETF 为例，在线策略收到的 Tick 来自 WT 的 Parser，成交回报来自 Trader。两个插件共用 C++ SDK，与 QMT Proxy 通信。Proxy 和 Agent 运行在同一台 Windows 机器上，Agent 在 QMT 的 Python 模型里调用终端接口。策略所在的机器只需能访问 Proxy 的 gRPC 地址。
+
+```mermaid
+flowchart LR
+    subgraph runtime["策略进程 · Windows 或 Linux x64"]
+        S["wtpy 策略"] <--> W["WT 在线引擎"]
+        W <--> P["ParserQmtProxy<br/>实时行情"]
+        W <--> T["TraderQmtProxy<br/>委托、成交、账户"]
+        P <--> SDK["C++ SDK"]
+        T <--> SDK
+        W --> L["Python 历史加载器"]
+        L --> PY["Python SDK"]
+    end
+    subgraph terminal["QMT 所在的 Windows 机器"]
+        X["QMT Proxy"] <-->|共享内存| A["QMT 中运行的 Agent"]
+        A <--> Q["QMT 行情与柜台接口"]
+    end
+    SDK <-->|gRPC / mTLS| X
+    PY -->|QueryBars| X
+```
+
+Python 通过 pip 安装的 wtpy 加载随包提供的 WT 内核。在线入口用 `WtEngine` 和 `WtPorter`，回测入口用 `WtBtEngine` 和 `WtBtPorter`。对接 QMT 需要构建的三个动态库是 `ParserQmtProxy`、`TraderQmtProxy` 和 `QmtProxySdk`。历史加载器是一个 Python 对象，在启动引擎时注册。Windows 使用 DLL，Linux 使用 SO，两端使用相同的 Proxy 协议。[插件构建定义](../src/QmtAdapters/CMakeLists.txt) · [协议](../proto/qmt/proxy/v1/)
+
+| | 在线运行（实盘或仿真） | 历史回测 |
+|---|---|---|
+| 行情从哪里来 | Parser 把 QMT 推送的 Tick 交给 WT | 回放器按历史时间推进，读取配置的 K 线或逐笔数据 |
+| 策略如何交易 | CTA 向 WT 表达目标持仓，由执行器经 Trader 交易。HFT 通过绑定的 Trader 管理逐笔委托 | 同一策略使用相应的 CTA 或 HFT 回测引擎，资金、持仓和成交由 WT 模拟 |
+| 需要哪些 QMT 组件 | 按业务配置 Parser、Trader 和历史加载器。仿真或实盘取决于终端与 Proxy 绑定的实际账户 | 使用本地样本即可离线运行。需要 QMT 的历史 K 线时，注册 Python 加载器即可 |
+
+[策略示例](../strategies/wtpy_demos/README.md)里的 CTA 和 HFT 分别共用一份在线与回测策略代码。在线示例默认连接 WT 自带的模拟 Trader。HFT 示例使用股指期货逐笔数据；下面的 QMT K 线接口适用于沪深股票和 ETF。
+
+## 历史 K 线从哪里读
+
+WT 进程里已经加载的 K 线、WT 本地数据目录，以及 QMT 终端下载的历史，是三个不同的地方。回测可配置 CSV 或 WT 压缩历史文件，在线 Reader 可以从 WT 的历史文件和盘中数据文件取数。Python 加载器提供的是另一个数据入口，由引擎决定何时调用。
+
+图中两条路径可以在同一份 CTA 策略中使用。一条让 WT 准备主周期并调度策略，另一条适合“这一轮计算必须拿到最近 60 根已闭合 K 线”的场合。
+
+```mermaid
+flowchart TB
+    subgraph preload["引擎请求历史 · 在线与回测都可注册"]
+        WT["WT 准备历史序列"] -->|引擎触发加载回调| L["QmtHistoryLoader"]
+        L --> P["向 Proxy 查询预加载区间"]
+        P --> F["加载器通过 feeder 把 K 线交给 WT"]
+    end
+    subgraph window["策略请求固定根数 · 以 60 根为例"]
+        H["策略调用 history.get_bars"] --> R["先调用 context.stra_get_bars"]
+        R --> V{"返回的时间戳与交易日历推算的<br/>最近 60 个已闭合周期一致？"}
+        V -->|一致| OK["返回 WT 数据"]
+        V -->|不足、过期或有缺口| B["向 Proxy 重读目标时间窗口"]
+        B --> CH["校验时间戳、根数和覆盖范围"]
+        CH --> RET["向策略返回 bars 和 complete"]
+    end
+```
+
+例如，策略先向 WT 要 20 根，过一会儿又要 60 根。WT 可能直接从内存返回原来的 20 根，Python 加载器这次没有收到回调。需要完整窗口的策略可以调用 `history.get_bars(context, code, 'd1', 60, history_start=...)`。这个方法先读 WT，再向 Proxy 查询交易日历。若 60 个时间戳都吻合，就省去一次 `QueryBars`；若只拿到 20 根，它会从 QMT 重读整个目标窗口。这样返回的价格来自同一来源。补查结果直接交给这次计算，WT 内存里原有的序列仍由引擎管理。[查询实现](../src/QmtAdapters/history/bars.py) · [WT 加载器](../src/QmtAdapters/history/wtpy_loader.py)
+
+实盘按策略当前交易时间判断一根线是否收完，回测按回放时钟判断。例如回放到 14:50，当天的日线要等到 15:00 才能参与计算。分钟线按沪深连续竞价时段推算，午休不会被当成缺口。固定根数接口支持不复权的 `m1`、`m5` 和 `d1`。如果可见区间太短、遇到停牌缺线或 QMT 报告缺口，调用方要看 `complete` 再决定是否计算。加载回调里的查询错误可从 `loader.failures` 检查。
+
+默认只读 QMT 终端已有的历史。允许终端下载缺失数据时，调用方要显式设置 `allow_download_if_missing=True`，客户端也要有补数权限。Proxy 负责协调终端下载和重新读取。复权研究可单独使用区间查询接口指定复权方式；需要重复核对结果时，还应固定数据和复权基准。
+
+## 账户、交易权限和重连
+
+Proxy 按客户端证书识别连接，按账户绑定确定允许访问的资金账户。多个客户端订阅同一证券时，各自持有订阅号，Proxy 汇总它们的需求。一个客户端退订，仍有其他订阅者的证券会继续接收行情。[客户端登记与订阅恢复](../src/QmtAdapters/sdk/README.md)
+
+Trader 首次登录时先读取资金、持仓、委托和成交。四项数据读齐，WT 才能建立账户初始状态。账户可查、通道就绪和允许下单是三个不同的判断。发送新委托还要满足本地插件的写入设置、Proxy 的账户授权和全局交易写入开关，Trader 也要核对未决命令并追平回报流。
+
+交易请求超时后，Trader 按原命令标识查结果。跨交易日、交易回报断档，或者已发布的委托后来才确认归属时，Trader 使通道退出就绪状态。此时应启动新的 WT 进程，重新从柜台读取账户基线，避免在原持仓上重复累计。[Trader 实现](../src/QmtAdapters/trader/LiveTrader.cpp)
+
+## 观衡页面读谁的数据
+
+```mermaid
+flowchart LR
+    M["WtMonSvr"] -->|策略组、通道登记、策略成交| G["观衡"]
+    Q["QMT Proxy"] -->|行情快照与历史 K 线| G
+    Q --> C["只读账户采集器"]
+    C -->|资金、持仓、委托、成交快照| G
+    BT["WtBtEngine 输出 CSV"] --> I["publish_result 归档"]
+    I -->|资金曲线、逐笔成交等| G
+```
+
+看“策略有没有运行”，读 WtMonSvr 对该策略组的进程观察。没有登记对应 WatchDog 观察项时，页面显示“未监测”。通道列表说明组里登记了哪些通道，是否已就绪以 WT 回调为准。看“账户现在有多少资金和持仓”，读采集器最近一次成功发布的快照。账户成交和某个策略发布的成交各有来源，页面分别展示。[监控接口](../apps/guanheng/guanheng_app/native_wt_monitor.py) · [账户采集器](../src/QmtAdapters/examples/account_monitor.py)
+
+回测结束后，WT 写出原生 CSV，归档程序把它整理为观衡可读取的报告。运行示例和导入归档是两个步骤。行情页则直接用只读客户端访问 Proxy，所以停止策略不会切断页面查询。[回测归档](../strategies/wtpy_backtest_archive.py) · [行情查询](../apps/guanheng/guanheng_app/qmt_market.py)
+
+构建插件、安装 Agent、连接观衡和运行回归的步骤见[部署与验证](qmt-setup.md)。

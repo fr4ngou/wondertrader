@@ -1,0 +1,71 @@
+"""构建 QMT Proxy 服务端发行包（含管理器）或 WonderTrader 的三个 QMT 原生库。"""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import mkdtemp
+
+from project_support import qmt_build_deps, qmt_manager_build
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def build_runtime(build, deps, regression_probes=False):
+    """先组装新的依赖和插件，完整后替换可部署目录。调用者持有构建锁。"""
+    runtime = build / 'runtime'
+    temporary = Path(mkdtemp(prefix='.runtime-', dir=build))
+    stage = temporary / 'next'
+    previous = temporary / 'previous'
+    published = False
+    try:
+        command = ['powershell.exe', '-NoProfile', '-File', str(ROOT/'src/QmtAdapters/compile-windows.ps1'),
+                   '-DependencyPrefix', str(deps), '-BuildDirectory', str(build), '-RuntimeOutput', str(stage)]
+        if regression_probes:
+            command.append('-RegressionProbes')
+        subprocess.run(command, check=True)
+        for source in (build/'ParserQmtProxy.dll', build/'TraderQmtProxy.dll', build/'sdk/QmtProxySdk.dll'):
+            shutil.copy2(source, stage/source.name)
+
+        if runtime.exists():
+            runtime.rename(previous)
+        try:
+            stage.rename(runtime)
+            published = True
+        except OSError:
+            if previous.exists():
+                try:
+                    previous.rename(runtime)
+                except OSError as rollback_error:
+                    raise RuntimeError(f'旧运行包保留在 {previous}，自动恢复失败') from rollback_error
+            raise
+    finally:
+        if published or not previous.exists():
+            shutil.rmtree(temporary, ignore_errors=True)
+    return runtime
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='target', required=True)
+    proxy = commands.add_parser('qmt-proxy', aliases=['manager'], help='打包 QMT Proxy 服务、管理器和 Agent 生成材料')
+    proxy.add_argument('--output', type=Path, default=ROOT/'build/qmt-proxy-manager')
+    proxy.add_argument('--wheelhouse', type=Path)
+    adapters = commands.add_parser('adapters')
+    adapters.add_argument('--output', type=Path, default=ROOT/'build/qmt-adapters')
+    adapters.add_argument('--dependency-prefix', type=Path)
+    adapters.add_argument('--regression-probes', action='store_true')
+    args = parser.parse_args()
+    if args.target in ('qmt-proxy', 'manager'):
+        print(qmt_manager_build.build(ROOT, args.output, args.wheelhouse))
+        return
+    if os.name != 'nt':
+        parser.error('adapters requires Windows x64 and Visual Studio C++ Build Tools')
+    build = args.output.resolve()
+    with qmt_build_deps.native_build_lock(build):
+        deps = qmt_build_deps.dependency_prefix(build, args.dependency_prefix)
+        print(build_runtime(build, deps, args.regression_probes))
+
+
+if __name__ == '__main__':
+    main()

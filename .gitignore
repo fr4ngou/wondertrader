@@ -1,1 +1,9 @@
 dist/*
+# QMT adapter and Guanheng local build output
+/build/
+/apps/guanheng/console/build/
+/apps/guanheng/console/dist/
+/apps/guanheng/console/node_modules/
+*.tsbuildinfo
+__pycache__/
+.venv/

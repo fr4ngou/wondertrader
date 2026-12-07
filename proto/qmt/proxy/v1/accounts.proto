@@ -1,0 +1,77 @@
+syntax = "proto3";
+package qmt.proxy.v1;
+
+import "qmt/proxy/v1/common.proto";
+import "qmt/proxy/v1/reports.proto";
+
+// 读取已授权的人民币现货账户终端缓存。四项独立观测，打开写权限与否均按查询授权准入。
+service AccountQueryService {
+  // 读取资金观测；账户无记录或未就绪返回错误。
+  rpc GetAccount(AccountRequest) returns (AccountBalance);
+  // 读取本次观测的持仓，可卖量取自来源。
+  rpc ListPositions(AccountListRequest) returns (PositionPage);
+  // 读取终端当日委托，包括可核实的外部委托。
+  rpc ListOrders(AccountListRequest) returns (OrderPage);
+  // 读取终端当日逐笔成交，以券商成交编号关联与去重。
+  rpc ListFills(AccountListRequest) returns (FillPage);
+}
+
+message AccountRequest {
+  string binding_id = 1; // 部署分配的账户绑定，每次读取均校验认证主体。
+}
+
+message AccountListRequest {
+  string binding_id = 1; // 待读取的授权账户绑定。
+  uint32 page_size = 2; // 单页期望最大行数；零使用实例配置。
+  bytes page_token = 3; // 首次为空；续页绑定主体、账户、查询种类与原观测。
+}
+
+message AccountObservation {
+  string binding_id = 1; // 已核实的账户绑定。
+  uint32 trading_day = 2; // 本次观测对应的券商交易日 YYYYMMDD。
+  string source_id = 3; // 已配对终端的来源标识，不含账户和登录资料。
+  int64 observed_at_ms = 4; // Agent 读取终端缓存的时间，UTC Unix 毫秒。
+}
+
+enum AccountCurrencySource {
+  ACCOUNT_CURRENCY_SOURCE_UNSPECIFIED = 0; // 旧版服务未标记资金币种的判定依据。
+  ACCOUNT_CURRENCY_SOURCE_QMT = 1; // QMT 资金对象明确返回人民币。
+  ACCOUNT_CURRENCY_SOURCE_BINDING = 2; // 来源字段为空或缺失，单位取自该账户的配对配置。
+}
+
+message AccountBalance {
+  AccountObservation observation = 1; // 本次资金记录的来源和观测时点。
+  optional string total_assets = 2; // m_dBalance 总资产，人民币元，十进制定点文本。金额字段缺省表示源值未知。
+  optional string available_cash = 3; // m_dAvailable 可用资金，元；显式零表示可用额为零。
+  optional string frozen_cash = 4; // m_dFrozenCash 冻结资金，元。
+  optional string market_value = 5; // m_dInstrumentValue 证券总市值，元。
+  AccountCurrencySource currency_source = 6; // 本次人民币资金观测的币种依据，适用于本行所有金额。
+}
+
+message AccountPageInfo {
+  AccountObservation observation = 1; // 各页共用首读的观测，按冻结时的行顺序分页。
+  bytes next_page_token = 2; // 空表示末页；失效时整项重新查询。
+}
+
+message Position {
+  Instrument instrument = 1; // 来源持仓证券。
+  uint64 quantity = 2; // m_nVolume 持仓总股数或 ETF 份额，源总量必需。
+  optional uint64 sellable_quantity = 3; // m_nCanUseVolume 可卖股数或份额；未知时缺省。
+  optional uint64 yesterday_quantity = 4; // m_nYesterdayVolume 昨夜持仓股数或份额，源未提供时缺省。
+  optional uint64 frozen_quantity = 5; // m_nFrozenVolume 冻结股数或份额，源未提供时缺省。
+}
+
+message PositionPage {
+  AccountPageInfo info = 1; // 持仓观测及续页位置。
+  repeated Position positions = 2; // 此页的持仓，空末页可表示已确认无持仓。
+}
+
+message OrderPage {
+  AccountPageInfo info = 1; // 当日委托观测及续页位置。
+  repeated OrderUpdate orders = 2; // 当日委托缓存中的状态，与回报共用字段口径。
+}
+
+message FillPage {
+  AccountPageInfo info = 1; // 当日成交观测及续页位置。
+  repeated Fill fills = 2; // 每行一笔券商成交，沿用回报的业务编号。
+}

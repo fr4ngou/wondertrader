@@ -1,0 +1,92 @@
+syntax = "proto3";
+package qmt.proxy.v1;
+
+import "qmt/proxy/v1/common.proto";
+
+service TradeReportService {
+  // 从指定位置重放后持续推送；客户端按事件游标保存消费进度。
+  rpc WatchTradeReports(WatchTradeReportsRequest) returns (stream TradeFrame);
+}
+
+message WatchTradeReportsRequest {
+  string binding_id = 1; // 认证主体获授权的账户绑定。
+  oneof start {
+    bytes after_cursor = 2; // 非空，定位在已持久处理的事件之后，绑定来源与账户。
+    ReplayStart initial = 3; // 首次连接时须明确指定起点。
+  }
+}
+
+enum ReplayStart {
+  REPLAY_START_UNSPECIFIED = 0;
+  REPLAY_START_EARLIEST_RETAINED = 1; // 从当前保留的第一条开始，更早历史由账户对账覆盖。
+}
+
+enum OrderStatus {
+  ORDER_STATUS_UNSPECIFIED = 0; // 源状态尚无法映射。
+  ORDER_STATUS_PENDING = 1;
+  ORDER_STATUS_ACCEPTED = 2;
+  ORDER_STATUS_PARTIALLY_FILLED = 3;
+  ORDER_STATUS_FILLED = 4;
+  ORDER_STATUS_CANCEL_PENDING = 5;
+  ORDER_STATUS_CANCELED = 6; // 含部分成交后撤，成交数量见累计字段。
+  ORDER_STATUS_REJECTED = 7;
+}
+
+message OrderUpdate {
+  string broker_order_id = 1; // QMT m_strOrderSysID 原字符串，在绑定、交易日和证券市场范围内使用。
+  Instrument instrument = 2; // 来源委托证券。
+  Side side = 3; // 来源买卖方向。
+  OrderStatus status = 4; // 由来源状态映射；未识别的原码对应 UNSPECIFIED。
+  uint64 ordered_quantity = 5; // 原委托股数或份额。
+  uint64 filled_quantity = 6; // 截至该次回报的累计成交股数或份额。
+  reserved 7;
+  reserved "source_status";
+  optional string limit_price = 8; // 原限价 m_dLimitPrice，十进制定点元/股或元/份；市价委托或源值缺失时省略。
+  optional string average_fill_price = 9; // 股票委托 m_dTradedPrice 的累计成交均价，同限价单位；无成交时省略。
+  optional int64 created_at_ms = 10; // 券商委托日期与时间转换的 UTC Unix 毫秒；未知时缺省。
+  optional string status_message = 11; // 券商对当前状态的说明或废单原因；源未提供时缺省。
+  optional int32 source_order_status = 12; // QMT m_nOrderStatus 原始整数；包括未识别值，缺省表示未取得。
+}
+
+message Fill {
+  string broker_order_id = 1; // QMT m_strOrderSysID，保留券商原字符串。
+  string execution_id = 2; // QMT m_strTradeID 原字符串，结合账户、市场和交易日去重。
+  Instrument instrument = 3; // 成交证券。
+  Side side = 4; // 本笔买卖方向。
+  uint64 quantity = 5; // 本笔成交股数或份额，不累计。
+  string price = 6; // 本笔成交价，十进制定点元/股或元/份。
+  optional int64 executed_at_ms = 7; // 券商成交日期及时间，UTC Unix 毫秒；未知时缺省。
+}
+
+message Rejection {
+  enum Operation {
+    OPERATION_UNSPECIFIED = 0;
+    OPERATION_PLACE = 1;
+    OPERATION_CANCEL = 2;
+  }
+  Operation operation = 1; // 明确遭拒的操作；撤单失败时原委托可能仍然有效。
+  string reason_code = 2; // 经归一化的拒绝原因码。
+  optional string broker_order_id = 3; // 券商已给出委托号时填写。
+  optional string source_code = 4; // 可用时保留券商错误码。
+  optional string source_message = 5; // 可用时提供已清除敏感信息的源说明，程序按 reason_code 判断。
+}
+
+message TradeEvent {
+  bytes cursor = 1; // Proxy 给该账户事件的位置；对应业务处理成功后保存。
+  uint32 trading_day = 2; // 券商交易日 YYYYMMDD。
+  optional int64 source_time_ms = 3; // 券商事件 UTC Unix 毫秒时间；未提供时留空。
+  optional string command_id = 4; // 有关联证据的命令 UUID；外部订单或匹配未明时留空。
+  optional string client_order_id = 5; // 已确认的调用方业务委托号。
+  oneof report {
+    OrderUpdate order = 6; // 委托状态变化。
+    Fill fill = 7; // 单笔成交事实。
+    Rejection rejection = 8; // 源端明确拒绝的下单或撤单。
+  }
+}
+
+message TradeFrame {
+  oneof payload {
+    TradeEvent event = 1; // 账户内有序回报，允许重放重复投递。
+    Heartbeat heartbeat = 2; // 空闲心跳，不构成命令结果或消费确认。
+  }
+}

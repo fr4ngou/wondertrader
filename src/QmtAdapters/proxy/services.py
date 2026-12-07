@@ -1,0 +1,226 @@
+"""SDK 认证、冻结分页和真实 SHM 读取。RPC 截止时间贯穿所有源调用。"""
+import hashlib
+import json
+import logging
+import re
+import secrets
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from functools import wraps
+
+import grpc
+from cryptography import x509
+from google.protobuf.json_format import ParseDict
+from qmt.proxy.v1 import history_pb2 as hist
+from qmt.proxy.v1 import reference_pb2 as ref
+from proxy.activity import Activity
+from proxy.identity import registered
+from shm.channel import SourceError, SourceQueueFull
+
+SH = timezone(timedelta(hours=8))
+PERIODS = {hist.BAR_PERIOD_DAY: '1d', hist.BAR_PERIOD_MINUTE: '1m', hist.BAR_PERIOD_MINUTE_5: '5m'}
+ADJUST = {hist.ADJUSTMENT_RAW:'none', hist.ADJUSTMENT_FORWARD:'front', hist.ADJUSTMENT_BACKWARD:'back',
+          hist.ADJUSTMENT_FORWARD_RATIO:'front_ratio', hist.ADJUSTMENT_BACKWARD_RATIO:'back_ratio'}
+
+
+def rpc(fn):
+    @wraps(fn)
+    def run(self, req, ctx):
+        try:
+            principal = self.principal(ctx)
+            self.activity.record(principal['client_id'])
+            result = fn(self, req, ctx, principal)
+            self.activity.record(principal['client_id'], fn.__name__)
+            return result
+        except SourceError as err:
+            ctx.abort(getattr(grpc.StatusCode, err.code, grpc.StatusCode.UNKNOWN), err.code)
+        except (ValueError, OverflowError):
+            ctx.abort(grpc.StatusCode.INVALID_ARGUMENT, 'invalid request')
+    return run
+
+
+def check(ok, code='INVALID_ARGUMENT'):
+    if not ok:
+        raise SourceError(code)
+
+
+def business_day(ms):
+    return int(datetime.fromtimestamp(ms / 1000, SH).strftime('%Y%m%d'))
+
+
+def scan_gaps(rows, days, period, start, end):
+    """沪深连续竞价时段和闭合日线。停牌/无记录的预期时点保守标为缺口。"""
+    actual = {bar['start_ms'] for bar in rows}
+    intervals = []
+    for day in days:
+        midnight = int(datetime.strptime(str(day), '%Y%m%d').replace(tzinfo=SH).timestamp()) * 1000
+        size = {'1d':86400000, '1m':60000, '5m':300000}[period]
+        slots = [midnight] if period == '1d' else (
+            midnight + minute * 60000 for begin, finish in ((570,690),(780,900))
+            for minute in range(begin, finish, size // 60000))
+        for ts in slots:
+            if start <= ts < end and ts not in actual:
+                to = min(ts + size, end)
+                if intervals and intervals[-1]['end_ms'] == ts:
+                    intervals[-1]['end_ms'] = to
+                else:
+                    intervals.append(dict(start_ms=ts, end_ms=to))
+    return intervals
+
+
+class Pages:
+    """令牌绑定主体、请求及冻结响应；过期或被逐出的令牌要求重新首读。"""
+    def __init__(self, maximum, ttl):
+        self.limit, self.ttl = maximum, ttl
+        self.lock = threading.Lock()
+        self.cache = {}
+
+    def read(self, token, key):
+        with self.lock:
+            value = self.cache.get(token)
+            check(value and value[0] > time.monotonic(), 'OUT_OF_RANGE')
+            check(value[1] == key, 'PERMISSION_DENIED')
+            return value[2:]
+
+    def retain(self, key, data, offset):
+        with self.lock:
+            now = time.monotonic()
+            self.cache = {k:v for k,v in self.cache.items() if v[0] > now}
+            if len(self.cache) >= self.limit:
+                self.cache.pop(next(iter(self.cache)))
+            token = secrets.token_bytes(32)
+            self.cache[token] = now + self.ttl, key, data, offset
+            return token
+
+
+class Services:
+    def __init__(self, channel, cfg):
+        self.channel, self.cfg = channel, cfg
+        self.activity = Activity()
+        self.credential_expiry = {}  # 每个已登记 UUID 的当前证书截止；授权及撤销每次另查。
+        self.ca_expiry = None        # 本实例握手使用的配对 CA，运行代内固定。
+        self.pages = Pages(cfg['max_page_tokens'], cfg['page_ttl_seconds'])
+        self.prepare_locks = [threading.Lock() for _ in range(cfg['workers'])]
+
+    def principal(self, ctx):
+        certs = ctx.auth_context().get('x509_pem_cert', ())
+        check(len(certs) == 1, 'UNAUTHENTICATED')
+        fp = hashlib.sha256(certs[0].strip()).hexdigest()
+        pair = getattr(self, 'pair_directory', None)
+        principal = registered(pair, fp, self.cfg['clients'].get(fp))
+        check(principal is not None, 'PERMISSION_DENIED')
+        # TLS 握手只检查建连瞬间；长流在每次授权时也要遵守证书链的有效期。
+        ident = principal['client_id']
+        cached = self.credential_expiry.get(ident)
+        if cached is None or cached[0] != fp:
+            deadline = x509.load_pem_x509_certificate(certs[0]).not_valid_after_utc.timestamp()
+            if pair is not None:
+                if self.ca_expiry is None:
+                    self.ca_expiry = x509.load_pem_x509_certificate((pair/'ca.pem').read_bytes()).not_valid_after_utc.timestamp()
+                deadline = min(deadline, self.ca_expiry)
+            cached = self.credential_expiry[ident] = (fp,deadline)
+        check(time.time() < cached[1], 'UNAUTHENTICATED')
+        return principal
+
+    def deadline(self, ctx):
+        budget = ctx.time_remaining()
+        return time.monotonic() + min(self.cfg['rpc_timeout_seconds'],
+                                      budget if budget is not None else self.cfg['rpc_timeout_seconds'])
+
+    @rpc
+    def GetInstrument(self, req, ctx, principal):
+        result = self.channel.call('GetInstrument', {'stock_code': req.stock_code}, self.deadline(ctx))
+        return ParseDict(result, ref.InstrumentDetails())
+
+    @rpc
+    def GetTradingDays(self, req, ctx, principal):
+        args = dict(exchange=req.exchange, first_day=req.first_day, last_day=req.last_day)
+        return ParseDict(self.channel.call('GetTradingDays', args, self.deadline(ctx)), ref.TradingDays())
+
+    def history(self, op, req, ctx, principal, page_type, field):
+        query = req if op == 'QueryAdjustmentFactors' else req.query
+        code, start, end = query.instrument.stock_code, query.range.start_ms, query.range.end_ms
+        check(re.fullmatch(r'[0-9]{6}\.(SH|SZ)', code) and 0 < start < end)
+        size = query.page_size or self.cfg['page_size']
+        size = min(size, self.cfg['page_size'])
+        frozen = type(req)()
+        frozen.CopyFrom(req)
+        (frozen if op == 'QueryAdjustmentFactors' else frozen.query).ClearField('page_token')
+        key = (principal['client_id'], op, frozen.SerializeToString(deterministic=True))
+        if query.page_token:
+            data, offset = self.pages.read(query.page_token, key)
+        else:
+            deadline = self.deadline(ctx)
+            args = dict(code=code, start_ms=start, end_ms=end)
+            gaps = []
+            if op == 'QueryBars':
+                check(req.period in PERIODS and req.adjustment in ADJUST)
+                args.update(period=PERIODS[req.period], adjustment=ADJUST[req.adjustment])
+                lock = self.prepare_locks[hash((code,req.period)) % len(self.prepare_locks)]
+                check(lock.acquire(timeout=max(0., deadline-time.monotonic())), 'DEADLINE_EXCEEDED')
+                try:
+                    days = self.channel.call('GetTradingDays', dict(exchange=code[-2:], first_day=business_day(start),
+                        last_day=business_day(end-1)), deadline)['days']
+                    rows = self.read_range(op, args, deadline)
+                    gaps = scan_gaps(rows, days, args['period'], start, end)
+                    if req.allow_download_if_missing and gaps:
+                        check(principal.get('download') is True, 'PERMISSION_DENIED')
+                        for gap in gaps:
+                            self.channel.call('PrepareHistory', dict(args, **gap), deadline)
+                        rows = self.read_range(op, args, deadline)
+                        gaps = scan_gaps(rows, days, args['period'], start, end)
+                finally:
+                    lock.release()
+            else:
+                rows = self.read_range(op, args, deadline)
+            version = hashlib.sha256(json.dumps([self.cfg['source_id'], args, rows, gaps], sort_keys=True,
+                separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+            logging.info("SHM %s %s [%d,%d) rows=%d gaps=%d version=%s", op, code, start, end, len(rows), len(gaps), version)
+            data, offset = (rows, gaps, version), 0
+        rows, gaps, version = data
+        stop = min(offset + size, len(rows))
+        def timestamp(row):
+            if field == 'factors':
+                return int(datetime.strptime(str(row['effective_day']), '%Y%m%d').replace(tzinfo=SH).timestamp())*1000
+            return row['start_ms' if field == 'bars' else 'time_ms']
+        lo = start if offset == 0 else timestamp(rows[offset])
+        hi = end if stop == len(rows) else min(end, max(timestamp(rows[stop]), timestamp(rows[stop-1])+1))
+        page = page_type()
+        page.info.source_version = version
+        page.info.scanned.start_ms, page.info.scanned.end_ms = lo, hi
+        for gap in gaps:
+            a,b = max(lo, gap['start_ms']), min(hi, gap['end_ms'])
+            if a < b:
+                page.info.gaps.add(start_ms=a,end_ms=b)
+        for row in rows[offset:stop]:
+            ParseDict(row, getattr(page, field).add())
+        if stop < len(rows):
+            page.info.next_page_token = self.pages.retain(key, data, stop)
+        return page
+
+    def read_range(self, op, args, deadline):
+        # SHM 单帧沿原部署预算；过大时按时间平分。单毫秒仍超出时明确报错。
+        try:
+            return self.channel.call(op, args, deadline)
+        except SourceQueueFull:
+            # 队列拥塞不代表历史回复过大；拆分只会放大排队请求。
+            raise
+        except SourceError as err:
+            lo, hi = args['start_ms'], args['end_ms']
+            if err.code != 'RESOURCE_EXHAUSTED' or hi - lo <= 1:
+                raise
+            mid = (lo + hi) // 2
+            return self.read_range(op, dict(args, end_ms=mid), deadline) + self.read_range(op, dict(args,start_ms=mid), deadline)
+
+    @rpc
+    def QueryBars(self, req, ctx, principal):
+        return self.history('QueryBars', req, ctx, principal, hist.BarPage, 'bars')
+
+    @rpc
+    def QueryTicks(self, req, ctx, principal):
+        return self.history('QueryTicks', req, ctx, principal, hist.TickPage, 'ticks')
+
+    @rpc
+    def QueryAdjustmentFactors(self, req, ctx, principal):
+        return self.history('QueryAdjustmentFactors', req, ctx, principal, hist.AdjustmentFactorPage, 'factors')

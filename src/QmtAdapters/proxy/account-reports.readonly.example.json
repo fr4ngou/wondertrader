@@ -1,0 +1,19 @@
+{
+  "operations": ["GetAccount", "ListPositions", "ListOrders", "ListFills", "PollTradeReports"],
+  "writes_enabled": false,
+  "trade_binding": {
+    "schema_version": "qmt.trade-binding.v2",
+    "binding_id": "stock-account",
+    "account_id": "<ACCOUNT_ID>",
+    "account_type": "stock",
+    "account_environment": "live",
+    "strategy_name": "stock-account",
+    "max_commands": 32
+  },
+  "account_binding": {
+    "account_id": "<ACCOUNT_ID>",
+    "account_environment": "live",
+    "currency": "CNY",
+    "financial_profile": "cny_cash_shsz_v1"
+  }
+}

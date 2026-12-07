@@ -1,0 +1,14 @@
+{
+  "env": {
+    "mocker": "cta"
+  },
+  "replayer": {
+    "basefiles": {
+      "commodity": "commodities.json",
+      "contract": "contracts.json",
+      "holiday": "holidays.json",
+      "session": "sessions.json"
+    },
+    "fees": "fees.json"
+  }
+}

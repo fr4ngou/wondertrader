@@ -1,0 +1,21 @@
+basefiles:
+  commodity: ../common/commodities.json
+  contract: ../common/contracts.json
+  session: ../common/sessions.json
+  holiday: ../common/holidays.json
+  hot: ../common/hots.json
+env:
+  name: hft
+  mode: product
+  fees: ../common/fees.json
+  product:
+    session: TRADING
+data:
+  store:
+    module: WtDataStorage
+    path: ./realtime/
+bspolicy: actpolicy.yaml
+parsers:
+  - {active: true, id: local_feed, module: ParserUDP, host: 127.0.0.1, bport: 9001, sport: 3997}
+traders:
+  - {active: true, id: demo, module: TraderMocker, mockerid: 1, span: 50, udp_port: 9001}

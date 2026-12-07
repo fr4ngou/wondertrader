@@ -1,0 +1,30 @@
+syntax = "proto3";
+package qmt.proxy.v1;
+
+import "qmt/proxy/v1/common.proto";
+
+service ReferenceDataService {
+  // 读取配对终端的证券详情；无法确认证券存在时不合成记录。
+  rpc GetInstrument(Instrument) returns (InstrumentDetails);
+  // 返回完整覆盖所选日期区间的交易日；未能核实覆盖时返回错误。
+  rpc GetTradingDays(TradingDaysRequest) returns (TradingDays);
+}
+
+message InstrumentDetails {
+  Instrument instrument = 1; // 核实来源市场及证券后得到的 QMT 完整代码。
+  optional string name = 2; // InstrumentName 证券名称，未知时缺省。
+  optional string price_tick = 3; // PriceTick 最小价格变动，正十进制定点元/股或元/份；未知时缺省。
+  optional uint32 listing_day = 4; // OpenDate 真实上市日 YYYYMMDD；源特殊标记或未知值不填。
+  optional bool is_trading = 5; // 来源 IsTrading 口径；缺省表示源未提供。
+  optional int32 source_product_type = 6; // 合约详情中的 ProductType 原码，默认未知标记 -1 或源缺失时省略。
+}
+
+message TradingDaysRequest {
+  string exchange = 1; // get_trading_calendar 的 market 参数，SH 或 SZ。
+  uint32 first_day = 2; // 上海市场自然日 YYYYMMDD，含起点。
+  uint32 last_day = 3; // 上海市场自然日 YYYYMMDD，含终点，须大于等于起点。
+}
+
+message TradingDays {
+  repeated uint32 days = 1; // 区间内升序、去重的交易日 YYYYMMDD；全为休市日时为空。
+}

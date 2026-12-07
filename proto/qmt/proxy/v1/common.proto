@@ -1,0 +1,51 @@
+syntax = "proto3";
+package qmt.proxy.v1;
+
+// v1 以人民币计价的沪深股票和 ETF 为基准。每个连接固定到已认证的 Proxy 实例。
+message Instrument {
+  reserved 1, 2;
+  reserved "exchange", "code";
+
+  string stock_code = 3; // 必填 QMT 完整证券代码：六位 ASCII 数字 + .SH 或 .SZ，如 000001.SZ。
+}
+
+message TimeRange {
+  int64 start_ms = 1; // UTC Unix 毫秒，含起点。
+  int64 end_ms = 2; // UTC Unix 毫秒，不含终点，须大于起点。
+}
+
+// 用于实时行情和历史快照 Tick。成交量和金额均为交易日内累计值。
+message Tick {
+  Instrument instrument = 1; // 来源证券。
+  int64 time_ms = 2; // 来源行情时间，UTC Unix 毫秒；相同毫秒可有多条。
+  uint32 trading_day = 3; // 来源交易日，上海市场日历 YYYYMMDD。
+  double last = 4; // 最新成交价，元/股或元/份。
+  double open = 5; // 当日开盘价，同最新价单位。
+  double high = 6; // 当日最高价，同最新价单位。
+  double low = 7; // 当日最低价，同最新价单位。
+  double previous_close = 8; // 前收价，同最新价单位。
+  uint64 volume = 9; // 累计股数或 ETF 份额。QMT Tick 的手数按已核实的品种单位换算一次。
+  double amount = 10; // 累计成交额，元。
+  BookSide bids = 11; // 买盘从高到低。缺省为源未提供该侧；存在且空表示已知无挂单。
+  BookSide asks = 12; // 卖盘从低到高；缺失和空侧的语义同买盘。
+  optional int32 source_stock_status = 13; // 当前入口有效的 QMT stockStatus 原码；字段缺失或已作废时省略，零保留源义。
+}
+
+message BookSide {
+  repeated PriceLevel levels = 1; // 来源实际提供的有效档，最优在先，省略尾部占位档。
+}
+
+message PriceLevel {
+  double price = 1; // 正且有限的档位价，元/股或元/份。
+  uint64 quantity = 2; // 该档挂单总股数或 ETF 份额，按已核验单位转换。
+}
+
+message Heartbeat {
+  int64 proxy_time_ms = 1; // Proxy 心跳时间，UTC Unix 毫秒，不推进数据游标。
+}
+
+enum Side {
+  SIDE_UNSPECIFIED = 0;
+  SIDE_BUY = 1;
+  SIDE_SELL = 2;
+}

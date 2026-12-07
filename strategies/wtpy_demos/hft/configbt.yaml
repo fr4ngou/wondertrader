@@ -1,0 +1,15 @@
+env:
+  mocker: hft
+replayer:
+  basefiles:
+    commodity: ../common/commodities.json
+    contract: ../common/contracts.json
+    session: ../common/sessions.json
+    holiday: ../common/holidays.json
+    hot: ../common/hots.json
+  fees: ../common/fees.json
+  mode: csv
+  path: ../storage/
+  tick: true
+  stime: 202101040930
+  etime: 202101041500

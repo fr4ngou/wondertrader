@@ -1,0 +1,16 @@
+{
+  "CFFEX": {
+    "IF": {
+      "covermode": 0,
+      "pricemode": 0,
+      "category": 1,
+      "precision": 1,
+      "pricetick": 0.2,
+      "volscale": 300,
+      "name": "\u6caa\u6df1",
+      "exchg": "CFFEX",
+      "session": "SD0930",
+      "holiday": "CHINA"
+    }
+  }
+}

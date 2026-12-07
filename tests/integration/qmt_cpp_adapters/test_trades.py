@@ -1,0 +1,439 @@
+"""在 Qt 原线程替身上联测交易源、SQLite、生成的 gRPC 消息及分页/恢复。"""
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+from unittest.mock import Mock
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+ADAPTER = ROOT/'src/QmtAdapters'
+sys.path[:0] = [str(ADAPTER), str(ROOT/'connectors/qmt_shm/agent')]
+from proxy.generate import generate
+generated = tempfile.TemporaryDirectory()
+assert generate(Path(generated.name)) == 0
+sys.path.insert(0,generated.name)
+
+from proxy.services import Services
+from proxy.account_evidence import collect
+from proxy import trade_mode
+from proxy.trades import TradeServices
+from qmt.proxy.v1 import accounts_pb2 as acct, orders_pb2 as orders, reports_pb2 as reports
+from shm.channel import SourceError
+import grpc
+
+agent = {}
+for name in ('market', 'account_currency', 'trade'):
+    path = ADAPTER/'agent'/(name+'.py')
+    exec(compile(path.read_bytes(), str(path), 'exec'), agent)
+
+
+class Context:
+    def is_active(self):
+        return True
+
+    def time_remaining(self):
+        return 5
+
+    def abort(self, code, reason):
+        raise SourceError(code.name)
+
+    def set_account(self, account):
+        self.account = account
+
+
+class Harness(TradeServices, Services):
+    def principal(self, ctx):
+        return self.client
+
+
+class TradeTest(unittest.TestCase):
+    def test_local_non_dispatch_receipt_does_not_fence_next_order(self):
+        from shm.channel import Channel, _RequestQueue
+        req = self.order_req()
+        normal = self.service.channel
+        full = Channel.__new__(Channel)
+        full.lock, full.stop, full.ready = threading.Lock(), threading.Event(), threading.Event()
+        full.ready.set()
+        full.pending = _RequestQueue(1)
+        full.pending.put('occupied')
+        self.service.channel = full
+        receipt = self.service.PlaceLimitOrder(req,self.ctx)
+        self.assertEqual((receipt.phase,receipt.reason_code,len(self.calls)),(3,'RESOURCE_EXHAUSTED',0))
+        self.assertEqual(self.service.PlaceLimitOrder(req,self.ctx), receipt)
+        self.assertEqual(full.pending.get_nowait(),'occupied')
+        self.service.channel = normal
+        self.assertEqual(self.service.PlaceLimitOrder(self.order_req(),self.ctx).phase,4)
+        self.assertEqual(len(self.calls),1)
+
+    def test_uncertain_wire_failure_still_fences_next_order(self):
+        self.call = Mock(side_effect=SourceError('RESOURCE_EXHAUSTED'))
+        self.assertEqual(self.service.PlaceLimitOrder(self.order_req(),self.ctx).phase,5)
+        with self.assertRaisesRegex(SourceError,'FAILED_PRECONDITION'):
+            self.service.PlaceLimitOrder(self.order_req(),self.ctx)
+        self.assertEqual(self.call.call_count,1)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.assets = [dict(m_strAccountID='example',m_strMoneyType='CNY',m_strTradingDate='20240104',
+                            m_dBalance=10,m_dAvailable=0)]
+        row = dict(m_strAccountID='example', m_strInstrumentID='510300', m_strExchangeID='SH', m_nVolume=100)
+        self.positions = [row, dict(row, m_strInstrumentID='510500')]
+        self.order = dict(row, m_nOrderPriceType=50,m_strOrderSysID='broker-1',m_nOffsetFlag=48,m_dLimitPrice=2.1,
+                          m_nVolumeTotalOriginal=100,m_nVolumeTraded=0,m_nVolumeTotal=100,m_nOrderStatus=50,
+                          m_strInsertDate='20240104',m_strInsertTime='09:31:00')
+        self.fill = dict(row,m_strOrderSysID='broker-1',m_nOffsetFlag=48,m_strTradeID='fill-1',
+                         m_nVolume=100,m_dPrice=2.1,m_strTradeDate='20240104',m_strTradeTime='10:00:02')
+        self.rows = {'account':self.assets, 'position':self.positions,'order':[self.order],'deal':[self.fill]}
+        self.calls = []
+        self.cfg = dict(operations=['GetAccount','ListPositions','ListOrders','ListFills','PlaceLimitOrder','CancelOrder'],
+                        writes_enabled=True,max_trade_reports=3,trade_binding=dict(schema_version='qmt.trade-binding.v1',
+                        account_type='stock',account_environment='live',strategy_name='fixture',binding_id='fixture',
+                        account_id='example',max_commands=32,symbol_rules={'510300.SH':dict(price_tick='0.001',
+                        buy_min=100,buy_step=100,sell_min=100,sell_step=100)}))
+        self.ctx = Context()
+        self.source = agent['TradingSource'](self.ctx,self.cfg,dict(passorder=self.place,cancel=self.cancel,
+                                       get_trade_detail_data=lambda acc,typ,kind: self.rows[kind]))
+        self.service = Harness(self,dict(workers=1,heartbeat_seconds=.02,source_id='fake',page_size=1,
+                               page_ttl_seconds=60,max_page_tokens=4,rpc_timeout_seconds=3,channel={'profile':self.cfg}))
+        self.service.client = dict(bindings=['fixture'],client_id='test-client',writes_enabled=True)
+        self.service.init_trades(self.tmp.name)
+        trade_mode.change(Path(self.tmp.name), 'fake', False, True)
+
+    def tearDown(self):
+        self.service.close_trades()
+        self.tmp.cleanup()
+
+    def call(self, op, args, deadline):
+        try:
+            return self.source.call(op,args)
+        except agent['SourceFault'] as exc:
+            raise SourceError(str(exc)) from None
+
+    def place(self, *args):
+        self.order['m_strRemark'] = args[-2]
+        self.fill['m_strRemark'] = args[-2]
+        self.calls.append(('place',args))
+
+    def cancel(self, *args):
+        self.calls.append(('cancel',args))
+        return False
+
+    def order_req(self):
+        req = orders.PlaceLimitOrderRequest(side=1,quantity=100,limit_price='02.100',
+               client_order_id=str(uuid.uuid4()),expires_at_ms=int(time.time()*1000)+60000)
+        req.key.command_id,req.key.binding_id = str(uuid.uuid4()),'fixture'
+        req.instrument.stock_code = '510300.SH'
+        return req
+
+    def test_access_pagination_and_source_day(self):
+        r = acct.AccountListRequest(binding_id='fixture')
+        balance = self.service.GetAccount(acct.AccountRequest(binding_id='fixture'),self.ctx)
+        self.assertTrue(balance.HasField('available_cash'))
+        self.assertEqual(balance.available_cash, '0')
+        self.assertFalse(balance.HasField('frozen_cash'))
+        page = self.service.ListPositions(r,self.ctx)
+        self.positions.clear()
+        r.page_token = page.info.next_page_token
+        self.assertEqual(self.service.ListPositions(r,self.ctx).positions[0].instrument.stock_code,'510500.SH')
+        self.assertEqual(page.info.observation.trading_day,20240104)
+        r.ClearField('page_token')
+        self.assertEqual(self.service.ListOrders(r,self.ctx).orders[0].limit_price,'2.1')
+        self.assertEqual(self.service.ListFills(r,self.ctx).fills[0].execution_id,'fill-1')
+        self.service.client['bindings'] = []
+        with self.assertRaisesRegex(SourceError,'PERMISSION_DENIED'):
+            self.service.ListOrders(r,self.ctx)
+
+    def test_account_amounts_require_currency_from_the_account_object(self):
+        request = acct.AccountRequest(binding_id='fixture')
+        for currency in ('CNY', 'RMB', '人民币'):
+            with self.subTest(currency=currency):
+                self.assets[0]['m_strMoneyType'] = currency
+                balance = self.service.GetAccount(request, self.ctx)
+                self.assertEqual(balance.total_assets, '10')
+                self.assertEqual(balance.available_cash, '0')
+                self.assertEqual(balance.currency_source, acct.ACCOUNT_CURRENCY_SOURCE_QMT)
+        for currency in ('', None, 'USD', 'HKD', '0', '156'):
+            with self.subTest(currency=currency):
+                if currency is None:
+                    del self.assets[0]['m_strMoneyType']
+                else:
+                    self.assets[0]['m_strMoneyType'] = currency
+                self.assets[0]['m_dInstrumentValueRMB'] = 0
+                with self.assertRaisesRegex(SourceError, 'FAILED_PRECONDITION'):
+                    self.service.GetAccount(request, self.ctx)
+
+    def test_currency_from_private_binding_only_with_unreported_source(self):
+        self.cfg.update(writes_enabled=False, account_binding=dict(account_id='example',
+                        account_environment='live', currency='CNY', financial_profile='cny_cash_shsz_v1'))
+        api = {'get_trade_detail_data': lambda account, typ, table: self.rows[table]}
+        self.source = agent['TradingSource'](self.ctx, self.cfg, api)
+        req = acct.AccountRequest(binding_id='fixture')
+        for field in ({'m_strMoneyType': ''}, {}, {'m_strMoneyType': 'RMB'}):
+            self.assets[0].pop('m_strMoneyType', None)
+            self.assets[0].update(field)
+            reply = self.service.GetAccount(req, self.ctx)
+            expected = acct.ACCOUNT_CURRENCY_SOURCE_QMT if field.get('m_strMoneyType') else acct.ACCOUNT_CURRENCY_SOURCE_BINDING
+            self.assertEqual(reply.currency_source, expected)
+            self.assertEqual((reply.total_assets, reply.available_cash), ('10', '0'))
+            self.assertFalse(reply.HasField('frozen_cash'))
+        for invalid in ('HKD', '0', ' ', 0, None):
+            self.assets[0]['m_strMoneyType'] = invalid
+            with self.assertRaisesRegex(SourceError, 'FAILED_PRECONDITION'):
+                self.service.GetAccount(req, self.ctx)
+        self.assets[0].update(m_strAccountID='another', m_strMoneyType='')
+        with self.assertRaisesRegex(SourceError, 'DATA_LOSS'):
+            self.service.GetAccount(req, self.ctx)
+        for change in (dict(account_id='other'), dict(currency='USD'), dict(account_environment='simulation'),
+                       dict(financial_profile='other')):
+            bad = dict(self.cfg, account_binding=dict(self.cfg['account_binding'], **change))
+            with self.assertRaisesRegex(ValueError, 'account_binding'):
+                agent['TradingSource'](self.ctx, bad, api)
+        self.assertEqual(self.calls, [])
+
+    def test_redacted_account_evidence_reads_to_last_page(self):
+        names = ['GetAccount', 'ListPositions', 'ListOrders', 'ListFills']
+        stub = Mock(spec_set=names)
+        for name in names:
+            def read(req, timeout, method=getattr(self.service, name)):
+                self.assertEqual(timeout, 3)
+                return method(req, self.ctx)
+            getattr(stub, name).side_effect = read
+        self.service.client['writes_enabled'] = False
+        binding = dict(self.cfg['trade_binding'], schema_version='qmt.trade-binding.v2')
+        del binding['symbol_rules']
+        self.cfg.update(operations=names, writes_enabled=False, trade_binding=binding)
+        self.source = agent['TradingSource'](self.ctx, self.cfg, {
+            'get_trade_detail_data': lambda account, kind, table: self.rows[table]})
+        self.rows['deal'] = []
+        result = collect(stub, 'fixture', 3)
+        expected = {
+            name: dict(status='OK', complete=True, trading_day=20240104, pages=pages, records=rows)
+            for name, pages, rows in zip(names, (1, 2, 1, 1), (1, 2, 1, 0))}
+        expected['GetAccount']['currency_source'] = 'qmt'
+        self.assertEqual(result, expected)
+        self.assertEqual(self.calls, [])
+
+    def test_redacted_account_evidence_surfaces_failed_and_inconsistent_pages(self):
+        class Denied(grpc.RpcError):
+            def code(self):
+                return grpc.StatusCode.PERMISSION_DENIED
+
+        stub = Mock(spec_set=['GetAccount', 'ListPositions', 'ListOrders', 'ListFills'])
+        stub.GetAccount.side_effect = Denied('private account detail')
+        obs = acct.AccountObservation(binding_id='fixture', trading_day=20240104,
+                                      source_id='private-source', observed_at_ms=1)
+        page = acct.PositionPage(info=acct.AccountPageInfo(observation=obs, next_page_token=b'private'))
+        page.positions.add(quantity=3456)
+        stub.ListPositions.return_value = page  # 重复的续页游标。
+        orders_first = acct.OrderPage(info=page.info)
+        orders_first.orders.add()
+        orders_last = acct.OrderPage(info=acct.AccountPageInfo(observation=obs))
+        orders_last.info.observation.observed_at_ms += 1
+        stub.ListOrders.side_effect = [orders_first, orders_last]
+        stub.ListFills.return_value = acct.FillPage(info=acct.AccountPageInfo(observation=obs))
+        result = collect(stub, 'fixture', 3)
+        self.assertEqual(result['GetAccount'], dict(status='PERMISSION_DENIED', complete=False,
+                                                     trading_day=None, pages=0, records=0))
+        for name in ('ListPositions', 'ListOrders'):
+            self.assertEqual(result[name], dict(status='DATA_LOSS', complete=False,
+                                                trading_day=20240104, pages=1, records=1))
+        self.assertTrue(result['ListFills']['complete'])
+
+    def test_durable_command_receipts_and_cancel_proof(self):
+        req = self.order_req()
+        self.assertEqual(self.service.PlaceLimitOrder(req,self.ctx).phase,4)
+        self.assertEqual(self.calls[0][1][0:7],(23,1101,'example','510300.SH',11,2.1,100))
+        self.service.close_trades()
+        self.service.init_trades(self.tmp.name)
+        req.limit_price='2.1'
+        self.assertEqual(self.service.PlaceLimitOrder(req,self.ctx).phase,4)
+        self.assertEqual(len(self.calls),1)
+        req.quantity = 200
+        with self.assertRaisesRegex(SourceError,'ALREADY_EXISTS'):
+            self.service.PlaceLimitOrder(req,self.ctx)
+        cancel = orders.CancelOrderRequest(original_command_id=req.key.command_id,
+                                           broker_order_id='wrong-broker', expires_at_ms=req.expires_at_ms)
+        cancel.key.binding_id,cancel.key.command_id = 'fixture',str(uuid.uuid4())
+        self.assertEqual(self.service.CancelOrder(cancel,self.ctx).phase,3)
+        self.assertEqual(len(self.calls),1)
+        cancel.key.command_id,cancel.broker_order_id = str(uuid.uuid4()),'broker-1'
+        receipt = self.service.CancelOrder(cancel,self.ctx)
+        self.assertEqual(receipt.phase,4)
+        self.assertTrue(receipt.HasField('cancel_signal_sent'))
+        self.assertFalse(receipt.cancel_signal_sent)
+        self.assertEqual(self.calls[-1][1][0:3],('broker-1','example','STOCK'))
+
+    def test_reused_legacy_pair_keeps_frozen_limits(self):
+        for code,quantity,price in [('159919.SZ',100,'2.1'),('510300.SH',99,'2.1'),('510300.SH',100,'2.1001')]:
+            request = self.order_req()
+            request.instrument.stock_code,request.quantity,request.limit_price = code,quantity,price
+            self.assertEqual(self.service.PlaceLimitOrder(request,self.ctx).phase,orders.COMMAND_PHASE_NOT_CALLED)
+        self.assertEqual(self.calls, [])
+
+    def test_account_scope_without_symbol_rules_obeys_global_mode(self):
+        binding = dict(self.cfg['trade_binding'], schema_version='qmt.trade-binding.v2')
+        del binding['symbol_rules']
+        self.cfg['trade_binding'] = binding
+        self.source = agent['TradingSource'](self.ctx, self.cfg, dict(
+            passorder=self.place, cancel=self.cancel, get_trade_detail_data=lambda acc,typ,kind:self.rows[kind]))
+        trade_mode.change(Path(self.tmp.name), 'fake', True, False)
+        request = self.order_req()
+        request.instrument.stock_code = '159919.SZ'
+        with self.assertRaisesRegex(SourceError, 'PERMISSION_DENIED'):
+            self.service.PlaceLimitOrder(request,self.ctx)
+        self.assertEqual(self.calls, [])
+        trade_mode.change(Path(self.tmp.name), 'fake', False, True)
+        self.assertEqual(self.service.PlaceLimitOrder(request,self.ctx).phase, 4)
+        self.assertEqual(self.calls[0][1][2:4], ('example', '159919.SZ'))
+        self.order.update(m_strInstrumentID='159919', m_strExchangeID='SZ')
+        cancel = orders.CancelOrderRequest(original_command_id=request.key.command_id,
+            broker_order_id='broker-1', expires_at_ms=request.expires_at_ms)
+        cancel.key.binding_id, cancel.key.command_id = 'fixture', str(uuid.uuid4())
+        trade_mode.change(Path(self.tmp.name), 'fake', True, False)
+        with self.assertRaisesRegex(SourceError, 'PERMISSION_DENIED'):
+            self.service.CancelOrder(cancel,self.ctx)
+        trade_mode.change(Path(self.tmp.name), 'fake', False, True)
+        self.assertEqual(self.service.CancelOrder(cancel,self.ctx).phase, 4)
+        self.assertEqual([name for name,_ in self.calls], ['place','cancel'])
+
+    def test_writes_optin_expiry_unknown_and_reconciliation(self):
+        req = self.order_req()
+        self.service.client['writes_enabled'] = True
+        trade_mode.change(Path(self.tmp.name), 'fake', True, False)
+        with self.assertRaisesRegex(SourceError,'PERMISSION_DENIED'):
+            self.service.PlaceLimitOrder(req,self.ctx)
+        trade_mode.change(Path(self.tmp.name), 'fake', False, True)
+        self.service.client['writes_enabled'] = False  # 客户端旧写入位不决定实例模式。
+        expired = self.order_req()
+        expired.expires_at_ms = 1
+        self.assertEqual(self.service.PlaceLimitOrder(expired,self.ctx).phase,3)
+        self.assertFalse(self.calls)
+        def lost_reply(*args):
+            self.place(*args)
+            raise RuntimeError('test')
+        self.source.kernel._passorder = lost_reply
+        self.assertEqual(self.service.PlaceLimitOrder(req,self.ctx).phase,5)
+        self.assertEqual(self.service.GetCommand(req.key,self.ctx).phase,5)
+        self.assertEqual(self.service.PlaceLimitOrder(req,self.ctx).phase,5)
+        with self.assertRaisesRegex(SourceError,'FAILED_PRECONDITION'):
+            self.service.PlaceLimitOrder(self.order_req(),self.ctx)
+        self.assertEqual(len(self.calls),1)
+        self.order.update(m_nOrderStatus=56,m_nVolumeTraded=100,m_nVolumeTotal=0)
+        self.service.ListOrders(acct.AccountListRequest(binding_id='fixture'),self.ctx)
+        evidence = self.service.GetCommand(req.key,self.ctx)
+        self.assertTrue(evidence.terminal_order_observed)
+        self.assertEqual(evidence.phase, orders.COMMAND_PHASE_OUTCOME_UNKNOWN)
+        self.source.kernel._passorder = self.place
+        self.assertEqual(self.service.PlaceLimitOrder(self.order_req(),self.ctx).phase,4)
+
+    def test_second_proxy_cannot_mark_live_dispatches_as_interrupted(self):
+        other = Harness(self,self.service.cfg)
+        with self.assertRaisesRegex(RuntimeError,'active Proxy'):
+            other.init_trades(self.tmp.name)
+        other.close_trades()
+        self.assertEqual(self.service.PlaceLimitOrder(self.order_req(),self.ctx).phase,4)
+
+    def test_concurrent_retry_shares_original_and_new_id_cannot_repeat_business_order(self):
+        req = self.order_req()
+        entered, verified = threading.Event(), threading.Event()
+        seen = []
+        def duplicate():
+            if entered.wait(3):
+                try:
+                    seen.append(self.service.PlaceLimitOrder(req,self.ctx).phase)
+                finally:
+                    verified.set()
+        def block(*args):
+            self.place(*args)
+            entered.set()
+            if not verified.wait(3):
+                raise RuntimeError('concurrent lookup timeout')
+        self.source.kernel._passorder = block
+        reader = threading.Thread(target=duplicate)
+        reader.start()
+        try:
+            self.assertEqual(self.service.PlaceLimitOrder(req,self.ctx).phase,4)
+        finally:
+            reader.join()
+        self.assertEqual(seen,[orders.COMMAND_PHASE_DISPATCHING])
+        req.key.command_id = str(uuid.uuid4())
+        with self.assertRaisesRegex(SourceError,'ALREADY_EXISTS'):
+            self.service.PlaceLimitOrder(req,self.ctx)
+        self.assertEqual(len(self.calls),1)
+
+    def test_unknown_cancel_cannot_be_sent_again_with_another_command_id(self):
+        req = self.order_req()
+        self.service.PlaceLimitOrder(req,self.ctx)
+        def lost(*args):
+            self.cancel(*args)
+            raise RuntimeError('simulated lost callback')
+        self.source.kernel._cancel = lost
+        cancel=orders.CancelOrderRequest(original_command_id=req.key.command_id,broker_order_id='broker-1',
+                                         expires_at_ms=req.expires_at_ms)
+        cancel.key.binding_id,cancel.key.command_id='fixture',str(uuid.uuid4())
+        self.assertEqual(self.service.CancelOrder(cancel,self.ctx).phase,5)
+        self.assertEqual(self.service.CancelOrder(cancel,self.ctx).phase,5)
+        cancel.key.command_id=str(uuid.uuid4())
+        with self.assertRaisesRegex(SourceError,'ALREADY_EXISTS'):
+            self.service.CancelOrder(cancel,self.ctx)
+        self.assertEqual([op for op,_ in self.calls],['place','cancel'])
+
+    def test_unverified_sdk_result_remains_unknown_and_source_staleness_gates_new_orders(self):
+        self.cfg['operations'].append('PollTradeReports')
+        req=self.order_req()
+        with self.assertRaisesRegex(SourceError,'FAILED_PRECONDITION'):
+            self.service.PlaceLimitOrder(req,self.ctx)
+        self.service._pump_once()
+        source=self.call
+        def altered(op,args,deadline):
+            result=source(op,args,deadline)
+            if op=='PlaceLimitOrder':
+                result['command_sha256']='0'*64
+            return result
+        self.call=altered
+        self.assertEqual(self.service.PlaceLimitOrder(req,self.ctx).phase,5)
+        self.assertEqual(len(self.calls),1)
+        self.service.trade_observed = time.monotonic()-10
+        with self.assertRaisesRegex(SourceError,'UNAVAILABLE'):
+            next(self.service.WatchTradeReports(reports.WatchTradeReportsRequest(binding_id='fixture',initial=1),self.ctx))
+
+    def test_report_replay_fill_identity_and_gap(self):
+        self.cfg['operations'].append('PollTradeReports')   # 单步推进源和 Journal 以检验每个边界。
+        self.service._pump_once()
+        req = self.order_req()
+        self.service.PlaceLimitOrder(req,self.ctx)
+        self.source.on_trade_report('order',dict(self.order,m_strAccountID='foreign'))
+        self.source.on_trade_report('order',self.order)
+        self.source.on_trade_report('fill',self.fill)
+        self.source.on_trade_report('fill',self.fill)
+        self.service._pump_once()
+        query = reports.WatchTradeReportsRequest(binding_id='fixture',initial=1)
+        stream = self.service.WatchTradeReports(query,self.ctx)
+        order,fill = next(stream).event,next(stream).event
+        self.assertEqual(order.command_id,req.key.command_id)
+        self.assertEqual(fill.client_order_id,req.client_order_id)
+        self.assertEqual(next(stream).WhichOneof('payload'),'heartbeat')
+        stream.close()
+        self.service.client['client_id'] = 'second-client'
+        external = next(self.service.WatchTradeReports(query,self.ctx)).event
+        self.assertTrue(external.HasField('order'))
+        self.assertFalse(external.HasField('command_id'))
+        self.assertFalse(external.HasField('client_order_id'))
+        self.service.client['client_id'] = 'test-client'
+        query.after_cursor = order.cursor
+        self.assertEqual(next(self.service.WatchTradeReports(query,self.ctx)).event.cursor,fill.cursor)
+        for _ in range(5):
+            self.source.on_trade_report('order',self.order)
+        self.service._pump_once()
+        query.after_cursor = fill.cursor
+        with self.assertRaisesRegex(SourceError,'OUT_OF_RANGE'):
+            next(self.service.WatchTradeReports(query,self.ctx))
+        query.initial = 1
+        self.assertEqual(next(self.service.WatchTradeReports(query,self.ctx)).event.order.broker_order_id,'broker-1')
+
+
+if __name__ == '__main__':
+    unittest.main()

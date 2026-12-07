@@ -1,0 +1,131 @@
+# QMT 接入、观衡部署与验证
+
+组件关系见[系统设计](system-design.md)，源码入口见[二次开发模块与文件](extension-modules.md)。
+
+## 打包 QMT Proxy 和管理器
+
+Proxy 和 Windows 管理器使用 Python，发行物是一个可解压部署的 ZIP。准备 Git、Python 3.12 和 pip，在包含扩展源码的工程根目录运行下面的命令。打包脚本通过 Git 索引收集共享内存模块、协议和 Agent 源码，因此这些发行文件必须已纳入版本管理。仅在工作目录里看得到、仍显示为未跟踪的文件不会被收齐。
+
+```powershell
+py -3.12 -B scripts/qmt_build.py qmt-proxy
+```
+
+已安装 Python 3.12 但没有 Windows 的 `py` 启动器时，可用该解释器的完整路径代替 `py -3.12`。先运行 `python --version` 确认当前终端使用的版本；策略的 Python 3.10 环境单独保留。
+
+原命令名 `manager` 仍可作为别名使用。默认产物为 `build/qmt-proxy-manager/QmtProxyManager-win-x64.zip`。第一次打包会下载锁定版本的 Windows x64 wheel。已有完整 wheel 目录时可传 `--wheelhouse <目录>` 离线打包，另存到指定目录可传 `--output <目录>`。包中带管理器、Proxy、Agent 生成所需的源码和公开模板。私钥、账户配置和已配对的模型由部署机器保存。
+
+## 在 QMT 电脑上部署并确认握手
+
+1. 在安装 QMT 的 Windows x64 电脑上把 ZIP 解压到独立目录。管理器需要 CPython 3.12 x64，安装时包含 Tcl/Tk、venv 和 pip。QMT 配套的 3.6.8 解释器用于采集终端 SDK 信息。
+2. 在解压目录运行 `.\Start-QmtManager.cmd --check`。它用包内 wheel 准备本地环境并检查启动依赖。检查通过后，运行 `.\Start-QmtManager.cmd` 打开管理器。
+3. 首次启动可以选择已有配对，也可以按向导填写 QMT 安装路径、模型名、账户能力和监听地址。新配对默认只读。
+4. 在 QMT「模型研究」中新建与向导同名的 Python 模型，保存、编译并关闭编辑器。回到管理器「设置 → QMT Agent」，点击「安装 / 更新 QMT Agent」。更新已有模型前，先停止该模型并关闭编辑器。
+5. 在管理器启动 Proxy，在 QMT 中打开刚安装的同名模型，用终端内置 Python 运行。回到运行状态页，分别确认 **Proxy 已监听**和 **Agent 已握手**。如果一直等待握手，先核对 QMT 实际运行的模型名，以及安装的 Agent 和当前 Proxy 是否来自同一配对。
+
+异机 WT 客户端还需配置可访问的监听地址并登记客户端证书，见[SDK 使用说明](../src/QmtAdapters/sdk/README.md)。多版本 Python 的选择和升级时如何保留配对，见[随包部署说明](../src/QmtAdapters/distribution/README.txt)。
+
+## 构建 WT 侧的 C++ 插件
+
+策略需要用 WT 的 Parser 或 Trader 访问 QMT 时，再构建适配器。Windows x64 构建机需要 Python 3.12 x64 和 Visual Studio 2022 或更新的 C++ Build Tools（桌面 C++ 工作负载）。
+
+```powershell
+py -3.12 -B scripts/qmt_build.py adapters
+```
+
+原生构建默认在 `build/qmt-adapters`，首次下载构建依赖，随后复用。已有依赖可用 `--dependency-prefix` 指定。产物 `build/qmt-adapters/runtime` 包含 `ParserQmtProxy.dll`、`TraderQmtProxy.dll`、`QmtProxySdk.dll` 和运行所需的依赖 DLL。
+
+部署到 Windows 的策略工作目录时，将两个插件分别放进 `parsers` 和 `traders`，将构建输出的 `runtime` 加入启动环境的 `PATH`。在 WT 在线配置中登记这两个模块。
+
+```python
+config['parsers'] = [dict(active=True, id='qmt_market', module='ParserQmtProxy', code='SSE.510300', proxy=client_config_values)]
+config['traders'] = [dict(active=True, id='qmt_trade', module='TraderQmtProxy', proxy=client_config_values,
+                          binding_id=binding_id, state_db=state_db, savedata=True, writes_enabled=False)]
+```
+
+`client_config_values` 是配对客户端 JSON 的内容，`binding_id` 是 Proxy 登记的账户绑定，`state_db` 是该交易通道自己的 SQLite 状态文件。以上字段由宿主在运行时读取。账户和交易权限通过 Proxy 配对管理。回测配置无需这两个插件。Parser 的 code 支持以逗号分隔的合约列表。
+
+Linux x64 同进程使用 Python 历史 SDK 和原生插件时，在导入 Python `grpc` 或创建 `WtEngine` 之前，用 `ctypes.CDLL` 加载构建出的 `libQmtProxySdk.so`，并保留句柄。这样原生 Protobuf 在插件装载之前完成初始化。
+
+## 注册 CTA 历史加载器
+
+应用先把 `src/QmtAdapters` 和生成的协议桩加入 Python 模块搜索路径。安装 `src/QmtAdapters/proxy/requirements.txt`，再执行 `python -B src/QmtAdapters/proxy/generate.py --output <stubs>`。已有配对的客户端材料通过 `sdk.python_client.Client` 读取。
+
+```python
+from history.bars import HistorySource
+from history.wtpy_loader import QmtHistoryLoader
+from sdk.python_client import Client
+
+sdk = Client(client_config_path)  # 客户端 JSON 文件路径
+history = HistorySource(sdk)
+loader = QmtHistoryLoader(history, preload_start, preload_end, as_of=preload_cutoff)
+engine.set_extended_data_loader(loader)
+```
+
+预加载区间为带时区的半开区间。在线给 `preload_cutoff` 传入返回当前交易时钟的函数，回测给它传入回放区间的最后可见时刻，原生回放器负责随回放推进交付预载数据。WT 回调只带合约、周期和 feeder。可继续用 `stra_get_bars(..., isMain=True)` 注册 CTA 主周期。动态要求足够根数的逻辑使用同一份查询接口：
+
+```python
+result = history.get_bars(context, 'SSE.ETF.510300', 'd1', 60, history_start=preload_start)
+if result.complete:
+    closes = [bar.close for bar in result.bars]
+```
+
+策略需要指定复权方式时可使用区间查询。预加载失败时可检查 `loader.failures`。每个进程单独创建客户端，等引擎和回调结束后调用 `sdk.close()`。查询范围、返回值和短缓存示例见[系统设计](system-design.md)。
+
+## 观衡监控及回测归档
+
+观衡使用 Python 3.12 和锁定的 Python、Node 依赖。应用根目录是 `apps/guanheng`。Windows 需要 uv、Node.js 和 npm，先用 `uv --version`、`node --version`、`npm.cmd --version` 检查。Windows PowerShell 限制脚本执行时，npm 命令可使用 `npm.cmd`。在此运行 `uv sync --locked --extra qmt-market`，在其 `console` 目录运行 `npm ci`、`npm run build`。用 `uv run guanheng-console --static-directory console/dist` 启动。默认页面地址为 `http://127.0.0.1:18120/`，沿用已有书签时可通过 `--port` 指定部署端口。
+
+将环境变量 `GUANHENG_NATIVE_WT_MONITOR_CONFIG` 指向工作树之外的私有 JSON，字段为 `endpoint`、`group_id`、`loginid`、`password`。启动原版 WtMonSvr 时显式传入 `run(host='127.0.0.1', port=8080)`。在 WtMonSvr 注册策略组，独立启动进程时按需登记同组 ID 的 WatchDog 观察项，缺少进程观察时状态显示「未监测」。`endpoint` 使用本机地址，例如 `http://127.0.0.1:8080`。观衡系统状态页展示该组的进程、策略和已登记通道。已登记通道代表配置范围，通道连通性仍由 WT 的回调确认。
+
+观衡的券商行情和账户各自使用有对应权限的 QMT Proxy 客户端证书。异机部署时，用上面的生成命令准备协议模块，两台机器无需共享服务端配对文件。配置以下变量，文件路径使用绝对路径。
+
+| 环境变量 | 值 |
+| --- | --- |
+| `GUANHENG_QMT_CLIENT_STUBS` | 公开协议生成目录 |
+| `GUANHENG_QMT_MARKET_CLIENT_CONFIG` | 行情客户端的 mTLS JSON |
+| `GUANHENG_QMT_MARKET_CAPABILITIES_FILE` | 只含 `operations` 与 `calendar_coverage` 的 JSON，值来自当前 Proxy 的行情能力登记 |
+| `GUANHENG_ACCOUNT_SOURCE` | `qmt_proxy` |
+| `GUANHENG_QMT_ACCOUNT_SNAPSHOT_FILE` | 账户采集器的输出文件 |
+
+行情能力 JSON 示例为 `{"operations":["GetSnapshot","QueryBars","GetTradingDays"],"calendar_coverage":{"SH":[20240101,20261231],"SZ":[20240101,20261231]}}`。日期须匹配服务端真实覆盖。已有本机部署仍可继续配置 `GUANHENG_QMT_MARKET_PAIR_DIR`。
+
+在观衡所在机器独立运行只读账户采集。`observer-account.json` 仅包含管理员提供的 `binding_id`、`source_id` 和 `account_environment`（`simulation` 或 `live`）。`--output` 与 Web 的账户快照路径一致。Windows 可将命令写成一行。
+
+```text
+python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <协议模块目录> --account-profile <observer-account.json> --client <账户客户端配置> --output <账户快照路径>
+```
+
+策略页显示 WtMonSvr 策略组登记和原版策略成交发布。交易记录页同时展示券商账户委托、成交和原版策略成交，两处保留各自来源。回测完成后可用 `strategies/wtpy_backtest_archive.py` 的 `publish_result` 导入原生 CSV，观衡通过 `GUANHENG_BACKTEST_ARCHIVE_ROOT` 读取这些归档。
+
+## 原版策略示例
+
+[CTA 和 HFT 实盘引擎与回测示例](../strategies/wtpy_demos/README.md)各自共用一份策略。在线默认使用 WT 本地模拟柜台，回测样本随示例提供。
+
+## 验证入口
+
+```text
+python -B -m unittest discover -s tests/integration/qmt_cpp_adapters/mock_qmt -p test_contract.py
+python -B -m unittest discover -s tests/integration/guanheng -p test_native_wt_monitor.py
+python -B -m unittest discover -s tests/tools -p test_qmt_manager_build.py
+python -B tests/integration/qmt_cpp_adapters/wtpy_native_history.py --output <新目录>
+```
+
+历史探针需要在 Windows 或 Linux x64 安装官方 `wtpy==0.9.9.3` 和 Proxy 的 Python 依赖。它校验 WtPorter、WtBtPorter 与 pip wheel 的摘要，并以本机 mock 核对空缓存、磁盘短缓存、内存短缓存及显式补齐。wtpy 使用独立的 Python 环境。Python 3.10 可安装该 wheel 声明的 `pandas==1.3.5`，观衡和管理器分别使用 Python 3.12。独立插件回归可使用 `adapters --regression-probes` 后运行 `tests/integration/qmt_cpp_adapters/plugin_rpc.py`。
+
+Linux x64 用下面的命令在同一个原版 CTA 进程核对 Parser、Trader 和 Python 历史加载器。替身模拟首次持仓查询失败，验收重试就绪、混合合约表下的 ETF 订阅和日线读取。
+
+```sh
+python -B tests/integration/qmt_cpp_adapters/wtpy_cta_trader.py \
+  --library build/qmt-adapters/libTraderQmtProxy.so \
+  --parser-library build/qmt-adapters/libParserQmtProxy.so \
+  --sdk-library build/qmt-adapters/sdk/libQmtProxySdk.so
+```
+
+Windows 使用同一探针时，将三个库参数指向同一套 `runtime`，用装有 wtpy 和 Proxy 测试依赖的解释器运行。
+
+```powershell
+$runtime = (Resolve-Path build/qmt-adapters/runtime).Path
+python -B tests/integration/qmt_cpp_adapters/wtpy_cta_trader.py --library "$runtime/TraderQmtProxy.dll" --parser-library "$runtime/ParserQmtProxy.dll" --sdk-library "$runtime/QmtProxySdk.dll"
+```
+
+同目录重复运行 `adapters` 会先生成完整的 DLL 目录，再替换 `runtime`。隔离测试覆盖了再次打包时清掉上一套依赖及构建失败时保留上一套运行包。发布前在目标 Windows x64 环境连续构建两次，再运行原版 CTA 联测。实际终端验收使用只读配对，分别核对历史查询、Trader 就绪、资金和持仓，以及交易回报流心跳。离线回归的覆盖范围见 [mock 测试说明](../tests/integration/qmt_cpp_adapters/mock_qmt/README.md)。

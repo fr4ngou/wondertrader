@@ -1,0 +1,54 @@
+syntax = "proto3";
+package qmt.proxy.v1;
+
+import "qmt/proxy/v1/common.proto";
+
+service OrderService {
+  // 仅受理已授权的人民币现金限价委托；收据报告命令阶段。
+  rpc PlaceLimitOrder(PlaceLimitOrderRequest) returns (CommandReceipt);
+  // 撤单拥有独立命令身份。受理、SDK 返回和券商已撤分别表达。
+  rpc CancelOrder(CancelOrderRequest) returns (CommandReceipt);
+  // 只读核查原命令；超时、重启或结果未知时使用此入口。
+  rpc GetCommand(CommandKey) returns (CommandReceipt);
+}
+
+message CommandKey {
+  string binding_id = 1; // 部署分配的账户绑定；服务端核对当前认证主体的权限。
+  string command_id = 2; // 调用方在首次提交前保存的小写规范 UUID，下单与撤单共享去重域。
+}
+
+message PlaceLimitOrderRequest {
+  CommandKey key = 1; // 原下单命令身份。
+  Instrument instrument = 2; // 待交易证券。
+  Side side = 3; // 明确买或卖。
+  uint64 quantity = 4; // 正整数股数或份额，须符合证券交易规则。
+  string limit_price = 5; // 正十进制定点价，元/股或元/份，不带指数；按数值规范化。
+  string client_order_id = 6; // 调用方持久化的业务委托号，与传输命令 UUID 分开。
+  optional string client_tag = 7; // 可选策略归属标签，缺省表示未提供。
+  int64 expires_at_ms = 8; // 最迟发起 SDK 调用的 UTC Unix 毫秒时刻，重试不得延长。
+}
+
+message CancelOrderRequest {
+  CommandKey key = 1; // 本次撤单命令身份。
+  string original_command_id = 2; // 同一账户内原下单 UUID。
+  string broker_order_id = 3; // QMT 回报或查询核准的 m_strOrderSysID，与原下单身份共同校验。
+  int64 expires_at_ms = 4; // 本次撤单的业务截止时刻，UTC Unix 毫秒。
+}
+
+enum CommandPhase {
+  COMMAND_PHASE_UNSPECIFIED = 0;
+  COMMAND_PHASE_RECORDED = 1;        // Proxy 已持久受理。
+  COMMAND_PHASE_DISPATCHING = 2;     // 已进入派发流程。
+  COMMAND_PHASE_NOT_CALLED = 3;      // 有证据确认未调用券商 SDK。
+  COMMAND_PHASE_SDK_RETURNED = 4;    // SDK 调用已返回，券商结果由回报核实。
+  COMMAND_PHASE_OUTCOME_UNKNOWN = 5; // 可能已产生副作用，沿原身份核查。
+}
+
+message CommandReceipt {
+  CommandKey key = 1; // 原命令身份。
+  CommandPhase phase = 2; // Proxy 有证据的最新执行阶段。
+  optional string reason_code = 3; // 已知异常的稳定业务码，缺省表示无附加原因。
+  int64 updated_at_ms = 4; // Proxy 记录该阶段的 UTC Unix 毫秒时刻。
+  optional bool cancel_signal_sent = 5; // 仅记录 cancel 的实际布尔返回。真为已发撤单信号，假为未发；无返回证据或下单命令时缺省。
+  bool terminal_order_observed = 6; // 已用完整柜台 ORDER 查询核实关联原单终态，撤单可能已无对象；不改变 SDK 的原调用阶段。
+}
