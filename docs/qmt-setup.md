@@ -73,7 +73,7 @@ if result.complete:
 
 ## 观衡监控及回测归档
 
-观衡使用 Python 3.12 和锁定的 Python、Node 依赖。应用根目录是 `apps/guanheng`。Windows 需要 uv、Node.js 和 npm，先用 `uv --version`、`node --version`、`npm.cmd --version` 检查。Windows PowerShell 限制脚本执行时，npm 命令可使用 `npm.cmd`。在此运行 `uv sync --locked --extra qmt-market`，在其 `console` 目录运行 `npm ci`、`npm run build`。用 `uv run guanheng-console --static-directory console/dist` 启动。默认页面地址为 `http://127.0.0.1:18120/`，沿用已有书签时可通过 `--port` 指定部署端口。
+观衡使用 Python 3.12 和锁定的 Python、Node 依赖。应用根目录是 `apps/guanheng`。Windows 需要 uv、Node.js 22.19 或更新的受支持 LTS 版本，以及 npm，先用 `uv --version`、`node --version`、`npm.cmd --version` 检查。Windows PowerShell 限制脚本执行时，npm 命令可使用 `npm.cmd`。在此运行 `uv sync --locked --extra qmt-market`，在其 `console` 目录运行 `npm ci`、`npm run build`。用 `uv run --locked --extra qmt-market guanheng-console --static-directory console/dist` 启动。默认页面地址为 `http://127.0.0.1:18120/`，沿用已有书签时可通过 `--port` 指定部署端口。
 
 将环境变量 `GUANHENG_NATIVE_WT_MONITOR_CONFIG` 指向工作树之外的私有 JSON，字段为 `endpoint`、`group_id`、`loginid`、`password`。启动原版 WtMonSvr 时显式传入 `run(host='127.0.0.1', port=8080)`。在 WtMonSvr 注册策略组，独立启动进程时按需登记同组 ID 的 WatchDog 观察项，缺少进程观察时状态显示「未监测」。`endpoint` 使用本机地址，例如 `http://127.0.0.1:8080`。观衡系统状态页展示该组的进程、策略和已登记通道。已登记通道代表配置范围，通道连通性仍由 WT 的回调确认。
 
@@ -110,7 +110,7 @@ python -B -m unittest discover -s tests/tools -p test_qmt_manager_build.py
 python -B tests/integration/qmt_cpp_adapters/wtpy_native_history.py --output <新目录>
 ```
 
-历史探针需要在 Windows 或 Linux x64 安装官方 `wtpy==0.9.9.3` 和 Proxy 的 Python 依赖。它校验 WtPorter、WtBtPorter 与 pip wheel 的摘要，并以本机 mock 核对空缓存、磁盘短缓存、内存短缓存及显式补齐。wtpy 使用独立的 Python 环境。Python 3.10 可安装该 wheel 声明的 `pandas==1.3.5`，观衡和管理器分别使用 Python 3.12。独立插件回归可使用 `adapters --regression-probes` 后运行 `tests/integration/qmt_cpp_adapters/plugin_rpc.py`。
+历史探针需要在 Windows 或 Linux x64 安装官方 `wtpy==0.9.9.3` 和 Proxy 的 Python 依赖。它校验 WtPorter、WtBtPorter 与 pip wheel 的摘要，并以本机 mock 核对空缓存、磁盘短缓存、内存短缓存及显式补齐。wtpy 使用独立的 Python 环境。Python 3.10 安装时使用 `python -m pip install "numpy<2" wtpy==0.9.9.3`。该 wheel 声明的 pandas 1.3.5 需要 NumPy 1.x 的二进制接口，观衡和管理器分别使用 Python 3.12。独立插件回归可使用 `adapters --regression-probes` 后运行 `tests/integration/qmt_cpp_adapters/plugin_rpc.py`。
 
 Linux x64 用下面的命令在同一个原版 CTA 进程核对 Parser、Trader 和 Python 历史加载器。替身模拟首次持仓查询失败，验收重试就绪、混合合约表下的 ETF 订阅和日线读取。
 

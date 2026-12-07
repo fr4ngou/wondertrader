@@ -2,7 +2,7 @@
 
 每个目录里，`run.py` 用原版 `WtEngine` 启动在线引擎，`runBT.py` 用原版 `WtBtEngine` 回放历史。两个入口调用同一个 `strategy.py:create_strategy()`，标的、策略类和参数一致。
 
-在支持官方 wheel 的 Windows x64 或 Linux x64 环境安装 wtpy。新环境可使用独立的 Python 3.10 环境运行 `python -m pip install wtpy==0.9.9.3`。以下命令从工程根目录执行，每个入口单独运行。
+在支持官方 wheel 的 Windows x64 或 Linux x64 环境安装 wtpy。新环境可使用独立的 Python 3.10 环境运行 `python -m pip install "numpy<2" wtpy==0.9.9.3`。该版本的 pandas 1.3.5 与 NumPy 1.x 的二进制接口配套。以下命令从工程根目录执行，每个入口单独运行。
 
 | 示例 | 在线引擎（本地模拟柜台） | 离线回测 |
 | --- | --- | --- |
