@@ -1,0 +1,50 @@
+# 八 ETF 共振日线回测
+
+策略版本为 1.2.2。每天收盘时，用八只 ETF 的已闭合日线计算目标权重，再按回测账户的持仓、可卖份额、资金和费用换算目标份额。策略调用 wtpy 的 `stra_set_position`，成交时间、成交价和实际手续费由原版 CTA 回测引擎决定。它不依赖逐笔委托回报或盘口队列，因此使用 CTA。
+
+## 按日期运行
+
+使用安装了官方 `wtpy==0.9.9.3` 的 Windows 或 Linux x64 环境。在 Python 3.10 环境中使用 `numpy<2`，Windows 还需要 `tzdata`。先按[部署手册](../../docs/qmt-setup.md)安装 Proxy 的 Python 依赖并生成协议桩。客户端配置使用当前配对已签发的 SDK 配置，证书文件的相对路径按配置文件所在目录解析。需要沪深两市的交易日历和八只 ETF 的日线读取权限。
+
+在仓库根目录运行，例如在 Windows PowerShell 中：
+
+```powershell
+python -B strategies/strategy_v1_wtpy/runBT.py --start 2024-09-09 --end 2024-09-13 --client D:/qmt-client/client.json --stubs D:/wondertrader/build/qmt-stubs
+```
+
+每次回测默认保存在工程根目录的 `build/backtests/resonance_v1/<运行编号>/`，观衡直接读取。如需更换公共根目录，在策略和观衡的启动环境中将 `GUANHENG_BACKTEST_ARCHIVE_ROOT` 设为同一个绝对路径。默认模拟本金为 100 万元，费用预留下限为 5 元，预算比例为 0.8，可用 `--capital`、`--fee-reserve`、`--budget-fraction` 调整。实际手续费读取 `basefiles/fees.json`。
+
+策略通过 `stra_get_bars` 读取两个日线窗口。普通证券代码提供计算持仓市值的原价，后缀 `-` 提供等比前复权价。Python 历史加载器将它们映射到 QMT 的 `none` 和 `front_ratio`。每个窗口只使用截至当前回放日的行情，复权价按该日原价归一。加载窗口从起始日前 365 个自然日开始，至少需要 100 根共同日线才进入求值。八证券日期不一致或共同窗口内缺交易日会报错。回测默认允许 Proxy 在 QMT 历史缺失时补数，需要仅读终端已有历史时设置 `QMT_HISTORY_ALLOW_DOWNLOAD_IF_MISSING=false`。本流程只调用历史和日历接口。
+
+本次运行的 WT 原始输出与 `result.json` 放在同一目录，其中 `funds.csv` 的 `dynbalance` 是累计损益，模拟权益需加初始本金。`trades.csv` 记录引擎模拟成交。`decisions.json` 保留每天的预热或执行状态、目标与诊断，成功完成后生成 `result.json`。申赎、份额等独立辅助观测沿用模型的缺失语义。
+
+## 代码位置
+
+| 文件或目录 | 用途 |
+| --- | --- |
+| `guanheng_strategy_v1/` | 八只证券的角色表、复权窗口、实际持仓周期、退出和分配规则 |
+| `guanheng_strategy_core/`、`guanheng_strategy_native/` | 随策略提供的公共信号计算和数量规划源码，运行时无需安装观衡的私有策略包 |
+| `strategy.py`、`market.py` | CTA 收盘调度、`stra_get_bars` 双窗口、复权归一和输入校验 |
+| `cta_port.py`、`account.py`、`quantity.py` | CTA 上下文、持仓和费用采集、目标份额提交 |
+| `runBT.py`、`basefiles/` | 双市场日历、Python 历史加载器、ETF 合约与费表、输出与可选归档 |
+
+模型和数量规则取自 master 的 `apps/guanheng/strategy_v1` 及其配套的 strategy_core、strategy_native。源码入口直接导入随策略提供的模块。历史模型额外接受 WT 回放生成的等比前复权窗口。
+
+## 可重复的回归
+
+在同一 Python 环境下把生成的协议桩加入 `PYTHONPATH`，从仓库根目录运行：
+
+```powershell
+$env:PYTHONPATH = 'D:/wondertrader/build/qmt-stubs'
+python -B tests/integration/qmt_cpp_adapters/eight_etf_cta.py
+```
+
+该用例建立本机临时双向 TLS 服务，以合成行情运行正式命令行入口，并比对 WT 的成交、逐日资金和归档。另一次回放故意从所有证券中同时删去一个预热交易日，确认策略拒绝这次结果。
+
+## 观衡与在线 CTA
+
+观衡从本目录的 `strategy.json` 读取回测与在线入口、固定的八个角色标的、业绩基准和资金参数。回测启动前可以改日期和滑点。两种模式均可改资金上限、预留费用和配置比例，页面将本次参数保存为运行快照。
+
+在线使用 Windows 或 Linux x64 官方 wtpy。将本目录的 `online.example.json` 复制为 `online.local.json`，填写实际配对的客户端、账户绑定、来源标识、交易所假日表、协议桩和本机编译的插件路径。DLL 搜索目录指向实际依赖目录。观衡的「策略」页选择八 ETF 后启动，使用 WtMonSvr 的组权限及 WatchDog。直接运行时可用 `python run.py --deployment <私有配置>`。仿真与实盘共用入口，账户归属由配对决定。首次部署使用空仓的专用账户。默认只读，允许执行时须在私有配置开启 `enable_execution` 并具备 Proxy 对应授权。
+
+在线由 WT 行情回调驱动，同一分钟最多求值一次，按最近已收盘交易日的日线求值。八只 ETF 的当期行情、券商资金和可卖份额均通过校验后，使用原生 CTA 目标持仓和本地执行器调仓。回测按模拟日收盘求值，成交时刻与价差可能不同。运行目录下的 `.online` 保存交易账本及插件状态，`generated` 保存 WT 持仓及观衡监控输出。重启时核对配对、实际持仓、未结单和 WT 保存的目标。部分成交、券商资料不全或重启时目标不一致，先核查原委托及成交。QMT 当日成交查询只覆盖当日。若进程在首次成交后、记录成交证据前退出且隔日才恢复，策略会暂停调仓，须人工核对原成交。

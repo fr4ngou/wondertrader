@@ -38,7 +38,7 @@ def run_engine(sdk_library):
     client = Client('client.json')
     start = datetime(2024, 4, 10, tzinfo=SHANGHAI)
     end = datetime(2024, 4, 11, tzinfo=SHANGHAI)
-    engine.set_extended_data_loader(QmtHistoryLoader(HistorySource(client), start, end, as_of=end))
+    engine.set_extended_data_loader(QmtHistoryLoader(HistorySource(client), start, end, as_of=end, allow_download_if_missing=False))
 
     class Probe(BaseCtaStrategy):
         history_loaded = False

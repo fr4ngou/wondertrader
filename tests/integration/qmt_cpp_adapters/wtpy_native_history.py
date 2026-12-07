@@ -21,7 +21,7 @@ DAYS = tuple(
 BACKTEST_DAY = DAYS[-1]
 WINDOW_START = DAYS[0]
 WINDOW_END = BACKTEST_DAY + timedelta(days=1)
-CASES = ("empty", "disk20", "memory20")
+CASES = ("empty", "readonly", "disk20", "memory20")
 
 
 def day_label(day):
@@ -113,6 +113,7 @@ def run_worker(args):
             self.errors = []
             self.finished = False
             self.fallback = None
+            self.missing_symbol_rows = None
 
         def read(self, context, count, *, main=False, phase="init"):
             before = len(self.loader.calls)
@@ -138,6 +139,10 @@ def run_worker(args):
                                          count=len(result.bars), last_day=day_label(result.bars[-1].start.date()))
                 else:
                     self.read(context, 60, main=True)
+                    if args.case in ('empty', 'readonly'):
+                        # 相同的第二只 ETF 在两个用例均缺最后一根，两次使用独立的 WT 存储。
+                        bars = context.stra_get_bars('SSE.ETF.510050', 'd1', 60)
+                        self.missing_symbol_rows = 0 if bars is None else len(bars.ndarray)
             except Exception as error:
                 self.errors.append(str(error))
 
@@ -193,7 +198,8 @@ def run_worker(args):
                 or backtest and (not strategy.finished or not read_at_close)):
             raise RuntimeError(dict(strategy=strategy.errors, reads=strategy.reads))
 
-    proof.update(reads=strategy.reads, loader_calls=loader.calls, fallback=strategy.fallback)
+    proof.update(reads=strategy.reads, loader_calls=loader.calls, fallback=strategy.fallback,
+                 missing_symbol_rows=strategy.missing_symbol_rows, loader_failed=bool(loader.failures))
     Path("worker.json").write_text(json.dumps(proof, indent=2), encoding="ascii")
     # 原版在线 ticker 仍在运行。结束这个只读测试子进程，避免 Windows DLL 卸载时回调 Python。
     if not backtest:
@@ -241,9 +247,9 @@ def run_suite(args):
 
         def QueryBars(self, request, context):
             query = request.query
-            if (query.instrument.stock_code != SYMBOL or request.period != pb.BAR_PERIOD_DAY
-                    or request.adjustment != pb.ADJUSTMENT_RAW or request.allow_download_if_missing):
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "mock expects read-only ETF daily bars")
+            if (query.instrument.stock_code not in (SYMBOL, "510050.SH") or request.period != pb.BAR_PERIOD_DAY
+                    or request.adjustment != pb.ADJUSTMENT_RAW):
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "mock expects unadjusted ETF daily bars")
             low, high = query.range.start_ms, query.range.end_ms
             result = pb.BarPage()
             result.info.source_version = "synthetic-etf-d1"
@@ -251,9 +257,13 @@ def run_suite(args):
             for day in DAYS:
                 timestamp = midnight_ms(day)
                 if low <= timestamp < high:
+                    if query.instrument.stock_code == "510050.SH" and day == BACKTEST_DAY and not request.allow_download_if_missing:
+                        result.info.gaps.add(start_ms=timestamp, end_ms=high)
+                        continue
                     result.bars.add(start_ms=timestamp, trading_day=day_label(day),
                                     open=4, high=4, low=4, close=4, volume=100, amount=400)
-            self.requests.append(dict(start_ms=low, end_ms=high, returned=len(result.bars)))
+            self.requests.append(dict(symbol=query.instrument.stock_code, download=request.allow_download_if_missing,
+                                      start_ms=low, end_ms=high, returned=len(result.bars)))
             return result
 
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -270,12 +280,16 @@ def run_suite(args):
                     directory = args.output / f"{engine}-{case}"
                     directory.mkdir()
                     call_start = len(service.requests)
+                    env = os.environ.copy()
+                    env.pop('QMT_HISTORY_ALLOW_DOWNLOAD_IF_MISSING', None)
+                    if case == 'readonly':
+                        env['QMT_HISTORY_ALLOW_DOWNLOAD_IF_MISSING'] = 'false'
                     with (directory / "run.log").open("w", encoding="utf-8") as log:
                         outcome = subprocess.run(
                             [sys.executable, "-I", "-B", str(Path(__file__).resolve()),
                              "--repo", str(args.repo), "--output", str(args.output),
                              "--engine", engine, "--case", case, "--endpoint", f"127.0.0.1:{port}"],
-                            stdout=log, stderr=subprocess.STDOUT, cwd=directory, timeout=30)
+                            stdout=log, stderr=subprocess.STDOUT, cwd=directory, env=env, timeout=30)
                     if outcome.returncode:
                         raise RuntimeError(f"{engine}/{case} failed: see {directory / 'run.log'}")
                     worker = json.loads((directory / "worker.json").read_text(encoding="ascii"))
@@ -295,7 +309,13 @@ def verify_probe(report):
     fallback = report['fallback']
     if len(report["rpc"]) != len(report["loader_calls"]) + int(fallback is not None):
         raise ValueError("加载器调用与 mock RPC 记录不一致")
-    if report["case"] == "empty" and (
+    if report['case'] in ('empty', 'readonly'):
+        download = report['case'] == 'empty'
+        assert any(call['symbol'] == '510050.SH' for call in report['rpc'])
+        assert all(call['download'] == download for call in report['rpc'])
+        assert report['missing_symbol_rows'] == (60 if download else 0)
+        assert report['loader_failed'] == (not download)
+    if report["case"] in ("empty", "readonly") and (
             not report["rpc"] or reads[0]["returned"] != 60 or reads[0]["closes"] != [4.0]):
         raise ValueError("空盘用例没有返回来自 mock 的 60 根日线")
     if report["case"] == "memory20" and (reads[0]["returned"] != 20 or not reads[0]["loader_calls"]):

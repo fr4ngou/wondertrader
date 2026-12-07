@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import type { ArchiveEntry } from './backtestApi'
 import { reportDate } from './backtestPresentation'
 import { isObject } from './backtestV2'
-import { datasetFields, datasetLabels, fetchWtpyRows, originLabels, type Dataset, type NativeReport, TRADE_PAGE_SIZE } from './wtpyArchiveApi'
+import { tableFields, datasetLabels, fetchWtpyRows, originLabels, type Dataset, type NativeReport, TRADE_PAGE_SIZE } from './wtpyArchiveApi'
 
 const unknownValue = '未记录'
 const minute = (value: number) => `${reportDate(Math.floor(value / 10000))} ${String(value).slice(-4, -2)}:${String(value).slice(-2)}`
@@ -24,8 +24,8 @@ export function WtpyRunContext({ entry, report, comparison }: {
       '运行 ID': value.run_id,
       '行情来源': p ? originLabels[p.kind] : unknownValue,
       '读取通道': sourceLabel(value.source),
-      '初始本金（元）': value.initial_capital_cny,
-      '决策窗口': minute(item.configuration.start) + ' 至 ' + minute(item.configuration.end),
+      '初始本金（元）': value.initial_capital_cny ?? unknownValue,
+      '回测日期范围': minute(item.configuration.start) + ' 至 ' + minute(item.configuration.end),
       '历史窗口（含预热）': p ? historyDay(p.history_start) + ' 至 ' + historyDay(p.history_end) : unknownValue,
       '行情复权': p?.adjustment === 'none' ? '不复权' : p?.adjustment || unknownValue,
       '行情快照 SHA-256': p?.snapshot_sha256 ?? unknownValue,
@@ -60,8 +60,9 @@ function Decision({ row }: { /** 策略生成的一条决策记录。 */ row: Re
 }
 
 /** 各表单独分页，只读取用户当前选择的文件，原始交易行不排序、不重新计量。 */
-export function WtpyDatasets({ entry, counts }: {
+export function WtpyDatasets({ entry, counts, hft = false }: {
   /** 已核验的报告身份。 */ entry: ArchiveEntry
+  hft?: boolean
   /** 每种附件的总行数；null 表示未归档。 */ counts: Record<Dataset, number | null>
 }) {
   const [table, setTable] = useState<Dataset>('positions')
@@ -70,11 +71,11 @@ export function WtpyDatasets({ entry, counts }: {
   const limit = table === 'decisions' ? 1 : TRADE_PAGE_SIZE
   const page = useQuery({
     queryKey: ['wtpy-table', entry.run_id, entry.receipt_sha256, table, offset, limit],
-    queryFn: ({ signal }) => fetchWtpyRows(entry, table, total!, offset, limit, signal),
+    queryFn: ({ signal }) => fetchWtpyRows(entry, table, total!, offset, limit, signal, hft),
     enabled: total !== null && total > 0, retry: false, staleTime: Infinity,
   })
   const label = datasetLabels[table]
-  const fields = table === 'decisions' ? null : Object.entries(datasetFields[table])
+  const fields = table === 'decisions' ? null : Object.entries(tableFields(table, hft))
   return <section className="bt-chart-panel bt-exact-table" aria-label="回测明细">
     <h2>回测明细</h2>
     <div className="bt-segments wtpy-tables" role="group" aria-label="选择明细表">

@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { GroupControl } from './WtRunControls'
 import { Link } from 'react-router-dom'
 import { fetchReadJson } from '../api'
 import { fetchOperations } from './operationsApi'
@@ -17,7 +18,7 @@ type StrategyTrade = {
 
 export default function NativeStrategyWorkspace({ tradesOnly = false }: { tradesOnly?: boolean }) {
   const [selection, setSelection] = useState('')
-  const operations = useQuery({ queryKey: ['operations'], queryFn: ({ signal }) => fetchOperations(signal), retry: false })
+  const operations = useQuery({ queryKey: ['operations'], refetchInterval: tradesOnly ? false : 5000, queryFn: ({ signal }) => fetchOperations(signal), retry: false })
   const definitions = useQuery({ queryKey: ['strategy-catalog'], queryFn: ({ signal }) => fetchStrategyCatalog(signal),
     enabled: !tradesOnly, retry: false })
   const monitor = operations.data?.native_wt_monitor
@@ -39,8 +40,16 @@ export default function NativeStrategyWorkspace({ tradesOnly = false }: { trades
     {operations.isError || monitor?.state === 'unavailable' ? <p role="alert">原版 WT 监控暂不可用。</p> : null}
     {monitor?.state === 'available' ? <>
       <p>{monitor.group_id} · {monitor.running === null ? '进程未监测' : monitor.running ? '策略组运行中' : '策略组已停止'}</p>
+      {!tradesOnly && monitor.run_settings && <details><summary>本次启动参数</summary>
+        <p>{monitor.run_settings.strategy} · {monitor.run_settings.entry}</p>
+        <p>交易标的 {monitor.run_settings.instruments.join('、')} · 业绩基准 {monitor.run_settings.benchmarks.join('、') || '无'}</p>
+        <dl>{Object.entries(monitor.run_settings.parameters).map(([key,value]) =>
+          <div key={key}><dt>{key}</dt><dd>{String(value)}</dd></div>)}</dl>
+      </details>}
       {names.length === 0 ? <p>当前策略组暂无策略记录。</p> : null}
     </> : null}
+    {!tradesOnly && <GroupControl group={monitor?.state === 'available' ? monitor.group_id : undefined}
+      running={monitor?.state === 'available' ? monitor.running : null} refresh={refresh} />}
     {strategy ? <>
       <label>策略 <select value={strategy} onChange={event => setSelection(event.target.value)}>
         {names.map(name => <option key={name} value={name}>{name}</option>)}

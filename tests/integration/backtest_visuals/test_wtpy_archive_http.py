@@ -236,3 +236,68 @@ def test_changed_optional_dataset_rejected(tmp_path, dataset):
     receipt = sha256((run/'wtpy-completed.json').read_bytes()).hexdigest()
     with client(tmp_path) as app:
         assert app.get(url, params=dict(receipt_sha256=receipt)).status_code == 503
+
+
+def test_native_results_mixed_engines_and_unfinished_run(tmp_path):
+    """原生报告不需要收据，两个同名运行独立；未完成目录对列表与详情均不可见。"""
+    def write(run, strategy, header, line, *, flat=False):
+        directory = (run if flat else run/'outputs_bt')/strategy
+        directory.mkdir(parents=True)
+        (directory/'funds.csv').write_text('date,closeprofit,positionprofit,dynbalance,fee\n20240103,0,0,-2,2\n')
+        (directory/'trades.csv').write_text(header+'\n'+line+'\n')
+        return directory
+
+    for label in ('first','second','failed'):
+        run = tmp_path/'dual'/label
+        write(run,'dual','code,time,direct,action,price,qty,tag,fee,barno','SSE.ETF.1,202401031115,LONG,OPEN,3,100,x,2,1')
+        if label == 'failed':
+            (run/'.wtpy-running').touch()
+    native = write(tmp_path/'hft'/'first','hft','code,time,direct,action,price,qty,fee,usertag',
+                   'IF.HOT,20240103101500802,LONG,OPEN,3000,1,2,entry')
+    # 新布局与旧布局可以共存。一次未完成的运行即使已经写出了 CSV 也不可见。
+    for suffix in ('0', '1'):
+        run = tmp_path/('20240103-120000-' + suffix*12)
+        write(run, 'dual', 'code,time,direct,action,price,qty,tag,fee,barno',
+              'SSE.ETF.1,202401031115,LONG,OPEN,3,100,x,2,1', flat=True)
+        if suffix == '1':
+            (run/'.wtpy-running').touch()
+    (native/'signals.csv').write_text('time, action, position, price\n20240103.1015.802,+1,1,3000\n')
+    with client(tmp_path) as app:
+        entries = app.get('/v1/ui/backtest/archive-summaries').json()['runs']
+        assert len(entries) == len({x['run_id'] for x in entries}) == 4
+        entry, = [x for x in entries if x['configuration']['name'] == 'hft']
+        assert entry['summary']['initial_capital_cny'] is None
+        url = '/v1/ui/backtest/archive/'+entry['run_id']+'/wtpy'
+        query = dict(receipt_sha256=entry['receipt_sha256'])
+        report = app.get(url, params=query).json()
+        assert report['native_engine'] == 'HFT' and report['points'] == [['20240103','-2']]
+        row, = report['trades']['items']
+        assert (row['time'],row['barno'],row['tag']) == ('20240103101500802',None,'entry')
+        assert app.get(url+'/signals', params=query).json()['items'] == [
+            {'time':'20240103.1015.802','action':'+1','position':'1','price':'3000'}]
+        (native/'signals.csv').write_text('time, action, position, price\n')
+        assert app.get(url, params=query).status_code == 409
+
+
+def test_strategy_first_native_run_and_local_start_time(tmp_path):
+    def write(stamp):
+        path = tmp_path/'resonance_v1'/stamp
+        path.mkdir(parents=True)
+        (path/'funds.csv').write_text('date,closeprofit,positionprofit,dynbalance,fee\n20240103,10,0,10,0\n')
+        (path/'trades.csv').write_text('code,time,direct,action,price,qty,tag,fee,barno\n')
+        (path/'result.json').write_text(json.dumps(dict(strategy_id='resonance-regime-v1',
+            strategy_version='1.2.2', initial_capital_cny='1000')))
+        (path/'decisions.json').write_text('[]')
+        return path
+
+    write('20261208-093000-123456-aaaaaaaaaaaa')
+    pending = write('20261208-093000-654321-bbbbbbbbbbbb')
+    (pending/'.wtpy-running').touch()
+    with client(tmp_path) as app:
+        entry, = app.get('/v1/ui/backtest/archive-summaries').json()['runs']
+        assert entry['started_at_local'] == '2026-12-08T09:30:00.123456'
+        assert entry['configuration']['name'] == 'resonance_v1'
+        assert entry['summary']['strategy'] == dict(id='resonance-regime-v1', version='1.2.2')
+        url = '/v1/ui/backtest/archive/'+entry['run_id']+'/wtpy'
+        result = app.get(url,params=dict(receipt_sha256=entry['receipt_sha256'])).json()
+        assert result['points'] == [['20240103','1010']] and result['datasets']['decisions'] == 0

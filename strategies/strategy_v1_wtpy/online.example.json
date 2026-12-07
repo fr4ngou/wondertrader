@@ -1,0 +1,12 @@
+{
+  "client": "D:/qmt-client/client.json",
+  "binding_id": "YOUR_BINDING",
+  "source_id": "YOUR_SOURCE",
+  "stubs": "D:/wondertrader/build/qmt-stubs",
+  "sdk_library": "D:/wondertrader/build/qmt-adapters/runtime/QmtProxySdk.dll",
+  "parser_library": "D:/wondertrader/build/qmt-adapters/runtime/ParserQmtProxy.dll",
+  "trader_library": "D:/wondertrader/build/qmt-adapters/runtime/TraderQmtProxy.dll",
+  "holidays": "D:/qmt-client/holidays.json",
+  "enable_execution": false,
+  "allow_download_if_missing": true
+}

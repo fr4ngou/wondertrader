@@ -4,6 +4,7 @@
 - [二次开发模块与文件](extension-modules.md) · 相对 WonderTrader 基线新增和修改了哪些文件
 - [部署与验证](qmt-setup.md) · 构建插件、安装 Agent、配置观衡和运行回归
 - [策略示例](../strategies/wtpy_demos/README.md) · CTA 和 HFT 的在线、回测入口
+- [八 ETF 共振回测](../strategies/strategy_v1_wtpy/README.md) · 用 QMT 日线运行原生 CTA 回测
 
 `WonderTrader`的官方文档地址：<https://wondertrader.github.io/#/>
 

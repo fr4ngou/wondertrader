@@ -1,5 +1,6 @@
 """WT已发布回测归档的只读装配；运行和保存仍由WT原owner负责。"""
 import asyncio
+import csv
 from pathlib import Path
 from time import monotonic
 
@@ -7,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from .backtest_observation import BacktestArchive, ArchiveError
+from .settings import default_backtest_root
 from .reading import ReadCapacityError
 
 # 排队、原件核验及两份报告比较共用一次截止，不按子步骤重新计时。
@@ -36,7 +38,7 @@ def router(root):
             raise HTTPException(error.code, str(error)) from None
         except (ReadCapacityError, TimeoutError):
             raise HTTPException(503, '历史报告读取繁忙或超时，请重新读取') from None
-        except (OSError, KeyError, ValueError, TypeError, ArithmeticError):
+        except (OSError, KeyError, ValueError, TypeError, ArithmeticError, csv.Error):
             raise HTTPException(503, '历史报告格式无效或暂不可读取') from None
         finally:
             if future is not None:
@@ -63,6 +65,8 @@ def router(root):
             return body('unconfigured', '尚未配置WT回测归档目录，请由维护人员连接已有正式归档。')
         def inspect(deadline):
             path = Path(root)
+            if str(path) == default_backtest_root() and not path.exists():
+                return 'empty', '尚未运行回测。完成后将在这里显示结果。', archive.list(deadline)
             if not path.is_absolute() or not path.is_dir():
                 return 'invalid_path', '配置的回测归档目录不存在或路径类型错误，请核对读取配置。', None
             try:

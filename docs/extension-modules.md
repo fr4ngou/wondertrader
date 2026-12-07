@@ -24,7 +24,7 @@ wondertrader/
 ├── apps/guanheng/                     新增 · 观衡 Web 后端与前端
 ├── integrations/                      新增 · 观衡所用的行情数据接口和类型
 ├── packages/observer-read-side/       新增 · 观衡读取策略资料和运行记录所需的包
-├── strategies/                        新增 · wtpy 示例、回测结果归档
+├── strategies/                        新增 · wtpy 示例、八 ETF 策略、回测结果归档
 └── tests/                             新增 · 协议、插件、引擎和管理器测试
 ```
 
@@ -45,7 +45,8 @@ wondertrader/
 | 改 Windows 构建和发行包 | [qmt_build.py](../scripts/qmt_build.py) 是命令入口，[qmt_build_deps.py](../scripts/project_support/qmt_build_deps.py) 准备依赖，[compile-windows.ps1](../src/QmtAdapters/compile-windows.ps1) 与 [CMakeLists.txt](../src/QmtAdapters/CMakeLists.txt) 构建插件。[qmt_manager_build.py](../scripts/project_support/qmt_manager_build.py) 使用 [distribution](../src/QmtAdapters/distribution/) 下的启动文件和依赖清单生成管理器包。SDK 材料清单工具在 [qmt_sdk_manifest.py](../scripts/qmt_sdk_manifest.py)。 |
 | 改观衡页面或 Web 接口 | [console/src](../apps/guanheng/console/src/) 是 React 前端，策略工作区在 [NativeStrategyWorkspace.tsx](../apps/guanheng/console/src/workspace/NativeStrategyWorkspace.tsx)。后端从 [app.py](../apps/guanheng/guanheng_app/app.py) 注册路由，[settings.py](../apps/guanheng/guanheng_app/settings.py) 读取部署配置。 |
 | 查页面上某项数据的来源 | WT 运行状态见 [native_wt_monitor.py](../apps/guanheng/guanheng_app/native_wt_monitor.py)，券商行情见 [qmt_market.py](../apps/guanheng/guanheng_app/qmt_market.py)。账户快照由 [account_monitor.py](../src/QmtAdapters/examples/account_monitor.py) 采集，[qmt_account_observation.py](../apps/guanheng/guanheng_app/qmt_account_observation.py) 读取。[integrations](../integrations/guanheng_market_client/) 包含行情与交易日历等数据类型，[observer-read-side](../packages/observer-read-side/) 供观衡解读策略和运行记录。可运行的策略示例在根目录 strategies 下。 |
-| 改策略示例或回测归档 | [wtpy_demos](../strategies/wtpy_demos/README.md) 下 cta 和 hft 各有策略源码、参数、在线及回测入口。两个入口共用本目录的 strategy.py。[wtpy_backtest_archive.py](../strategies/wtpy_backtest_archive.py) 把 WT 原生结果写入归档，[backtest_archive.py](../apps/guanheng/guanheng_app/backtest_archive.py) 属于观衡后端的归档读取层。 |
+| 改八 ETF 共振回测 | [strategy_v1_wtpy](../strategies/strategy_v1_wtpy/README.md) 包含策略模型、数量规划、原生 CTA 策略和日期回测入口。 |
+| 改策略示例或回测归档 | [wtpy_demos](../strategies/wtpy_demos/README.md) 下 cta 和 hft 各有策略源码、参数、在线及回测入口。两个入口共用本目录的 strategy.py。[backtest_paths.py](../strategies/backtest_paths.py) 分配运行目录，[wtpy_native_results.py](../apps/guanheng/guanheng_app/wtpy_native_results.py) 直接读取原生结果；已有收据归档仍由 wtpy_archive.py 读取。 |
 
 ## 按改动选验证入口
 
@@ -65,3 +66,5 @@ wondertrader/
 git diff --name-status 08b230dd05facf6d650d949bfe51054115a2ecb1 --
 git ls-files --others --exclude-standard -- . ":(exclude).idea/**"
 ```
+
+观衡页面的回测提交及组合启停在 [WtRunControls.tsx](../apps/guanheng/console/src/workspace/WtRunControls.tsx)。[wt_run_control.py](../apps/guanheng/guanheng_app/wt_run_control.py) 校验本机请求、创建回测任务并返回结果身份，[backtest_worker.py](../apps/guanheng/guanheng_app/backtest_worker.py) 等待 wtpy 退出后写最终回执。[native_wt_monitor.py](../apps/guanheng/guanheng_app/native_wt_monitor.py) 向已登记的 WtMonSvr 组合发出启停请求。

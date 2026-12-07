@@ -3,6 +3,7 @@ import { useSearchParams, Link } from 'react-router-dom'
 import { WTPY_ARCHIVE_SCOPE } from './backtestApi'
 import { useBacktestArchiveSummaries } from './useBacktestReports'
 import { reportKey, reportLabel } from './backtestPresentation'
+import { BacktestLauncher } from './WtRunControls'
 import BacktestSourceState from './BacktestSourceState'
 import { StrategyPicker, strategyKey, useStrategySelection } from './StrategyPicker'
 import BacktestReportList, { type ReportItem } from './BacktestReportList'
@@ -31,7 +32,9 @@ export default function BacktestWorkspace() {
   const [params, setParams] = useSearchParams()
   const runId = params.get('run')
   const query = useBacktestArchiveSummaries()
-  const entries = [...(query.data?.runs ?? [])].sort((a, b) => b.configuration.end - a.configuration.end || a.run_id.localeCompare(b.run_id))
+  const entries = [...(query.data?.runs ?? [])].sort((a, b) =>
+    (b.started_at_local ?? '').localeCompare(a.started_at_local ?? '')
+    || b.configuration.end - a.configuration.end || a.run_id.localeCompare(b.run_id))
   const selection = useStrategySelection(entries, true)
   const strategy = selection.selected
   const reports: ReportItem[] = entries.flatMap(entry => {
@@ -43,7 +46,7 @@ export default function BacktestWorkspace() {
   const compareId = params.get('compare')
   const comparison = reports.find(item => item.entry.run_id === compareId && item !== selected
     && (item.entry.scope === WTPY_ARCHIVE_SCOPE) === (selected?.entry.scope === WTPY_ARCHIVE_SCOPE))
-  const capitals = Object.fromEntries(reports.map(item => [reportKey(item.entry), item.summary.initial_capital_cny]))
+  const capitals = Object.fromEntries(reports.flatMap(item => item.summary.initial_capital_cny === null ? [] : [[reportKey(item.entry), item.summary.initial_capital_cny] as const]))
   function open(run: string, compare?: string) {
     if (!strategy) return
     const next = new URLSearchParams(params); next.set('strategy', strategyKey(strategy)); next.set('run', run)
@@ -68,6 +71,7 @@ export default function BacktestWorkspace() {
         </div> : null}
       </div>
     </header>
+    {!runId && <BacktestLauncher />}
       {query.isPending ? <p role="status">正在读取回测记录…</p> : null}
       {query.isError ? <><p role="alert">报告目录读取失败。{query.data ? '保留上次目录及读取时间。' : ''}</p><BacktestSourceState /><button onClick={() => void query.refetch()}>刷新历史报告</button></> : null}
       {query.data?.invalid_receipts ? <p role="alert">{query.data.invalid_receipts} 份报告未通过校验，请核查原件。</p> : null}

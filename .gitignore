@@ -8,4 +8,11 @@ dist/*
 __pycache__/
 .venv/
 /.qmt-runtime/
+guanheng.local.json
 /.idea/
+
+.guanheng-runs/
+
+/strategies/strategy_v1_wtpy/online.local.json
+/strategies/strategy_v1_wtpy/.online/
+/strategies/strategy_v1_wtpy/generated/

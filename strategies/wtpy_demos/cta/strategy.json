@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "id": "dual_thrust_etf",
+  "name": "ETF Dual Thrust",
+  "engine": "cta",
+  "instruments": [
+    "SSE.ETF.510300"
+  ],
+  "benchmarks": [
+    "SSE.ETF.510300"
+  ],
+  "backtest": {
+    "entry": "runBT.py",
+    "start": "2019-01-02",
+    "end": "2019-01-08"
+  },
+  "online": {
+    "entry": "run.py"
+  },
+  "parameters": {
+    "period": {
+      "label": "K 线周期",
+      "default": "m5"
+    },
+    "barCnt": {
+      "label": "每次读取 K 线数",
+      "default": 50
+    },
+    "days": {
+      "label": "突破计算窗口（根）",
+      "default": 30,
+      "min": 2
+    },
+    "k1": {
+      "label": "上轨系数",
+      "default": 0.1,
+      "type": "number"
+    },
+    "k2": {
+      "label": "下轨系数",
+      "default": 0.1,
+      "type": "number"
+    },
+    "isForStk": {
+      "label": "股票交易模式",
+      "default": true,
+      "editable": false
+    }
+  }
+}

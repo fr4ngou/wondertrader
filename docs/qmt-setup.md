@@ -61,6 +61,14 @@ loader = QmtHistoryLoader(history, preload_start, preload_end, as_of=preload_cut
 engine.set_extended_data_loader(loader)
 ```
 
+实盘 `WtEngine` 和回测 `WtBtEngine` 的注册方式相同。策略照常调用 `ctx.stra_get_bars(code, 'd1', 60, isMain=True)`。加载器默认允许 Proxy 下载缺失的历史数据，客户端证书需要具备补数权限。只读运行可在启动 Python 前设置：
+
+```powershell
+$env:QMT_HISTORY_ALLOW_DOWNLOAD_IF_MISSING = "false"
+```
+
+配置接受 `true` 和 `false`，在创建加载器时读取。也可把启动配置里的布尔值传给 `QmtHistoryLoader(..., allow_download_if_missing=False)`，单个加载器以该参数为准。只读时仍会查询 QMT 本地已有的历史。如果 WT 直接返回自己的短缓存，本次调用不会触发外部补数，预加载区间应覆盖策略所需的历史。
+
 预加载区间为带时区的半开区间。在线给 `preload_cutoff` 传入返回当前交易时钟的函数，回测给它传入回放区间的最后可见时刻，原生回放器负责随回放推进交付预载数据。WT 回调只带合约、周期和 feeder。可继续用 `stra_get_bars(..., isMain=True)` 注册 CTA 主周期。动态要求足够根数的逻辑使用同一份查询接口：
 
 ```python
@@ -75,7 +83,7 @@ if result.complete:
 
 观衡使用 Python 3.12 和锁定的 Python、Node 依赖。应用根目录是 `apps/guanheng`。Windows 需要 uv、Node.js 22.19 或更新的受支持 LTS 版本，以及 npm，先用 `uv --version`、`node --version`、`npm.cmd --version` 检查。Windows PowerShell 限制脚本执行时，npm 命令可使用 `npm.cmd`。在此运行 `uv sync --locked --extra qmt-market`，在其 `console` 目录运行 `npm ci`、`npm run build`。用 `uv run --locked --extra qmt-market guanheng-console --static-directory console/dist` 启动。默认页面地址为 `http://127.0.0.1:18120/`，沿用已有书签时可通过 `--port` 指定部署端口。
 
-将环境变量 `GUANHENG_NATIVE_WT_MONITOR_CONFIG` 指向工作树之外的私有 JSON，字段为 `endpoint`、`group_id`、`loginid`、`password`。在 wtpy 环境安装监控使用的依赖（`python -m pip install itsdangerous python-multipart`），再用 `python -c "from wtpy.monitor import WtMonSvr"` 检查。启动原版 WtMonSvr 时显式传入 `run(host='127.0.0.1', port=8080)`。在 WtMonSvr 注册策略组，独立启动进程时按需登记同组 ID 的 WatchDog 观察项，缺少进程观察时状态显示「未监测」。`endpoint` 使用本机地址，例如 `http://127.0.0.1:8080`。观衡系统状态页展示该组的进程、策略和已登记通道。已登记通道代表配置范围，通道连通性仍由 WT 的回调确认。
+将环境变量 `GUANHENG_NATIVE_WT_MONITOR_CONFIG` 指向工作树之外的私有 JSON，字段为 `endpoint`、`group_id`、`loginid`、`password`。在 wtpy 环境安装监控使用的依赖（`python -m pip install itsdangerous python-multipart`），再用 `python -c "from wtpy.monitor import WtMonSvr"` 检查。启动原版 WtMonSvr 时显式传入 `run(host='127.0.0.1', port=8080)`。独立启动并交给观衡观察的旧策略组沿用 WtMonSvr 原登记。通过观衡首次启动 CTA 或 HFT 示例时，按下文「从观衡运行策略」开启控制，页面会自动登记绑定组。`endpoint` 使用本机地址，例如 `http://127.0.0.1:8080`。观衡系统状态页展示该组的进程、策略和已登记通道。已登记通道代表配置范围，通道连通性仍由 WT 的回调确认。
 
 观衡的券商行情和账户各自使用有对应权限的 QMT Proxy 客户端证书。异机部署时，用上面的生成命令准备协议模块，两台机器无需共享服务端配对文件。配置以下变量，文件路径使用绝对路径。
 
@@ -95,7 +103,7 @@ if result.complete:
 python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <协议模块目录> --account-profile <observer-account.json> --client <账户客户端配置> --output <账户快照路径>
 ```
 
-策略页显示 WtMonSvr 策略组登记和原版策略成交发布。交易记录页同时展示券商账户委托、成交和原版策略成交，两处保留各自来源。回测完成后可用 `strategies/wtpy_backtest_archive.py` 的 `publish_result` 导入原生 CSV，观衡通过 `GUANHENG_BACKTEST_ARCHIVE_ROOT` 读取这些归档。
+策略页显示 WtMonSvr 策略组登记和原版策略成交发布。交易记录页同时展示券商账户委托、成交和原版策略成交，两处保留各自来源。工程中的 CTA、HFT 和八 ETF 回测默认写入 `build/backtests/<策略名>/<运行编号>/`，成功后才出现在观衡回测页。观衡直接读取 WT 的原始 CSV，也可读取已有的归档。要更换公共根目录，在启动回测和观衡的环境中设置同一个绝对路径 `GUANHENG_BACKTEST_ARCHIVE_ROOT`。单独运行原版 wtpy 时，也可将观衡指向已有的 `outputs_bt` 目录。
 
 ## 原版策略示例
 
@@ -141,3 +149,29 @@ python -B tests/integration/qmt_cpp_adapters/wtpy_cta_trader.py --library "$runt
 ```
 
 同目录重复运行 `adapters` 会先生成完整的 DLL 目录，再替换 `runtime`。隔离测试覆盖了再次打包时清掉上一套依赖及构建失败时保留上一套运行包。发布前在目标 Windows x64 环境连续构建两次，再运行原版 CTA 联测。实际终端验收使用只读配对，分别核对历史查询、Trader 就绪、资金和持仓，以及交易回报流心跳。离线回归的覆盖范围见 [mock 测试说明](../tests/integration/qmt_cpp_adapters/mock_qmt/README.md)。
+
+### 从观衡运行策略
+
+从页面启动 CTA、HFT 或八 ETF 回测时，默认使用启动观衡的 Python。如果该环境已经安装可用的 wtpy，直接启动观衡就能共用这个解释器，策略脚本无需配置路径。
+
+如果沿用上文分开的 Python 3.12 和 wtpy 环境，在启动观衡的目录（按本文步骤为 `apps/guanheng`）创建 `guanheng.local.json`，填入装有 wtpy 的解释器绝对路径。所有页面回测共用这一项。
+
+```json
+{
+  "backtest_python": "D:/venvs/wtpy/Scripts/python.exe"
+}
+```
+
+观衡启动时读取配置文件。文件放在其他位置时，可用 `guanheng-console --config D:/config/guanheng.json` 选定。已有部署的 `GUANHENG_WTPY_PYTHON` 仍然有效，文件里的同名用途字段优先。将 `backtest_python` 设为 `""` 可明确切回观衡自身的解释器。
+
+八 ETF 回测还需要 QMT 历史客户端和协议桩。可以在同一文件填写 `qmt_market_client_config` 和 `qmt_client_stubs` 两个路径，客户端需要历史 K 线和沪深交易日历权限。
+
+打开本机观衡的「回测记录 → 新建回测」，选择策略和起止日期，点击「运行回测」。CTA 和 HFT 示例使用随包历史样本，默认日期取自对应示例，八 ETF 使用配置的 QMT 历史源。完成后页面自动打开本次资金和成交报告；刷新任务页面可以继续查看进度。失败时按页面给出的任务编号在归档根的 `.jobs/<编号>/run.log` 查看引擎日志。
+
+需要从策略页启停时，在 `GUANHENG_NATIVE_WT_MONITOR_CONFIG` 指向的本机私有 JSON 中加入 `"allow_group_control": true`。保留原有的组名、端点和登录凭据，既有策略组仍可按原登记启停。CTA 和 HFT 示例支持从策略清单选择入口和参数，在确认启动时自动登记。打开「策略」，核对组名和终端绑定的账户，在页面确认启动或停止。进程状态由监控重新查询，交易就绪仍以 WT 的通道回调为准。每组的所有策略随该进程启停；需要独立启停的策略应各自运行在独立组中。当前观衡实例控制其配置的一个组。缺省监控配置只允许查看。
+
+CTA 和 HFT 的 `strategy.json` 与策略入口同目录。声明 `backtest` 或 `online` 才提供相应模式，`entry` 省略时分别使用 `runBT.py` 或 `run.py`。参数类型可从默认值推断，显式 `type` 优先。页面修改只对本次运行生效。两个示例各接收一个交易标的；基准列表随启动参数保存，供业绩对比使用。回测还会把生效设置写入结果目录的 `run-settings.json`。
+
+在线启动需要本机 WtMonSvr 和允许控制的绑定组。新登记使用启动观衡的 Python，工作目录为策略目录。选择策略并确认后才写入 WatchDog。运行中的组不能切换参数，未由观衡创建的同名登记会保留。示例的在线配置使用 ParserUDP 和 TraderMocker。
+
+八 ETF 的回测与在线启动也使用策略清单。它固定八个交易标的，可以调整策略资金和每笔预留费用。在线入口使用 QMT 插件，首次部署先按[八 ETF 策略说明](../strategies/strategy_v1_wtpy/README.md)准备私有配置。观衡与 wtpy 分开安装时，可在观衡配置中的 `online_python` 指定 WatchDog 使用的解释器。

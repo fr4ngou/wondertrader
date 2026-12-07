@@ -1,10 +1,23 @@
-"""独立应用配置；只读取显式环境，不探测旧目录或加载.env。"""
+"""观衡的启动配置。部署文件中的字段优先于环境变量。"""
 
 import json
 import os
+from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+
+
+class SettingsFileError(ValueError):
+    """可以在启动终端直接显示的配置文件错误。"""
+
+
+def default_backtest_root():
+    """源码运行默认使用工程 build；安装到独立环境时沿用部署配置。"""
+    repo = Path(__file__).resolve().parents[3]
+    if (repo / "strategies/backtest_paths.py").is_file():
+        return str(repo / "build/backtests")
+    return ""
 
 
 class StrategyRegistration(BaseModel):
@@ -56,8 +69,12 @@ class ConsoleSettings(BaseModel):
     account_source: Literal['wt_strategy','wt_account_publication','qmt_proxy'] = 'wt_strategy'
     # 当次 Observer 启动的账户快照文件绝对路径。
     qmt_account_snapshot_file: str = ''
-    # 仅读已发布归档，不加载回测运行绑定或会话执行配置。
-    backtest_archive_root: str = ""
+    # wtpy 单独安装时填写其解释器绝对路径，留空使用启动观衡的 Python。
+    backtest_python: str = ""
+    # 在线 WatchDog 策略解释器，未指定时使用观衡当前 Python。
+    online_python: str = ""
+    # 回测进程和报告读取共用的根目录。
+    backtest_archive_root: str = Field(default_factory=default_backtest_root)
     # 个人观察偏好根，安装目录之外显式准备；空值关闭，不影响行情或交易配置。
     watchlist_root: str = ""
     # 策略观察历史库的独立本地目录；空值保留本轮观察，启动时生效。
@@ -70,6 +87,26 @@ class ConsoleSettings(BaseModel):
     def uses_qmt_market(self):
         """任一 QMT 配置表示选择该来源；遗漏字段在运行状态报告配置错误。"""
         return bool(self.qmt_market_pair_dir or self.qmt_market_client_config)
+
+    @classmethod
+    def load(cls, path=None):
+        """默认读取启动目录的 guanheng.local.json，显式指定的文件必须存在。"""
+        source = Path(path) if path is not None else Path("guanheng.local.json")
+        try:
+            overrides = json.loads(source.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError as exc:
+            if path is None:
+                return cls.from_environment()
+            raise SettingsFileError(f"找不到观衡配置文件 {source}") from exc
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise SettingsFileError(f"无法读取观衡配置文件 {source}，请检查文件权限和 JSON 格式") from exc
+        if not isinstance(overrides, dict):
+            raise SettingsFileError(f"观衡配置文件 {source} 须为 JSON 对象")
+        try:
+            return cls.from_environment(overrides)
+        except ValidationError as exc:
+            fields = ", ".join(".".join(map(str, error["loc"])) for error in exc.errors())
+            raise SettingsFileError(f"请检查观衡配置字段 {fields}（配置文件 {source}）") from exc
 
     @classmethod
     def from_environment(cls, overrides=None):
@@ -89,17 +126,19 @@ class ConsoleSettings(BaseModel):
             wondertrader_history_semantics=os.environ.get("GUANHENG_HISTORY_SEMANTICS", "canonical"),
             native_wt_monitor_config=os.environ.get("GUANHENG_NATIVE_WT_MONITOR_CONFIG", ""),
             wt_current_file=os.environ.get("GUANHENG_WT_CURRENT_FILE", ""),
-            strategy_registrations=json.loads(os.environ.get("GUANHENG_STRATEGY_REGISTRATIONS", "[]")),
             wt_status_file=os.environ.get("GUANHENG_WT_STATUS_FILE", ""),
             wt_control_id=os.environ.get("GUANHENG_WT_CONTROL_ID", ""),
             wt_instance_id=os.environ.get("GUANHENG_WT_INSTANCE_ID", ""),
             wt_configuration_sha256=os.environ.get("GUANHENG_WT_CONFIGURATION_SHA256", ""),
             account_source=os.environ.get('GUANHENG_ACCOUNT_SOURCE','wt_strategy'),
             qmt_account_snapshot_file=os.environ.get('GUANHENG_QMT_ACCOUNT_SNAPSHOT_FILE', ''),
-            backtest_archive_root=os.environ.get("GUANHENG_BACKTEST_ARCHIVE_ROOT", ""),
+            backtest_python=os.environ.get("GUANHENG_WTPY_PYTHON", ""),
+            backtest_archive_root=os.environ.get("GUANHENG_BACKTEST_ARCHIVE_ROOT", default_backtest_root()),
             watchlist_root=os.environ.get("GUANHENG_WATCHLIST_ROOT", ""),
             live_strategy_history_root=os.environ.get("GUANHENG_LIVE_STRATEGY_HISTORY_ROOT", ""),
             observation_root=os.environ.get("GUANHENG_OBSERVATION_ROOT", ""),
             security_catalog_file=os.environ.get("GUANHENG_SECURITY_CATALOG_FILE", ""),
         )
+        if "strategy_registrations" not in (overrides or {}):
+            values["strategy_registrations"] = json.loads(os.environ.get("GUANHENG_STRATEGY_REGISTRATIONS", "[]"))
         return cls(**(values | (overrides or {})))

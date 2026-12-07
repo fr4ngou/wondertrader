@@ -24,6 +24,7 @@ from .wt_runtime_observation import router as wt_runtime_router
 from .wt_business_observation import router as wt_business_router
 from .backtest_readonly import router as backtest_router, REQUEST_SECONDS as BACKTEST_REQUEST_SECONDS
 from .strategy_catalog import strategy_catalog
+from .wt_run_control import router as run_control_router
 from .native_wt_monitor import NativeWtMonitor
 from .observation.contracts import ObservationError
 from .observation.runtime import build_prepared_reader as observation_reader
@@ -82,7 +83,7 @@ async def _capture_live_observations(application):
 
 def create_app(settings=None, market_client_factory=None, static_directory=None, watchlist_owner_factory=None):
     """构造只读消费者；生命周期只拥有Web读池、个人自选和独立观察读取。"""
-    configured = settings if settings is not None else ConsoleSettings.from_environment()
+    configured = settings if settings is not None else ConsoleSettings.load()
     securities = SecurityCatalog(configured.security_catalog_file)
     native_monitor = NativeWtMonitor(configured.native_wt_monitor_config) if configured.native_wt_monitor_config else None
 
@@ -183,6 +184,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
     application = FastAPI(title="观衡量化交易系统", lifespan=lifespan)
     application.add_exception_handler(WatchlistError,watchlist_error)
     application.include_router(watchlist_router())
+    application.include_router(run_control_router(configured, native_monitor))
     application.include_router(backtest_router(configured.backtest_archive_root))
     application.include_router(status_router(configured,market_client_factory,native_monitor))
     application.include_router(wt_runtime_router(configured))

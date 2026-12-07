@@ -74,7 +74,7 @@ export default function BacktestVisualChart({ left, right, visual, rightVisual, 
   /** 对比报告自己的净值与本金。 */ right?: ChartReport
   /** 主报告派生及成交计数；未读到时保留主曲线。 */ visual?: Pick<Visuals, 'points' | 'trades_available' | 'position_points'>
   /** 对比报告派生；不可把主报告派生用于右曲线。 */ rightVisual?: Pick<Visuals, 'points' | 'trades_available' | 'position_points'>
-  /** 明确数值单位；原版归一化权益不转换为人民币。 */ equityUnit?: 'CNY' | 'normalized-equity'
+  /** 明确数值单位；原版归一化权益不转换为人民币。 */ equityUnit?: 'CNY' | 'normalized-equity' | 'pnl'
   /** 主图显示百分比或人民币净值。 */ mode: 'return' | 'nav'
   /** 是否显示买/卖/多笔成交日。 */ markers: boolean
   /** 用户选择交易日，归右侧明细owner。 */ onDay: (day: number) => void
@@ -161,7 +161,7 @@ export default function BacktestVisualChart({ left, right, visual, rightVisual, 
         return [reportDate(day), ...reports.flatMap(item => {
           const nav = item.navs.get(day)
           const row = item.auxiliary.get(day)
-          const label = equityUnit === 'normalized-equity' ? '归一化权益' : '净值'
+          const label = equityUnit === 'normalized-equity' ? '归一化权益' : equityUnit === 'pnl' ? '累计净盈亏' : '净值'
           const shown = nav === undefined || nav === null ? '未知' : equityUnit === 'normalized-equity' ? Number(nav).toLocaleString('zh-CN', { maximumFractionDigits: 8 }) : backtestMoney(String(nav)) + ' 元'
           return [`${item.name}${label}：${shown}`, `日收益：${reportPct(row?.[1] ?? null)}`, `日末回撤：${reportPct(row?.[2] ?? null)}`,
             ...(positions ? [`日末仓位：${reportPct(item.positionByDay.get(day) ?? null)}`] : [])]

@@ -21,6 +21,7 @@ type ServiceGroup = {
 type NativeWtMonitor =
   | { state: 'unavailable' } // 本轮不能核实上游状态。
   | { state: 'available'; group_id: string; running: boolean | null // 上游调度器报告的策略组与进程状态。
+      run_settings?: {strategy:string;entry:string;instruments:string[];benchmarks:string[];parameters:Record<string, unknown>} // WatchDog 当前启动参数快照。
       strategies: string[]; channels: string[] } // 上游已登记的策略与通道名称。
 
 export type OperationsStatus = {

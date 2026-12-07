@@ -32,6 +32,9 @@ class MonitorTest(unittest.TestCase):
                         self.end_headers()
                         self.wfile.write(b'{"result": 0}')
                         return
+                    case '/mgr/startgrp' | '/mgr/stopgrp' if body.get('groupid') == 'demo':
+                        state['running'] = self.path.endswith('startgrp')
+                        data = {}
                     case '/mgr/qrygrp':
                         data = {'groups': [dict(id='demo', running=state['running'], path='private-wt-path')]}
                     case '/mgr/qrystras' if body.get('groupid') == 'demo':
@@ -90,7 +93,21 @@ class MonitorTest(unittest.TestCase):
                     (Path(directory) / 'account.json').write_text(json.dumps(dict(
                         schema='guanheng.qmt-proxy-account.v1', scope='5' * 32, environment='simulation',
                         revision=1, published_ms=timestamp, groups=groups)))
-                    with TestClient(create_app()) as client:
+                    with TestClient(create_app(), base_url='http://localhost', client=('127.0.0.1',50124),
+                                    headers={'origin':'http://localhost'}) as client:
+                        control = '/v1/ui/strategy-control'
+                        start = dict(group_id='demo',action='start')
+                        self.assertFalse(client.get(control).json()['enabled'])
+                        self.assertEqual(client.post(control,json=start).status_code,403)
+                        path.write_text(json.dumps(dict(json.loads(path.read_bytes()), allow_group_control=True)))
+                        self.assertTrue(client.get(control).json()['enabled'])
+                        self.assertEqual(client.post(control,json=dict(start,group_id='another')).status_code,403)
+                        self.assertEqual(client.post(control,json=start,headers={'origin':'http://elsewhere'}).status_code,403)
+                        for action in ('start','start','stop'):
+                            self.assertEqual(client.post(control,json=dict(start,action=action)).status_code,200)
+                            self.assertEqual(monitor.read(monotonic()+3)['running'], action=='start')
+                        self.assertEqual(calls.count('/mgr/startgrp'),1)
+                        self.assertEqual(calls.count('/mgr/stopgrp'),1)
                         features = client.get('/v1/ui/capabilities').json()['features']
                         self.assertTrue(features['account']['available'])
                         self.assertTrue(features['execution']['available'])

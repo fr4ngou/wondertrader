@@ -121,3 +121,20 @@ test('新报告可与旧 wtpy 报告按各自来源和本金比对', async () =>
   expect(within(origins).getByText('未记录')).toBeVisible()
   client.clear()
 })
+
+test('HFT 原生结果展示累计盈亏、毫秒成交时间及原始信号列', async () => {
+  const hftEntry = {...entry, summary: {...entry.summary!, initial_capital_cny: null}}
+  const hft = {...v2, native_engine: 'HFT', initial_capital_cny: null,
+    configuration: {...v2.configuration, porter_sha256: null},
+    datasets: {...v2.datasets, positions: null},
+    trades: {...v2.trades, items: v2.trades.items.map(row => ({...row, time: row.time + '00123', barno: null}))}}
+  vi.mocked(fetchReadJson).mockResolvedValueOnce(hft).mockResolvedValueOnce(
+    dataPage('signals', [{time:'20240103.930.123',action:'+1',position:'1',price:'5228.2'}]))
+  const client = new QueryClient()
+  render(<QueryClientProvider client={client}><WtpyArchiveReport entry={hftEntry} mainSelector={null} /></QueryClientProvider>)
+  expect(await screen.findByRole('heading',{name:'累计净盈亏'})).toBeVisible()
+  expect(screen.getByText(hft.trades.items[0].time)).toBeVisible()
+  fireEvent.click(screen.getByRole('button',{name:'信号（1）'}))
+  expect(await screen.findByText('20240103.930.123')).toBeVisible()
+  client.clear()
+})

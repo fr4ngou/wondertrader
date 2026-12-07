@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "id": "resonance_v1",
+  "name": "八 ETF 共振",
+  "engine": "cta",
+  "instruments": [
+    "SSE.ETF.510300",
+    "SSE.ETF.510050",
+    "SSE.ETF.510500",
+    "SSE.ETF.512100",
+    "SSE.ETF.588000",
+    "SSE.ETF.588030",
+    "SSE.ETF.515080",
+    "SZSE.ETF.159780"
+  ],
+  "fixed_instruments": true,
+  "benchmarks": [
+    "SSE.ETF.510300"
+  ],
+  "backtest": {
+    "start": "2024-09-09",
+    "end": "2024-09-13"
+  },
+  "online": {},
+  "parameters": {
+    "capital": {
+      "label": "策略资金上限（元）",
+      "type": "number",
+      "default": 1000000,
+      "min": 0
+    },
+    "fee_reserve": {
+      "label": "每笔预留费用（元）",
+      "type": "number",
+      "default": 5,
+      "min": 0
+    },
+    "budget_fraction": {
+      "label": "目标资金比例",
+      "default": 0.8,
+      "min": 0,
+      "max": 0.95
+    }
+  }
+}

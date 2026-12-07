@@ -67,7 +67,7 @@ export async function fetchBacktestWorkspace(signal?: AbortSignal): Promise<Back
   const value = await fetchBacktestReadJson<unknown>('/v1/ui/backtest/workspace', '回测工作区', signal)
   if (!object(value) || value.schema !== 'nbw-workspace-v1' || !validId(value.owner_id)
     || typeof value.available !== 'boolean' || typeof value.scope !== 'string'
-    || value.reason !== null && typeof value.reason !== 'string' || !Array.isArray(value.runs) || value.runs.length > 128) return invalid()
+    || value.reason !== null && typeof value.reason !== 'string' || !Array.isArray(value.runs)) return invalid()
   const config = value.configuration
   if (config !== null && (!object(config) || typeof config.label !== 'string' || !number(config.start) || !number(config.end)
     || !number(config.max_seconds) || !validDigest(config.session_sha256))) return invalid()
@@ -233,10 +233,11 @@ export type ArchiveSummary = {
     /** 原报告声明的策略业务ID。 */ id: string
     /** 该份报告实际使用的策略版本。 */ version: string
   }
-  /** 原模型初始本金，人民币十进制文本。 */ initial_capital_cny: string
+  /** 原模型初始本金，原生文件可能未提供。 */ initial_capital_cny: string | null
   /** 完成报告的轻量绩效，null 为该报告预览读取失败，缺省为旧目录。 */ performance?: ArchivePerformancePreview | null
 }
 export type ArchiveEntry = {
+  /** 回测机器的本地启动时间，缺失表示该份结果未记录。 */ started_at_local?: string | null
   /** 原完成归档的运行ID，用于选择同一份报告。 */ run_id: string
   /** 原运行所有者ID，wtpy 回测无安装所有者。 */ owner_id: string | null
   /** 原运行请求ID，wtpy 回测无监管运行请求。 */ request_id: string | null
@@ -325,14 +326,16 @@ function archiveIndex(value: unknown, summaries: boolean): ArchiveIndex | Archiv
   boundedBacktestTree(value)
   if (!object(value)) return invalid()
   exactKeys(value, ['schema', 'runs', 'invalid_receipts', 'unarchived_runs', 'scope'])
-  if (value.schema !== (summaries ? 'nbw-archive-summary-index-v1' : 'nbw-archive-index-v1') || !Array.isArray(value.runs) || value.runs.length > 128 || !boundedText(value.scope)
+  if (value.schema !== (summaries ? 'nbw-archive-summary-index-v1' : 'nbw-archive-index-v1') || !Array.isArray(value.runs) || !boundedText(value.scope)
     || !Number.isInteger(value.invalid_receipts) || (value.invalid_receipts as number) < 0
     || !Number.isInteger(value.unarchived_runs) || (value.unarchived_runs as number) < 0
     || value.runs.length + (value.invalid_receipts as number) + (value.unarchived_runs as number) > 128) return invalid()
   const ids = new Set<string>()
   for (const entry of value.runs) {
     if (!object(entry)) return invalid()
-    exactKeys(entry, ['run_id', 'owner_id', 'request_id', 'record_count', 'report_sha256', 'receipt_sha256', 'configuration', 'scope', ...(summaries ? ['summary'] : [])])
+    exactKeys(entry, ['run_id', 'owner_id', 'request_id', 'record_count', 'report_sha256', 'receipt_sha256', 'configuration', 'scope', ...(summaries ? ['summary'] : [])], ['started_at_local'])
+    if (entry.started_at_local != null && (typeof entry.started_at_local !== 'string'
+      || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}$/.test(entry.started_at_local))) return invalid()
     const ownerValid = entry.scope === WTPY_ARCHIVE_SCOPE
       ? entry.owner_id === null && entry.request_id === null
       : validId(entry.owner_id) && validId(entry.request_id)
@@ -351,9 +354,10 @@ function archiveIndex(value: unknown, summaries: boolean): ArchiveIndex | Archiv
         ? archiveText(entry.summary.strategy.id) && archiveText(entry.summary.strategy.version)
         : boundedText(entry.summary.strategy.id, 256) && entry.summary.strategy.id.length > 0
           && boundedText(entry.summary.strategy.version, 256) && entry.summary.strategy.version.length > 0
-      if (!validStrategy
-        || typeof entry.summary.initial_capital_cny !== 'string' || entry.summary.initial_capital_cny.length > 512
-        || !/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(entry.summary.initial_capital_cny) || !/[1-9]/.test(entry.summary.initial_capital_cny)) return invalid()
+      const capital = entry.summary.initial_capital_cny
+      const knownCapital = typeof capital === 'string' && capital.length <= 512
+        && /^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(capital) && /[1-9]/.test(capital)
+      if (!validStrategy || !(knownCapital || (entry.scope === WTPY_ARCHIVE_SCOPE && capital === null))) return invalid()
     }
   }
   return value as ArchiveIndex | ArchiveSummaryIndex

@@ -1,6 +1,7 @@
 """从 WT 已发布的报告与成交文件构建观衡只读视图。"""
 
 import base64
+import csv
 import json
 from pathlib import Path
 import re
@@ -17,7 +18,8 @@ from .backtest_performance import (
 from .backtest_schemas import ORIGINAL_REPORT_SCHEMA, PER_DATE_REPORT_SCHEMA, RETAINED_REPORT_SCHEMAS
 from .backtest_visuals import build_visuals, project_native_tables
 from .published_json import contained_path, read_status_snapshot
-from . import wtpy_archive
+from .settings import default_backtest_root
+from . import wtpy_archive, wtpy_native_results as native
 
 
 SCHEMA = 'nbw-completed-archive-v1'
@@ -123,15 +125,29 @@ class BacktestArchive:
     def list(self, deadline, *, summaries=False):
         """仅列出完成回执，单个目录不可读时继续读取其余运行。"""
         runs, invalid, unarchived = [], 0, 0
+        check = lambda: self._check(deadline)
+        if str(self.root) == default_backtest_root() and not self.root.exists():
+            return dict(schema='nbw-archive-summary-index-v1' if summaries else 'nbw-archive-index-v1',
+                        runs=[], invalid_receipts=0, unarchived_runs=0, scope=SCOPE)
+        for directory in native.locations(self.root, check):
+            try:
+                item, _, _ = native.read(self.root, directory, native.identity(self.root, directory), check, summaries=summaries)
+                runs.append(item)
+            except ArchiveError:
+                raise
+            except (OSError, ValueError, KeyError, TypeError, ArithmeticError, csv.Error):
+                invalid += 1
         for path in self.root.iterdir():
             self._check(deadline)
-            if path.name.startswith('.wtpy-') or not path.is_dir():
+            if path.name.startswith('.') or not path.is_dir() or (path/'.wtpy-running').exists():
                 continue
             try:
                 if (path / wtpy_archive.MARKER).exists():
                     directory, receipt, digest = self._wtpy_receipt(path.name)
                     runs.append(wtpy_archive.catalog_entry(directory, receipt, digest, lambda: self._check(deadline),
                                                             summaries=summaries))
+                    continue
+                if not re.fullmatch(r'[a-f0-9]{32}', path.name) and not (path/'completed-archive.json').exists():
                     continue
                 directory, receipt = self._receipt(path.name)
                 fields = ('run_id', 'owner_id', 'request_id', 'record_count', 'report_sha256', 'configuration', 'scope')
@@ -173,6 +189,22 @@ class BacktestArchive:
     def wtpy(self, run_id, receipt_sha, deadline, *, offset, limit, dataset=None):
         """主报告和所选原生明细页均绑定同一完成收据。"""
         self._check(deadline)
+        if not re.fullmatch(r'[a-f0-9]{32}', run_id):
+            raise ArchiveError('回测运行编号无效', 422)
+        check = lambda: self._check(deadline)
+        if not (self.root/run_id/wtpy_archive.MARKER).exists():
+            for directory in native.locations(self.root, check):
+                if native.identity(self.root, directory) != run_id:
+                    continue
+                item, detail, page = native.read(self.root, directory, run_id, check, dataset=dataset, offset=offset, limit=limit)
+                if item['receipt_sha256'] != receipt_sha:
+                    raise ArchiveError('原生结果已变化，请重新选择回测', 409)
+                if dataset is None:
+                    return detail
+                if page['total'] is None:
+                    raise ArchiveError('本次回测未提供此明细', 404)
+                return page
+            raise ArchiveError('未找到本次回测', 404)
         directory, receipt, digest = self._wtpy_receipt(run_id)
         if digest != receipt_sha:
             raise ArchiveError('wtpy 完成收据已变化，请重新选择报告', 409)

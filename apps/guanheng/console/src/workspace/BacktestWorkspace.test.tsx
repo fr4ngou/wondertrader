@@ -191,3 +191,16 @@ test('同一原版策略的新旧格式共享策略和版本，切换主报告�
   fireEvent.change(screen.getByLabelText('选择历史回测'),{target:{value:legacy.run_id}})
   expect(await screen.findByRole('heading',{name:'回测分析'})).toBeVisible()
 })
+
+test('同一策略同一区间以实际启动时间选中最新运行，未知时间排在最后', async () => {
+  const recent = {...extra, started_at_local:'2026-12-08T09:30:00.200000'}
+  const earlier = {...left, started_at_local:'2026-12-08T09:30:00.100000'}
+  vi.mocked(api.fetchBacktestArchiveSummaries).mockResolvedValue(index([right, earlier, recent]))
+  mount()
+  const list = await screen.findByRole('region',{name:'策略回测列表'})
+  const rows = [...list.querySelectorAll<HTMLTableRowElement>('tbody tr')]
+  expect(rows.map(row => row.cells[1].textContent)).toEqual([
+    '2026-12-08 09:30:00.200000', '2026-12-08 09:30:00.100000', '未记录'])
+  expect(rows[0].cells[2].textContent).toEqual(rows[1].cells[2].textContent)
+  expect(rows[0].querySelector('input')).toBeChecked()
+})

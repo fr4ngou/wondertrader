@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "id": "hft_if",
+  "name": "IF 主力盘口策略",
+  "engine": "hft",
+  "instruments": [
+    "CFFEX.IF.HOT"
+  ],
+  "benchmarks": [],
+  "backtest": {
+    "entry": "runBT.py",
+    "start": "2021-01-04",
+    "end": "2021-01-04"
+  },
+  "online": {
+    "entry": "run.py"
+  },
+  "parameters": {
+    "expsecs": {
+      "label": "委托超时（秒）",
+      "default": 5
+    },
+    "offset": {
+      "label": "委托价格偏移（跳）",
+      "default": 0
+    },
+    "freq": {
+      "label": "入场间隔（秒）",
+      "default": 10
+    }
+  }
+}
