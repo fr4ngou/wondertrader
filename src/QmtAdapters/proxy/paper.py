@@ -1,0 +1,379 @@
+"""人民币现货限价仿真。调用方持有 trade_lock，命令、账本和回报共用一个事务。"""
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
+import json
+import re
+import uuid
+
+from proxy.paper_config import is_etf
+from proxy.paper_ledger import ledger_state
+from proxy.services import check
+from shm.channel import SourceError
+
+SHANGHAI = timezone(timedelta(hours=8))
+OPEN = (2, 3)  # 已受理、部分成交。
+MILL = Decimal(1000)  # 账本金钱和价格按千分之一元存储。
+
+
+def yuan(mills):
+    return format(Decimal(mills) / MILL, "f")
+
+
+def supported(symbol):
+    return is_etf(symbol) or bool(re.fullmatch(r"(?:60[0135][0-9]{3}\.SH|00[0123][0-9]{3}\.SZ)", symbol))
+
+
+def continuous(local):
+    minute = local.hour * 60 + local.minute
+    return 570 <= minute < 690 or 780 <= minute < 897
+
+
+def available_depth(levels, previous):
+    """同一价位已消耗的展示量只随新增深度恢复；重复报价和重启不会重复使用。"""
+    depth = {}
+    for level in levels:
+        price = Decimal(str(level.price))
+        if (
+            not price.is_finite()
+            or not 0 < price <= 1000000
+            or price * MILL != (price * MILL).to_integral_value()
+        ):
+            return None
+        price = int(price * MILL)
+        if price in depth or level.quantity <= 0:
+            return None
+        shown, left = previous.get(str(price), (0, 0))
+        depth[price] = [level.quantity, min(level.quantity, max(0, left + level.quantity - shown))]
+    return depth
+
+
+class PaperBroker:
+    def __init__(self, db, profile, append):
+        self.db = db
+        _, self.config = ledger_state(db, profile["paper_broker"])
+        self.append = append  # 写入同一 SQLite 事务内的可重放事件。
+        self.coverage = profile["calendar_coverage"]
+        self.last_tick = {}  # 仅保存当前订阅的时序水位。
+        self.closures = profile["calendar_weekday_closures"]
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS paper_cash(id INTEGER PRIMARY KEY CHECK(id=1), balance INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS paper_positions(symbol TEXT PRIMARY KEY, qty INTEGER NOT NULL,
+                today INTEGER NOT NULL, day INTEGER NOT NULL, mark INTEGER NOT NULL, marked_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS paper_orders(id TEXT PRIMARY KEY, broker TEXT NOT NULL UNIQUE, label TEXT NOT NULL, symbol TEXT NOT NULL,
+                day INTEGER NOT NULL, created INTEGER NOT NULL, side INTEGER NOT NULL, price INTEGER NOT NULL,
+                qty INTEGER NOT NULL, filled INTEGER NOT NULL DEFAULT 0, gross INTEGER NOT NULL DEFAULT 0,
+                fee INTEGER NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 2);
+            CREATE INDEX IF NOT EXISTS paper_open ON paper_orders(status,symbol);
+            CREATE TABLE IF NOT EXISTS paper_fills(day INTEGER NOT NULL, payload TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS paper_fill_day ON paper_fills(day);
+            CREATE TABLE IF NOT EXISTS paper_book(symbol TEXT PRIMARY KEY, stamp INTEGER NOT NULL, depth TEXT NOT NULL);
+        """)
+        self.db.execute(
+            "INSERT OR IGNORE INTO paper_cash VALUES(1,?)",
+            (int(Decimal(self.config["initial_cash"]) * MILL),),
+        )
+
+    def day(self, stamp):
+        local = datetime.fromtimestamp(stamp / 1000, SHANGHAI)
+        date = local.date()
+        while True:
+            day = int(date.strftime("%Y%m%d"))
+            for exchange in ("SH", "SZ"):
+                first, last = self.coverage[exchange]
+                check(first <= day <= last, "FAILED_PRECONDITION")
+            if date.weekday() < 5 and all(day not in self.closures[ex] for ex in ("SH", "SZ")):
+                return day, local
+            date -= timedelta(days=1)
+
+    def fees(self, gross, symbol, side):
+        if not gross:
+            return 0
+
+        def rate(key):
+            # 以累计成交额计算并四舍五入到分，避免每次部分成交重复收费。
+            cents = Decimal(gross) * Decimal(self.config[key]) / 100000
+            return int(cents.to_integral_value(rounding=ROUND_HALF_UP)) * 10
+
+        minimum = int(Decimal(self.config["minimum_fee"]) * MILL)
+        return max(minimum, rate("commission_bps")) + (
+            rate("sell_tax_bps") if side == 2 and not is_etf(symbol) else 0
+        )
+
+    def open_orders(self):
+        return self.db.execute("SELECT * FROM paper_orders WHERE status IN (2,3) ORDER BY rowid").fetchall()
+
+    def frozen_cash(self):
+        total = 0
+        for order in self.open_orders():
+            if order["side"] == 2:
+                total += self.sell_fee_reserve(
+                    order["price"], order["symbol"], order["gross"], order["fee"]
+                )
+            else:
+                left = (order["qty"] - order["filled"]) * order["price"]
+                total += left + self.fees(order["gross"] + left, order["symbol"], 1) - order["fee"]
+        return total
+
+    def sell_fee_reserve(self, price, symbol, cumulative, charged):
+        # 首次可能只成交一股，预留成交额无法支付的最低佣金。
+        return max(0, self.fees(cumulative + price, symbol, 2) - charged - price)
+
+    def position(self, symbol, day):
+        row = self.db.execute("SELECT * FROM paper_positions WHERE symbol=?", (symbol,)).fetchone()
+        qty = row["qty"] if row else 0
+        today = row["today"] if row and row["day"] == day else 0
+        frozen = self.db.execute(
+            "SELECT coalesce(sum(qty-filled),0) FROM paper_orders "
+            "WHERE symbol=? AND side=2 AND status IN (2,3)",
+            (symbol,),
+        ).fetchone()[0]
+        return dict(
+            instrument={"stock_code": symbol},
+            quantity=qty,
+            yesterday_quantity=qty - today,
+            sellable_quantity=qty - frozen - (0 if symbol in self.config["t0_etfs"] else today),
+            frozen_quantity=frozen,
+        )
+
+    def balance(self):
+        return self.db.execute("SELECT balance FROM paper_cash").fetchone()[0]
+
+    @staticmethod
+    def order_view(row):
+        data = dict(
+            instrument={"stock_code": row["symbol"]},
+            broker_order_id=row["broker"],
+            side=row["side"],
+            ordered_quantity=row["qty"],
+            filled_quantity=row["filled"],
+            status=row["status"],
+            limit_price=yuan(row["price"]),
+            created_at_ms=row["created"],
+        )
+        if row["filled"]:
+            data["average_fill_price"] = format(Decimal(row["gross"]) / (MILL * row["filled"]), ".8f")
+        return data
+
+    def order(self, ident):
+        return self.db.execute("SELECT * FROM paper_orders WHERE id=?", (ident,)).fetchone()
+
+    def emit(self, row, stamp, **report):
+        self.append(
+            dict(
+                trading_day=row["day"],
+                command_id=row["id"],
+                client_order_id=row["label"],
+                source_time_ms=stamp,
+                **report,
+            )
+        )
+
+    def cancel(self, row, stamp, reason=""):
+        self.db.execute("UPDATE paper_orders SET status=6 WHERE id=?", (row["id"],))
+        update = dict(self.order_view(row), status=6)
+        if reason:
+            update["status_message"] = reason
+        self.emit(row, stamp, order=update)
+
+    def expire(self, stamp):
+        local = datetime.fromtimestamp(stamp / 1000, SHANGHAI)
+        date = int(local.strftime("%Y%m%d"))
+        for row in self.db.execute(
+            "SELECT * FROM paper_orders WHERE status IN (2,3) AND (day<? OR (day=? AND ? >=15))",
+            (date, date, local.hour),
+        ).fetchall():
+            self.cancel(row, stamp, "当日委托到期")
+
+    def dispatch(self, command, stamp):
+        if command["operation"] == "order.cancel":
+            row = self.order(command["original_command_id"])
+            check(row and row["broker"] == command["broker_order_id"], "FAILED_PRECONDITION")
+            if row["status"] in OPEN:
+                self.cancel(row, stamp)
+                return True
+            return False
+        symbol = command["symbol"]
+        day, local = self.day(stamp)
+        check(day == int(local.strftime("%Y%m%d")) and continuous(local), "FAILED_PRECONDITION")
+        check(supported(symbol))
+        side = 1 if command["side"] == "buy" else 2
+        quantity = command["quantity"]
+        amount = Decimal(command["limit_price"]) * MILL
+        check(0 < amount <= 10**9 and amount == amount.to_integral_value())
+        price = int(amount)
+        check((is_etf(symbol) or price % 10 == 0) and quantity * price <= 10**15)
+        if side == 1:
+            check(quantity % 100 == 0)
+            gross = quantity * price
+            check(
+                gross + self.fees(gross, symbol, 1) <= self.balance() - self.frozen_cash(),
+                "FAILED_PRECONDITION",
+            )
+        else:
+            check(
+                self.sell_fee_reserve(price, symbol, 0, 0) <= self.balance() - self.frozen_cash(),
+                "FAILED_PRECONDITION",
+            )
+            available = self.position(symbol, day)["sellable_quantity"]
+            check(
+                quantity <= available and (quantity % 100 == 0 or quantity == available),
+                "FAILED_PRECONDITION",
+            )
+        ident = command["command_id"]
+        self.db.execute(
+            "INSERT INTO paper_orders(id,broker,label,symbol,day,created,side,price,qty) VALUES(?,?,?,?,?,?,?,?,?)",
+            (ident, uuid.uuid4().hex, command["entrust_id"], symbol, day, stamp, side, price, quantity),
+        )
+        row = self.order(ident)
+        self.emit(row, stamp, order=self.order_view(row))
+        return None
+
+    def fill(self, row, quantity, price, stamp):
+        symbol, side, day = row["symbol"], row["side"], row["day"]
+        volume = row["filled"] + quantity
+        value = quantity * price
+        gross = row["gross"] + value
+        fee = self.fees(gross, symbol, side)
+        self.db.execute(
+            "UPDATE paper_cash SET balance=balance+?",
+            ((-value if side == 1 else value) - fee + row["fee"],),
+        )
+        self.db.execute(
+            "UPDATE paper_orders SET filled=?,gross=?,fee=?,status=? WHERE id=?",
+            (volume, gross, fee, 4 if volume == row["qty"] else 3, row["id"]),
+        )
+        pos = self.db.execute("SELECT * FROM paper_positions WHERE symbol=?", (symbol,)).fetchone()
+        old = pos["qty"] if pos else 0
+        today = pos["today"] if pos and pos["day"] == day else 0
+        new = old + (quantity if side == 1 else -quantity)
+        today = today + quantity if side == 1 else min(today, new)
+        self.db.execute(
+            "INSERT OR REPLACE INTO paper_positions VALUES(?,?,?,?,?,?)",
+            (symbol, new, today, day, price, stamp),
+        )
+        fill = dict(
+            broker_order_id=row["broker"],
+            instrument={"stock_code": symbol},
+            execution_id=str(uuid.uuid4()),
+            side=side,
+            quantity=quantity,
+            price=yuan(price),
+            executed_at_ms=stamp,
+        )
+        self.db.execute("INSERT INTO paper_fills VALUES(?,?)", (day, json.dumps(fill)))
+        self.emit(row, stamp, fill=fill)
+        self.emit(row, stamp, order=self.order_view(self.order(row["id"])))
+
+    def tick(self, tick, now):
+        symbol, stamp = tick.instrument.stock_code, tick.time_ms
+        if not 0 <= now - stamp <= 10000:
+            return
+        day, local = self.day(stamp)
+        if day != tick.trading_day or day != int(local.strftime("%Y%m%d")) or not continuous(local):
+            return
+        old = self.db.execute("SELECT * FROM paper_book WHERE symbol=?", (symbol,)).fetchone()
+        if stamp <= max(self.last_tick.get(symbol, 0), old["stamp"] if old else 0):
+            return
+        prior = json.loads(old["depth"]) if old and self.day(old["stamp"])[0] == day else {}
+        book = {}
+        for side, field in ((1, "asks"), (2, "bids")):
+            previous = prior.get(str(side), {})
+            depth = available_depth(getattr(tick, field).levels, previous) if tick.HasField(field) else None
+            if depth is None:
+                # 缺字段或坏档位不能证明此前的挂量已撤走，继续保留该侧的消耗记录。
+                book[str(side)] = previous
+                continue
+            book[str(side)] = depth
+            priority = "DESC" if side == 1 else "ASC"
+            orders = self.db.execute(
+                "SELECT * FROM paper_orders WHERE status IN (2,3) AND symbol=? AND side=? "
+                f"AND day=? AND created<? ORDER BY price {priority},rowid",
+                (symbol, side, day, stamp),
+            ).fetchall()
+            for row in orders:
+                for price in sorted(depth, reverse=side == 2):
+                    if (side == 1 and price > row["price"]) or (side == 2 and price < row["price"]):
+                        break
+                    quantity = min(depth[price][1], row["qty"] - row["filled"])
+                    if quantity:
+                        self.fill(row, quantity, price, stamp)
+                        depth[price][1] -= quantity
+                        row = self.order(row["id"])
+                    if row["status"] == 4:
+                        break
+        # 持久化已消耗的深度，纯行情更新只推进内存水位。
+        consumed = {
+            side: {str(p): v for p, v in levels.items() if v[0] != v[1]} for side, levels in book.items()
+        }
+        consumed = {s: v for s, v in consumed.items() if v}
+        if prior != consumed:
+            self.db.execute(
+                "INSERT OR REPLACE INTO paper_book VALUES(?,?,?)", (symbol, stamp, json.dumps(consumed))
+            )
+        self.last_tick[symbol] = stamp
+
+    def marks(self):
+        return {
+            row["symbol"]: (row["qty"], row["mark"], row["marked_at"])
+            for row in self.db.execute("SELECT symbol,qty,mark,marked_at FROM paper_positions WHERE qty>0")
+        }
+
+    @staticmethod
+    def mark_account(data, marks, ticks):
+        row = data["rows"][0]
+        change = Decimal(0)
+        for tick in ticks:
+            symbol = tick["instrument"]["stock_code"]
+            if symbol not in marks:
+                continue
+            price = Decimal(str(tick.get("last", 0)))
+            quantity, mark, marked_at = marks[symbol]
+            if (
+                price.is_finite()
+                and price > 0
+                and marked_at <= tick.get("time_ms", 0) <= data["observed_at_ms"]
+            ):
+                marks.pop(symbol)
+                change += quantity * (price - Decimal(mark) / MILL)
+        for key in ("total_assets", "market_value"):
+            row[key] = format(Decimal(row[key]) + change, "f")
+
+    def query(self, op, stamp):
+        day, _ = self.day(stamp)
+        if op == "ListOrders":
+            rows = [
+                self.order_view(r)
+                for r in self.db.execute("SELECT * FROM paper_orders WHERE day=? ORDER BY rowid", (day,))
+            ]
+        elif op == "ListFills":
+            rows = [
+                json.loads(r[0])
+                for r in self.db.execute(
+                    "SELECT payload FROM paper_fills WHERE day=? ORDER BY rowid", (day,)
+                )
+            ]
+        elif op == "ListPositions":
+            rows = [
+                self.position(r[0], day)
+                for r in self.db.execute("SELECT symbol FROM paper_positions WHERE qty>0 ORDER BY symbol")
+            ]
+        elif op == "GetAccount":
+            frozen = self.frozen_cash()
+            cash = self.balance()
+            marks = list(
+                self.db.execute("SELECT symbol,qty,mark,marked_at FROM paper_positions WHERE qty>0")
+            )
+            value = sum(r["qty"] * r["mark"] for r in marks)
+            rows = [
+                dict(
+                    total_assets=yuan(cash + value),
+                    available_cash=yuan(cash - frozen),
+                    frozen_cash=yuan(frozen),
+                    market_value=yuan(value),
+                    currency_source=2,
+                )
+            ]
+        else:
+            raise SourceError("UNIMPLEMENTED")
+        return dict(rows=rows, trading_day=day, observed_at_ms=stamp)

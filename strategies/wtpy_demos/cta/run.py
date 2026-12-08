@@ -1,26 +1,10 @@
-from argparse import ArgumentParser
 from pathlib import Path
-import json
-import os
-import signal
-import time
+import sys
 
-from wtpy import EngineType, WtEngine
-from strategy import create_strategy
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from qmt_online import run
 
 
-if __name__ == "__main__":
-    parser = ArgumentParser()
-    parser.add_argument("--settings", type=Path)
-    args = parser.parse_args()
-    values = json.loads(args.settings.read_bytes()) if args.settings else None
-    os.chdir(Path(__file__).resolve().parent)
-    engine = WtEngine(EngineType.ET_CTA, logCfg="../common/logcfg.yaml")
-    engine.init("../common", "config.yaml")
-    engine.commitConfig()
-    engine.add_cta_strategy(create_strategy(values))
-    # 原版 Porter 以独立进程运行。Ctrl+C 交给操作系统终止整个示例。
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
-    engine.run(True)
-    while True:
-        time.sleep(1)
+if __name__ == '__main__':
+    run(HERE)

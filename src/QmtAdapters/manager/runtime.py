@@ -348,6 +348,26 @@ class ProxyRuntime:
                     raise TimeoutError('旧 Proxy 仍在释放资源，请查看私有日志并刷新状态')
                 time.sleep(.1)
 
+    def reset_paper_account(self, parameters, expected_generation, verify_selection):
+        """只在选中的配对完全停机时归档并重置本地账本，直接启动的 serve 也争用同一实例锁。"""
+        from contextlib import closing
+        from proxy.manifest import verify_manifest
+        from proxy.paper_ledger import reset_offline
+        with self._command():
+            verify_selection()
+            if self.status()['state'] not in ('stopped','faulted'):
+                raise ValueError('请先停止策略和 Proxy，再重置仿真账户')
+            with closing(_owner_db(self.root, 0)) as owner:
+                try:
+                    owner.execute('BEGIN EXCLUSIVE')
+                except sqlite3.OperationalError as exc:
+                    if _busy(exc):
+                        raise ValueError('请先停止策略和 Proxy，再重置仿真账户') from exc
+                    raise
+                verify_manifest(self.pair)
+                profile = _load(self.pair/'proxy.json')['channel']['profile']
+                return reset_offline(self.pair, profile, parameters, expected_generation, self.root)
+
     def autostart_enabled(self):
         from .autostart import enabled
         return enabled(self.pair, self.public_dir)

@@ -27,6 +27,7 @@ class Instances:
                 db.execute('ALTER TABLE instances ADD COLUMN manifest_sha256 TEXT')
             db.execute('CREATE TABLE IF NOT EXISTS default_instance(slot INTEGER PRIMARY KEY CHECK(slot=1), pair TEXT NOT NULL, '
                        'sdk TEXT NOT NULL, license TEXT NOT NULL, revision INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS paper_defaults(manifest TEXT PRIMARY KEY, settings TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS handshakes(route_id TEXT PRIMARY KEY, first_seen_ms INTEGER NOT NULL)')
 
     def _connect(self):
@@ -91,6 +92,21 @@ class Instances:
             return sha256((Path(pair)/'pair.json').read_bytes()).hexdigest() == digest
         except OSError:
             return False
+
+    def paper_defaults(self, manifest, initial):
+        with self._connect() as db:
+            row = db.execute('SELECT settings FROM paper_defaults WHERE manifest=?',(manifest,)).fetchone()
+        return json.loads(row[0]) if row else initial
+
+    def save_paper_defaults(self, manifest, before, after, initial):
+        from proxy.paper_config import settings
+        with self._connect() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            active = db.execute('SELECT manifest_sha256 FROM instances JOIN default_instance USING(pair)').fetchone()
+            row = db.execute('SELECT settings FROM paper_defaults WHERE manifest=?',(manifest,)).fetchone()
+            if active != (manifest,) or (json.loads(row[0]) if row else initial) != before:
+                raise ValueError('默认实例或初始化参数已变化，请刷新后重试')
+            db.execute('INSERT OR REPLACE INTO paper_defaults VALUES(?,?)',(manifest,json.dumps(settings(after))))
 
     def migration_rows(self):
         """优先使用程序目录内的登记；旧全局库仅自动认领位于本程序目录内的配对。"""
@@ -165,7 +181,7 @@ def new_pair(pair, sdk_python, license_file, profile, listen, server_name, port,
 def summary(pair):
     config = json.loads((pair/'proxy.json').read_bytes())
     channel = config['channel']
-    return {'route_id': config['source_id'],
+    return {'local_paper': 'paper_broker' in channel['profile'], 'route_id': config['source_id'],
             'binding': (channel['profile'].get('trade_binding') or {}).get('binding_id'),
             'environment': (channel['profile'].get('trade_binding') or {}).get('account_environment'),
             'trade_unavailable': trade_mode.unavailable_reason(channel['profile']),

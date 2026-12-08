@@ -16,3 +16,7 @@ guanheng.local.json
 /strategies/strategy_v1_wtpy/online.local.json
 /strategies/strategy_v1_wtpy/.online/
 /strategies/strategy_v1_wtpy/generated/
+
+/strategies/wtpy_demos/*/online.local.json
+/strategies/wtpy_demos/*/.online/
+/strategies/wtpy_demos/*/generated/

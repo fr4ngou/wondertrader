@@ -77,7 +77,8 @@ def serve_pair(directory, public_dir, owner):
     public_status = PublicStatus(public_dir, 'qmt_proxy', configuration_sha256=configuration_digest(configuration),
                                  private_dirs=(directory,))
     with interactive_route_owner(cfg['channel']), public_status as public:
-        channel = Channel(cfg['channel'])
+        from proxy.paper_config import market_profile
+        channel = Channel(dict(cfg['channel'], profile=market_profile(cfg['channel']['profile'])))
         # 持有实际 RPC 执行池。gRPC 网络截止后，Python 业务可能仍在归档一次在途派发。
         workers = futures.ThreadPoolExecutor(max_workers=cfg['workers'])
         server = create_server(cfg, workers)

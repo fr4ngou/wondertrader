@@ -25,7 +25,8 @@ class ManagerBuildTests(unittest.TestCase):
         expected = {'launch.py', 'Start-QmtManager.cmd', 'src/QmtAdapters/manager/desktop.py',
                     'src/QmtAdapters/manager/appearance.py', 'src/QmtAdapters/manager/capabilities.py',
                     'src/QmtAdapters/manager/configuration.py', 'src/QmtAdapters/manager/onboarding.py',
-                    'src/QmtAdapters/proxy/pair.py', 'src/QmtAdapters/proxy/activity.py',
+                    'src/QmtAdapters/proxy/paper.py', 'src/QmtAdapters/proxy/paper_config.py',
+                    'src/QmtAdapters/proxy/paper_ledger.py', 'src/QmtAdapters/proxy/pair.py', 'src/QmtAdapters/proxy/activity.py',
                     'proto/qmt/proxy/v1/history.proto', 'scripts/qmt_sdk_manifest.py',
                     'connectors/qmt_shm/host/guanheng_qmt_shm/memory_runtime.py'}
         self.assertFalse(expected.difference(files))

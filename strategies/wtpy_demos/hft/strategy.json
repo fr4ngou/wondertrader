@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "hft_if",
-  "name": "IF 主力盘口策略",
+  "name": "盘口策略（在线股票 / ETF，回测 IF）",
   "engine": "hft",
   "instruments": [
     "CFFEX.IF.HOT"
@@ -13,7 +13,10 @@
     "end": "2021-01-04"
   },
   "online": {
-    "entry": "run.py"
+    "entry": "run.py",
+    "instruments": [
+      "SSE.ETF.510300"
+    ]
   },
   "parameters": {
     "expsecs": {

@@ -373,7 +373,7 @@ class Manager:
             account_id = binding.get('account_id', '')
             self.masked_account = '•••• ' + account_id[-4:] if len(account_id)>4 else ('••••' if account_id else '未绑定')
             self.account_number.configure(text=self.masked_account)
-            self.account_environment.configure(text={'live':'实盘','simulation':'仿真盘'}.get(self.config['environment'],'未绑定'))
+            self.account_environment.configure(text='本地仿真' if 'paper_broker' in self.active_profile() else {'live':'实盘','simulation':'仿真盘'}.get(self.config['environment'],'未绑定'))
             self.trade_reason.configure(text=self.config['trade_unavailable'])
             self.load_network_form()
             self.account_form = SettingsForm(self,self.locations(),self.active_profile(),account_panel=self.account_panel)
@@ -446,6 +446,8 @@ class Manager:
                                  '!disabled' if can_change and not self.busy else 'disabled'])
         self.account_form.sync_live_mode()
         environment = {None: '未绑定账户', 'simulation': '仿真盘', 'live': '实盘'}.get(self.config.get('environment'), '未知')
+        if self.config.get('local_paper'):
+            environment = '本地仿真'
         cards = (
             ('WT 客户端', f'{streams} 个活动流' if activity else '暂无活动观测', 'Good' if streams else 'Neutral'),
             ('当前监听', state.get('endpoint') or '尚未监听', 'Neutral'),
@@ -710,7 +712,11 @@ class Manager:
         output = filedialog.asksaveasfilename(parent=self.root, title='导出部署配置（隐藏资金账号）',
                     defaultextension='.json', initialfile='qmt-manager-settings.json', filetypes=[('JSON','*.json')])
         if output:
-            configuration.export_file(Path(output), self.locations(), self.active_profile())
+            profile = self.active_profile()
+            if 'paper_broker' in profile:
+                from proxy.paper_ledger import read_state
+                _, profile['paper_broker'] = read_state(self.pair, profile['paper_broker'])
+            configuration.export_file(Path(output), self.locations(), profile)
             self.notice.set('已导出部署配置。账号、证书和密钥留在本机。')
 
     def selected_cert(self):

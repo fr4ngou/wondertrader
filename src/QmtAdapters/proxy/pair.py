@@ -78,10 +78,13 @@ def main():
     mem, info = _prepare_runtime(Path(guanheng_qmt_shm_agent.__file__).parent,
         json.loads(args.sdk.read_text(encoding='utf-8-sig')), args.license.read_bytes(), roots)
     bridge = Path(__file__).resolve().parents[1]
+    from proxy.paper_config import market_profile
+    proxy_profile = profile
+    profile = market_profile(profile)
     sources = ['market.py']
     injected = ['get_trading_calendar', 'download_history_data']
     callbacks = ['init', 'after_init', 'agent_tick', 'handlebar', 'stop']
-    bindings = []
+    bindings = [proxy_profile['trade_binding']['binding_id']] if 'paper_broker' in proxy_profile else []
     if profile.get('trade_binding'):
         from guanheng_qmt_shm_agent.trading_contract import validate_trade_binding
         binding = validate_trade_binding(profile['trade_binding'], allow_simulation=True)
@@ -112,7 +115,7 @@ def main():
     write('strategy.py',script)
     write('CPYTHON-LICENSE.txt',args.license.read_bytes())
     save('client.json',client)
-    save('proxy.json',dict(channel=settings,endpoint=listen,source_id=rid,workers=8,rpc_timeout_seconds=60,
+    save('proxy.json',dict(channel=dict(settings, profile=proxy_profile),endpoint=listen,source_id=rid,workers=8,rpc_timeout_seconds=60,
         reconnect_grace=120,heartbeat_seconds=5,quote_poll_seconds=.15,trade_report_poll_seconds=.15,
         quote_retention_batches=512,quote_poll_count=128,
         max_page_tokens=256,page_ttl_seconds=300,page_size=512,

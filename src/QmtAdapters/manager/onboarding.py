@@ -12,7 +12,7 @@ from .install import model_path
 from .runtime import ProxyRuntime
 from .setup import BASE_PROFILE, new_pair, summary
 from proxy.manifest import verify_manifest
-from proxy import trade_mode
+from proxy import paper_ledger, trade_mode
 from proxy.trade_mode import unavailable_reason
 
 
@@ -82,6 +82,11 @@ class SettingsForm:
             cap.pack(fill='x')
         self.editor = CapabilityEditor(cap, manager.switch_images)
         self.editor.load(profile if profile is not None else self.original)
+        if self.account_only and 'paper_broker' in self.original:
+            self.paper_generation, active = paper_ledger.read_state(manager.pair, self.original['paper_broker'])
+            self.original = dict(self.original, paper_broker=active)
+            self.saved_paper = manager.db.paper_defaults(manager.record[3], active)
+            self.editor.load(dict(self.original, paper_broker=self.saved_paper))
         self.editor.source.configure(text='配置行情与账户能力')
         self.locked_fields = []  # 只恢复本次后台操作前可编辑的控件。
         self.write_target = None  # 确认范围由新配对路径、资金账户和账户环境共同确定。
@@ -96,6 +101,8 @@ class SettingsForm:
         self.impact.pack(anchor='w',pady=(0,6))
         self.save_button = ttk.Button(actions,style='Primary.TButton',command=manager.command('保存配置',self.submit))
         self.save_button.pack(side='left',padx=(4,0))
+        if self.account_only and 'paper_broker' in self.original:
+            manager._button(actions,'重新初始化仿真账户',self.reset_paper)
         if manager.runtime and account_panel is None:
             manager._button(actions,'取消', manager.reload)
         if profile is not None and account_panel is None:
@@ -125,7 +132,7 @@ class SettingsForm:
             self.show_choice()
 
         watched = (self.values['pair'], self.editor.account, self.editor.environment,
-                   *self.editor.market.values(), *self.editor.periods.values())
+                   self.editor.backend, *self.editor.paper_values.values(), *self.editor.market.values(), *self.editor.periods.values())
         traces = [(var,var.trace_add('write', self.update_save_hint)) for var in watched]
         def release_traces(event):
             if event.widget == self.frame:
@@ -165,8 +172,43 @@ class SettingsForm:
         self.values['qmt'].trace_add('write', self.qmt_changed)
         return cap
 
+    def reset_paper(self):
+        m = self.manager
+        runtime = m.require()
+        profile = self.editor.snapshot()
+        if not self.paper_settings_only(profile):
+            raise ValueError('重置只处理仿真账户，请先核对账户类型和行情配置')
+        if runtime.status()['state'] not in ('stopped','faulted'):
+            raise ValueError('请先停止策略和 Proxy，再重置仿真账户')
+        requested = profile['paper_broker']
+        if not messagebox.askokcancel('重新初始化仿真账户',
+                f'请确认策略已停止。将归档旧账本，按 {requested["initial_cash"]} 元重新开始，持仓和挂单清零。'
+                f'佣金万分之 {requested["commission_bps"]}，每单最低 {requested["minimum_fee"]} 元，'
+                f'股票卖出税万分之 {requested["sell_tax_bps"]}。'
+                '\nQMT Agent、客户端证书和交易写入开关沿用当前设置。',
+                parent=self.frame, default=messagebox.CANCEL):
+            return
+        generation = self.paper_generation
+        record = m.record
+        def verify_selection():
+            if m.db.default() != record or not m.db.matches(record[0],record[3]):
+                raise ValueError('默认配对已变化，请刷新后重试')
+        def work():
+            return runtime.reset_paper_account(requested, generation, verify_selection)
+        def done(archive):
+            m.reload()
+            m.notice.set('仿真账本已重置。' + (f'旧账本保存在 {archive}' if archive else '原账户尚未产生账本。'))
+        m.job('正在重置仿真账本…',work,done)
+
+    def paper_settings_only(self, profile):
+        if not self.account_only or 'paper_broker' not in self.original or 'paper_broker' not in profile:
+            return False
+        # 同时修改了行情等能力时，仍走完整的新配对流程。
+        return cfg.portable(self.initial,dict(profile,paper_broker=self.original['paper_broker'])) == cfg.portable(
+            self.initial,self.original)
+
     def generates_pair(self, profile, target):
-        if self.reuse is not None:
+        if self.reuse is not None or self.paper_settings_only(profile):
             return False
         if not self.manager.runtime or target != self.manager.pair or self.imported_private:
             return True
@@ -190,6 +232,9 @@ class SettingsForm:
                 profile = self.editor.snapshot()
                 target = Path(self.values['pair'].get().strip())
                 generate = self.generates_pair(profile,target)
+                if self.paper_settings_only(profile):
+                    text = '保存下次初始化参数'
+                    hint = '当前账本沿用创建时的资金和费率。重新初始化将建立新的空账本。'
                 if generate:
                     if not unavailable_reason(profile):
                         binding = profile['trade_binding']
@@ -237,7 +282,7 @@ class SettingsForm:
             while stack:
                 widget = stack.pop()
                 stack.extend(widget.winfo_children())
-                if isinstance(widget,(ttk.Entry,ttk.Checkbutton,ttk.Radiobutton,ttk.Button)) and widget.instate(['!disabled']):
+                if isinstance(widget,(ttk.Entry,ttk.Combobox,ttk.Checkbutton,ttk.Radiobutton,ttk.Button)) and widget.instate(['!disabled']):
                     widget.state(['disabled'])
                     self.locked_fields.append(widget)
         else:
@@ -385,9 +430,14 @@ class SettingsForm:
             raise ValueError('请选择绝对配对目录。')
         if self.reuse is not None and target != self.reuse:
             raise ValueError('请点「沿用已有配对」选择需要使用的目录。')
-        if not self.reuse and self.account_required and not self.editor.account.get().strip():
+        if not self.reuse and self.account_required and self.editor.backend.get() != '本地仿真' and not self.editor.account.get().strip():
             raise ValueError('请填写导入配置所需的股票资金账号。')
         profile = self.editor.base if self.reuse else self.editor.snapshot()
+        if self.paper_settings_only(profile):
+            m.db.save_paper_defaults(m.record[3],self.saved_paper,profile['paper_broker'],self.original['paper_broker'])
+            self.saved_paper = profile['paper_broker']
+            m.notice.set('已保存下次初始化参数，当前仿真账本继续运行。')
+            return
         before, after = cfg.portable(initial,self.original), cfg.portable(loc,profile)
         old_id = (self.original.get('trade_binding') or {}).get('account_id')
         new_id = (profile.get('trade_binding') or {}).get('account_id')

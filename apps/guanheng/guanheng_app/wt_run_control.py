@@ -181,11 +181,12 @@ def router(settings, monitor):
         result = []
         for key in (*DEMOS, 'resonance_v1'):
             try:
-                item = demo_manifest(key, mode).describe()
+                manifest = demo_manifest(key, mode)
+                item = manifest.describe()
             except (OSError, TypeError, KeyError, ValueError):
                 continue
             reason = jobs.availability(key) if mode == 'backtest' else None
-            if key == 'resonance_v1' and mode == 'online' and not (STRATEGIES/'strategy_v1_wtpy/online.local.json').is_file():
+            if mode == 'online' and not (manifest.folder/'online.local.json').is_file():
                 reason = '请先配置本机 online.local.json'
             result.append(dict(item, unavailable=reason))
         return result
@@ -223,7 +224,7 @@ def router(settings, monitor):
                     values = manifest.settings(body)
                 except ValueError as exc:
                     raise HTTPException(422, str(exc)) from exc
-                if body.strategy == 'resonance_v1' and not (manifest.folder/'online.local.json').is_file():
+                if not (manifest.folder/'online.local.json').is_file():
                     raise HTTPException(503, '请先配置本机 online.local.json')
                 python = settings.online_python or sys.executable
                 if not Path(python).is_absolute() or not Path(python).is_file() or not os.access(python, os.X_OK):

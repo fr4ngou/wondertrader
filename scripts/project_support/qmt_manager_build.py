@@ -32,7 +32,8 @@ def release_sources(root):
             raise ValueError(f'缺少发行源码 {prefix}')
         paths.extend(files)
     paths.extend(ADAPTER/'manager'/name for name in MANAGER_MODULES)
-    paths.extend((ADAPTER/'proxy/activity.py', ADAPTER/'proxy/trade_mode.py', ADAPTER/'shm/logon.py'))
+    paths.extend((ADAPTER/'proxy/activity.py', ADAPTER/'proxy/trade_mode.py', ADAPTER/'proxy/paper.py',
+                  ADAPTER/'proxy/paper_config.py', ADAPTER/'proxy/paper_ledger.py', ADAPTER/'shm/logon.py'))
     names = subprocess.check_output(['git', 'ls-files', '-z', '--', 'proto/qmt/proxy/v1',
                                      *(ADAPTER / area for area in ('proxy', 'agent', 'shm'))], cwd=root)
     paths.extend(Path(name) for name in os.fsdecode(names).split('\0')

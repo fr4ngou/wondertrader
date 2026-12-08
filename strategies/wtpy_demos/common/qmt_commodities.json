@@ -1,0 +1,66 @@
+{
+  "SSE": {
+    "ETF": {
+      "covermode": 3,
+      "pricemode": 0,
+      "category": 0,
+      "precision": 3,
+      "pricetick": 0.001,
+      "volscale": 1,
+      "trademode": 2,
+      "lotstick": 100,
+      "minlots": 100,
+      "session": "SD0930",
+      "holiday": "CHINA",
+      "name": "ETF",
+      "exchg": "SSE"
+    },
+    "STK": {
+      "covermode": 3,
+      "pricemode": 0,
+      "category": 0,
+      "precision": 2,
+      "pricetick": 0.01,
+      "volscale": 1,
+      "trademode": 2,
+      "lotstick": 100,
+      "minlots": 100,
+      "session": "SD0930",
+      "holiday": "CHINA",
+      "name": "STK",
+      "exchg": "SSE"
+    }
+  },
+  "SZSE": {
+    "ETF": {
+      "covermode": 3,
+      "pricemode": 0,
+      "category": 0,
+      "precision": 3,
+      "pricetick": 0.001,
+      "volscale": 1,
+      "trademode": 2,
+      "lotstick": 100,
+      "minlots": 100,
+      "session": "SD0930",
+      "holiday": "CHINA",
+      "name": "ETF",
+      "exchg": "SZSE"
+    },
+    "STK": {
+      "covermode": 3,
+      "pricemode": 0,
+      "category": 0,
+      "precision": 2,
+      "pricetick": 0.01,
+      "volscale": 1,
+      "trademode": 2,
+      "lotstick": 100,
+      "minlots": 100,
+      "session": "SD0930",
+      "holiday": "CHINA",
+      "name": "STK",
+      "exchg": "SZSE"
+    }
+  }
+}

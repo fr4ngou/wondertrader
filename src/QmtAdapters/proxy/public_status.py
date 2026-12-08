@@ -213,7 +213,9 @@ class ProxyStatus:
         generation, linked, running = channel.connection_status()
         link = 'ready' if linked else 'faulted' if generation or not running else 'starting'
         result = {'qmt_agent_link': link}
-        if service.trade_worker is not None:
+        if getattr(service,'paper',None) is not None:
+            result['qmt_report_source'] = 'ready' if service._reports_ready() else 'faulted'
+        elif service.trade_worker is not None:
             with service.trade_lock:
                 fresh = (linked and service.trade_observed_generation == generation and service.trade_backlog_at is None
                          and service._reports_ready())

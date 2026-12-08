@@ -1,0 +1,30 @@
+{
+  "SSE": {
+    "510300": {
+      "code": "510300",
+      "exchg": "SSE",
+      "product": "ETF",
+      "name": "510300"
+    },
+    "600000": {
+      "code": "600000",
+      "exchg": "SSE",
+      "product": "STK",
+      "name": "600000"
+    }
+  },
+  "SZSE": {
+    "159915": {
+      "code": "159915",
+      "exchg": "SZSE",
+      "product": "ETF",
+      "name": "159915"
+    },
+    "000001": {
+      "code": "000001",
+      "exchg": "SZSE",
+      "product": "STK",
+      "name": "000001"
+    }
+  }
+}

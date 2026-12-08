@@ -3,6 +3,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 
+from proxy import paper_config
 from .capabilities import MARKET, PERIODS
 from .setup import ADAPTER, BASE_PROFILE
 
@@ -28,7 +29,8 @@ def portable(locations, profile):
             market=sorted(set(MARKET).intersection(ops)),
             download=sorted(set(PERIODS).intersection(profile.get('download_periods', []))) if 'PrepareHistory' in ops else [],
             environment=binding.get('account_environment','simulation'),
-            account_required=bool(binding))
+            account_required=bool(binding) and 'paper_broker' not in profile,
+            **({'paper_broker':paper_config.settings(profile['paper_broker'])} if 'paper_broker' in profile else {}))
 
 
 def parse(raw):
@@ -37,7 +39,7 @@ def parse(raw):
         if obj.pop('rules', None) != {}:
             raise ValueError('旧配置缺少规则信息或包含证券限制，请沿用原配对或重新按账户配置。')
         obj['schema'] = SCHEMA
-    if not isinstance(obj, dict) or set(obj) != set(LABELS) | {'schema'} or obj['schema'] != SCHEMA:
+    if not isinstance(obj, dict) or set(obj) - {'paper_broker'} != set(LABELS) | {'schema'} or obj['schema'] != SCHEMA:
         raise ValueError('请选择管理器导出的部署配置 JSON。')
     for key in ('pair','qmt','model','sdk','license','listen','server'):
         if not isinstance(obj[key], str):
@@ -49,12 +51,20 @@ def parse(raw):
             raise ValueError('无效字段：'+LABELS[key])
     if type(obj['account_required']) is not bool or obj['environment'] not in ('simulation','live'):
         raise ValueError('账户配置格式无效。')
+    if 'paper_broker' in obj:
+        obj['paper_broker'] = paper_config.settings(obj['paper_broker'])
+        if obj['environment'] != 'simulation' or obj['account_required']:
+            raise ValueError('本地仿真配置不能指定券商账户')
     return obj
 
 
 def editor_profile(settings, base=None):
     """把导入值投影到可编辑草稿。脱敏的账户绑定由用户在确认前补全。"""
     profile = deepcopy(base) if base else json.loads(BASE_PROFILE.read_bytes())
+    if 'paper_broker' in settings:
+        profile['paper_broker'] = settings['paper_broker']
+    else:
+        profile.pop('paper_broker', None)
     ops = set(profile['operations']) - MARKET.keys() - {'PrepareHistory'}
     profile['operations'] = sorted(ops | set(settings['market']) | ({'PrepareHistory'} if settings['download'] else set()))
     profile['download_periods'] = settings['download']
@@ -73,6 +83,8 @@ def difference(current, updated):
                 return '是' if value else '否'
             return str(value) or '未设置'
         lines.append(f'{label}：{show(current[key])} → {show(updated[key])}')
+    if current.get('paper_broker') != updated.get('paper_broker'):
+        lines.append('本地仿真账户或费率配置发生变化。')
     return lines
 
 

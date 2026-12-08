@@ -15,13 +15,15 @@ def makeTime(date:int, time:int, secs:int):
 
 class HftStraDemo(BaseHftStrategy):
 
-    def __init__(self, name:str, code:str, expsecs:int, offset:int, freq:int=30):
+    def __init__(self, name:str, code:str, expsecs:int, offset:int, freq:int=30, *, stock_lot=None, observe_only=False):
         BaseHftStrategy.__init__(self, name)
 
         '''交易参数'''
         self.__code__ = code            #交易合约
         self.__expsecs__ = expsecs      #订单超时秒数
         self.__offset__ = offset        #指令价格偏移
+        self.__stock_lot__ = stock_lot
+        self.__observe_only__ = observe_only
         self.__freq__ = freq            #交易频率控制，指定时间内限制信号数，单位秒
 
         '''内部数据'''
@@ -65,7 +67,7 @@ class HftStraDemo(BaseHftStrategy):
             self.check_orders()
             return
 
-        if not self.__channel_ready__:
+        if not self.__channel_ready__ or self.__observe_only__:
             return
 
         self.__last_tick__ = newTick
@@ -96,6 +98,8 @@ class HftStraDemo(BaseHftStrategy):
             signal = -1
             context.stra_log_text("出现反向信号")
 
+        if self.__stock_lot__ and context.stra_get_undone(self.__code__) != 0:
+            return
         if signal != 0:
             #读取当前持仓
             curPos = context.stra_get_position(self.__code__)
@@ -110,7 +114,7 @@ class HftStraDemo(BaseHftStrategy):
                 targetPx = price + commInfo.pricetick * self.__offset__
 
                 #执行买入指令，返回所有订单的本地单号
-                ids = context.stra_buy(self.__code__, targetPx, 1, "buy")
+                ids = context.stra_buy(self.__code__, targetPx, self.__stock_lot__ or 1, "buy")
 
                 #将订单号加入到管理中
                 for localid in ids:
@@ -120,12 +124,14 @@ class HftStraDemo(BaseHftStrategy):
                 self.__last_entry_time__ = now
 
             #如果出现反向信号且当前持仓大于等于0，则卖出
-            elif signal < 0 and curPos >= 0:
+            elif signal < 0 and (curPos >= self.__stock_lot__ if self.__stock_lot__ else curPos >= 0):
+                if self.__stock_lot__ and context.stra_get_position(self.__code__, True) < self.__stock_lot__:
+                    return
                 #买入目标价格=基准价格-偏移跳数*报价单位
                 targetPx = price - commInfo.pricetick * self.__offset__
 
                 #执行卖出指令，返回所有订单的本地单号
-                ids = context.stra_sell(self.__code__, targetPx, 1, "sell")
+                ids = context.stra_sell(self.__code__, targetPx, self.__stock_lot__ or 1, "sell")
 
                 #将订单号加入到管理中
                 for localid in ids:
@@ -140,7 +146,7 @@ class HftStraDemo(BaseHftStrategy):
 
     def on_channel_ready(self, context:HftContext):
         undone = context.stra_get_undone(self.__code__)
-        if undone != 0 and len(self.__orders__.keys()) == 0:
+        if not self.__stock_lot__ and not self.__observe_only__ and undone != 0 and not self.__orders__:
             context.stra_log_text("%s存在不在管理中的未完成单%f手，全部撤销" % (self.__code__, undone))
             isBuy = (undone > 0)
             ids = context.stra_cancel_all(self.__code__, isBuy)

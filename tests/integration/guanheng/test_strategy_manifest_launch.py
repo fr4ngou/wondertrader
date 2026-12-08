@@ -22,14 +22,37 @@ def deployment(tmp_path, monkeypatch):
     demos = root/'wtpy_demos'
     for engine in ('cta', 'hft'):
         shutil.copytree(original/'wtpy_demos'/engine, demos/engine)
-    for folder in ('common','storage'):
-        (demos/folder).mkdir()
+    shutil.copytree(original/'wtpy_demos/common', demos/'common')
+    shutil.copyfile(original/'wtpy_demos/qmt_online.py', demos/'qmt_online.py')
+    (demos/'storage').mkdir()
+    # 临时原生库仅用于加载/路径检查，交易连接和引擎都是替身。
+    lib = tmp_path/"qmt-fixture.mock"
+    lib.touch()
+    pc = dict(endpoint='localhost:1', timeout_ms=100)
+    for key in ('ca_file','cert_file','key_file','client_id_file'):
+        pc[key] = key
+        (tmp_path/key).write_text(key)
+    (tmp_path/'client.json').write_text(json.dumps(pc))
+    for engine in ('cta','hft'):
+        (demos/engine/'online.local.json').write_text(json.dumps(dict(
+            client=str(tmp_path/'client.json'), binding_id='mock', sdk_library=str(lib),
+            parser_library=str(lib), trader_library=str(lib), stubs=str(tmp_path),
+            holidays=str(demos/'common/holidays.json'))))
     shutil.copyfile(original/'backtest_paths.py', root/'backtest_paths.py')
     monkeypatch.setattr(control, 'STRATEGIES', root)
     # 替身模块只放入本测试创建的子进程 Python 路径。
     fake = tmp_path/'fake'
     fake.mkdir()
+    (fake/'sitecustomize.py').write_text(
+        "import ctypes\noriginal=ctypes.CDLL\nctypes.CDLL=lambda name,*a,**k: object() if str(name).endswith('.mock') else original(name,*a,**k)\n"
+    )
     (fake/'numpy.py').touch()
+    for pkg in ('sdk', 'history'):
+        (fake/pkg).mkdir()
+        (fake/pkg/'__init__.py').touch()
+    (fake/'sdk/python_client.py').write_text('class Client:\n def __init__(self,p): pass\n def close(self): pass\n')
+    (fake/'history/bars.py').write_text('from datetime import timezone\nSHANGHAI=timezone.utc\nclass HistorySource:\n def __init__(self,c): pass\n')
+    (fake/'history/wtpy_loader.py').write_text('class QmtHistoryLoader:\n def __init__(self,*a,**kw): pass\n')
     (fake/'wtpy.py').write_text("""
 import json, os
 from pathlib import Path
@@ -43,12 +66,17 @@ class EngineType:
     ET_CTA, ET_HFT = 'cta', 'hft'
 class WtEngine:
     def __init__(self, engine, **kw): self.kw = kw
-    def init(self,*args): pass
+    def init(self,*args):
+        if str(args[1]).endswith('wt.json'):
+            assert Path(self.kw['logCfg']) == Path('logcfg.yaml')
+            assert Path(self.kw['logCfg']).is_file()
+            self.config = json.loads(Path(args[1]).read_bytes())
+    def set_extended_data_loader(self,loader): self.loader = True
     def configBacktest(self, start, end): self.dates = [start, end]
     def commitConfig(self): pass
     def record(self, strategy, **options):
         self.strategy = strategy
-        Path(os.environ['MOCK_CAPTURE']).write_text(json.dumps(dict(attributes=vars(strategy),options=options)))
+        Path(os.environ['MOCK_CAPTURE']).write_text(json.dumps(dict(attributes=vars(strategy),options=options,config=getattr(self,"config",None),loader=getattr(self,"loader",False))))
     set_hft_strategy = set_cta_strategy = add_cta_strategy = add_hft_strategy = record
     def run(self, *_): raise SystemExit(0)
     def run_backtest(self):
@@ -101,10 +129,10 @@ def test_defaults_custom_entry_and_effective_parameters(deployment, tmp_path, mo
     archive, = (tmp_path/'archive'/key).glob('*/run-settings.json')
     assert json.loads(archive.read_bytes())['parameters'][param] == value
     capture = tmp_path/'capture.json'
-    def check_capture(edited):
+    def check_capture(edited, code="TEST.CODE"):
         seen = json.loads(capture.read_bytes())
         assert any(k == '__'+param+'__' and v == edited for k,v in seen['attributes'].items())
-        assert any(k.endswith('__code__') and v == 'TEST.CODE' for k,v in seen['attributes'].items())
+        assert any(k.endswith('__code__') and v == code for k,v in seen['attributes'].items())
         return seen
     if engine == 'cta':
         assert check_capture(value)['options'] == dict(slippage=3,isRatioSlp=True)
@@ -134,7 +162,8 @@ def test_defaults_custom_entry_and_effective_parameters(deployment, tmp_path, mo
         return {}
     monkeypatch.setattr(NativeWtMonitor, '_post', mock_post)
     route = '/v1/ui/strategy-control'
-    online = dict(options,group_id='mock-sim',action='start')
+    online = dict(options,group_id='mock-sim',action='start', instruments=['SSE.STK.600000'])
+    assert control.demo_manifest(key, 'online').describe()['instruments'] == ['SSE.ETF.510300']
     assert client.post(route,json=dict(online,group_id='unknown')).status_code == 403
     assert client.post(route,json=dict(online,parameters={'unknown':1})).status_code == 422
     assert client.post(route,json=dict(online,parameters={param:True})).status_code == 422
@@ -152,7 +181,16 @@ def test_defaults_custom_entry_and_effective_parameters(deployment, tmp_path, mo
     response = client.post(route,json=online)
     assert response.status_code == 200, response.text
     assert mutations == ['addgrp','cfgmon','startgrp']
-    check_capture(value)
+    seen = check_capture(value, 'SSE.STK.600000')
+    assert seen['config']['parsers'][0]['module'] == 'ParserQmtProxy'
+    trader, = seen['config']['traders']
+    assert trader['module'] == 'TraderQmtProxy' and trader['writes_enabled'] is False
+    assert trader['binding_id'] == 'mock' and seen['loader'] == (engine == 'cta')
+    if engine == 'hft':
+        assert seen['options']['trader'] == trader['id']
+        assert seen['attributes']['__observe_only__'] and seen['attributes']['__stock_lot__'] == 100
+    else:
+        assert seen['config']['executers'] == []
     watch = watches['mock-sim']
     assert NativeWtMonitor._registered_settings(groups['mock-sim'], watch)['parameters'][param] == value
     assert watch['path'] == sys.executable
@@ -162,8 +200,16 @@ def test_defaults_custom_entry_and_effective_parameters(deployment, tmp_path, mo
     updated = dict(online,parameters={param:value+1})
     assert client.post(route,json=updated).status_code == 409
     assert client.post(route,json=dict(group_id='mock-sim',action='stop')).status_code == 200
+    private = folder/'online.local.json'
+    private.write_text(json.dumps(dict(json.loads(private.read_bytes()), enable_execution=True)))
     assert client.post(route,json=updated).status_code == 200
-    check_capture(value+1)
+    seen = check_capture(value+1, 'SSE.STK.600000')
+    assert seen['config']['traders'][0]['writes_enabled']
+    if engine == 'cta':
+        executor, = seen['config']['executers']
+        assert executor['trader'] == 'qmt' and executor['policy']['default']['lots'] == 100
+    else:
+        assert not seen['attributes']['__observe_only__']
 
 
 def test_eight_etf_settings_and_private_deployment(tmp_path, monkeypatch):
@@ -193,3 +239,50 @@ def test_eight_etf_settings_and_private_deployment(tmp_path, monkeypatch):
         (target/'online.local.json').write_text('{}')
         assert client.post(route,json=request).status_code == 200
         assert groups[0]['entry']=='run.py' and groups[0]['parameters']['capital']==750000
+
+
+@pytest.mark.parametrize('code', ['SSE.STK.600000', 'SZSE.ETF.159915'])
+def test_hft_cash_orders_use_sellable_position_and_own_orders(monkeypatch, code):
+    import importlib.util
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    module_path = control.STRATEGIES/'wtpy_demos/hft/HftStraDemo.py'
+    spec = importlib.util.spec_from_file_location('hft_demo_for_test', module_path)
+    module = importlib.util.module_from_spec(spec)
+    class StrategyBase:
+        def __init__(self, name):
+            self.name = name
+    monkeypatch.setitem(sys.modules, 'wtpy', SimpleNamespace(BaseHftStrategy=StrategyBase, HftContext=object))
+    spec.loader.exec_module(module)
+    ctx = Mock()
+    ctx.stra_get_comminfo.return_value = SimpleNamespace(pricetick=.01)
+    ctx.stra_get_date.return_value = 20261208
+    ctx.stra_get_time.return_value = 1000
+    ctx.stra_get_secs.return_value = 0
+    ctx.stra_buy.return_value = [1]
+    ctx.stra_sell.return_value = [2]
+    position = [0, 0]
+    ctx.stra_get_position.side_effect = lambda _, valid=False: position[int(valid)]
+    tick = dict(price=10, ask_qty_0=10, bid_qty_0=10, ask_price_0=10.02, bid_price_0=10)
+    strategy = module.HftStraDemo('demo', code, 5, 0, freq=0, stock_lot=100)
+    strategy.on_init(ctx)
+    ctx.stra_get_undone.return_value = 100
+    strategy.on_channel_ready(ctx)
+    strategy.on_tick(ctx, code, tick)
+    ctx.stra_cancel_all.assert_not_called()
+    ctx.stra_buy.assert_not_called()
+    ctx.stra_get_undone.return_value = 0
+    down = dict(tick, ask_price_0=10, bid_price_0=9.98)
+    strategy.on_tick(ctx, code, down)
+    ctx.stra_sell.assert_not_called()
+    strategy.on_tick(ctx, code, tick)
+    ctx.stra_buy.assert_called_once_with(code, 10, 100, 'buy')
+    strategy.on_order(ctx, 1, code, True, 100, 0, 10, False, 'buy')
+    position[:] = [100, 0]
+    ctx.stra_get_secs.return_value = 1000
+    strategy.on_tick(ctx, code, down)
+    ctx.stra_sell.assert_not_called()
+    position[1] = 100
+    strategy.on_tick(ctx, code, down)
+    ctx.stra_sell.assert_called_once_with(code, 10, 100, 'sell')

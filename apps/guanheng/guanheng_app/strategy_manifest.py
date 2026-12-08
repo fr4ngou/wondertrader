@@ -51,6 +51,7 @@ class Manifest:
             raise ValueError('清单中的 Python 入口无效')
         self.entry = candidate
         self.mode = mode
+        self.instruments = section.get('instruments', spec['instruments'])
         if mode == 'backtest':
             if date.fromisoformat(section['end']) < date.fromisoformat(section['start']):
                 raise ValueError('清单回测日期无效')
@@ -65,17 +66,17 @@ class Manifest:
 
     def describe(self):
         return dict(id=self.data['id'], name=self.data['name'], engine=self.data['engine'],
-                    entry=self.entry.as_posix(), instruments=self.data['instruments'],
+                    entry=self.entry.as_posix(), instruments=self.instruments,
                     fixed_instruments=self.data.get('fixed_instruments', False),
                     benchmarks=self.data['benchmarks'], parameters=self.fields,
                     **{k: v for k, v in self.data[self.mode].items() if k in ('start', 'end')})
 
     def settings(self, overrides):
-        instruments = self.data['instruments'] if overrides.instruments is None else overrides.instruments
+        instruments = self.instruments if overrides.instruments is None else overrides.instruments
         benchmarks = self.data['benchmarks'] if overrides.benchmarks is None else overrides.benchmarks
-        if self.data.get('fixed_instruments') and instruments != self.data['instruments']:
+        if self.data.get('fixed_instruments') and instruments != self.instruments:
             raise ValueError('该策略的八只 ETF 对应固定模型角色')
-        if len(instruments) != len(self.data['instruments']) or not all(isinstance(s, str) and s and s.strip() == s
+        if len(instruments) != len(self.instruments) or not all(isinstance(s, str) and s and s.strip() == s
                                             for s in [*instruments, *benchmarks]):
             raise ValueError('交易标的数量与清单不符或代码为空')
         if overrides.parameters.keys() - self.fields.keys():

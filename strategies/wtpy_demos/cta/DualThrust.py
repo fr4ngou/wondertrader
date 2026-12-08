@@ -4,7 +4,7 @@ import numpy as np
 
 class StraDualThrust(BaseCtaStrategy):
     
-    def __init__(self, name:str, code:str, barCnt:int, period:str, days:int, k1:float, k2:float, isForStk:bool = False):
+    def __init__(self, name:str, code:str, barCnt:int, period:str, days:int, k1:float, k2:float, isForStk:bool = False, lot:int = 100):
         BaseCtaStrategy.__init__(self, name)
 
         self.__days__ = days
@@ -16,6 +16,7 @@ class StraDualThrust(BaseCtaStrategy):
         self.__code__ = code
 
         self.__is_stk__ = isForStk
+        self.__lot__ = lot
 
     def on_init(self, context:CtaContext):
         code = self.__code__    #品种代码
@@ -40,7 +41,7 @@ class StraDualThrust(BaseCtaStrategy):
 
         trdUnit = 1
         if self.__is_stk__:
-            trdUnit = 100
+            trdUnit = self.__lot__
 
         #读取最近50条1分钟线(dataframe对象)
         np_bars = context.stra_get_bars(code, self.__period__, self.__bar_cnt__, isMain = True)

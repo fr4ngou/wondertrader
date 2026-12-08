@@ -54,6 +54,10 @@ def encode(value):
 
 class TradeServices:
     def init_trades(self, pair_dir):
+        self.paper_fault = False
+        self.paper = None
+        self.paper_symbols = frozenset()
+        self.paper_expiry = float('inf')
         self.trade_profile = self.cfg['channel']['profile']
         self.trade_binding = self.trade_profile.get('trade_binding') or {}
         self.trade_lock = threading.RLock()
@@ -118,9 +122,62 @@ class TradeServices:
         saved = self.trade_db.execute('SELECT epoch,sequence FROM checkpoints WHERE binding=?',
                                       (self.trade_binding['binding_id'],)).fetchone()
         self.trade_checkpoint = tuple(saved) if saved else ('', 0)
+        if 'paper_broker' in self.trade_profile:
+            from proxy.paper import PaperBroker
+            from proxy.paper_config import market_profile
+            market_profile(self.trade_profile)
+            with self.trade_updates, self.trade_db:
+                self.paper = PaperBroker(self.trade_db, self.trade_profile,
+                                        lambda event: self._append(self.trade_binding['binding_id'], event))
+                self.paper_started_ms = now_ms()
+                self.paper.expire(self.paper_started_ms)
+            self._paper_changed()
+            return
         if 'PollTradeReports' in self.trade_profile['operations']:
             self.trade_worker = threading.Thread(target=self._collect, name='qmt-trade-reports', daemon=True)
             self.trade_worker.start()
+
+    def _paper_changed(self):
+        # 挂单是内部行情消费者。只修改自己的标的集合，外部订阅的租约与游标独立。
+        from datetime import datetime
+        from proxy.paper import SHANGHAI
+        with self.trade_updates:
+            rows = self.paper.open_orders()
+            symbols = frozenset(row['symbol'] for row in rows)
+            self.paper_expiry = min((datetime.strptime(str(row['day']), '%Y%m%d').replace(
+                tzinfo=SHANGHAI,hour=15).timestamp() for row in rows), default=float('inf'))
+            if symbols != self.paper_symbols:
+                for symbol in self.paper_symbols - symbols:
+                    self.paper.last_tick.pop(symbol,None)
+                with self.lock:
+                    self.paper_symbols = symbols
+                    self.poll_revision += 1
+                    self.lock.notify_all()
+            self.trade_updates.notify_all()
+
+    def expire_paper(self):
+        with self.trade_updates:
+            if self.trade_stop.is_set():
+                return
+            with self.trade_db:
+                self.paper.expire(now_ms())
+            self._paper_changed()
+
+    def match_paper(self, ticks):
+        with self.trade_updates:
+            if self.trade_stop.is_set() or self.paper_fault:
+                return
+            try:
+                with self.trade_db:
+                    stamp = now_ms()
+                    for tick in ticks:
+                        if tick.time_ms > self.paper_started_ms and tick.instrument.stock_code in self.paper_symbols:
+                            self.paper.tick(tick, stamp)
+                self._paper_changed()
+            except Exception:
+                self.paper_fault = True
+                self.trade_updates.notify_all()
+                logging.exception('Paper broker suspended matching; restart after checking ledger and calendar')
 
     def close_trades(self):
         with self.trade_updates:
@@ -152,7 +209,20 @@ class TradeServices:
             args = {'binding_id': req.binding_id}
             if op == 'ListOrders':
                 args['pending'] = self._unresolved(req.binding_id)
-            data = self.channel.call(op, args, self.deadline(ctx))
+            if self.paper:
+                with self.trade_lock:
+                    if time.time() >= self.paper_expiry:
+                        self.expire_paper()
+                    data = self.paper.query(op, now_ms())
+                    marks = self.paper.marks() if op == 'GetAccount' else {}
+                if marks:
+                    try:
+                        snapshot = self.channel.call('GetSnapshot', {'codes': sorted(marks)}, self.deadline(ctx))
+                        self.paper.mark_account(data, marks, snapshot['ticks'])
+                    except SourceError:
+                        pass  # 保留本次账户读取时可核实的最近成交估值。
+            else:
+                data = self.channel.call(op, args, self.deadline(ctx))
             if args.get('pending'):
                 checked = set(data.get('reconciled', ()))
                 check(checked <= {r['id'] for r in args['pending']}, 'DATA_LOSS')
@@ -258,6 +328,27 @@ class TradeServices:
         payload = dict(command=command, expires_ms=req.expires_at_ms, binding_id=binding, client_tag=tag)
         encoded = encode(payload)
         owner = principal['client_id']
+        if self.paper and op == 'PlaceLimitOrder' and now_ms() < req.expires_at_ms:
+            with self.trade_lock:
+                needs_reference = self._record(key) is None
+                if needs_reference:
+                    self.authorize(principal, binding, op)
+                    check(trade_mode.enabled(self.trade_db,self.cfg['source_id']), 'PERMISSION_DENIED')
+            if needs_reference:
+                # 源查询在事务外执行，下面持锁重新核验命令身份、权限和截止时间。
+                symbol = command['symbol']
+                deadline = min(self.deadline(ctx), time.monotonic()+(req.expires_at_ms-now_ms())/1000)
+                ref = self.channel.call('GetInstrument', {'stock_code':symbol}, deadline)
+                check(ref.get('instrument',{}).get('stock_code') == symbol and ref.get('is_trading') is not False,
+                      'FAILED_PRECONDITION')
+                price = Decimal(command['limit_price'])
+                check(price <= 1000000 and price.as_tuple().exponent >= -3)
+                step = Decimal(str(ref.get('price_tick',0)))
+                check(step.is_finite() and step >= Decimal('0.001') and price % step == 0)
+                day, local = self.paper.day(now_ms())
+                check(day == int(local.strftime('%Y%m%d')), 'FAILED_PRECONDITION')
+                days = self.channel.call('GetTradingDays',dict(exchange=symbol[-2:],first_day=day,last_day=day),deadline)
+                check(days.get('days') == [day], 'FAILED_PRECONDITION')
         with self.trade_lock, self.trade_db:
             self.trade_db.execute('BEGIN IMMEDIATE')
             record = self._record(key)
@@ -294,7 +385,18 @@ class TradeServices:
             self.trade_db.execute('INSERT INTO commands(binding,id,owner,operation,payload,stamp,phase,reason) '
                                   'VALUES(?,?,?,?,?,?,?,?)', (binding,key.command_id,owner,op,encoded,stamp,
                                                              3 if expired else 2,'deadline_expired' if expired else None))
-        if not expired:
+            if self.paper and not expired:
+                self.paper.expire(stamp)
+                try:
+                    signal = self.paper.dispatch(command,stamp)
+                    phase, reason = 4, None
+                except SourceError as exc:
+                    phase, reason, signal = 3, exc.code, None
+                self.trade_db.execute('UPDATE commands SET phase=?, reason=?, signal=? WHERE binding=? AND id=?',
+                                      (phase,reason,signal,binding,key.command_id))
+        if self.paper:
+            self._paper_changed()
+        elif not expired:
             until = min(self.deadline(ctx), time.monotonic() + (req.expires_at_ms-now_ms())/1000)
             try:
                 reply = self.channel.call(op, payload, until)
@@ -319,6 +421,8 @@ class TradeServices:
 
     def _reports_ready(self):
         # 心跳反映 Agent 已成功交付到来源尾部。有效期使用实例原有的 RPC 超时预算。
+        if self.paper is not None:
+            return not (self.trade_stop.is_set() or self.paper_fault)
         return self.trade_observed is not None and time.monotonic()-self.trade_observed <= self.cfg['rpc_timeout_seconds']
 
     def _append(self, binding, event):

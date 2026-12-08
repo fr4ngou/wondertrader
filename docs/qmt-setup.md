@@ -107,7 +107,7 @@ python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <协�
 
 ## 原版策略示例
 
-[CTA 和 HFT 实盘引擎与回测示例](../strategies/wtpy_demos/README.md)各自共用一份策略。在线默认使用 WT 本地模拟柜台，回测样本随示例提供。
+[CTA 和 HFT 实盘引擎与回测示例](../strategies/wtpy_demos/README.md)各自共用一份策略。在线从本机部署配置接入 QMT Proxy，回测样本随示例提供。
 
 ### 观衡的自选与市场观察
 
@@ -132,6 +132,7 @@ Web 重启后，访问 `/v1/ui/market-observation/catalog` 核对指标目录，
 ## 验证入口
 
 ```text
+python -B -m pytest -q tests/integration/qmt_cpp_adapters/test_paper_broker.py
 python -B -m unittest discover -s tests/integration/qmt_cpp_adapters/mock_qmt -p test_contract.py
 python -B -m unittest discover -s tests/integration/guanheng -p test_native_wt_monitor.py
 python -B -m unittest discover -s tests/tools -p test_qmt_manager_build.py
@@ -180,6 +181,14 @@ python -B tests/integration/qmt_cpp_adapters/wtpy_cta_trader.py --library "$runt
 
 CTA 和 HFT 的 `strategy.json` 与策略入口同目录。声明 `backtest` 或 `online` 才提供相应模式，`entry` 省略时分别使用 `runBT.py` 或 `run.py`。参数类型可从默认值推断，显式 `type` 优先。页面修改只对本次运行生效。两个示例各接收一个交易标的；基准列表随启动参数保存，供业绩对比使用。回测还会把生效设置写入结果目录的 `run-settings.json`。
 
-在线启动需要本机 WtMonSvr 和允许控制的绑定组。新登记使用启动观衡的 Python，工作目录为策略目录。选择策略并确认后才写入 WatchDog。运行中的组不能切换参数，未由观衡创建的同名登记会保留。示例的在线配置使用 ParserUDP 和 TraderMocker。
+在线启动需要本机 WtMonSvr 和允许控制的绑定组。新登记使用启动观衡的 Python，工作目录为策略目录。选择策略并确认后才写入 WatchDog。运行中的组不能切换参数，未由观衡创建的同名登记会保留。CTA 和 HFT 示例都需要在对应策略目录配置 online.local.json，默认只读。
 
 八 ETF 的回测与在线启动也使用策略清单。它固定八个交易标的，可以调整策略资金和每笔预留费用。在线入口使用 QMT 插件，首次部署先按[八 ETF 策略说明](../strategies/strategy_v1_wtpy/README.md)准备私有配置。观衡与 wtpy 分开安装时，可在观衡配置中的 `online_python` 指定 WatchDog 使用的解释器。
+
+## 本地仿真券商
+
+管理器的「账户与能力」可选择「本地仿真」。此配对使用虚拟资金账户 `paper-stock`，初始资金以人民币元填写，佣金和股票卖出税率以万分比填写。每笔委托的最低佣金只收一次，部分成交按累计成交额计费。交易开关和客户端证书授权沿用 Proxy 的管理方式。QMT 中的模型只提供行情、历史和证券资料。WT Trader 使用此配对的客户端凭据及绑定名 `paper-stock`。
+
+新配对初始只读。重新启动沿用 SQLite 中的现金、持仓、未完成委托和回报游标。重置时先停 WT 策略和 Proxy，在「账户与能力」核对资金和费率，点「重新初始化仿真账户」。管理器在原配对内归档旧账本到 `.manager/paper-*.sqlite3`，按页面上确认的参数启用空账本。QMT Agent 可以继续运行。重新启动 Proxy 和 WT 即可沿用原连接地址、证书、账户绑定及读写开关。旧回报游标已失效。若现有 WT Trader 提示 `QMT report gap; restart WT`，它已自动清除旧游标，再启动一次 WT 即可从新账本核对资金和持仓。在已有仿真配对中点「保存下次初始化参数」只保存草稿，当前账本的资金、费率和持仓均沿用原值。
+
+撮合范围为沪深主板 A 股和沪深 ETF 的人民币限价单。下单先用 QMT 核验证券、最小价位和交易日；配对内的沪深日历须覆盖运行日期。采用上海时间，只在连续竞价时段受理新单、以新到的对手盘口撮合。价格优先，同价按受理顺序，可部分成交。买单冻结限价本金及费用，卖单冻结可卖份额。默认 T+1，可在设置中指定适用 T+0 的 ETF。剩余当日委托收盘撤销，停机跨日由下次启动补做。行情断开期间保持挂单，恢复后从新报价继续。成交价格受可见盘口深度约束，不模拟交易所队列、集合竞价及涨跌停排队。持仓估值优先使用查询时可取得的行情快照，行情不可用时沿用最近成交估值。

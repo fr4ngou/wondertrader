@@ -131,6 +131,7 @@ class MarketServices:
 
     def union(self, key=None, replacement=None):
         sets = [v.symbols for k,v in self.subscriptions.items() if k != key]
+        sets.append(getattr(self, 'paper_symbols', frozenset()))
         if replacement:
             sets.append(replacement)
         return frozenset().union(*sets)
@@ -235,6 +236,8 @@ class MarketServices:
                     next_poll = time.monotonic() + cadence.reset()
 
     def poll_quotes(self):
+        if getattr(self, 'paper_symbols', ()) and time.time() >= self.paper_expiry:
+            self.expire_paper()
         with self.lock:
             now = time.monotonic()
             for key, state in list(self.subscriptions.items()):
@@ -257,6 +260,8 @@ class MarketServices:
                 continue
             active = True
             ticks = _source_quotes({'ticks': rows}, market.TickBatch).ticks
+            if getattr(self, 'paper_symbols', ()):
+                self.match_paper(ticks)
             with self.lock:
                 for state in self.subscriptions.values():
                     batch = [t for t in ticks if t.instrument.stock_code in state.symbols]
