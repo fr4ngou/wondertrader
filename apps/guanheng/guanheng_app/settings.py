@@ -5,11 +5,16 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
 
 class SettingsFileError(ValueError):
     """可以在启动终端直接显示的配置文件错误。"""
+
+
+def default_strategy_root():
+    """源码运行使用工程的策略目录，独立部署可以显式指定。"""
+    return str(Path(__file__).resolve().parents[3] / "strategies")
 
 
 def default_backtest_root():
@@ -69,6 +74,8 @@ class ConsoleSettings(BaseModel):
     account_source: Literal['wt_strategy','wt_account_publication','qmt_proxy'] = 'wt_strategy'
     # 当次 Observer 启动的账户快照文件绝对路径。
     qmt_account_snapshot_file: str = ''
+    # CTA、HFT 和八 ETF 启动清单及脚本所在的策略根目录，Web 启动时读取。
+    strategy_root: str = Field(default_factory=default_strategy_root)
     # wtpy 单独安装时填写其解释器绝对路径，留空使用启动观衡的 Python。
     backtest_python: str = ""
     # 在线 WatchDog 策略解释器，未指定时使用观衡当前 Python。
@@ -82,6 +89,13 @@ class ConsoleSettings(BaseModel):
     observation_root: str = ""
     # 证券目录是部署时发布的只读制品；名称、拼音和规范证券身份在同一制品中闭合。
     security_catalog_file: str = ""
+
+    @field_validator("strategy_root")
+    @classmethod
+    def validate_strategy_root(cls, value: str) -> str:
+        if not Path(value).is_absolute():
+            raise ValueError("strategy_root 须为绝对路径")
+        return value
 
     @property
     def uses_qmt_market(self):

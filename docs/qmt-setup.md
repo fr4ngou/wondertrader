@@ -108,6 +108,20 @@ python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <协�
 
 策略页显示 WtMonSvr 策略组登记和原版策略成交发布。交易记录页同时展示券商账户委托、成交和原版策略成交，两处保留各自来源。工程中的 CTA、HFT 和八 ETF 回测默认写入 `build/backtests/<策略名>/<运行编号>/`，成功后才出现在观衡回测页。观衡直接读取 WT 的原始 CSV，也可读取已有的归档。要更换公共根目录，在启动回测和观衡的环境中设置同一个绝对路径 `GUANHENG_BACKTEST_ARCHIVE_ROOT`。单独运行原版 wtpy 时，也可将观衡指向已有的 `outputs_bt` 目录。
 
+### 独立运行目录的配置
+
+如果观衡从工程之外的安装目录或构建目录启动，用 `--config` 指定私有的 `guanheng.local.json`。填写各页面所需的绝对路径。升级已有部署时继续使用原数据和配置路径。
+
+| 配置字段 | 用途 |
+| --- | --- |
+| `security_catalog_file` | 证券搜索目录文件，按下文生成或沿用上次发布的文件。缺失时按代码、简称或拼音搜索会返回 503。 |
+| `observation_root` | 市场观察采集程序发布的目录。必须先完成目录初始化，已有数据可直接沿用。 |
+| `backtest_archive_root` | 报告读取和页面新建回测共用的目录。沿用既有归档时填原目录，全新部署可先创建空目录。 |
+| `strategy_root` | 包含 `strategy_v1_wtpy`、`wtpy_demos` 和 `backtest_paths.py` 的目录，例如 `D:/wondertrader/strategies`。从源码启动可省略。 |
+| `strategy_registrations` | 已登记策略的 `strategy_id`、`strategy_version` 和 `display_name` 列表。WT 停止时仍可展示登记项。在线运行和持仓仍以 WT 的发布为准。 |
+
+重启观衡后，先搜索一只证券并查看快照和日线，再打开市场观察图表、策略列表和一份既有回测报告。策略清单与实际启停分开验证，后者仍需要正确配置的 WtMonSvr。
+
 ## 原版策略示例
 
 [CTA 和 HFT 实盘引擎与回测示例](../strategies/wtpy_demos/README.md)各自共用一份策略。在线从本机部署配置接入 QMT Proxy，回测样本随示例提供。

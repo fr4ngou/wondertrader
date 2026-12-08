@@ -22,12 +22,14 @@ from .ui_origin import require_ui_origin
 from .qmt_market import protocol_directory
 
 
-STRATEGIES = Path(__file__).resolve().parents[3] / 'strategies'
 DEMOS = {'dual_thrust_etf': 'cta', 'hft_if': 'hft'}
 
 
-def demo_manifest(strategy, mode):
-    folder = STRATEGIES/'strategy_v1_wtpy' if strategy == 'resonance_v1' else STRATEGIES/'wtpy_demos'/DEMOS[strategy]
+def demo_manifest(strategy_root, strategy, mode):
+    if strategy == 'resonance_v1':
+        folder = strategy_root/'strategy_v1_wtpy'
+    else:
+        folder = strategy_root/'wtpy_demos'/DEMOS[strategy]
     return Manifest(folder, strategy, mode)
 
 
@@ -62,6 +64,7 @@ def save(path, value):
 class BacktestJobs:
     def __init__(self, settings):
         self.settings = settings
+        self.strategy_root = Path(settings.strategy_root)
         self.stubs = protocol_directory(settings.qmt_market_pair_dir, settings.qmt_client_stubs)
         self.python = settings.backtest_python or sys.executable
         self.root = Path(settings.backtest_archive_root).resolve() if settings.backtest_archive_root else None
@@ -77,9 +80,9 @@ class BacktestJobs:
         if not self.settings.backtest_python and find_spec('wtpy') is None:
             return '观衡当前 Python 环境未安装 wtpy。可安装 wtpy，或在观衡配置文件中指定 backtest_python'
         try:
-            demo_manifest(name, 'backtest')
+            demo_manifest(self.strategy_root, name, 'backtest')
         except (ValueError, OSError, KeyError, TypeError):
-            return '请检查策略清单和回测入口'
+            return '请检查 strategy_root 下的策略清单和回测入口'
         if name == 'resonance_v1' and (not Path(self.settings.qmt_market_client_config).is_file()
                 or self.stubs is None or not self.stubs.is_dir()):
             return '请配置 QMT 历史客户端和协议桩'
@@ -117,7 +120,7 @@ class BacktestJobs:
             reason = self.availability(body.strategy)
             if reason:
                 raise HTTPException(503, reason)
-            manifest = demo_manifest(body.strategy, 'backtest')
+            manifest = demo_manifest(self.strategy_root, body.strategy, 'backtest')
             try:
                 values = manifest.settings(body)
             except ValueError as exc:
@@ -137,17 +140,16 @@ class BacktestJobs:
                 if body.strategy in DEMOS:
                     # 两次并发回测各自拥有 WT 的相对路径配置、缓存和日志。
                     demos = directory/'work'/'wtpy_demos'
-                    shutil.copytree(STRATEGIES/'wtpy_demos/common', demos/'common')
-                    shutil.copytree(STRATEGIES/'wtpy_demos/storage', demos/'storage')
+                    shutil.copytree(self.strategy_root/'wtpy_demos/common', demos/'common')
+                    shutil.copytree(self.strategy_root/'wtpy_demos/storage', demos/'storage')
                     demo = DEMOS[body.strategy]
-                    source = STRATEGIES/'wtpy_demos'/demo
                     (demos/demo).mkdir()
                     strategy_file = 'DualThrust.py' if demo == 'cta' else 'HftStraDemo.py'
                     for filename in (manifest.entry, 'configbt.yaml', 'strategy.py', strategy_file, 'strategy.json'):
                         destination = demos/demo/filename
                         destination.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(source/filename, destination)
-                    shutil.copyfile(STRATEGIES/'backtest_paths.py', demos.parent/'backtest_paths.py')
+                        shutil.copyfile(manifest.folder/filename, destination)
+                    shutil.copyfile(self.strategy_root/'backtest_paths.py', demos.parent/'backtest_paths.py')
                     script = demos/demo/manifest.entry
                 else:
                     script = manifest.folder/manifest.entry
@@ -181,7 +183,7 @@ def router(settings, monitor):
         result = []
         for key in (*DEMOS, 'resonance_v1'):
             try:
-                manifest = demo_manifest(key, mode)
+                manifest = demo_manifest(jobs.strategy_root, key, mode)
                 item = manifest.describe()
             except (OSError, TypeError, KeyError, ValueError):
                 continue
@@ -219,7 +221,7 @@ def router(settings, monitor):
             if body.strategy:
                 if body.action != 'start':
                     raise HTTPException(422, '停止操作只需指定组名')
-                manifest = demo_manifest(body.strategy, 'online')
+                manifest = demo_manifest(jobs.strategy_root, body.strategy, 'online')
                 try:
                     values = manifest.settings(body)
                 except ValueError as exc:

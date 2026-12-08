@@ -12,12 +12,12 @@ from fastapi.testclient import TestClient
 from guanheng_app import wt_run_control as control
 from guanheng_app.app import create_app
 from guanheng_app.native_wt_monitor import NativeWtMonitor
-from guanheng_app.settings import ConsoleSettings
+from guanheng_app.settings import ConsoleSettings, SettingsFileError
 
 
 @pytest.fixture
 def deployment(tmp_path, monkeypatch):
-    original = control.STRATEGIES
+    original = Path(ConsoleSettings().strategy_root)
     root = tmp_path/'strategies'
     demos = root/'wtpy_demos'
     for engine in ('cta', 'hft'):
@@ -39,7 +39,6 @@ def deployment(tmp_path, monkeypatch):
             parser_library=str(lib), trader_library=str(lib), stubs=str(tmp_path),
             holidays=str(demos/'common/holidays.json'))))
     shutil.copyfile(original/'backtest_paths.py', root/'backtest_paths.py')
-    monkeypatch.setattr(control, 'STRATEGIES', root)
     # 替身模块只放入本测试创建的子进程 Python 路径。
     fake = tmp_path/'fake'
     fake.mkdir()
@@ -91,8 +90,11 @@ WtBtEngine = WtEngine
     config = tmp_path/'monitor.json'
     config.write_text(json.dumps(dict(endpoint='http://localhost:1', loginid='mock', password='mock',
                                       group_id='mock-sim', allow_group_control=True)))
-    settings = ConsoleSettings(native_wt_monitor_config=str(config), backtest_python=sys.executable,
-                               backtest_archive_root=str(tmp_path/'archive'))
+    deployment_config = tmp_path/'guanheng.local.json'
+    deployment_config.write_text(json.dumps(dict(
+        strategy_root=str(root), native_wt_monitor_config=str(config),
+        backtest_python=sys.executable, backtest_archive_root=str(tmp_path/'archive'))))
+    settings = ConsoleSettings.load(deployment_config)
     with TestClient(create_app(settings), base_url='http://localhost', client=('127.0.0.1', 3000),
                     headers={'origin':'http://localhost'}) as client:
         yield client, demos
@@ -163,7 +165,7 @@ def test_defaults_custom_entry_and_effective_parameters(deployment, tmp_path, mo
     monkeypatch.setattr(NativeWtMonitor, '_post', mock_post)
     route = '/v1/ui/strategy-control'
     online = dict(options,group_id='mock-sim',action='start', instruments=['SSE.STK.600000'])
-    assert control.demo_manifest(key, 'online').describe()['instruments'] == ['SSE.ETF.510300']
+    assert control.demo_manifest(demos.parent, key, 'online').describe()['instruments'] == ['SSE.ETF.510300']
     assert client.post(route,json=dict(online,group_id='unknown')).status_code == 403
     assert client.post(route,json=dict(online,parameters={'unknown':1})).status_code == 422
     assert client.post(route,json=dict(online,parameters={param:True})).status_code == 422
@@ -214,20 +216,19 @@ def test_defaults_custom_entry_and_effective_parameters(deployment, tmp_path, mo
 
 def test_eight_etf_settings_and_private_deployment(tmp_path, monkeypatch):
     from guanheng_app.strategy_manifest import RunOptions
-    source = control.STRATEGIES/'strategy_v1_wtpy'
+    source = Path(ConsoleSettings().strategy_root)/'strategy_v1_wtpy'
     target = tmp_path/'strategy_v1_wtpy'
     target.mkdir()
     for filename in ('strategy.json','run.py','runBT.py'):
         shutil.copyfile(source/filename, target/filename)
-    monkeypatch.setattr(control, 'STRATEGIES', tmp_path)
     groups = []
     monkeypatch.setattr(NativeWtMonitor,'start_selected',
         lambda self, deadline, group, manifest, values, exe: groups.append(values) or {'group_id':group})
-    config = ConsoleSettings(native_wt_monitor_config=str(tmp_path/'monitor.json'))
+    config = ConsoleSettings(strategy_root=str(tmp_path), native_wt_monitor_config=str(tmp_path/'monitor.json'))
     with TestClient(create_app(config), base_url='http://localhost',client=('127.0.0.1',3000),
                     headers={'origin':'http://localhost'}) as client:
         for mode in ('online','backtest'):
-            manifest = control.demo_manifest('resonance_v1',mode)
+            manifest = control.demo_manifest(tmp_path, 'resonance_v1', mode)
             assert len(manifest.describe()['instruments']) == 8 and manifest.describe()['fixed_instruments']
             with pytest.raises(ValueError):
                 manifest.settings(RunOptions(instruments=['SSE.ETF.510300']))
@@ -241,13 +242,20 @@ def test_eight_etf_settings_and_private_deployment(tmp_path, monkeypatch):
         assert groups[0]['entry']=='run.py' and groups[0]['parameters']['capital']==750000
 
 
+def test_strategy_root_requires_an_absolute_path(tmp_path):
+    config = tmp_path/'guanheng.local.json'
+    config.write_text('{"strategy_root":"strategies"}')
+    with pytest.raises(SettingsFileError, match='strategy_root'):
+        ConsoleSettings.load(config)
+
+
 @pytest.mark.parametrize('code', ['SSE.STK.600000', 'SZSE.ETF.159915'])
 def test_hft_cash_orders_use_sellable_position_and_own_orders(monkeypatch, code):
     import importlib.util
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    module_path = control.STRATEGIES/'wtpy_demos/hft/HftStraDemo.py'
+    module_path = Path(ConsoleSettings().strategy_root)/'wtpy_demos/hft/HftStraDemo.py'
     spec = importlib.util.spec_from_file_location('hft_demo_for_test', module_path)
     module = importlib.util.module_from_spec(spec)
     class StrategyBase:

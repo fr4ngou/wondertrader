@@ -56,15 +56,16 @@ def test_interpreter_config(tmp_path, monkeypatch):
 
 
 def test_page_runs_registered_script_and_opens_its_exact_report(tmp_path, monkeypatch):
+    source = Path(ConsoleSettings().strategy_root)
     tree = tmp_path/'strategies'
     demo = tree/'wtpy_demos/cta'
     demo.mkdir(parents=True)
     (tree/'wtpy_demos/common').mkdir()
     (tree/'wtpy_demos/storage').mkdir()
-    (tree/'backtest_paths.py').write_bytes((wt_run_control.STRATEGIES/'backtest_paths.py').read_bytes())
+    (tree/'backtest_paths.py').write_bytes((source/'backtest_paths.py').read_bytes())
     for filename in ('DualThrust.py','strategy.py','configbt.yaml'):
         (demo/filename).touch()
-    (demo/'strategy.json').write_bytes((wt_run_control.STRATEGIES/'wtpy_demos/cta/strategy.json').read_bytes())
+    (demo/'strategy.json').write_bytes((source/'wtpy_demos/cta/strategy.json').read_bytes())
     (demo/'runBT.py').write_text("""
 import sys
 from pathlib import Path
@@ -80,13 +81,12 @@ with backtest_run('dual_thrust_etf') as run:
     (out/'funds.csv').write_text('date,closeprofit,positionprofit,dynbalance,fee\\n20190108,100,0,100,0\\n')
     (out/'trades.csv').write_text('code,time,direct,action,price,qty,tag,fee,barno\\n')
 """)
-    monkeypatch.setattr(wt_run_control,'STRATEGIES',tree)
     root = tmp_path/'results'
     (tmp_path/'wtpy.py').touch()
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv('GUANHENG_WTPY_PYTHON', raising=False)
-    (tmp_path/'guanheng.local.json').write_text(json.dumps({'backtest_archive_root': str(root)}))
+    (tmp_path/'guanheng.local.json').write_text(json.dumps({'backtest_archive_root': str(root), 'strategy_root': str(tree)}))
     settings = ConsoleSettings.load()
     assert settings.backtest_python == ''
     url = '/v1/ui/backtest-jobs/'+str(uuid4())
