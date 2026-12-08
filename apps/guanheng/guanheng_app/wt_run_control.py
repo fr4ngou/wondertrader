@@ -19,6 +19,9 @@ from pydantic import BaseModel, ConfigDict
 from .strategy_manifest import CtaSlippage, Manifest, RunOptions
 from .ui_origin import require_ui_origin
 
+from .qmt_market import protocol_directory
+
+
 STRATEGIES = Path(__file__).resolve().parents[3] / 'strategies'
 DEMOS = {'dual_thrust_etf': 'cta', 'hft_if': 'hft'}
 
@@ -59,6 +62,7 @@ def save(path, value):
 class BacktestJobs:
     def __init__(self, settings):
         self.settings = settings
+        self.stubs = protocol_directory(settings.qmt_market_pair_dir, settings.qmt_client_stubs)
         self.python = settings.backtest_python or sys.executable
         self.root = Path(settings.backtest_archive_root).resolve() if settings.backtest_archive_root else None
         self.lock = Lock()
@@ -77,7 +81,7 @@ class BacktestJobs:
         except (ValueError, OSError, KeyError, TypeError):
             return '请检查策略清单和回测入口'
         if name == 'resonance_v1' and (not Path(self.settings.qmt_market_client_config).is_file()
-                or not self.settings.qmt_client_stubs or not Path(self.settings.qmt_client_stubs).is_dir()):
+                or self.stubs is None or not self.stubs.is_dir()):
             return '请配置 QMT 历史客户端和协议桩'
         return None
 
@@ -148,7 +152,7 @@ class BacktestJobs:
                 else:
                     script = manifest.folder/manifest.entry
                     extra += ['--client', str(Path(self.settings.qmt_market_client_config).resolve()),
-                             '--stubs', str(Path(self.settings.qmt_client_stubs).resolve())]
+                             '--stubs', str(self.stubs.resolve())]
                 with (directory/'run.log').open('wb') as log:
                     worker = Path(__file__).with_name('backtest_worker.py')
                     proc = subprocess.Popen([sys.executable, '-B', str(worker), self.python, '-B', str(script),

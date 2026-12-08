@@ -95,7 +95,7 @@ if result.complete:
 | `GUANHENG_ACCOUNT_SOURCE` | `qmt_proxy` |
 | `GUANHENG_QMT_ACCOUNT_SNAPSHOT_FILE` | 账户采集器的输出文件 |
 
-行情能力 JSON 示例为 `{"operations":["GetSnapshot","QueryBars","GetTradingDays"],"calendar_coverage":{"SH":[20240101,20261231],"SZ":[20240101,20261231]}}`。日期须匹配服务端真实覆盖。已有本机部署仍可继续配置 `GUANHENG_QMT_MARKET_PAIR_DIR`。
+行情能力 JSON 示例为 `{"operations":["GetSnapshot","QueryBars","GetTradingDays"],"calendar_coverage":{"SH":[20240101,20261231],"SZ":[20240101,20261231]}}`。日期须匹配服务端真实覆盖。同机运行时，观衡可从 `qmt_market_pair_dir` 下的 `proxy.json` 读取能力，从 `sdk/` 加载协议桩。回测和行情共用这套桩，也可以用 `qmt_client_stubs` 单独指定桩目录。异机运行时请同时提供公开能力文件和桩目录。
 
 在观衡所在机器独立运行只读账户采集。`observer-account.json` 仅包含管理员提供的 `binding_id`、`source_id` 和 `account_environment`（`simulation` 或 `live`）。`--output` 与 Web 的账户快照路径一致。Windows 可将命令写成一行。
 
@@ -110,6 +110,14 @@ python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <协�
 [CTA 和 HFT 实盘引擎与回测示例](../strategies/wtpy_demos/README.md)各自共用一份策略。在线默认使用 WT 本地模拟柜台，回测样本随示例提供。
 
 ### 观衡的自选与市场观察
+
+行情页顶部的证券搜索读取本地证券目录。首次部署或需要刷新简称时，在工程根目录执行以下命令。生成器分页读取东方财富的沪深股票、ETF 和指数代码表，生成带拼音的本地文件，成功后才替换旧目录。
+
+```powershell
+uv run --script scripts/build_security_catalog.py --output D:\GuanhengData\security-catalog.json
+```
+
+在观衡启动目录的 `guanheng.local.json` 中将 `security_catalog_file` 设为该文件的绝对路径，重启观衡。用 `/v1/ui/securities/search?query=510300` 检查是否返回沪深 300 ETF，再查看该证券快照和 K 线。目录只用于搜索，报价仍取自 QMT。
 
 行情页的自选列表使用 `GUANHENG_WATCHLIST_ROOT`。在 Windows 本地盘上先建好专用目录，再把绝对路径传给 Web 进程。市场观察页另读 `GUANHENG_OBSERVATION_ROOT`，应指向观察任务发布的目录，内含 `catalog_meta.json`、`state.sqlite3` 和 `datasets`。升级已有部署时复用原数据目录。
 

@@ -51,25 +51,37 @@ def empty_chart(symbol, period, reason):
         data_available=False, missing_reason=reason, derived=period in ('1w', '1mo'))
 
 
+def protocol_directory(pair, stubs):
+    """优先使用显式生成的公开协议桩，同机部署可复用配对的 sdk。"""
+    if not stubs and not pair:
+        return None
+    return Path(stubs) if stubs else Path(pair) / 'sdk'
+
+
+def market_metadata(directory, stubs, capabilities):
+    if capabilities:
+        if not stubs:
+            raise ValueError('QMT market requires both client stubs and capabilities')
+        sdk = protocol_directory(directory, stubs)
+        profile = json.loads(Path(capabilities).read_bytes())
+        if set(profile) != {'operations', 'calendar_coverage'}:
+            raise ValueError('QMT market capabilities must contain only public fields')
+    elif directory:
+        pair = Path(directory).resolve(strict=True)
+        sdk = protocol_directory(directory, stubs)
+        profile = json.loads((pair / 'proxy.json').read_bytes())['channel']['profile']
+    else:
+        raise ValueError('QMT market client metadata is missing')
+    return sdk.resolve(strict=True), profile
+
+
 class QmtMarket:
     """Web 生命周期拥有一个可重连的 mTLS 连接。所有查询复用请求原截止。"""
 
     def __init__(self, directory, client_config, *, stubs="", capabilities=""):
         import grpc
 
-        if stubs or capabilities:
-            if not stubs or not capabilities:
-                raise ValueError('QMT market requires both client stubs and capabilities')
-            sdk = Path(stubs).resolve(strict=True)
-            profile = json.loads(Path(capabilities).read_bytes())
-            if set(profile) != {'operations', 'calendar_coverage'}:
-                raise ValueError('QMT market capabilities must contain only public fields')
-        elif directory:
-            pair = Path(directory).resolve(strict=True)
-            sdk = (pair / 'sdk').resolve(strict=True)
-            profile = json.loads((pair / 'proxy.json').read_bytes())['channel']['profile']
-        else:
-            raise ValueError('QMT market client metadata is missing')
+        sdk, profile = market_metadata(directory, stubs, capabilities)
         # 协议桩由部署者从公开 proto 生成。
         if str(sdk) not in sys.path:
             sys.path.append(str(sdk))

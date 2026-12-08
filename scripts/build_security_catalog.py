@@ -1,0 +1,88 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pypinyin==0.55.0"]
+# ///
+"""从公开的东方财富沪深证券列表生成供观衡离线搜索的目录。"""
+from argparse import ArgumentParser
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+from tempfile import NamedTemporaryFile
+from urllib.parse import urlencode
+from urllib.request import urlopen
+
+MARKETS = {"stock": "m:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23",
+           "etf": "b:MK0021", "index": "m:0 t:5,m:1 s:2"}
+URL = "https://push2.eastmoney.com/api/qt/clist/get"
+
+
+def fetch(kind, page):
+    query = urlencode(dict(fs=MARKETS[kind], pn=page, pz=100, fields="f12,f13,f14",
+                           fid="f12", po=1, np=1, invt=2, fltt=2))
+    with urlopen(URL + "?" + query, timeout=20) as response:
+        return json.load(response)["data"]
+
+
+def directory(read_page=fetch):
+    from pypinyin import lazy_pinyin, Style
+
+    def spell(name, style):
+        compact = "".join(lazy_pinyin(name, style=style)).lower().replace("ü", "v")
+        return re.sub("[^a-z0-9]", "", compact)
+
+    entries = {}
+    counts = {}
+    for kind in MARKETS:
+        page = 1
+        seen = set()
+        while True:
+            data = read_page(kind, page)
+            if page == 1:
+                total = data["total"]
+            if data["total"] != total or not data["diff"]:
+                raise ValueError(f"{kind} 目录发生变化或分页中断，请重新生成")
+            for row in data["diff"]:
+                code, name = row["f12"], row["f14"].strip()
+                exchange = {0: "SZ", 1: "SH"}[row["f13"]]
+                symbol = f"{code}.{exchange}"
+                full, initials = spell(name, Style.NORMAL), spell(name, Style.FIRST_LETTER)
+                if (not re.fullmatch(r"[0-9]{6}", code) or not name or not full or not initials
+                        or symbol in entries):
+                    raise ValueError(f"{kind} 的证券身份或简称无效或重复 {symbol}")
+                entries[symbol] = dict(symbol=symbol, code=code, exchange=exchange, name=name,
+                                       security_type=kind, pinyin_full=full, pinyin_initials=initials)
+                seen.add(symbol)
+            if len(seen) >= total:
+                if len(seen) != total:
+                    raise ValueError(f"{kind} 目录数量不一致")
+                break
+            page += 1
+        counts[kind] = total
+    rows = [entries[key] for key in sorted(entries)]
+    digest = sha256(json.dumps(rows, sort_keys=True, ensure_ascii=False,
+                               separators=(",", ":")).encode()).hexdigest()
+    return dict(schema_version="guanheng.security-catalog.v1", catalog_id=digest,
+                generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                source=dict(provider="东方财富", url=URL, counts=counts), securities=rows)
+
+
+def publish(target):
+    result = directory()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile("w", dir=target.parent, encoding="utf8", delete=False) as output:
+        pending = Path(output.name)
+        try:
+            json.dump(result, output, ensure_ascii=False, separators=(",", ":"))
+            output.close()
+            pending.replace(target)
+        finally:
+            pending.unlink(missing_ok=True)
+    print(result["source"]["counts"], target)
+
+
+if __name__ == "__main__":
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--output", required=True, type=Path)
+    publish(parser.parse_args().output)
