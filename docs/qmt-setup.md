@@ -4,19 +4,22 @@
 
 ## 打包 QMT Proxy 和管理器
 
-Proxy 和 Windows 管理器使用 Python，发行物是一个可解压部署的 ZIP。准备 Git、Python 3.12 和 pip，在包含扩展源码的工程根目录运行下面的命令。打包脚本通过 Git 索引收集共享内存模块、协议和 Agent 源码，因此这些发行文件必须已纳入版本管理。仅在工作目录里看得到、仍显示为未跟踪的文件不会被收齐。
+Proxy 和 Windows 管理器使用 Python，可直接生成 Windows 运行目录，也可生成 ZIP。准备 Git、Python 3.12 和 pip，在包含扩展源码的工程根目录运行下面的命令。打包脚本通过 Git 索引收集共享内存模块、协议和 Agent 源码，因此这些发行文件必须已纳入版本管理。仅在工作目录里看得到、仍显示为未跟踪的文件不会被收齐。
 
 ```powershell
 py -3.12 -B scripts/qmt_build.py qmt-proxy
+py -3.12 -B scripts/qmt_build.py qmt-proxy --no-zip
 ```
 
 已安装 Python 3.12 但没有 Windows 的 `py` 启动器时，可用该解释器的完整路径代替 `py -3.12`。先运行 `python --version` 确认当前终端使用的版本；策略的 Python 3.10 环境单独保留。
 
 原命令名 `manager` 仍可作为别名使用。默认产物为 `build/qmt-proxy-manager/QmtProxyManager-win-x64.zip`。第一次打包会下载锁定版本的 Windows x64 wheel。已有完整 wheel 目录时可传 `--wheelhouse <目录>` 离线打包，另存到指定目录可传 `--output <目录>`。包中带管理器、Proxy、Agent 生成所需的源码和公开模板。私钥、账户配置和已配对的模型由部署机器保存。
 
+使用 `--no-zip` 时，直接生成 `build/qmt-proxy-manager/QmtProxyManager-win-x64`，其中的 `Start-QmtManager.cmd` 可直接运行。已有同名运行目录时，用 `--output` 指定新目录，保留旧目录中的配对和运行状态。
+
 ## 在 QMT 电脑上部署并确认握手
 
-1. 在安装 QMT 的 Windows x64 电脑上把 ZIP 解压到独立目录。管理器需要 CPython 3.12 x64，安装时包含 Tcl/Tk、venv 和 pip。QMT 配套的 3.6.8 解释器用于采集终端 SDK 信息。
+1. 在安装 QMT 的 Windows x64 电脑上进入生成的运行目录，或把 ZIP 解压到独立目录。管理器需要 CPython 3.12 x64，安装时包含 Tcl/Tk、venv 和 pip。QMT 配套的 3.6.8 解释器用于采集终端 SDK 信息。
 2. 在解压目录运行 `.\Start-QmtManager.cmd --check`。它用包内 wheel 准备本地环境并检查启动依赖。检查通过后，运行 `.\Start-QmtManager.cmd` 打开管理器。
 3. 首次启动可以选择已有配对，也可以按向导填写 QMT 安装路径、模型名、账户能力和监听地址。新配对默认只读。
 4. 在 QMT「模型研究」中新建与向导同名的 Python 模型，保存、编译并关闭编辑器。回到管理器「设置 → QMT Agent」，点击「安装 / 更新 QMT Agent」。更新已有模型前，先停止该模型并关闭编辑器。

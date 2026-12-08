@@ -1,4 +1,4 @@
-"""构建 QMT Proxy 服务端发行包（含管理器）或 WonderTrader 的三个 QMT 原生库。"""
+"""生成 QMT Proxy 服务和管理器，或构建 WonderTrader 的三个 QMT 原生库。"""
 import argparse
 import os
 from pathlib import Path
@@ -48,16 +48,20 @@ def build_runtime(build, deps, regression_probes=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='target', required=True)
-    proxy = commands.add_parser('qmt-proxy', aliases=['manager'], help='打包 QMT Proxy 服务、管理器和 Agent 生成材料')
+    proxy = commands.add_parser('qmt-proxy', aliases=['manager'], help='生成 QMT Proxy 服务、管理器和 Agent 生成材料')
     proxy.add_argument('--output', type=Path, default=ROOT/'build/qmt-proxy-manager')
     proxy.add_argument('--wheelhouse', type=Path)
+    proxy.add_argument('--no-zip', action='store_true', help='直接生成可运行目录，不创建 ZIP')
     adapters = commands.add_parser('adapters')
     adapters.add_argument('--output', type=Path, default=ROOT/'build/qmt-adapters')
     adapters.add_argument('--dependency-prefix', type=Path)
     adapters.add_argument('--regression-probes', action='store_true')
     args = parser.parse_args()
     if args.target in ('qmt-proxy', 'manager'):
-        print(qmt_manager_build.build(ROOT, args.output, args.wheelhouse))
+        try:
+            print(qmt_manager_build.build(ROOT, args.output, args.wheelhouse, directory_only=args.no_zip))
+        except FileExistsError as error:
+            proxy.error(str(error))
         return
     if os.name != 'nt':
         parser.error('adapters requires Windows x64 and Visual Studio C++ Build Tools')

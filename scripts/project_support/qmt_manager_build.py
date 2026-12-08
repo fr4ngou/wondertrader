@@ -10,7 +10,8 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 ADAPTER = Path('src/QmtAdapters')
 DIST = ADAPTER / 'distribution'
-ARCHIVE = 'QmtProxyManager-win-x64.zip'
+DIRECTORY = 'QmtProxyManager-win-x64'
+ARCHIVE = DIRECTORY + '.zip'
 MANAGER_MODULES = ('appearance.py', 'autostart.py', 'capabilities.py', 'configuration.py', 'onboarding.py', 'desktop.py', 'install.py', 'network.py', 'runtime.py', 'setup.py')
 CONNECTORS = ('connectors/qmt_shm/host/guanheng_qmt_shm',
               'connectors/qmt_shm/agent/guanheng_qmt_shm_agent')
@@ -47,12 +48,27 @@ def release_sources(root):
     return sources
 
 
-def build(root, output, wheelhouse=None):
+def write_directory(candidate, sources):
+    """在发布前写出完整目录和启动器使用的文件摘要。"""
+    hashes = {}
+    for name, source in sorted(sources.items()):
+        data = source.read_bytes()
+        destination = candidate / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(data)
+        hashes[name] = sha256(data).hexdigest()
+    (candidate / 'SHA256.json').write_text(json.dumps(hashes, indent=2, sort_keys=True) + '\n', encoding='ascii')
+
+
+def build(root, output, wheelhouse=None, *, directory_only=False):
     root = root.resolve(strict=True)
     sources = release_sources(root)
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    # 在目标卷内独占暂存；失败或并发构建不会发布半个 zip。
+    destination = output / (DIRECTORY if directory_only else ARCHIVE)
+    if directory_only and destination.exists():
+        raise FileExistsError(f'运行目录已存在 {destination}，请用 --output 指定新的构建目录')
+    # 在目标卷内暂存完整产物，避免发布不完整的目录或 ZIP。
     with TemporaryDirectory(dir=output, prefix='.qmt-build-') as work:
         work = Path(work)
         wheels = work / 'wheels'
@@ -73,6 +89,11 @@ def build(root, output, wheelhouse=None):
         resolved = {sha256(path.read_bytes()).hexdigest() for path in wheels.glob('*.whl')}
         if not resolved or resolved != locked:
             raise ValueError('实际下载的 wheel 与 Windows 锁文件不同')
+        if directory_only:
+            candidate = work / DIRECTORY
+            write_directory(candidate, sources)
+            candidate.rename(destination)
+            return destination
         candidate = work / ARCHIVE
         with ZipFile(candidate, 'w', ZIP_DEFLATED) as archive:
             hashes = {}
@@ -84,6 +105,5 @@ def build(root, output, wheelhouse=None):
         with ZipFile(candidate) as archive:
             if archive.testzip() is not None:
                 raise ValueError('发行包 CRC 校验失败')
-        destination = output / ARCHIVE
         os.replace(candidate, destination)
         return destination

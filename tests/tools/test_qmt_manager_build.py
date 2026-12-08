@@ -55,6 +55,34 @@ class ManagerBuildTests(unittest.TestCase):
             self.assertEqual(list(output.iterdir()), [archive])
             self.assertEqual(archive.read_bytes(), b'prior release')
 
+    def test_directory_build_is_verifiable_and_preserves_existing_install(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            sources = root / builder.DIST
+            sources.mkdir(parents=True)
+            wheel = b'wheel fixture'
+            lock = sources / 'windows-cp312.lock'
+            lock.write_text(f'fixture==1 --hash=sha256:{sha256(wheel).hexdigest()}\n')
+            output = root / 'output'
+
+            def download(command, *, check):
+                wheels = Path(command[command.index('--dest') + 1])
+                wheels.mkdir()
+                (wheels / 'fixture.whl').write_bytes(wheel)
+
+            with patch.object(builder, 'release_sources', return_value={builder.DIST.as_posix() + '/windows-cp312.lock': lock}), \
+                    patch.object(subprocess, 'run', side_effect=download) as pip:
+                installed = builder.build(root, output, directory_only=True)
+                self.assertEqual(installed, output / builder.DIRECTORY)
+                self.assertFalse((output / builder.ARCHIVE).exists())
+                self.assertEqual(launcher.verify(installed), installed / builder.DIST / lock.name)
+                pair = installed / 'pair'
+                pair.mkdir()
+                with self.assertRaises(FileExistsError):
+                    builder.build(root, output, directory_only=True)
+                self.assertTrue(pair.is_dir())
+                self.assertEqual(pip.call_count, 1)
+
     def test_rebuild_replaces_runtime_and_failed_build_preserves_it(self):
         with tempfile.TemporaryDirectory() as folder:
             build = Path(folder)
