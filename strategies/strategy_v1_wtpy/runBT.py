@@ -17,6 +17,33 @@ from backtest_paths import backtest_run
 sys.path.insert(0, str(ROOT / 'src' / 'QmtAdapters'))
 
 
+def replay_calendar(calendar, start, end):
+    """优先取一年预热日历。若配对覆盖较短，仅收窄预热，回测起止日保持原样。"""
+    import grpc
+
+    first = start - timedelta(days=365)
+    try:
+        return first, list(calendar(first, end))
+    except grpc.RpcError as error:
+        if error.code() != grpc.StatusCode.FAILED_PRECONDITION:
+            raise
+    # 实际回测区间也被拒绝时，保留上游错误。只在已知可查询的边界内找最早预热日。
+    accepted = start
+    days = list(calendar(accepted, end))
+    rejected = first
+    while (accepted - rejected).days > 1:
+        middle = rejected + timedelta(days=(accepted - rejected).days // 2)
+        try:
+            candidate = list(calendar(middle, end))
+        except grpc.RpcError as error:
+            if error.code() != grpc.StatusCode.FAILED_PRECONDITION:
+                raise
+            rejected = middle
+        else:
+            accepted, days = middle, candidate
+    return accepted, days
+
+
 def run(start, end, source, calendar, *, capital='1000000', reserve='5', budget=.8, settings=None):
     from wtpy import EngineType, WtBtEngine
     from history.bars import SHANGHAI, day_number
@@ -25,8 +52,7 @@ def run(start, end, source, calendar, *, capital='1000000', reserve='5', budget=
     if start > end or not (Decimal(capital).is_finite() and Decimal(reserve).is_finite()
                            and Decimal(capital) > Decimal(reserve) >= 0 and 0 < budget <= .95):
         raise ValueError('日期范围、本金、预留费用或预算比例无效')
-    warmup = start - timedelta(days=365)
-    days = list(calendar(warmup, end))
+    warmup, days = replay_calendar(calendar, start, end)
     if not days or days != sorted(set(days)) or not warmup <= days[0] <= days[-1] <= end:
         raise ValueError('交易日历为空、乱序或超出查询范围')
     expected = [day_number(d) for d in days if start <= d]
