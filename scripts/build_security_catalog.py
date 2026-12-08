@@ -13,6 +13,7 @@ import re
 from tempfile import NamedTemporaryFile
 from time import sleep
 from urllib.error import HTTPError, URLError
+from unicodedata import normalize
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
@@ -41,7 +42,7 @@ def directory(read_page=fetch):
     from pypinyin import lazy_pinyin, Style
 
     def spell(name, style):
-        compact = "".join(lazy_pinyin(name, style=style)).lower().replace("ü", "v")
+        compact = "".join(lazy_pinyin(normalize("NFKC", name), style=style)).lower().replace("ü", "v")
         return re.sub("[^a-z0-9]", "", compact)
 
     entries = {}
