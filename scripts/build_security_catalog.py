@@ -6,10 +6,13 @@
 from argparse import ArgumentParser
 from datetime import datetime, timezone
 from hashlib import sha256
+from http.client import RemoteDisconnected
 import json
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
+from time import sleep
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
@@ -21,8 +24,17 @@ URL = "https://push2.eastmoney.com/api/qt/clist/get"
 def fetch(kind, page):
     query = urlencode(dict(fs=MARKETS[kind], pn=page, pz=100, fields="f12,f13,f14",
                            fid="f12", po=1, np=1, invt=2, fltt=2))
-    with urlopen(URL + "?" + query, timeout=20) as response:
-        return json.load(response)["data"]
+    for attempt in range(6):
+        sleep(1 if attempt == 0 else 2 ** attempt)
+        try:
+            with urlopen(URL + "?" + query, timeout=20) as response:
+                return json.load(response)["data"]
+        except HTTPError as error:
+            if attempt == 5 or (error.code != 429 and error.code < 500):
+                raise
+        except (RemoteDisconnected, ConnectionError, TimeoutError, URLError):
+            if attempt == 5:
+                raise
 
 
 def directory(read_page=fetch):
@@ -34,8 +46,10 @@ def directory(read_page=fetch):
 
     entries = {}
     counts = {}
+    excluded = {}
     for kind in MARKETS:
         page = 1
+        excluded[kind] = 0
         seen = set()
         while True:
             data = read_page(kind, page)
@@ -47,25 +61,31 @@ def directory(read_page=fetch):
                 code, name = row["f12"], row["f14"].strip()
                 exchange = {0: "SZ", 1: "SH"}[row["f13"]]
                 symbol = f"{code}.{exchange}"
+                if symbol in seen:
+                    raise ValueError(f"{kind} 分页重复 {symbol}")
+                seen.add(symbol)
+                # 上游还发布八位等扩展指数，本服务的查询合同只接纳六位沪深代码。
+                if kind == "index" and code.isascii() and code.isdigit() and len(code) != 6:
+                    excluded[kind] += 1
+                    continue
                 full, initials = spell(name, Style.NORMAL), spell(name, Style.FIRST_LETTER)
                 if (not re.fullmatch(r"[0-9]{6}", code) or not name or not full or not initials
                         or symbol in entries):
                     raise ValueError(f"{kind} 的证券身份或简称无效或重复 {symbol}")
                 entries[symbol] = dict(symbol=symbol, code=code, exchange=exchange, name=name,
                                        security_type=kind, pinyin_full=full, pinyin_initials=initials)
-                seen.add(symbol)
             if len(seen) >= total:
                 if len(seen) != total:
                     raise ValueError(f"{kind} 目录数量不一致")
                 break
             page += 1
-        counts[kind] = total
+        counts[kind] = total - excluded[kind]
     rows = [entries[key] for key in sorted(entries)]
     digest = sha256(json.dumps(rows, sort_keys=True, ensure_ascii=False,
                                separators=(",", ":")).encode()).hexdigest()
     return dict(schema_version="guanheng.security-catalog.v1", catalog_id=digest,
                 generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                source=dict(provider="东方财富", url=URL, counts=counts), securities=rows)
+                source=dict(provider="东方财富", url=URL, counts=counts, excluded_extended_codes=excluded), securities=rows)
 
 
 def publish(target):

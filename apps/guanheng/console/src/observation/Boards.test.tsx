@@ -50,6 +50,15 @@ async function open(initial='/observation?metric=pcr_510050&preset=d30') {
   else {await screen.findByRole('heading',{name:'上证50ETF'});await screen.findByText('图表已读取')}
   return {query,...result}
 }
+it('已登记指标但没有已发布日期时仍可打开看板', async () => {
+  const query = new QueryClient()
+  const datasets = catalog.datasets.map(item => ({ ...item, coverage: {start: '', end: '', observations: 0} }))
+  vi.spyOn(await import('./api'), 'getCatalog').mockResolvedValueOnce({...catalog, datasets})
+  render(<QueryClientProvider client={query}><MemoryRouter initialEntries={['/observation']}><ObservationShell /></MemoryRouter></QueryClientProvider>)
+  expect(await screen.findByText(/当前看板尚无已发布的观察数据/)).toBeTruthy()
+  expect(screen.getByRole('link', { name: '更新与缺口' })).toBeTruthy()
+})
+
 const dates=()=>screen.getByLabelText('当前日期范围').textContent!.split(' 至 ')
 
 it.each(['structure.csi2000','structure.star50','structure.ipo_supply','turnover.gt5.ashare','turnover.gt5.shsz'])('撤下的看板旧链接回退到可用图表：%s',async metric=>{

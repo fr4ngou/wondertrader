@@ -3,6 +3,7 @@
 import base64
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 import errno
 import json
 import mimetypes
@@ -192,12 +193,12 @@ class SimpleStore:
         finally:
             candidate.unlink(missing_ok=True)
 
-    def read_table(self, dataset_id, *, updated_at=None):
+    def read_table(self, dataset_id, *, updated_at=None, columns=None):
         """读取完整 Parquet，固定版本查询可发现读取期间的替换。"""
         import pyarrow.parquet as pq
 
         with (self.directory / _dataset_name(dataset_id)).open('rb') as stream:
-            table = pq.read_table(stream)
+            table = pq.read_table(stream, columns=columns)
         written = (table.schema.metadata or {}).get(b'observation_updated_at')
         if updated_at and written is not None and written.decode() != updated_at:
             raise ObservationError('version_mismatch', '数据已更新，请重新读取目录', 409)
@@ -359,14 +360,23 @@ class SimpleObservationReader:
                     contract_schemas=dict(field=ObservationField.model_json_schema()),
                     usage=USAGE, execution_enabled=False)
 
-    @staticmethod
-    def _definition(item, state):
+    @lru_cache(maxsize=256)
+    def _first_date(self, identity, updated_at):
+        """首次展现已发布但缺少起点的旧目录时，从对应版本的日期列取真实起点。"""
+        import pyarrow.compute as pc
+
+        value = pc.min(self.store.read_table(identity, updated_at=updated_at, columns=['date'])['date']).as_py()
+        return str(value) if value is not None else None
+
+    def _definition(self, item, state):
         """复用展示口径，并按已发布数据更新覆盖末期与主指标末期。"""
         from copy import deepcopy
 
         definition = definition_view(deepcopy(item['definition']))
         coverage = definition.setdefault('coverage', {'start': None, 'end': None, 'observations': 0})
         if state and state['latest_date']:
+            if not coverage.get('start'):
+                coverage['start'] = self._first_date(definition['id'], state['updated_at'])
             coverage.update(end=state['latest_date'], observations=state['row_count'])
             if isinstance(definition.get('primary_coverage'), dict):
                 definition['primary_coverage'].update(end=state['latest_date'], observations=state['row_count'])

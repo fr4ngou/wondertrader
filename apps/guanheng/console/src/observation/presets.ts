@@ -23,6 +23,11 @@ export function defaultMetric(catalog:Catalog,board:string) {
   return catalog.datasets.find(item=>item.id===id && item.board===board)?.id || catalog.datasets.find(item=>item.board===board)?.id
 }
 
+export function hasPublishedRange(item: Catalog['datasets'][number]) {
+  const { start, end } = item.coverage
+  return !!start && !!end && Number.isFinite(Date.parse(start)) && Number.isFinite(Date.parse(end)) && start <= end
+}
+
 export function boardDatasets(catalog:Catalog) {
   const rules:Record<string,string[]> = presentation.main_board_datasets
   const labels:Record<string,string> = presentation.display_names

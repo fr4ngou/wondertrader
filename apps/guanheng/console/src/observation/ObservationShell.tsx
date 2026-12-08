@@ -16,7 +16,7 @@ import { FieldCoverage } from './FieldCoverage'
 import { keyboardRange, latestRange, presetRange, presets } from './dates'
 import { sourceChartDate } from '../sourceChartPresentation'
 import { ChartHistoryTrack } from '../components/ChartHistoryTrack'
-import { boardDatasets, defaultMetric, selectableBoard, selectableCatalog } from './presets'
+import { hasPublishedRange, boardDatasets, defaultMetric, selectableBoard, selectableCatalog } from './presets'
 import {statusLabel,sourceLabel,failureLabel,displayedUnit,displayedPrimary,automaticUpdateLabel,localSchedulerLabel,frequencyLabel,repairInputLabel} from './presentation'
 import type { Catalog, DataRepair, Definition, Range, Row, Series, WtRepairPhase } from './types'
 import './observation.css'
@@ -160,7 +160,8 @@ export default function ObservationShell({ appearance, embedded = false }: { app
   </div>
 }
 
-function Boards({ catalog }: { catalog: Catalog }) {
+function Boards({ catalog: source }: { catalog: Catalog }) {
+  const catalog = { ...source, datasets: source.datasets.filter(hasPublishedRange) }
   const [search, setSearch] = useSearchParams()
   const available = boardDatasets(catalog)
   const multi = search.has('boards')
@@ -177,6 +178,7 @@ function Boards({ catalog }: { catalog: Catalog }) {
     (opened.includes(id) ? opened.filter(board => board !== id) : [...opened, id]).join(',')))
   const currentBoard = available.find(item => item.id === search.get('metric'))?.board || catalog.preferences.default_board
   const initial = selectableBoard(currentBoard) ? currentBoard : boards[0]?.id
+  if (!available.length) return <Message>当前看板尚无已发布的观察数据。可在「更新与缺口」查看各来源进度。</Message>
   const anchor = available.find(item => item.id === search.get('metric')) || available.find(item => item.board === (opened[0] || initial))
   const shared = search.get('start') && search.get('end') ? { start: search.get('start')!, end: search.get('end')! }
     : anchor && presetRange(search.get('preset') || anchor.default_preset || 'd30', anchor.coverage.end, anchor.coverage)
