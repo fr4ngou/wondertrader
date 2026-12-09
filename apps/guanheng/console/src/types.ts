@@ -1269,6 +1269,7 @@ export interface MarketChartBundle {
   first_source_at?: string
   /** 已验证的日线归档首末日期标签。 */
   archive_window?: { from_at: string; to_at: string }
+  minute_window?: { first_day: string; last_day: string; previous_before: string | null }
   source_kind?: 'market_bars' | 'resonance_daily' | 'mixed' | 'quote_observations' | 'wondertrader' | 'qmt_proxy' | null
   native_source?: MarketChartNativeSource | null
   source_observation?: {

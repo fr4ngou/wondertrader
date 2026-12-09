@@ -20,6 +20,7 @@ import type { Range } from '../observation/types'
 import './market-workspace.css'
 
 const minuteRanges = [[5, '最近5分钟'], [15, '最近15分钟'], [30, '最近30分钟']] as const
+const tradingDayRanges = [[1, '最近交易日'], [5, '近 5 个交易日'], [20, '近 20 个交易日']] as const
 const calendarRanges = [
   ['d5', '近 5 日'], ['w1', '最近7天'], ['m1', '1个月'], ['m3', '近 3 月'],
   ['y1', '1年'], ['y2', '2年'], ['y3', '3年'],
@@ -58,23 +59,32 @@ export default function MinuteWorkspace({ capability, capabilityPending = false,
   const [dateSelection, setDateSelection] = useState<{ range: Range; preset?: string }>()
   const [minuteRange, setMinuteRange] = useState<typeof minuteRanges[number][0]>(30)
   const [minuteSelection, setMinuteSelection] = useState<MinuteWindow>()
+  const [tradingDays, setTradingDays] = useState<typeof tradingDayRanges[number][0]>(1)
+  const [minutePages, setMinutePages] = useState<{ scope: string; cursors: string[] }>()
   const sourceSeconds = capability.timeout_seconds
   const timeoutMs = typeof sourceSeconds === 'number' && Number.isFinite(sourceSeconds) && sourceSeconds > 0 && sourceSeconds <= 30
     ? sourceSeconds * 1000 + 700 : INTERACTIVE_STATUS_TIMEOUT_MS
   const intraday = period === '1m' || period === '5m'
+  const qmtMinutes = proxy && intraday
+  const requestedDays = view === 'timeline' ? 1 : tradingDays
   const today = sourceChartDate(new Date().toISOString())
   const scope = `${symbol}:${period}`
+  const pageScope = `${symbol}:${view}:${requestedDays}`
+  const cursors = minutePages?.scope === pageScope ? minutePages.cursors : []
   const activeMinute = minuteSelection?.scope === scope ? minuteSelection : undefined
   const minutes = activeMinute?.minutes ?? minuteRange
   const range = dateSelection?.range
-  const before = intraday ? activeMinute && activeMinute.end < activeMinute.latest ? new Date(activeMinute.end).toISOString() : undefined
+  const before = qmtMinutes ? cursors.at(-1)
+    : intraday ? activeMinute && activeMinute.end < activeMinute.latest ? new Date(activeMinute.end).toISOString() : undefined
     : range && `${range.end}T23:59:59+08:00`
-  const limit = intraday ? Math.ceil(minutes / (period === '5m' ? 5 : 1)) : period === '1d' && !range ? 60 : 2000
-  const queryRange = intraday ? undefined : range ? { fromDate: range.start } : period === '1d' ? undefined : { dailyLimit: 60 }
+  const limit = qmtMinutes ? undefined
+    : intraday ? Math.ceil(minutes / (period === '5m' ? 5 : 1)) : period === '1d' && !range ? 60 : 2000
+  const queryRange = qmtMinutes ? { tradingDays: requestedDays }
+    : intraday ? undefined : range ? { fromDate: range.start } : period === '1d' ? undefined : { dailyLimit: 60 }
   const chart = useQuery({ queryKey: ['independent-market-chart', symbol, period, limit, before, queryRange],
     queryFn: ({ signal }) => fetchMarketChart(symbol, period, undefined, signal, limit, before, timeoutMs, queryRange),
     enabled: Boolean(symbol) && !capabilityPending, staleTime: intraday ? 15_000 : 60_000, retry: false, refetchOnWindowFocus: false,
-    refetchInterval: proxy && intraday && !activeMinute ? 60_000 : false })
+    refetchInterval: qmtMinutes && requestedDays === 1 && !before ? 60_000 : false })
   const snapshot = useQuery({
     queryKey: ['qmt-market-snapshot', symbol],
     queryFn: ({ signal }) => fetchMarketQuote(symbol, signal),
@@ -91,11 +101,11 @@ export default function MinuteWorkspace({ capability, capabilityPending = false,
   const coverage = archiveWindow ? { start: sourceChartDate(archiveWindow.from_at), end: sourceChartDate(archiveWindow.to_at) } : undefined
   const displayedBundle = useMemo(() => {
     const last = bundle?.candles.at(-1)
-    if (!intraday || !bundle || !last) return bundle
+    if (!intraday || qmtMinutes || !bundle || !last) return bundle
     const cutoff = Date.parse(last.occurred_at) - minutes * minuteMs
     const candles = bundle.candles.filter(candle => Date.parse(candle.occurred_at) > cutoff)
     return candles.length === bundle.candles.length ? bundle : { ...bundle, candles }
-  }, [bundle, intraday, minutes])
+  }, [bundle, intraday, qmtMinutes, minutes])
   const busy = capabilityPending || chart.isFetching
   const dealGroup = account.data?.complete.deal
   const fills = useMemo(() => accountFills(dealGroup, symbol), [dealGroup, symbol])
@@ -120,7 +130,36 @@ export default function MinuteWorkspace({ capability, capabilityPending = false,
   const first = displayedBundle?.first_source_at ?? displayedBundle?.candles[0]?.occurred_at
   const actualWindow = first && last ? { start: sourceChartDate(first), end: sourceChartDate(last.occurred_at) } : undefined
   const visibleWindow = intraday ? actualWindow : bundle?.source_bar_count === 2000 ? actualWindow : range ?? actualWindow
+  const minuteWindow = bundle?.minute_window
+  const earlier = minuteWindow?.previous_before
+  const canExpandRange = qmtMinutes && view !== 'timeline' && !before && tradingDays < 20
+  function selectTradingDays(days: typeof tradingDayRanges[number][0]) {
+    setTradingDays(days)
+    setMinutePages(undefined)
+  }
+  function expandMinuteRange() {
+    if (busy || !canExpandRange || !minuteWindow) return false
+    const next = tradingDayRanges.find(([days]) => days > tradingDays)
+    if (!next) return false
+    selectTradingDays(next[0])
+    return true
+  }
+  function changeMinutePage(direction: 'earlier' | 'later') {
+    if (busy) return
+    if (direction === 'earlier' && earlier && earlier !== before) {
+      setMinutePages({ scope: pageScope, cursors: [...cursors, earlier] })
+    } else if (direction === 'later' && cursors.length) {
+      setMinutePages({ scope: pageScope, cursors: cursors.slice(0, -1) })
+    }
+  }
   function navigateChart(key: string) {
+    if (qmtMinutes) {
+      if (key === 'End') setMinutePages(undefined)
+      else if (key === 'ArrowLeft') changeMinutePage('earlier')
+      else if (key === 'ArrowRight') changeMinutePage('later')
+      else return false
+      return true
+    }
     if (key === 'End') {
       if (intraday) setMinuteSelection(undefined)
       else if (dateSelection?.preset) {
@@ -170,7 +209,12 @@ export default function MinuteWorkspace({ capability, capabilityPending = false,
         {availablePeriods.includes('1m') ? <button aria-pressed={view === 'timeline'} onClick={() => setView('timeline')}>分时</button> : null}
         {periods.filter(([value]) => availablePeriods.includes(value)).map(([value, label]) =>
           <button key={value} aria-pressed={view === value} onClick={() => setView(value)}>{label}</button>)}</div>
-        {intraday ? <div className="market-ranges" aria-label="分钟显示范围">
+        {qmtMinutes ? <div className="market-ranges" aria-label="交易日范围">
+          {view === 'timeline' ? null : tradingDayRanges.map(([value, label]) =>
+            <button key={value} aria-pressed={!before && tradingDays === value} onClick={() => selectTradingDays(value)}>{label}</button>)}
+          <button disabled={busy || !earlier} onClick={() => changeMinutePage('earlier')}>更早</button>
+          <button disabled={busy || !cursors.length} onClick={() => changeMinutePage('later')}>较新</button>
+        </div> : intraday ? <div className="market-ranges" aria-label="分钟显示范围">
           {minuteRanges.map(([value, label]) => <button key={value} aria-pressed={!activeMinute && minuteRange === value}
             onClick={() => { setMinuteRange(value); setMinuteSelection(undefined) }}>{label}</button>)}
         </div> : <div className="market-ranges" aria-label="显示范围">
@@ -178,22 +222,27 @@ export default function MinuteWorkspace({ capability, capabilityPending = false,
             onClick={() => setDateSelection({ preset: key, range: presetRange(key, today) })}>{label}</button>)}
         </div>}
         <button className="market-refresh" disabled={!symbol || busy} onClick={() => { if (!busy) void chart.refetch() }}><RefreshCw size={15} />刷新</button>
-        <details className="market-shortcuts"><summary><Keyboard size={15} /><span>快捷键</span></summary><div>/ 搜索 · D 日线 · W 周线 · M 月线<br />聚焦图表后 ↑↓ 缩放 · ←→ 移动日期</div></details>
+        <details className="market-shortcuts"><summary><Keyboard size={15} /><span>快捷键</span></summary><div>/ 搜索 · D 日线 · W 周线 · M 月线<br />
+          {qmtMinutes ? '图上滚轮缩放 · ←→ 翻页 · End 回到最近' : '聚焦图表后 ↑↓ 缩放 · ←→ 移动日期'}</div></details>
       </div>
-      <div className="market-plot" aria-busy={busy} role="group" aria-label="行情图表，方向键缩放和移动日期" tabIndex={symbol ? 0 : undefined}
+      <div className="market-plot" aria-busy={busy} role="group"
+        aria-label={qmtMinutes ? '行情图表，左右方向键翻页' : '行情图表，方向键缩放和移动日期'} tabIndex={symbol ? 0 : undefined}
         onPointerDown={event => { if (!(event.target instanceof Element && event.target.closest('button'))) event.currentTarget.focus({ preventScroll: true }) }}
+        onWheel={event => { if (!last && event.deltaY > 0) expandMinuteRange() }}
         onKeyDown={event => {
           if (!event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && navigateChart(event.key)) event.preventDefault()
         }}>
         {!symbol ? <div className="market-choose">从顶部搜索，或选择左侧自选证券。</div>
           : chart.isError ? <div className="market-read-error" role="alert">{chart.error.message}{bundle ? ' · 当前保留上次结果' : ''}</div> : null}
         {symbol && (!chart.isError || bundle) ? <MarketCandlestickChart bundle={displayedBundle} loading={chart.isFetching || capabilityPending} visibleCount="all"
-          intradayCandles={view !== 'timeline'} fills={fills} onNavigate={navigateChart} /> : null}
+          intradayCandles={view !== 'timeline'} fills={fills} onNavigate={qmtMinutes ? undefined : navigateChart}
+          onExpandRange={canExpandRange ? expandMinuteRange : undefined} /> : null}
         {coverage && visibleWindow ? <ChartHistoryTrack coverage={coverage} range={visibleWindow}
           label={intraday ? '日线归档 · 分钟图所在日期' : '日线归档'} /> : null}
         {archive.isError ? <small className="market-history-status">日线归档范围暂不可用</small> : null}
       </div>
-      <footer className="market-data-footer"><span role="status">{busy ? '正在更新…' : last ? `数据截至 ${intraday ? absoluteChinaTime(last.occurred_at) : sourceChartDate(last.occurred_at)} · ${displayedBundle?.candles.length} 根` : '等待行情'}</span>
+      <footer className="market-data-footer"><span role="status">{busy ? '正在更新…' : last ? `数据截至 ${intraday ? absoluteChinaTime(last.occurred_at) : sourceChartDate(last.occurred_at)} · ${displayedBundle?.candles.length} 根` : minuteWindow ? '无已缓存 K 线' : '等待行情'}</span>
+        {minuteWindow ? <span>所选交易日 {minuteWindow.first_day}{minuteWindow.last_day !== minuteWindow.first_day ? ` 至 ${minuteWindow.last_day}` : ''}</span> : null}
         {proxy && symbol && snapshot.data?.missing_reason ? <span>{snapshot.data.missing_reason}</span> : null}
         {proxy && symbol && snapshot.isError ? <span>QMT 报价暂时无法更新</span> : null}
         {bundle?.native_source?.transport === 'qmt_proxy' ? <span>QMT Proxy · {bundle.native_source.coverage === 'Partial' ? '历史有缺口' : '不复权'}</span> : null}

@@ -9,12 +9,11 @@ import sys
 from time import monotonic, time as epoch_time
 
 from .contracts.market import (
-    MarketChartBundle, MarketChartCandle, MarketChartQmtProxySource, SHANGHAI_TIME_ZONE as SH,
+    MINUTE_SESSION_ROWS, MarketChartBundle, MarketChartCandle, MarketChartMinuteWindow, MarketChartQmtProxySource,
+    SHANGHAI_TIME_ZONE as SH,
 )
 from .native_chart import _calendar_projection, utc_now
 
-# 图表定期刷新。查询窗口按沪深两个交易时段估算，额外覆盖休市；用户可向前翻页。
-SESSION_ROWS = {'1m': 240, '5m': 48}
 QUOTE_FRESH_SECONDS = 15
 DAILY = ('1d', '1w', '1mo')
 ERRORS = {
@@ -42,13 +41,14 @@ def date_number(value):
     return datetime.strptime(str(value), '%Y%m%d').date()
 
 
-def empty_chart(symbol, period, reason):
+def empty_chart(symbol, period, reason, *, minute_window=None, native_source=None):
     daily = period in DAILY
     return MarketChartBundle(
         schema_version='1.8' if period in ('1w', '1mo') else '1.6' if daily else '1.4',
         symbol=symbol, period=period, source_kind='qmt_proxy',
         source_period='1d' if daily else period, source_bar_count=0,
-        data_available=False, missing_reason=reason, derived=period in ('1w', '1mo'))
+        data_available=False, missing_reason=reason, derived=period in ('1w', '1mo'),
+        minute_window=minute_window, native_source=native_source)
 
 
 def protocol_directory(pair, stubs):
@@ -86,6 +86,7 @@ class QmtMarket:
         if str(sdk) not in sys.path:
             sys.path.append(str(sdk))
         from qmt.proxy.v1 import history_pb2, history_pb2_grpc, market_pb2, market_pb2_grpc
+        from qmt.proxy.v1 import reference_pb2, reference_pb2_grpc
 
         operations = profile['operations']
         self.history_supported = 'QueryBars' in operations and 'GetTradingDays' in operations
@@ -102,11 +103,13 @@ class QmtMarket:
         self.timeout = timeout_ms / 1000
         self.grpc = grpc
         self.history_pb, self.market_pb = history_pb2, market_pb2
+        self.reference_pb = reference_pb2
         credentials = grpc.ssl_channel_credentials(*(
             (config_path.parent / config[key]).read_bytes() for key in ('ca_file', 'key_file', 'cert_file')))
         self.channel = grpc.secure_channel(config['endpoint'], credentials)
         self.history = history_pb2_grpc.HistoryServiceStub(self.channel)
         self.market = market_pb2_grpc.MarketDataServiceStub(self.channel)
+        self.reference = reference_pb2_grpc.ReferenceDataServiceStub(self.channel)
 
     def close(self):
         self.channel.close()
@@ -179,8 +182,30 @@ class QmtMarket:
         except (self.grpc.RpcError, TimeoutError, ValueError, OverflowError, OSError) as error:
             return dict(result, missing_reason=self.error(error))
 
+    def _recent_trading_days(self, exchange, floor, last, today, count, deadline):
+        """按交易日历决定窗口，停牌或缺失的 K 线不会把更早日期挤进来。"""
+        days = []
+        while last >= floor and len(days) < count:
+            first = max(floor, last - timedelta(days=2 * count + 13))
+            request = self.reference_pb.TradingDaysRequest(
+                exchange=exchange, first_day=int(first.strftime('%Y%m%d')), last_day=int(last.strftime('%Y%m%d')))
+            try:
+                page = self.reference.GetTradingDays(request, timeout=self.remaining(deadline))
+            except self.grpc.RpcError as error:
+                if error.code() != self.grpc.StatusCode.FAILED_PRECONDITION or last != today or last == floor:
+                    raise
+                last -= timedelta(days=1)
+                continue
+            dates = [date_number(day) for day in page.days]
+            if dates != sorted(set(dates)) or any(not first <= day <= last for day in dates):
+                raise ValueError('invalid QMT trading calendar')
+            days[:0] = dates
+            last = first - timedelta(days=1)
+        return days[-count:], len(days) > count or last >= floor
+
     def chart(self, symbol, period, limit, before, deadline, *, daily_limit=None, years=None,
-              calendar_days=None, calendar_months=None, from_date=None, archive_bounds=False):
+              calendar_days=None, calendar_months=None, from_date=None, archive_bounds=False,
+              trading_days=None):
         if symbol.endswith('.BJ'):
             return empty_chart(symbol, period, '当前 QMT Proxy 历史支持沪深证券')
         if not self.history_supported:
@@ -194,13 +219,30 @@ class QmtMarket:
         if end <= midnight(floor):
             return empty_chart(symbol, period, '日期超出 QMT 配对的交易日历范围')
         last = (end - timedelta(milliseconds=1)).astimezone(SH).date()
+        minute_window = None
+        if trading_days is not None:
+            try:
+                days, has_earlier_days = self._recent_trading_days(
+                    symbol[-2:], floor, last, now.astimezone(SH).date(), trading_days, deadline)
+            except (self.grpc.RpcError, TimeoutError, ValueError, OverflowError, OSError) as error:
+                return empty_chart(symbol, period, self.error(error))
+            if not days:
+                return empty_chart(symbol, period, '所选区间内没有 QMT 交易日')
+            first, last = days[0], days[-1]
+            end = min(end, midnight(last + timedelta(days=1)))
+            limit = trading_days * MINUTE_SESSION_ROWS[period]
+            previous_before = midnight(first) - timedelta(milliseconds=1) if has_earlier_days else None
+            minute_window = MarketChartMinuteWindow(
+                first_day=first, last_day=last, previous_before=previous_before)
         if period == '1w':
             samples = min(2000, daily_limit or (limit * 5 + 5))
         elif period == '1mo':
             samples = min(2000, daily_limit or (limit * 23 + 23))
         else:
             samples = limit
-        if archive_bounds:
+        if minute_window is not None:
+            first = minute_window.first_day
+        elif archive_bounds:
             first = floor
         elif from_date is not None:
             first = max(floor, from_date)
@@ -214,7 +256,7 @@ class QmtMarket:
             elif daily:
                 days = samples * 2 + 14
             else:
-                days = (samples // SESSION_ROWS[period] + 1) * 2 + 7
+                days = (samples // MINUTE_SESSION_ROWS[period] + 1) * 2 + 7
             first = last - timedelta(days=min((last-floor).days, days-1))
         if first > last:
             return empty_chart(symbol, period, '起始日期超出本次行情范围')
@@ -258,8 +300,14 @@ class QmtMarket:
                 page = self.history.QueryBars(request, timeout=self.remaining(deadline))
         except (self.grpc.RpcError, TimeoutError, ValueError, OverflowError, OSError) as error:
             return empty_chart(symbol, period, self.error(error))
+        native_source = MarketChartQmtProxySource(
+            dataset_version=version, content_id=version, coverage='Partial' if partial else 'Scanned',
+            source_minute_boundary='unknown' if daily else 'left',
+            chart_minute_boundary='source_date' if daily else 'left',
+            timestamp_semantics='source_date' if daily else 'source_label')
         if not tail:
-            return empty_chart(symbol, period, '所选区间暂无 QMT 已缓存 K 线')
+            return empty_chart(symbol, period, '所选区间暂无 QMT 已缓存 K 线', minute_window=minute_window,
+                               native_source=native_source if minute_window is not None else None)
         candles = list(tail)
         if years is not None:
             from .native_chart import _calendar_year_cutoff
@@ -281,11 +329,7 @@ class QmtMarket:
             candles=candles, as_of=candles[-1].occurred_at, data_available=True, source_bar_count=count,
             derived=period in ('1w', '1mo'), first_source_at=first_source,
             archive_window=dict(from_at=earliest, to_at=candles[-1].occurred_at) if archive_bounds else None,
-            native_source=MarketChartQmtProxySource(
-                dataset_version=version, content_id=version, coverage='Partial' if partial else 'Scanned',
-                source_minute_boundary='unknown' if daily else 'left',
-                chart_minute_boundary='source_date' if daily else 'left',
-                timestamp_semantics='source_date' if daily else 'source_label'))
+            minute_window=minute_window, native_source=native_source)
 
     def _first_history_page(self, request, today_ms, deadline):
         """当日尚未进入 Agent 的日历时，仍可查询当日以前的已闭合历史。"""

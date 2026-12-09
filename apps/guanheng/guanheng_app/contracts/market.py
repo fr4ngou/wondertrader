@@ -1,6 +1,6 @@
 """图表1.4标准分钟、1.5来源分钟、1.6来源日线；资格由原生服务提供。"""
 
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 SHANGHAI_TIME_ZONE = ZoneInfo("Asia/Shanghai")
+MAX_MINUTE_TRADING_DAYS = 20
+MINUTE_SESSION_ROWS = {"1m": 240, "5m": 48}
 
 
 class MarketModel(BaseModel):
@@ -204,11 +206,28 @@ class MarketChartSourceProvenance(MarketModel):
     metadata: MarketChartProvenanceMetadata
 
 
+class MarketChartMinuteWindow(MarketModel):
+    first_day: date  # 所选窗口最早的上海交易日。
+    last_day: date  # 所选窗口最晚的上海交易日，可含尚无 K 线的当日。
+    previous_before: datetime | None = None  # 用于读取更早窗口的包含性截止时间。
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.first_day > self.last_day:
+            raise ValueError("分钟行情交易日窗口顺序无效")
+        if self.previous_before is not None and (
+            self.previous_before.utcoffset() is None
+            or self.previous_before != datetime.combine(self.first_day, time.min, SHANGHAI_TIME_ZONE) - timedelta(milliseconds=1)
+        ):
+            raise ValueError("分钟行情翻页截止时间须紧邻窗口起点")
+        return self
+
+
 class MarketChartBundle(MarketModel):
     schema_version: Literal["1.4", "1.5", "1.6", "1.7", "1.8"] = "1.4"
     symbol: str = Field(pattern=r"^[0-9]{6}\.(SH|SZ|BJ)$")  # 沪深北证券；北交所日线沿SDK BSE路由读取。
     period: Literal["1m", "5m", "1d", "1w", "1mo"]
-    candles: list[MarketChartCandle] = Field(default_factory=list, max_length=2000)
+    candles: list[MarketChartCandle] = Field(default_factory=list, max_length=MAX_MINUTE_TRADING_DAYS * MINUTE_SESSION_ROWS["1m"])
     data_available: bool
     as_of: datetime | None = None
     missing_reason: str | None = Field(default=None, max_length=500)
@@ -216,6 +235,7 @@ class MarketChartBundle(MarketModel):
     source_bar_count: int | None = Field(default=None, ge=0)
     first_source_at: datetime | None = None  # 周月图首个参与聚合的上海交易日零点，保留首周期的实际起点。
     archive_window: MarketChartSourceWindow | None = None  # 来源日线归档实际首末日期，不声明区间连续。
+    minute_window: MarketChartMinuteWindow | None = None  # QMT 日历确认的查询窗口，不声明 K 线覆盖完整。
     source_kind: Literal["wondertrader", "qmt_proxy"] = "wondertrader"  # 查询入口及其公开名称。
     native_source: MarketChartNativeSource | MarketChartSourceLabelSource | MarketChartSourceDateSource | MarketChartQmtProxySource | None = None
     source_observation: MarketChartSourceObservation | None = None
@@ -234,6 +254,12 @@ class MarketChartBundle(MarketModel):
     def consistent(self):
         proxy = self.source_kind == "qmt_proxy"
         proxy_source = isinstance(self.native_source, MarketChartQmtProxySource)
+        if self.minute_window is not None:
+            if (not proxy_source or self.period not in MINUTE_SESSION_ROWS
+                    or len(self.candles) > MAX_MINUTE_TRADING_DAYS * MINUTE_SESSION_ROWS[self.period]):
+                raise ValueError("分钟交易日窗口超出 QMT 周期范围")
+        elif len(self.candles) > 2000:
+            raise ValueError("单次行情返回超出 2000 根")
         if self.native_source is not None and proxy_source != proxy:
             raise ValueError("行情入口与来源版本不一致")
         source_dates = isinstance(self.native_source, MarketChartSourceDateSource) or (
@@ -314,4 +340,6 @@ class MarketChartBundle(MarketModel):
             value.pop("first_source_at", None)
         if self.archive_window is None:
             value.pop("archive_window", None)
+        if self.minute_window is None:
+            value.pop("minute_window", None)
         return value

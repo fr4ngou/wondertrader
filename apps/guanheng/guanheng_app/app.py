@@ -11,7 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .contracts.market import MarketChartBenchmark, MarketChartBenchmarkPoint, MarketChartBundle
+from .contracts.market import MAX_MINUTE_TRADING_DAYS, MarketChartBenchmark, MarketChartBenchmarkPoint, MarketChartBundle
 from .native_chart import build_native_chart, normalize_chart_symbol, unavailable_native_chart
 from .reading import BoundedReader, ReadCapacityError
 from .settings import ConsoleSettings
@@ -314,7 +314,8 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
             raise HTTPException(503, "QMT Proxy 报价读取繁忙或超时")
         return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
-    async def read_chart(symbol, period, limit, before, daily_limit, years, deadline, calendar_days=None, calendar_months=None, from_date=None, archive_bounds=False):
+    async def read_chart(symbol, period, limit, before, daily_limit, years, deadline,
+                         calendar_days=None, calendar_months=None, from_date=None, archive_bounds=False, trading_days=None):
         if configured.uses_qmt_market:
             from .qmt_market import empty_chart
             qmt = application.state.qmt_market
@@ -323,7 +324,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
             result = await _market_read(
                 lambda _: qmt.chart(symbol, period, limit, before, deadline, daily_limit=daily_limit,
                                          years=years, calendar_days=calendar_days, calendar_months=calendar_months,
-                                         from_date=from_date, archive_bounds=archive_bounds), deadline)
+                                         from_date=from_date, archive_bounds=archive_bounds, trading_days=trading_days), deadline)
             return result if result is not None else empty_chart(symbol, period, "QMT Proxy 行情读取繁忙或超时")
         remaining = deadline - monotonic()
         if remaining <= 0:
@@ -361,6 +362,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
         calendar_days: int | None = Query(default=None, ge=1, le=31),
         calendar_months: int | None = Query(default=None, ge=1, le=12),
         from_date: date | None = None, archive_bounds: bool = False,
+        trading_days: int | None = Query(default=None, ge=1, le=MAX_MINUTE_TRADING_DAYS),
         benchmark_symbol: str | None = None, feature_version: str | None = None,
     ):
         try:
@@ -378,6 +380,10 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
             raise HTTPException(422, "公历日月范围仅适用于日、周、月线")
         if from_date is not None and period not in ("1d", "1w", "1mo"):
             raise HTTPException(422, "起始日期仅适用于日、周、月线")
+        if trading_days is not None and (
+            not configured.uses_qmt_market or period not in ("1m", "5m") or benchmark_symbol
+        ):
+            raise HTTPException(422, "交易日窗口仅适用于 QMT 单标的分钟行情")
         if sum(value is not None for value in (daily_limit, years, calendar_days, calendar_months, from_date)) > 1:
             raise HTTPException(422, "每次仅可选择一种日线范围")
         if archive_bounds and (period != "1d" or limit != 1 or benchmark_symbol or any(
@@ -388,7 +394,8 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
             raise HTTPException(422, "行情查询须使用带时区的时间，且不接受旧feature_version")
         # 主图与基准共享同一绝对截止；每个worker真正执行时再次扣除排队时间。
         deadline = monotonic() + configured.wondertrader_market_timeout_seconds
-        chart = await read_chart(symbol, period, limit, before, daily_limit, years, deadline, calendar_days, calendar_months, from_date, archive_bounds)
+        chart = await read_chart(symbol, period, limit, before, daily_limit, years, deadline,
+                                 calendar_days, calendar_months, from_date, archive_bounds, trading_days)
         unavailable = {"strategy", "bridge"}
         benchmark = None
         if benchmark_symbol and benchmark_symbol != symbol:

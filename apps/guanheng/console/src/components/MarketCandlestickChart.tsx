@@ -34,6 +34,12 @@ echarts.use([
 
 const noFills: readonly AccountFill[] = []
 const amountFormat = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 4 })
+type ChartZoom = { start: number; end: number }
+
+function currentZoom(chart: ReturnType<typeof echarts.init>): ChartZoom | undefined {
+  const zoom = (chart.getOption().dataZoom as Partial<ChartZoom>[] | undefined)?.[0]
+  if (typeof zoom?.start === 'number' && typeof zoom.end === 'number') return { start: zoom.start, end: zoom.end }
+}
 
 export function MarketCandlestickChart({
   bundle,
@@ -41,6 +47,7 @@ export function MarketCandlestickChart({
   visibleCount,
   intradayCandles = false,
   onNavigate,
+  onExpandRange,
   fills = noFills,
 }: {
   bundle?: MarketChartBundle
@@ -48,16 +55,23 @@ export function MarketCandlestickChart({
   visibleCount: number | 'all'
   intradayCandles?: boolean
   onNavigate?: (key: 'ArrowUp' | 'ArrowDown' | 'End') => void
+  onExpandRange?: () => boolean
   fills?: readonly AccountFill[]
 }) {
   const root = useRef<HTMLDivElement>(null)
+  const expandRange = useRef(onExpandRange)
+  const previousZoom = useRef<{ window: string; zoom: ChartZoom } | undefined>(undefined)
+  useEffect(() => { expandRange.current = onExpandRange }, [onExpandRange])
   const theme = useObserverTheme()
   const externalNavigation = !!onNavigate
   const intraday = bundle?.period === '1m' || bundle?.period === '5m'
   const linePrice = intraday && !intradayCandles
+  const minuteWindow = bundle?.minute_window
+  const tradingDayWindow = minuteWindow
+    ? `${bundle.symbol}:${bundle.period}:${linePrice}:${minuteWindow.first_day}:${minuteWindow.last_day}` : undefined
   const continuity = useMemo(
-    () => buildMarketChartContinuity(bundle?.candles ?? [], bundle?.period ?? '1d'),
-    [bundle],
+    () => buildMarketChartContinuity(tradingDayWindow && !linePrice ? [] : bundle?.candles ?? [], bundle?.period ?? '1d'),
+    [bundle, tradingDayWindow, linePrice],
   )
 
   useEffect(() => {
@@ -81,6 +95,8 @@ export function MarketCandlestickChart({
     const startValue = visibleCount === 'all'
       ? 0
       : Math.max(0, bundle.candles.length - visibleCount)
+    const savedZoom = tradingDayWindow && previousZoom.current?.window === tradingDayWindow
+      ? previousZoom.current.zoom : undefined
     const timeKey = (value: string) => {
       const date = new Date(value)
       if (intraday) {
@@ -223,8 +239,9 @@ export function MarketCandlestickChart({
       ],
       dataZoom: externalNavigation ? [] : [
         {
-          type: 'inside', xAxisIndex: hasVolume ? [0, 1] : [0], startValue, endValue: bundle.candles.length - 1,
-          zoomOnMouseWheel: 'ctrl', moveOnMouseWheel: false, moveOnMouseMove: true,
+          type: 'inside', xAxisIndex: hasVolume ? [0, 1] : [0],
+          ...(savedZoom ?? { startValue, endValue: bundle.candles.length - 1 }),
+          zoomOnMouseWheel: tradingDayWindow ? true : 'ctrl', moveOnMouseWheel: false, moveOnMouseMove: true,
         },
       ],
       series: [
@@ -239,15 +256,30 @@ export function MarketCandlestickChart({
         ...benchmarkSeries,
       ],
     })
+    const plot = root.current
+    const expandAtFullWidth = (event: WheelEvent) => {
+      if (event.deltaY <= 0 || !expandRange.current) return
+      const zoom = currentZoom(chart)
+      if (zoom && zoom.start <= 0.01 && zoom.end >= 99.99 && expandRange.current()) {
+        event.preventDefault()
+        event.stopPropagation()
+      }
+    }
+    if (tradingDayWindow) plot.addEventListener('wheel', expandAtFullWidth, { capture: true, passive: false })
     const observer = typeof ResizeObserver === 'undefined'
       ? null
       : new ResizeObserver(() => chart.resize())
     observer?.observe(root.current)
     return () => {
+      if (tradingDayWindow) {
+        plot.removeEventListener('wheel', expandAtFullWidth, true)
+        const zoom = currentZoom(chart)
+        if (zoom) previousZoom.current = { window: tradingDayWindow, zoom }
+      }
       observer?.disconnect()
       chart.dispose()
     }
-  }, [bundle, continuity, visibleCount, theme, fills, intraday, linePrice, externalNavigation])
+  }, [bundle, continuity, visibleCount, theme, fills, intraday, linePrice, externalNavigation, tradingDayWindow])
 
   // A background refresh retains the previous verified candles. Replacing the
   // chart DOM here would also orphan its ECharts instance until bundle changes.
@@ -273,14 +305,15 @@ export function MarketCandlestickChart({
   const volumeLabel = bundle.volume_partial
     ? '，近期报价聚合段成交量暂未提供'
     : bundle.volume_available === false ? '，成交量暂未提供' : '与成交量'
-  const continuityLabel = continuity.gapCount > 0
+  const showGapNote = !tradingDayWindow && continuity.gapCount > 0
+  const continuityLabel = showGapNote
     ? `，已按 ${continuity.gapCount} 个长时间数据缺口断开连线`
     : ''
   return (
     <div className="market-chart-frame">
       <ChartZoomToolbar plot={root} onNavigate={onNavigate} />
       <div ref={root} className="market-chart" aria-label={`${bundle.symbol} ${bundle.period} ${kind}${volumeLabel}${continuityLabel}`} />
-      {continuity.gapCount > 0 ? (
+      {showGapNote ? (
         <div className="market-chart-gap-note" role="status">
           已按 {continuity.gapCount} 个长时间数据缺口断开连线；空白区间不代表价格横盘
           {continuity.largestGapMinutes ? `（最长约 ${formatMarketGapDuration(continuity.largestGapMinutes)}）` : ''}。

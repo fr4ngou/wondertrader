@@ -75,3 +75,52 @@ test('QMT 行情在没有策略标的或自选时仍显示快照和历史', asyn
   expect(screen.getByText('买一')).toBeVisible()
   expect(visited.some(url => url.includes('/market/quote/000300.SH'))).toBe(true)
 })
+
+test('QMT 分时单日、分钟 K 默认单日，滚轮和按钮可扩展范围及翻页', async () => {
+  const requests: URLSearchParams[] = []
+  const cursor = '2026-10-20T15:59:59.999Z'
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    if (!String(input).includes('/market/chart/')) return new Response('', { status: 503 })
+    const params = new URL(String(input), 'http://test').searchParams
+    const period = params.get('period')
+    if (period === '1d') return Response.json(daily)
+    requests.push(params)
+    const days = params.get('trading_days')
+    const earlier = params.get('before') === cursor
+    const dataAvailable = days !== '1' && !earlier
+    const candles = dataAvailable ? ['2026-10-21T01:30:00Z', '2026-10-23T01:30:00Z'].map(occurred_at => ({
+      ...daily.candles[0], occurred_at,
+    })) : []
+    return Response.json({ ...daily, schema_version: '1.4', period, source_kind: 'qmt_proxy',
+      data_available: dataAvailable, candles, missing_reason: dataAvailable ? null : '所选区间暂无 QMT 已缓存 K 线',
+      minute_window: { first_day: earlier ? '2026-10-01' : days === '1' ? '2026-10-23' : '2026-10-21',
+        last_day: earlier ? '2026-10-20' : '2026-10-23', previous_before: earlier ? null : cursor },
+      native_source: { ...daily.native_source, transport: 'qmt_proxy', coverage: 'Scanned' } })
+  }))
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  clients.push(client)
+  render(<QueryClientProvider client={client}><MemoryRouter>
+    <MinuteWorkspace capability={{ source: 'qmt_proxy', available: true, periods: ['1m', '5m', '1d'], reason: null }}
+      initialSearch="510300.SH" />
+  </MemoryRouter></QueryClientProvider>)
+
+  fireEvent.click(screen.getByRole('button', { name: '分时' }))
+  expect(await screen.findByText('所选交易日 2026-10-23')).toBeVisible()
+  expect(screen.queryByRole('button', { name: '近 5 个交易日' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '1分K' }))
+  expect(screen.getByRole('button', { name: '最近交易日' })).toHaveAttribute('aria-pressed', 'true')
+  expect(screen.queryByRole('button', { name: '最近30分钟' })).toBeNull()
+  fireEvent.wheel(screen.getByRole('group', { name: '行情图表，左右方向键翻页' }), { deltaY: 100 })
+  expect(await screen.findByText(/· 2 根/)).toBeVisible()
+  expect(requests.at(-1)?.get('trading_days')).toBe('5')
+  fireEvent.click(screen.getByRole('button', { name: '近 20 个交易日' }))
+  expect(await screen.findByText(/· 2 根/)).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: '5分K' }))
+  expect(await screen.findByRole('img', { name: '510300.SH 5m' })).toBeVisible()
+  expect(requests.at(-1)?.get('trading_days')).toBe('20')
+  fireEvent.click(screen.getByRole('button', { name: '更早' }))
+  expect(await screen.findByText('所选交易日 2026-10-01 至 2026-10-20')).toBeVisible()
+  expect(requests.at(-1)?.get('before')).toBe(cursor)
+  fireEvent.click(screen.getByRole('button', { name: '较新' }))
+  expect(await screen.findByRole('img', { name: '510300.SH 5m' })).toBeVisible()
+})
