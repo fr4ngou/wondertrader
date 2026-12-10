@@ -49,18 +49,19 @@ def business_day(ms):
     return int(datetime.fromtimestamp(ms / 1000, SH).strftime('%Y%m%d'))
 
 
-def scan_gaps(rows, days, period, start, end):
+def scan_gaps(rows, days, period, start, end, *, as_of):
     """沪深连续竞价时段和闭合日线。停牌/无记录的预期时点保守标为缺口。"""
     actual = {bar['start_ms'] for bar in rows}
     intervals = []
+    size = {'1d': 86400000, '1m': 60000, '5m': 300000}[period]
+    close_offset = 15 * 3600000 if period == '1d' else size
     for day in days:
         midnight = int(datetime.strptime(str(day), '%Y%m%d').replace(tzinfo=SH).timestamp()) * 1000
-        size = {'1d':86400000, '1m':60000, '5m':300000}[period]
         slots = [midnight] if period == '1d' else (
             midnight + minute * 60000 for begin, finish in ((570,690),(780,900))
             for minute in range(begin, finish, size // 60000))
         for ts in slots:
-            if start <= ts < end and ts not in actual:
+            if start <= ts < end and ts + close_offset <= as_of and ts not in actual:
                 to = min(ts + size, end)
                 if intervals and intervals[-1]['end_ms'] == ts:
                     intervals[-1]['end_ms'] = to
@@ -97,6 +98,12 @@ class Pages:
 class Services:
     def __init__(self, channel, cfg):
         self.channel, self.cfg = channel, cfg
+        profile = cfg.get('channel', {}).get('profile', {})
+        self.minute_labels_are_closing = profile.get('minute_label') == 'close'
+        self.download_periods = (
+            frozenset(profile.get('download_periods', []))
+            if 'PrepareHistory' in profile.get('operations', []) else frozenset()
+        )
         self.activity = Activity()
         self.credential_expiry = {}  # 每个已登记 UUID 的当前证书截止；授权及撤销每次另查。
         self.ca_expiry = None        # 本实例握手使用的配对 CA，运行代内固定。
@@ -144,8 +151,13 @@ class Services:
         check(re.fullmatch(r'[0-9]{6}\.(SH|SZ)', code) and 0 < start < end)
         size = query.page_size or self.cfg['page_size']
         size = min(size, self.cfg['page_size'])
-        frozen = type(req)()
-        frozen.CopyFrom(req)
+        if op == 'QueryBars':
+            # 旧配对的协议桩可能仍识别补数标记，分页只绑定仍生效的字段。
+            frozen = type(req)(query=query, period=req.period, adjustment=req.adjustment)
+            frozen.query.DiscardUnknownFields()
+        else:
+            frozen = type(req)()
+            frozen.CopyFrom(req)
         (frozen if op == 'QueryAdjustmentFactors' else frozen.query).ClearField('page_token')
         key = (principal['client_id'], op, frozen.SerializeToString(deterministic=True))
         if query.page_token:
@@ -162,14 +174,20 @@ class Services:
                 try:
                     days = self.channel.call('GetTradingDays', dict(exchange=code[-2:], first_day=business_day(start),
                         last_day=business_day(end-1)), deadline)['days']
+                    # 首次读取和补数回读使用相同的闭合时点，避免盘中把正在形成的 K 线当作缺口。
+                    as_of = int(time.time() * 1000)
                     rows = self.read_range(op, args, deadline)
-                    gaps = scan_gaps(rows, days, args['period'], start, end)
-                    if req.allow_download_if_missing and gaps:
-                        check(principal.get('download') is True, 'PERMISSION_DENIED')
-                        for gap in gaps:
-                            self.channel.call('PrepareHistory', dict(args, **gap), deadline)
+                    gaps = scan_gaps(rows, days, args['period'], start, end, as_of=as_of)
+                    if gaps and principal.get('download') is True and args['period'] in self.download_periods:
+                        download_start, download_end = gaps[0]['start_ms'], gaps[-1]['end_ms']
+                        if self.minute_labels_are_closing and args['period'] != '1d':
+                            # Agent 以秒截断右界再传给 QMT，下载范围须覆盖最后一根的闭合标签。
+                            size = 60000 if args['period'] == '1m' else 300000
+                            download_end = ((download_end - 1) // size + 1) * size + 1
+                        self.channel.call('PrepareHistory', dict(
+                            args, start_ms=download_start, end_ms=download_end), deadline)
                         rows = self.read_range(op, args, deadline)
-                        gaps = scan_gaps(rows, days, args['period'], start, end)
+                        gaps = scan_gaps(rows, days, args['period'], start, end, as_of=as_of)
                 finally:
                     lock.release()
             else:

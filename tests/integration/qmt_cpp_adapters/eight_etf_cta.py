@@ -44,7 +44,7 @@ class Market(history_pb2_grpc.HistoryServiceServicer, reference_pb2_grpc.Referen
         symbol = request.query.instrument.stock_code
         adjustment = request.adjustment
         assert symbol in CODES and adjustment in (pb.ADJUSTMENT_RAW, pb.ADJUSTMENT_FORWARD_RATIO)
-        assert request.period == pb.BAR_PERIOD_DAY and request.allow_download_if_missing
+        assert request.period == pb.BAR_PERIOD_DAY
         self.queries.add((symbol, adjustment))
         bounds = request.query.range
         page = pb.BarPage()
@@ -95,7 +95,7 @@ def main():
         settings['parameters']['capital'] = 500000
         (root/'settings.json').write_text(json.dumps(settings))
         cmd.extend(['--settings', str(root/'settings.json')])
-        env = dict(os.environ, PYTHONIOENCODING='utf-8', QMT_HISTORY_ALLOW_DOWNLOAD_IF_MISSING='true', GUANHENG_BACKTEST_ARCHIVE_ROOT=str(root/'backtests'))
+        env = dict(os.environ, PYTHONIOENCODING='utf-8', GUANHENG_BACKTEST_ARCHIVE_ROOT=str(root/'backtests'))
         server.start()
         try:
             subprocess.run(cmd, check=True, env=env)

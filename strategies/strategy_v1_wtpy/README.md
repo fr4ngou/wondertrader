@@ -14,7 +14,7 @@ python -B strategies/strategy_v1_wtpy/runBT.py --start 2024-09-09 --end 2024-09-
 
 每次回测默认保存在工程根目录的 `build/backtests/resonance_v1/<运行编号>/`，观衡直接读取。如需更换公共根目录，在策略和观衡的启动环境中将 `GUANHENG_BACKTEST_ARCHIVE_ROOT` 设为同一个绝对路径。默认模拟本金为 100 万元，费用预留下限为 5 元，预算比例为 0.8，可用 `--capital`、`--fee-reserve`、`--budget-fraction` 调整。实际手续费读取 `basefiles/fees.json`。
 
-策略通过 `stra_get_bars` 读取两个日线窗口。普通证券代码提供计算持仓市值的原价，后缀 `-` 提供等比前复权价。Python 历史加载器将它们映射到 QMT 的 `none` 和 `front_ratio`。每个窗口只使用截至当前回放日的行情，复权价按该日原价归一。加载窗口从起始日前 365 个自然日开始，至少需要 100 根共同日线才进入求值。八证券日期不一致或共同窗口内缺交易日会报错。回测默认允许 Proxy 在 QMT 历史缺失时补数，需要仅读终端已有历史时设置 `QMT_HISTORY_ALLOW_DOWNLOAD_IF_MISSING=false`。本流程只调用历史和日历接口。
+策略通过 `stra_get_bars` 读取两个日线窗口。普通证券代码提供计算持仓市值的原价，后缀 `-` 提供等比前复权价。Python 历史加载器将它们映射到 QMT 的 `none` 和 `front_ratio`。每个窗口只使用截至当前回放日的行情，复权价按该日原价归一。加载窗口从起始日前 365 个自然日开始，至少需要 100 根共同日线才进入求值。八证券日期不一致或共同窗口内缺交易日会报错。Proxy 根据配对支持的周期和客户端的历史下载权限补数，使用未授予补数权限的客户端即可仅读终端已有历史。本流程只调用历史和日历接口。
 
 本次运行的 WT 原始输出与 `result.json` 放在同一目录，其中 `funds.csv` 的 `dynbalance` 是累计损益，模拟权益需加初始本金。`trades.csv` 记录引擎模拟成交。`decisions.json` 保留每天的预热或执行状态、目标与诊断，成功完成后生成 `result.json`。申赎、份额等独立辅助观测沿用模型的缺失语义。
 

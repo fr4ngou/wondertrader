@@ -7,6 +7,5 @@
   "parser_library": "D:/wondertrader/build/qmt-adapters/runtime/ParserQmtProxy.dll",
   "trader_library": "D:/wondertrader/build/qmt-adapters/runtime/TraderQmtProxy.dll",
   "holidays": "D:/qmt-client/holidays.json",
-  "enable_execution": false,
-  "allow_download_if_missing": true
+  "enable_execution": false
 }

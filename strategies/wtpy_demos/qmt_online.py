@@ -129,8 +129,7 @@ def run(folder):
                     self.start = self.end - timedelta(days=cfg.get('history_days', 30))
                     return super()._load_series(*args, **kwargs)
 
-            loader = OnlineLoader(HistorySource(client), clock(), clock(), as_of=clock,
-                                  allow_download_if_missing=cfg.get('allow_download_if_missing', True))
+            loader = OnlineLoader(HistorySource(client), clock(), clock(), as_of=clock)
             engine.set_extended_data_loader(loader)
             engine.add_cta_strategy(create_strategy(values, lot=lot))
         else:

@@ -239,6 +239,7 @@ def run_suite(args):
     class Mock(history_pb2_grpc.HistoryServiceServicer, reference_pb2_grpc.ReferenceDataServiceServicer):
         def __init__(self):
             self.requests = []
+            self.download = True
 
         def GetTradingDays(self, request, context):
             assert request.exchange == 'SH'
@@ -257,12 +258,12 @@ def run_suite(args):
             for day in DAYS:
                 timestamp = midnight_ms(day)
                 if low <= timestamp < high:
-                    if query.instrument.stock_code == "510050.SH" and day == BACKTEST_DAY and not request.allow_download_if_missing:
+                    if query.instrument.stock_code == "510050.SH" and day == BACKTEST_DAY and not self.download:
                         result.info.gaps.add(start_ms=timestamp, end_ms=high)
                         continue
                     result.bars.add(start_ms=timestamp, trading_day=day_label(day),
                                     open=4, high=4, low=4, close=4, volume=100, amount=400)
-            self.requests.append(dict(symbol=query.instrument.stock_code, download=request.allow_download_if_missing,
+            self.requests.append(dict(symbol=query.instrument.stock_code, download=self.download,
                                       start_ms=low, end_ms=high, returned=len(result.bars)))
             return result
 
@@ -280,16 +281,13 @@ def run_suite(args):
                     directory = args.output / f"{engine}-{case}"
                     directory.mkdir()
                     call_start = len(service.requests)
-                    env = os.environ.copy()
-                    env.pop('QMT_HISTORY_ALLOW_DOWNLOAD_IF_MISSING', None)
-                    if case == 'readonly':
-                        env['QMT_HISTORY_ALLOW_DOWNLOAD_IF_MISSING'] = 'false'
+                    service.download = case != 'readonly'
                     with (directory / "run.log").open("w", encoding="utf-8") as log:
                         outcome = subprocess.run(
                             [sys.executable, "-I", "-B", str(Path(__file__).resolve()),
                              "--repo", str(args.repo), "--output", str(args.output),
                              "--engine", engine, "--case", case, "--endpoint", f"127.0.0.1:{port}"],
-                            stdout=log, stderr=subprocess.STDOUT, cwd=directory, env=env, timeout=30)
+                            stdout=log, stderr=subprocess.STDOUT, cwd=directory, timeout=30)
                     if outcome.returncode:
                         raise RuntimeError(f"{engine}/{case} failed: see {directory / 'run.log'}")
                     worker = json.loads((directory / "worker.json").read_text(encoding="ascii"))

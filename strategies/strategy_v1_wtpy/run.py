@@ -118,9 +118,8 @@ def run_engine(cfg, home, locate, settings):
                     source_code, kwargs['adjustment'] = code[:-1], 'front_ratio'
                 return super()._load_series(code, source_code, period, feeder, **kwargs)
 
-        loader = EtfLoader(source, clock(), clock(), as_of=clock,
-                           allow_download_if_missing=cfg.get('allow_download_if_missing', True))
-        strategy = Online(settings['parameters'], account, source, journal, clock, loader.allow_download_if_missing)
+        loader = EtfLoader(source, clock(), clock(), as_of=clock)
+        strategy = Online(settings['parameters'], account, source, journal, clock)
         strategy.execution_enabled = writable
         engine.set_extended_data_loader(loader)
         engine.add_cta_strategy(strategy)

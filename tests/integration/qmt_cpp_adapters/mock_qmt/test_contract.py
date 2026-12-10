@@ -96,7 +96,7 @@ class MockQmt(unittest.TestCase):
                                       binding_id=BINDING, strategy_name=BINDING)
         extra['account_binding'].update(account_id='simulated', account_environment='simulation')
         profile = dict(base, **extra)
-        profile.update(writes_enabled=True, download_periods=['1d'],
+        profile.update(writes_enabled=True, download_periods=['1d', '1m', '5m'],
                        operations=base['operations']+extra['operations']+['PlaceLimitOrder','CancelOrder','PrepareHistory'])
         self.channel = AgentChannel(profile, ADAPTER)
         self.term = self.channel.terminal
@@ -209,13 +209,41 @@ class MockQmt(unittest.TestCase):
             self.assertEqual(list(self.call('GetTradingDays',query).days), [DAY,DAY+1])
         self.term.missing = True
         req = hist.QueryBarsRequest(query=history_query(),period=hist.BAR_PERIOD_DAY,adjustment=hist.ADJUSTMENT_RAW)
-        self.assertTrue(self.call('QueryBars',req).info.gaps)
-        self.assertFalse(self.term.downloads)
-        req.allow_download_if_missing = True
-        self.assert_rpc_error('QueryBars',req,DENIED,self.readonly_client().history.QueryBars)
+        self.assertTrue(self.readonly_client().history.QueryBars(req, timeout=3).info.gaps)
         self.assertFalse(self.term.downloads)
         self.assertFalse(self.call('QueryBars',req).info.gaps)
         self.assertEqual(self.term.downloads, [(CODE,'1d','20240104000000','20240105235959')])
+
+    def test_minute_queries_download_only_for_authorized_client(self):
+        for period, source_period, size in [
+            (hist.BAR_PERIOD_MINUTE, '1m', 60000),
+            (hist.BAR_PERIOD_MINUTE_5, '5m', 300000),
+        ]:
+            with self.subTest(period=source_period):
+                self.term.missing = True
+                self.term.downloads.clear()
+                req = hist.QueryBarsRequest(query=history_query(OPEN, OPEN + 2 * size),
+                                            period=period, adjustment=hist.ADJUSTMENT_RAW)
+                cached = self.readonly_client().history.QueryBars(req, timeout=3)
+                self.assertFalse(cached.bars)
+                self.assertTrue(cached.info.gaps)
+                # 兼容旧客户端发出的第 4 个 bool 字段，旧标记不能绕过证书权限。
+                req.MergeFromString(bytes((4 << 3, 1)))
+                self.assertTrue(self.readonly_client().history.QueryBars(req, timeout=3).info.gaps)
+                self.assertFalse(self.term.downloads)
+                req.DiscardUnknownFields()
+                for count in (1, 2):
+                    with self.subTest(bars=count):
+                        self.term.missing = True
+                        self.term.downloads.clear()
+                        req.query.range.end_ms = OPEN + (count - 1) * size + 1
+                        filled = self.call('QueryBars', req)
+                        self.assertEqual(len(filled.bars), count)
+                        self.assertFalse(filled.info.gaps)
+                        end_time = f'2024010409{30 + count * (size // 60000):02d}00'
+                        self.assertEqual(self.term.downloads, [(CODE, source_period, '20240104093000', end_time)])
+                        self.assertEqual(self.call('QueryBars', req).info.source_version, filled.info.source_version)
+                        self.assertEqual(len(self.term.downloads), 1)
 
     def test_shared_wt_history_respects_the_strategy_clock(self):
         class Context:
@@ -234,7 +262,7 @@ class MockQmt(unittest.TestCase):
             def stra_get_time(self):
                 return self.clock
 
-        source = HistorySource(self.sdk)
+        source = HistorySource(self.readonly_client())
         context = Context()
         code = 'SSE.ETF.510300'
         start = datetime.fromtimestamp(MIDNIGHT / 1000, SHANGHAI)
@@ -255,6 +283,12 @@ class MockQmt(unittest.TestCase):
         self.assertEqual(result.source, 'qmt')
         self.assertEqual(result.gaps, ((MIDNIGHT, MIDNIGHT + 1),))
         self.assertFalse(self.term.downloads)
+
+        result = HistorySource(self.sdk).get_bars(context, code, 'd1', 2, history_start=start)
+        self.assertFalse(result.complete)  # 截至策略时钟，只有前一个交易日已闭合。
+        self.assertEqual([milliseconds(bar.start) for bar in result.bars], [MIDNIGHT])
+        self.assertFalse(result.gaps)
+        self.assertEqual(self.term.downloads, [(CODE, '1d', '20240104000000', '20240104000000')])
 
     def test_history_uses_latest_closed_window_even_when_wt_reports_enough_bars(self):
         from types import SimpleNamespace
@@ -491,7 +525,7 @@ class MockQmt(unittest.TestCase):
         bars = [('period',x,INVALID) for x in (0,123)]+[('adjustment',x,INVALID) for x in (0,123)]
         cases = dict(GetInstrument=[('stock_code','510300.sh',INVALID)],
             GetTradingDays=[('exchange','SE',INVALID),('first_day',DAY+1,INVALID),('last_day',DAY-1,INVALID)],
-            QueryBars=prefix('query.',window)+bars+[('allow_download_if_missing',True,'download-denied')],
+            QueryBars=prefix('query.',window)+bars,
             QueryTicks=prefix('query.',window),QueryAdjustmentFactors=window,
             GetSnapshot=[('instruments.stock_code','510300',INVALID)],
             SetSubscription=prefix('subscription.',subscription)+[('instruments.stock_code','510300',INVALID)],
@@ -534,12 +568,6 @@ class MockQmt(unittest.TestCase):
                         receipt = self.call(name,req)
                         self.assertEqual((receipt.phase,receipt.reason_code),
                                          (orders.COMMAND_PHASE_NOT_CALLED,'deadline_expired'))
-                    elif expected == 'download-denied':
-                        self.term.missing = True
-                        try:
-                            self.assert_rpc_error(name,req,DENIED,self.readonly_client().history.QueryBars)
-                        finally:
-                            self.term.missing = False
                     else:
                         self.assert_rpc_error(name, req, expected)
         self.assertEqual(len(self.term.placed),1)

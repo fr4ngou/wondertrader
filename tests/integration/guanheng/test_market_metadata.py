@@ -55,7 +55,7 @@ def test_qmt_minute_windows_use_trading_calendar_and_keep_all_rpc_pages(monkeypa
         bounds = request.query.range
         cursor = request.query.page_token
         calls.append((bounds.start_ms, bounds.end_ms, cursor))
-        assert timeout > 0 and not request.allow_download_if_missing
+        assert timeout > 0
         rows = []
         for day in dates:
             if day < dates[-20]:  # 更早窗口有交易日，但测试标的在该窗口没有缓存。
@@ -73,7 +73,7 @@ def test_qmt_minute_windows_use_trading_calendar_and_keep_all_rpc_pages(monkeypa
 
     def bars_request(*, query, **kwargs):
         return SimpleNamespace(query=SimpleNamespace(range=SimpleNamespace(**query["range"]),
-                               page_size=query["page_size"], page_token=""), allow_download_if_missing=False, **kwargs)
+                               page_size=query["page_size"], page_token=""), **kwargs)
 
     market = QmtMarket.__new__(QmtMarket)
     market.grpc = grpc

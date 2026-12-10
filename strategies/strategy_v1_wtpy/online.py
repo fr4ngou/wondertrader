@@ -38,10 +38,10 @@ def check_recovery(folder, state, snapshot):
 
 
 class Online(BaseCtaStrategy):
-    def __init__(self, params, account, source, journal, clock=lambda: datetime.now(SHANGHAI), allow_download=True):
+    def __init__(self, params, account, source, journal, clock=lambda: datetime.now(SHANGHAI)):
         super().__init__('resonance_v1')
         self.params, self.account, self.source, self.journal = params, account, source, journal
-        self.clock, self.allow_download = clock, allow_download
+        self.clock = clock
         self.market = self.market_day = self.minute = self.last_error = None
         self.execution_enabled = False
         self.config = RetainedConfig('wtpy-online-v1', params['budget_fraction'])
@@ -85,7 +85,7 @@ class Online(BaseCtaStrategy):
                     start = datetime.combine(dates[0], datetime.min.time(), SHANGHAI)
                     end = datetime.combine(today, datetime.min.time(), SHANGHAI)
                     result = self.source.query(code, 'd1', start, end, as_of=self.clock(),
-                        adjustment=adjustment, allow_download_if_missing=self.allow_download)
+                        adjustment=adjustment)
                     rows = tuple(Candle(int(b.start.strftime('%Y%m%d')), b.open,b.high,b.low,b.close,b.volume,b.amount)
                                  for b in result.bars)
                     if not result.complete or tuple(r.trading_day for r in rows) != labels:

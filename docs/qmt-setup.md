@@ -64,13 +64,7 @@ loader = QmtHistoryLoader(history, preload_start, preload_end, as_of=preload_cut
 engine.set_extended_data_loader(loader)
 ```
 
-实盘 `WtEngine` 和回测 `WtBtEngine` 的注册方式相同。策略照常调用 `ctx.stra_get_bars(code, 'd1', 60, isMain=True)`。加载器默认允许 Proxy 下载缺失的历史数据，客户端证书需要具备补数权限。只读运行可在启动 Python 前设置：
-
-```powershell
-$env:QMT_HISTORY_ALLOW_DOWNLOAD_IF_MISSING = "false"
-```
-
-配置接受 `true` 和 `false`，在创建加载器时读取。也可把启动配置里的布尔值传给 `QmtHistoryLoader(..., allow_download_if_missing=False)`，单个加载器以该参数为准。只读时仍会查询 QMT 本地已有的历史。如果 WT 直接返回自己的短缓存，本次调用不会触发外部补数，预加载区间应覆盖策略所需的历史。
+实盘 `WtEngine` 和回测 `WtBtEngine` 的注册方式相同。策略照常调用 `ctx.stra_get_bars(code, 'd1', 60, isMain=True)`。给需要自动补数的客户端授予历史下载权限，并在配对的「账户与能力」中确认需要下载的周期。只查终端已有历史时，使用未授予补数权限的客户端证书。观衡行情也沿用这套配置，授权与操作方式见 [SDK 客户端登记](../src/QmtAdapters/sdk/README.md)。如果 WT 直接返回自己的短缓存，本次调用不会触发外部查询，预加载区间应覆盖策略所需的历史。
 
 预加载区间为带时区的半开区间。在线给 `preload_cutoff` 传入返回当前交易时钟的函数，回测给它传入回放区间的最后可见时刻，原生回放器负责随回放推进交付预载数据。WT 回调只带合约、周期和 feeder。可继续用 `stra_get_bars(..., isMain=True)` 注册 CTA 主周期。动态要求足够根数的逻辑使用同一份查询接口：
 

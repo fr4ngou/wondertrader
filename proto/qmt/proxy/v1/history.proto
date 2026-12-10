@@ -4,7 +4,7 @@ package qmt.proxy.v1;
 import "qmt/proxy/v1/common.proto";
 
 service HistoryService {
-  // 默认只读；允许补数时在首批数据交付前核验覆盖，随后固定来源版本，按 K 线起点升序分页。
+  // 首次查询按配对能力与客户端权限补齐已闭合 K 线缺口，再固定来源版本，按 K 线起点升序分页。
   rpc QueryBars(QueryBarsRequest) returns (BarPage);
   // 查询来源记录的历史快照 Tick，按源时间及同毫秒源顺序分页。
   rpc QueryTicks(QueryTicksRequest) returns (TickPage);
@@ -39,7 +39,8 @@ message QueryBarsRequest {
   HistoryQuery query = 1; // 证券、窗口与分页参数。
   BarPeriod period = 2; // 要求的 K 线周期，必须显式选择。
   Adjustment adjustment = 3; // 价格复权口径，必须显式选择；复权依据固定在来源版本中。
-  bool allow_download_if_missing = 4; // 默认 false，只读终端缓存。true 允许 Proxy 对已确认缺口安排 QMT 下载并重读；续页沿用原值。
+  reserved 4; // 原客户端补数开关，补数现在由 Proxy 统一处理。
+  reserved "allow_download_if_missing";
 }
 
 message QueryTicksRequest {

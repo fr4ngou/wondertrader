@@ -38,7 +38,7 @@ def run_engine(sdk_library):
     client = Client('client.json')
     start = datetime(2024, 4, 10, tzinfo=SHANGHAI)
     end = datetime(2024, 4, 11, tzinfo=SHANGHAI)
-    engine.set_extended_data_loader(QmtHistoryLoader(HistorySource(client), start, end, as_of=end, allow_download_if_missing=False))
+    engine.set_extended_data_loader(QmtHistoryLoader(HistorySource(client), start, end, as_of=end))
 
     class Probe(BaseCtaStrategy):
         history_loaded = False
@@ -77,7 +77,7 @@ def run_mock(library, sdk_library, parser_library):
     class ReadOnlySource(Source, history_pb2_grpc.HistoryServiceServicer):
         def QueryBars(self, request, context):
             assert request.query.instrument == INSTRUMENT
-            assert not request.allow_download_if_missing and request.period == history_pb2.BAR_PERIOD_DAY
+            assert request.period == history_pb2.BAR_PERIOD_DAY
             page = history_pb2.BarPage()
             page.info.source_version = 'cta-history'
             page.info.scanned.CopyFrom(request.query.range)

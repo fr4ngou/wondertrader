@@ -93,7 +93,7 @@ class HistorySource:
     def __init__(self, sdk):
         self.sdk = sdk
 
-    def query(self, code, period, start, end, *, as_of, adjustment='none', allow_download_if_missing=False):
+    def query(self, code, period, start, end, *, as_of, adjustment='none'):
         """拉取半开窗口中的已闭合 K 线，同次请求所有页共用一个来源版本。"""
         start, end, as_of = map(shanghai, (start, end, as_of))
         symbol = qmt_code(code)
@@ -112,8 +112,7 @@ class HistorySource:
         end = min(end, final_start + timedelta(milliseconds=1))
         if start >= end:
             return HistoryResult((), 'qmt', True)
-        request = pb.QueryBarsRequest(period=PERIODS[period][0], adjustment=ADJUSTMENTS[adjustment],
-                                      allow_download_if_missing=allow_download_if_missing)
+        request = pb.QueryBarsRequest(period=PERIODS[period][0], adjustment=ADJUSTMENTS[adjustment])
         request.query.instrument.stock_code = symbol
         request.query.range.start_ms = milliseconds(start)
         request.query.range.end_ms = milliseconds(end)
@@ -148,8 +147,7 @@ class HistorySource:
             tokens.add(token)
             request.query.page_token = token
 
-    def get_bars(self, context, code, period, count, *, history_start, as_of=None,
-                 allow_download_if_missing=False):
+    def get_bars(self, context, code, period, count, *, history_start, as_of=None):
         """WT 优先，根数不足时向 QMT 重查整段，保留原生策略的时钟。"""
         if count <= 0:
             raise ValueError('bar count must be positive')
@@ -184,7 +182,6 @@ class HistorySource:
             return HistoryResult(tuple(rows), 'wt', True)
         if not target:
             return HistoryResult((), 'qmt', False)
-        result = self.query(code, period, target[0], target[-1] + timedelta(milliseconds=1), as_of=as_of,
-                            allow_download_if_missing=allow_download_if_missing)
+        result = self.query(code, period, target[0], target[-1] + timedelta(milliseconds=1), as_of=as_of)
         complete = result.complete and len(target) == count and [bar.start for bar in result.bars] == target
         return HistoryResult(result.bars, result.source, complete, result.source_version, result.gaps)

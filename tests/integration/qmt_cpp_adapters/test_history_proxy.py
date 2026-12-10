@@ -19,7 +19,7 @@ from proxy.generate import generate
 generated = tempfile.TemporaryDirectory()
 assert generate(Path(generated.name)) == 0
 sys.path.insert(0,generated.name)
-from proxy.services import Services
+from proxy.services import Services, scan_gaps
 from shm.channel import Channel, SourceError, SourceQueueFull
 from unittest.mock import Mock
 from qmt.proxy.v1 import history_pb2 as h, history_pb2_grpc as g
@@ -82,8 +82,10 @@ class TestHistory(unittest.TestCase):
     def test_gaps_download_pages(self):
         calls = Fixture()
         cfg = dict(workers=1,page_size=1,page_ttl_seconds=2,max_page_tokens=3,source_id='test',rpc_timeout_seconds=5)
+        cfg['channel'] = {'profile': {'operations': ['PrepareHistory'], 'download_periods': ['1d']}}
         service = Services(calls,cfg)
-        service.principal = lambda ctx: dict(client_id='fixture', download=True)
+        principal = dict(client_id='fixture', download=False)
+        service.principal = lambda ctx: principal
         server = grpc.server(ThreadPoolExecutor(max_workers=2))
         g.add_HistoryServiceServicer_to_server(service,server)
         port = server.add_insecure_port('127.0.0.1:0')
@@ -97,17 +99,36 @@ class TestHistory(unittest.TestCase):
                 res = stub.QueryBars(req, timeout=2)
                 self.assertTrue(res.info.gaps)
                 self.assertEqual(calls.downloads,0)
-                req.allow_download_if_missing = True
+                principal['download'] = True
+                req.period = h.BAR_PERIOD_MINUTE
+                minute = stub.QueryBars(req, timeout=2)
+                self.assertTrue(minute.info.gaps)
+                self.assertEqual(calls.downloads, 0)
+                req.period = h.BAR_PERIOD_DAY
                 first = stub.QueryBars(req, timeout=2)
                 self.assertEqual((calls.downloads,len(first.bars),first.bars[0].trading_day,first.bars[0].volume),(1,1,20240103,500))
                 req.query.page_token = first.info.next_page_token
+                req.MergeFromString(bytes((4 << 3, 1)))  # 旧调用方的补数标记不影响续页。
                 calls.rows.clear()
                 second = stub.QueryBars(req,timeout=2)
                 self.assertEqual((second.bars[0].trading_day,second.info.source_version),(20240104,first.info.source_version))
                 self.assertFalse(second.info.next_page_token)
+                self.assertEqual(calls.downloads, 1)
                 self.assertTrue(all(k['subscribe'] is False and k['fill_data'] is False for k in calls.calls))
         finally:
             server.stop(0).wait()
+
+    def test_scans_only_closed_minute_and_daily_bars(self):
+        midnight = 1704211200000
+        open_ms = midnight + (9 * 60 + 30) * 60000
+        for period, size in [('1m', 60000), ('5m', 300000), ('1d', 15 * 3600000)]:
+            with self.subTest(period=period):
+                start = midnight if period == '1d' else open_ms
+                close = start + size
+                self.assertEqual(scan_gaps([], [20240103], period, start, start + 1, as_of=close - 1), [])
+                self.assertEqual(scan_gaps([], [20240103], period, start, start + 1, as_of=close),
+                                 [{'start_ms': start, 'end_ms': start + 1}])
+
 
 if __name__ == '__main__':
     unittest.main()
