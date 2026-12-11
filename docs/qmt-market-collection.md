@@ -54,3 +54,5 @@ py -3.12 -B scripts/qmt_build.py qmt-proxy --no-zip --output build/qmt-proxy-col
 - 本机用 mock 验证两种配对的权限、订阅隔离、重连、队列满和批量补数重试。
 - 在 Windows 验证真实共享内存和 QuoteFactory 落盘，使用八 ETF 和股票样本对照真实 QMT 行情。确认收盘补数后的文件能被原生 WT Reader 和回测读取。
 - 开盘期间观察全推接收量、丢失区间和重连，记录满载时业务 RPC 的 P95、P99。采集侧验证使用只读凭据。
+
+Windows 验收脚本在独立采集目录使用沪深各一只 ETF。使用管理器安装好的 Python 执行 `tests/integration/qmt_cpp_adapters/windows_collection.py`，`plugins` 运行原生插件 mock，`prepare` 生成并启动测试配对。按前文在 QMT 里保存并编译 `wtcollection` 模型后运行 `install`。运行该模型后，用 `status` 核验握手，再用 `history --day YYYYMMDD` 验证真实历史查询与原生 DSB 回读。验收 DSB 写入 `build/collection-validation`，真实采集归档由 QuoteFactory 的收盘标记触发。
