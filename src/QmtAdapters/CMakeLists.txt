@@ -57,7 +57,7 @@ if(QMT_BUILD_COLLECTION)
     message(FATAL_ERROR "QMT QuoteFactory deployment requires Windows MSVC")
   endif()
   include(FetchContent)
-  find_package(Boost CONFIG REQUIRED COMPONENTS filesystem)
+  find_package(Boost CONFIG REQUIRED COMPONENTS filesystem thread)
   # These WT sources use the bundled fmt API of spdlog 1.8.
   FetchContent_Declare(wt_spdlog
     URL https://codeload.github.com/gabime/spdlog/tar.gz/refs/tags/v1.8.5
@@ -71,6 +71,7 @@ if(QMT_BUILD_COLLECTION)
     target_link_libraries(${component} Boost::filesystem spdlog::spdlog_header_only)
     target_compile_options(${component} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/D_HAS_STD_BYTE=0>)
   endforeach()
+  target_link_libraries(WtDtCore Boost::thread)
   # The standalone native executable uses neither vendor Parsers nor their post-build copy rules.
   add_executable(QuoteFactory ../QuoteFactory/main.cpp ../Common/mdump.cpp)
   target_compile_definitions(QuoteFactory PRIVATE _HAS_STD_BYTE=0)
