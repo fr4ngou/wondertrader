@@ -90,6 +90,9 @@ def prepare(cfg):
     parser = runtime / 'ParserQmtProxy.dll'
     if not parser.is_file() or not (runtime / 'QmtProxySdk.dll').is_file():
         raise ValueError('请选择 build/qmt-adapters/runtime 或包含 Parser 和 SDK 的运行目录')
+    binaries = ('QuoteFactory.exe', 'WtDataStorage.dll')
+    if any(not (runtime / name).is_file() for name in binaries):
+        raise ValueError('全推采集需要同版本的 QuoteFactory 和 WT Writer。请使用 adapters --collection 构建')
     if not cfg['data_helper'].is_file():
         raise ValueError('请选择原版 WT 的 WtDtHelper.dll')
     contracts = read_contracts(cfg['contracts'])
@@ -102,8 +105,10 @@ def prepare(cfg):
         contract = contracts[market][symbol[:6]]
         if contract['product'] == 'ETF' and 'ETF' not in products[market]:
             products[market]['ETF'] = dict(products[market]['STK'], precision=3, pricetick=0.001)
-    for name in ('QuoteFactory.exe', 'WtDataStorage.dll', 'logcfgdt.yaml', 'statemonitor.yaml'):
+    for name in ('logcfgdt.yaml', 'statemonitor.yaml'):
         shutil.copy2(native / name, job / name)
+    for name in binaries:
+        shutil.copy2(runtime / name, job / name)
     for dll in runtime.glob('*.dll'):
         if dll.name not in {'ParserQmtProxy.dll', 'TraderQmtProxy.dll', 'WtDataStorage.dll'}:
             shutil.copy2(dll, job / dll.name)

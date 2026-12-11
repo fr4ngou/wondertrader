@@ -11,7 +11,7 @@ from project_support import qmt_build_deps, qmt_manager_build
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def build_runtime(build, deps, regression_probes=False):
+def build_runtime(build, deps, regression_probes=False, collection=False):
     """先组装新的依赖和插件，完整后替换可部署目录。调用者持有构建锁。"""
     runtime = build / 'runtime'
     temporary = Path(mkdtemp(prefix='.runtime-', dir=build))
@@ -23,8 +23,13 @@ def build_runtime(build, deps, regression_probes=False):
                    '-DependencyPrefix', str(deps), '-BuildDirectory', str(build), '-RuntimeOutput', str(stage)]
         if regression_probes:
             command.append('-RegressionProbes')
+        if collection:
+            command.append('-Collection')
         subprocess.run(command, check=True)
-        for source in (build/'ParserQmtProxy.dll', build/'TraderQmtProxy.dll', build/'sdk/QmtProxySdk.dll'):
+        binaries = ['ParserQmtProxy.dll', 'TraderQmtProxy.dll', 'sdk/QmtProxySdk.dll']
+        if collection:
+            binaries.extend(['QuoteFactory.exe', 'WtDataStorage/WtDataStorage.dll'])
+        for source in (build/path for path in binaries):
             shutil.copy2(source, stage/source.name)
 
         if runtime.exists():
@@ -56,6 +61,7 @@ def main():
     adapters.add_argument('--output', type=Path, default=ROOT/'build/qmt-adapters')
     adapters.add_argument('--dependency-prefix', type=Path)
     adapters.add_argument('--regression-probes', action='store_true')
+    adapters.add_argument('--collection', action='store_true', help='同时构建同版本的 QuoteFactory 和 WT Writer')
     args = parser.parse_args()
     if args.target in ('qmt-proxy', 'manager'):
         try:
@@ -68,7 +74,7 @@ def main():
     build = args.output.resolve()
     with qmt_build_deps.native_build_lock(build):
         deps = qmt_build_deps.dependency_prefix(build, args.dependency_prefix)
-        print(build_runtime(build, deps, args.regression_probes))
+        print(build_runtime(build, deps, args.regression_probes, args.collection))
 
 
 if __name__ == '__main__':

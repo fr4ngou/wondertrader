@@ -27,7 +27,7 @@ QuoteFactory 使用 C++ Parser 连接采集端口，接收有序增量后交给�
 在装有 QMT 的 Windows x64 机器上准备原生插件和新版管理器。构建机的依赖见[部署说明](qmt-setup.md)。
 
 ```powershell
-py -3.12 -B scripts/qmt_build.py adapters
+py -3.12 -B scripts/qmt_build.py adapters --collection
 py -3.12 -B scripts/qmt_build.py qmt-proxy --no-zip --output build/qmt-proxy-collection
 ```
 

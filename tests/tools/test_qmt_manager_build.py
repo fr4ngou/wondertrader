@@ -28,10 +28,12 @@ class ManagerBuildTests(unittest.TestCase):
                     'src/QmtAdapters/proxy/paper.py', 'src/QmtAdapters/proxy/paper_config.py',
                     'src/QmtAdapters/proxy/paper_ledger.py', 'src/QmtAdapters/proxy/pair.py', 'src/QmtAdapters/proxy/activity.py',
                     'src/QmtAdapters/manager/collection.py', 'src/QmtAdapters/proxy/collection_archive.py',
-                    'dist/QuoteFactory/QuoteFactory.exe', 'dist/QuoteFactory/WtDataStorage.dll',
+                    'dist/QuoteFactory/logcfgdt.yaml', 'dist/QuoteFactory/statemonitor.yaml',
                     'proto/qmt/proxy/v1/history.proto', 'scripts/qmt_sdk_manifest.py',
                     'connectors/qmt_shm/host/guanheng_qmt_shm/memory_runtime.py'}
         self.assertFalse(expected.difference(files))
+        self.assertNotIn('dist/QuoteFactory/QuoteFactory.exe', files)
+        self.assertNotIn('dist/QuoteFactory/WtDataStorage.dll', files)
         license_data = files['src/QmtAdapters/distribution/CPYTHON-3.6.8-LICENSE.txt'].read_bytes()
         self.assertEqual(sha256(license_data).hexdigest(),
                          'b9a6d9320b8f2693e8d41e496ce56caadacaddcca9be2a64a61749278f425cf2')

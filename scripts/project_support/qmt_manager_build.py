@@ -41,7 +41,7 @@ def release_sources(root):
                   ADAPTER/'proxy/paper_config.py', ADAPTER/'proxy/paper_ledger.py', ADAPTER/'shm/logon.py',
                   ADAPTER/'proxy/collection_profile.py', ADAPTER/'proxy/collection_archive.py', ADAPTER/'history/bars.py'))
     paths.extend(Path('dist/QuoteFactory')/name for name in
-                 ('QuoteFactory.exe', 'WtDataStorage.dll', 'logcfgdt.yaml', 'statemonitor.yaml'))
+                 ('logcfgdt.yaml', 'statemonitor.yaml'))
     paths.extend(Path('dist/common')/name for name in ('stk_comms.json', 'sessions.json', 'holidays.json'))
     names = subprocess.check_output(['git', 'ls-files', '-z', '--', 'proto/qmt/proxy/v1',
                                      *(ADAPTER / area for area in ('proxy', 'agent', 'shm'))], cwd=root)

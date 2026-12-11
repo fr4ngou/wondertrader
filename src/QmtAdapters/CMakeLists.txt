@@ -50,3 +50,30 @@ if(QMT_BUILD_PLUGIN_PROBE)
   add_executable(QmtPluginProbe ../../tests/integration/qmt_cpp_adapters/plugin_client.cpp)
   target_link_libraries(QmtPluginProbe PRIVATE ParserQmtProxy TraderQmtProxy Boost::headers)
 endif()
+
+option(QMT_BUILD_COLLECTION "Build the native QuoteFactory and Writer for the QMT Parser ABI" OFF)
+if(QMT_BUILD_COLLECTION)
+  if(NOT MSVC)
+    message(FATAL_ERROR "QMT QuoteFactory deployment requires Windows MSVC")
+  endif()
+  include(FetchContent)
+  find_package(Boost CONFIG REQUIRED COMPONENTS filesystem)
+  # These WT sources use the bundled fmt API of spdlog 1.8.
+  FetchContent_Declare(wt_spdlog
+    URL https://codeload.github.com/gabime/spdlog/tar.gz/refs/tags/v1.8.5
+    URL_HASH SHA256=944d0bd7c763ac721398dca2bb0f3b5ed16f67cef36810ede5061f35a543b4b8
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+  FetchContent_MakeAvailable(wt_spdlog)
+  set(INCS "${QMT_RAPIDJSON_INCLUDE}")
+  set(PLATFORM x64)
+  foreach(component IN ITEMS WTSUtils WTSTools WtDtCore WtDataStorage)
+    add_subdirectory("../${component}" "${component}")
+    target_link_libraries(${component} PRIVATE Boost::filesystem spdlog::spdlog_header_only)
+    target_compile_options(${component} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/D_HAS_STD_BYTE=0>)
+  endforeach()
+  # The standalone native executable uses neither vendor Parsers nor their post-build copy rules.
+  add_executable(QuoteFactory ../QuoteFactory/main.cpp ../Common/mdump.cpp)
+  target_compile_definitions(QuoteFactory PRIVATE _HAS_STD_BYTE=0)
+  target_link_libraries(QuoteFactory PRIVATE WtDtCore WTSTools WTSUtils Boost::filesystem
+    spdlog::spdlog_header_only ws2_32 dbghelp)
+endif()

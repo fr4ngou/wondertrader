@@ -231,8 +231,10 @@ def test_prepare_native_factory_uses_private_staging_and_capture_credentials(tmp
     for name in paths.values():
         (pair/name).touch()
     (pair/'client.json').write_text(json.dumps(dict(paths, endpoint='localhost:1')))
-    for filename in ('ParserQmtProxy.dll', 'QmtProxySdk.dll', 'TraderQmtProxy.dll', 'WtDtHelper.dll'):
+    for filename in ('ParserQmtProxy.dll', 'QmtProxySdk.dll', 'TraderQmtProxy.dll', 'WtDtHelper.dll',
+                     'QuoteFactory.exe', 'WtDataStorage.dll'):
         (plugins/filename).touch()
+    (plugins/'QuoteFactory.exe').write_bytes(b'collector from the plugin runtime')
     contracts = tmp_path/'contracts.json'
     contracts.write_text(json.dumps({'SSE': {'510300': {'product': 'ETF'}}, 'SZSE': {}}))
     cfg = dict(pair=pair, work=tmp_path/'work', archive=tmp_path/'history', adapters=plugins,
@@ -247,3 +249,4 @@ def test_prepare_native_factory_uses_private_staging_and_capture_credentials(tmp
     assert native['writer']['path'] == str(cfg['work']/'market')
     assert '20261209' in json.loads((job/'holidays.json').read_bytes())['CHINA']
     assert (job/'parsers/ParserQmtProxy.dll').is_file() and not (job/'TraderQmtProxy.dll').exists()
+    assert (job/'QuoteFactory.exe').read_bytes() == b'collector from the plugin runtime'
