@@ -85,6 +85,9 @@ class Source:
         self.owner = threading.get_ident()
         self.handles = {}  # 终端线程独占的原生句柄，退订失败时保留以便重试。
         self.quote_tokens = {}  # 锁内按证券发布的本次注册身份，拒收已退出注册的延迟回调。
+        self.collection_symbols = frozenset(profile.get('collection', {}).get('symbols', ()))
+        self.collection_token = None  # 全推回调身份；锁内读写。
+        self.collection_handle = None  # 原 QMT owner 线程独占。
         self.events = deque()
         self.lock = threading.Lock()
         self.lost = False
@@ -285,13 +288,56 @@ class Source:
                 return
             try:
                 rows = data.get(code, ())
-                for row in rows if isinstance(rows, (list, tuple)) else [rows]:
-                    if len(self.events) >= self.cfg['max_quote_events']:
-                        self.events.clear()
-                        self.lost = True
-                    self.events.append(self.tick(code, row, self.cfg['tick_volume_scale']))
+                self._queue_quotes(code, rows)
             except Exception:
                 self.lost = True
+
+    def _queue_quotes(self, code, rows):
+        for row in rows if isinstance(rows, (list, tuple)) else [rows]:
+            if len(self.events) >= self.cfg['max_quote_events']:
+                self.events.clear()
+                self.lost = True
+            self.events.append(self.tick(code, row, self.cfg['tick_volume_scale']))
+
+    def _collection_subscription(self, wanted):
+        require(not wanted or wanted == self.collection_symbols, 'PERMISSION_DENIED')
+        if self.collection_handle is not None and self.collection_token is None:
+            self.context.unsubscribe_quote(self.collection_handle)
+            self.collection_handle = None
+        if wanted and self.collection_handle is None:
+            token = object()
+            with self.lock:
+                self.collection_token = token
+
+            def collect(data):
+                with self.lock:
+                    if self.collection_token is not token:
+                        return
+                    try:
+                        for code, rows in data.items():
+                            if code in self.collection_symbols:
+                                self._queue_quotes(code, rows)
+                    except Exception:
+                        self.lost = True
+
+            try:
+                handle = self.context.subscribe_whole_quote(['SH', 'SZ'], collect)
+                require(type(handle) is int and handle >= 0, 'UNAVAILABLE')
+            except Exception:
+                with self.lock:
+                    self.collection_token = None
+                    self.events.clear()
+                    self.lost = False
+                raise
+            self.collection_handle = handle
+        if not wanted and self.collection_handle is not None:
+            with self.lock:
+                self.collection_token = None
+                self.events.clear()
+                self.lost = False
+            self.context.unsubscribe_quote(self.collection_handle)
+            self.collection_handle = None
+        return {}
 
     def _retire_quotes(self, removed):
         """原子撤销回调身份及尚未交付的旧报价；保留其他证券的排队顺序。"""
@@ -339,6 +385,8 @@ class Source:
 
     def subscribe(self, args):
         wanted = set(symbol(c) for c in args['codes'])
+        if self.collection_symbols:
+            return self._collection_subscription(wanted)
         # 同证券重新加入前先回收上次退订失败的句柄。普通替换仍先添加，再退掉旧证券。
         self._unsubscribe((wanted & self.handles.keys()) - self.quote_tokens.keys())
         for code in sorted(wanted.difference(self.handles)):

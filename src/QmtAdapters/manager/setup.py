@@ -16,6 +16,11 @@ ROOT = ADAPTER.parents[1]
 BASE_PROFILE = ADAPTER / 'proxy' / 'readonly.example.json'
 
 
+def working_root(root):
+    """发行包沿用就地配置，从源码启动时把状态放进工程 build。"""
+    return root if (root / 'SHA256.json').is_file() else root / 'build/qmt-proxy-local'
+
+
 class Instances:
     """每份程序独立登记已核验的配对及其安装信息。"""
     def __init__(self, directory):
@@ -151,7 +156,7 @@ def new_pair(pair, sdk_python, license_file, profile, listen, server_name, port,
     if not sdk_python.is_file() or not license_file.is_file() or not profile.is_file():
         raise ValueError('请填写实际的 QMT 解释器、许可证和配置文件')
     flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-    with TemporaryDirectory() as tmp:
+    with TemporaryDirectory(dir=pair.parent, prefix='.qmt-sdk-') as tmp:
         from proxy.identity import new_file
         # 向导显示过的能力配置作为本次输入快照，避免慢速 SDK 采集期间权限发生变化。
         raw = approved_profile if approved_profile is not None else profile.read_bytes()

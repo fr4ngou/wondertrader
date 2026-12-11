@@ -15,6 +15,7 @@ from google.protobuf.json_format import ParseDict
 from qmt.proxy.v1 import history_pb2 as hist
 from qmt.proxy.v1 import reference_pb2 as ref
 from proxy.activity import Activity
+from proxy.collection_profile import collection_symbols
 from proxy.identity import registered
 from shm.channel import SourceError, SourceQueueFull
 
@@ -99,6 +100,8 @@ class Services:
     def __init__(self, channel, cfg):
         self.channel, self.cfg = channel, cfg
         profile = cfg.get('channel', {}).get('profile', {})
+        self.collection_symbols = collection_symbols(profile)
+        self.collection_history = threading.Lock()  # 采集来源每次只推进一个历史查询。
         self.minute_labels_are_closing = profile.get('minute_label') == 'close'
         self.download_periods = (
             frozenset(profile.get('download_periods', []))
@@ -233,6 +236,15 @@ class Services:
 
     @rpc
     def QueryBars(self, req, ctx, principal):
+        if self.collection_symbols:
+            check(req.query.instrument.stock_code in self.collection_symbols, 'PERMISSION_DENIED')
+            now = datetime.now(SH)
+            check(now.weekday() >= 5 or now.hour >= 15 or now.hour < 9, 'FAILED_PRECONDITION')
+            check(self.collection_history.acquire(blocking=False), 'RESOURCE_EXHAUSTED')
+            try:
+                return self.history('QueryBars', req, ctx, principal, hist.BarPage, 'bars')
+            finally:
+                self.collection_history.release()
         return self.history('QueryBars', req, ctx, principal, hist.BarPage, 'bars')
 
     @rpc

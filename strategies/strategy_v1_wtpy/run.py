@@ -96,8 +96,13 @@ def run_engine(cfg, home, locate, settings):
         writable = cfg.get('enable_execution', False)
         if type(writable) is not bool:
             raise ValueError('enable_execution 必须为布尔值')
+        store = dict(module='WtDataStorage', path=str(private/'storage'))
+        if cfg.get('market_data_root'):
+            store['path'] = str(locate('market_data_root'))
+        if cfg.get('market_history_root'):
+            store['his_path'] = str(locate('market_history_root') / 'his')
         native = dict(basefiles=files, env=dict(name='cta',mode='product',product=dict(session='SD0930')),
-                      data=dict(store=dict(module='WtDataStorage', path=str(private/'storage'))),
+                      data=dict(store=store),
                       bspolicy=str(demo/'cta/actpolicy.yaml'),
                       parsers=[dict(active=True,id='qmt',module='ParserQmtProxy',proxy=proxy)],
                       traders=[dict(active=True,id='qmt',module='TraderQmtProxy',proxy=proxy,

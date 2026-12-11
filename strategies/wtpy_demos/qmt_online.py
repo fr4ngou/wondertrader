@@ -97,6 +97,11 @@ def run(folder):
         config['basefiles'] = dict(commodity=str(commodities), contract=str(contracts),
                                    session=str(COMMON/'sessions.json'), holiday=str(locate('holidays')))
         config['bspolicy'] = str(folder/'actpolicy.yaml')
+        store = config['data']['store']
+        if cfg.get('market_data_root'):
+            store['path'] = str(locate('market_data_root'))
+        if cfg.get('market_history_root'):
+            store['his_path'] = str(locate('market_history_root') / 'his')
         config['parsers'][0]['proxy'] = proxy
         config['traders'][0].update(proxy=proxy, binding_id=binding, state_db=str(private/'commands.sqlite'),
                                     writes_enabled=writable)

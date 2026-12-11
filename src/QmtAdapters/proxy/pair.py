@@ -17,6 +17,7 @@ from proxy.trade_mode import WRITE_OPERATIONS
 from proxy.generate import generate
 from proxy.manifest import build_manifest
 from proxy.identity import address, credentials
+from proxy.collection_profile import collection_symbols
 from agent.account_currency import configured_account_currency
 
 
@@ -57,6 +58,10 @@ def main():
     if type(interval_ms) is not int or interval_ms < 1:
         p.error("agent_tick_ms must be a positive integer")
     configured_account_currency(profile)
+    try:
+        capture = collection_symbols(profile) is not None
+    except ValueError as exc:
+        p.error(str(exc))
     generated = args.out.resolve()
     from guanheng_qmt_shm_agent.windows_security import current_session, current_user, libraries
     kernel, security = libraries()
@@ -116,8 +121,8 @@ def main():
     write('CPYTHON-LICENSE.txt',args.license.read_bytes())
     save('client.json',client)
     save('proxy.json',dict(channel=dict(settings, profile=proxy_profile),endpoint=listen,source_id=rid,workers=8,rpc_timeout_seconds=60,
-        reconnect_grace=120,heartbeat_seconds=5,quote_poll_seconds=.15,trade_report_poll_seconds=.15,
-        quote_retention_batches=512,quote_poll_count=128,
+        reconnect_grace=120,heartbeat_seconds=5,quote_poll_seconds=.05 if capture else .15,trade_report_poll_seconds=.15,
+        quote_retention_batches=128 if capture else 512,quote_poll_count=512 if capture else 128,
         max_page_tokens=256,page_ttl_seconds=300,page_size=512,
         clients={fingerprint:dict(client_id=client_id,bindings=bindings,writes_enabled=False,download='PrepareHistory' in profile['operations'])}))
     if generate(generated/'sdk') != 0:

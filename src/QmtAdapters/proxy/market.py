@@ -28,6 +28,7 @@ class SubscriptionState:
     generation: bytes = field(default_factory=lambda: secrets.token_bytes(16))  # 续读代次。
     sequence: int = 0             # 本订阅增量批次序号。
     log: deque = field(default_factory=deque)   # 有界的内存重放记录。
+    started: bool = False          # 本次全推订阅是否已有消费者读取。
 
 
 def subscription_key(handle, principal):
@@ -149,6 +150,7 @@ class MarketServices:
 
     @rpc
     def GetSnapshot(self, req, ctx, principal):
+        check(not getattr(self, 'collection_symbols', None), 'PERMISSION_DENIED')
         selected = codes(req.instruments)
         ans = self.channel.call('GetSnapshot', {'codes':sorted(selected)}, self.deadline(ctx))
         return _source_quotes(ans, market.SnapshotResult)
@@ -158,6 +160,8 @@ class MarketServices:
         sub = req.subscription
         key = subscription_key(sub,principal)
         selected = codes(req.instruments)
+        check(not getattr(self, 'collection_symbols', None) or selected == self.collection_symbols,
+              'PERMISSION_DENIED')
         with self.source_lock:
             with self.lock:
                 check(not self.stop_market.is_set(), 'UNAVAILABLE')
@@ -303,21 +307,31 @@ class MarketServices:
                         check(len(req.after_cursor) == 24 and req.after_cursor[:16] == generation,'OUT_OF_RANGE')
                         seq = int.from_bytes(req.after_cursor[16:],'big')
                         check(seq <= state.sequence,'OUT_OF_RANGE')
+                    collection = getattr(self, 'collection_symbols', None)
+                    if collection and not req.after_cursor and not state.started and state.log:
+                        seq = state.log[0][0] - 1
+                        if seq:
+                            # 首次读取前已有数据被挤掉。让采集器登记当天缺口。
+                            state.started = True
+                            raise SourceError('OUT_OF_RANGE')
+                    state.started = True
                     state.watchers += 1
                     registered = True
                     self.activity.record(key[0], stream_delta=1)
-                if not req.after_cursor:
+                if not req.after_cursor and not collection:
                     snap = self.channel.call('GetSnapshot',dict(codes=sorted(state.symbols)),self.deadline(ctx))
             # 同毫秒保留源顺序，基线前的陈旧缓存更新不能将快照回滚。
             floor = {}
             if not req.after_cursor:
-                batch = _source_quotes(snap, market.TickBatch)
+                # 采集流使用空起点，快照只能校准计数，不能作为一笔盘中行情落盘。
+                batch = market.TickBatch() if collection else _source_quotes(snap, market.TickBatch)
                 floor = {tick.instrument.stock_code:tick.time_ms for tick in batch.ticks}
                 batch.kind = market.QUOTE_BATCH_KIND_SNAPSHOT
                 batch.snapshot_complete = True
                 batch.cursor = generation + seq.to_bytes(8,'big')
                 subscription_key(req.subscription,self.principal(ctx))
-                self.activity.record(key[0], 'GetSnapshot')
+                if not collection:
+                    self.activity.record(key[0], 'GetSnapshot')
                 yield market.QuoteFrame(batch=batch)
             next_heartbeat = time.monotonic() + self.cfg['heartbeat_seconds']
             while ctx.is_active() and not self.stop_market.is_set():

@@ -1,9 +1,12 @@
 """QMT 登录会话中的本机桌面。证书、权限、配对和服务控制沿用各自的正式后端。"""
 from datetime import datetime, timezone, timedelta
 import json
+import os
 from pathlib import Path
 from queue import Empty, Queue
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -16,8 +19,10 @@ from .install import digest, install_agent, model_path, _existing
 from . import appearance, configuration, network
 from .onboarding import SettingsForm, network_fields
 from proxy.manifest import verify_manifest
-from .runtime import ProxyRuntime
-from .setup import ROOT, Instances, summary
+from .runtime import ProxyRuntime, _lease, _load, _save
+from .setup import ROOT, ADAPTER, BASE_PROFILE, Instances, new_pair, summary, working_root
+from . import collection
+from proxy.collection_profile import collection_profile
 
 
 def timestamp(ms):
@@ -35,7 +40,10 @@ class Manager:
         root.geometry(f'{width}x{height}')
         root.minsize(min(width,round(780*scale)), min(height,round(520*scale)))
         root.protocol("WM_DELETE_WINDOW", self.close)
-        self.db = Instances(ROOT / 'manager-data')
+        self.work_root = working_root(ROOT)
+        legacy = ROOT / 'manager-data'
+        registry = legacy if (legacy / 'instances.sqlite3').is_file() else self.work_root / 'manager-data'
+        self.db = Instances(registry)
         self.events = Queue()
         self.busy = False
         self.power_action = None
@@ -45,6 +53,8 @@ class Manager:
         self.account_form = None
         self.certificates = {}
         self.runtime = None
+        self.collection_process = None
+        self.collection_config = registry / 'collection.json'
         self.projection = {}
         self.config = {}
         self.notice = tk.StringVar()
@@ -72,7 +82,7 @@ class Manager:
         detail.pack(side='left', fill='both', expand=True)
         self.section = tk.StringVar(value='账户与能力')
         self.sections = {}
-        for name in ('账户与能力','QMT Agent','客户端与权限','网络设置','常规'):
+        for name in ('账户与能力','QMT Agent','客户端与权限','网络设置','常规','全推采集'):
             panel = ttk.Frame(detail)
             self.sections[name] = panel
             ttk.Label(panel, text=name, style='Header.TLabel').pack(anchor='w', pady=(0, 12))
@@ -89,7 +99,8 @@ class Manager:
         files.pack(anchor='w',pady=8)
         self._button(files, '导入配置', self.import_settings)
         self._button(files, '导出配置', self.export_settings)
-        account_panel, agent, clients, network_panel, _ = self.sections.values()
+        account_panel, agent, clients, network_panel, _, capture = self.sections.values()
+        self.build_collection_page(capture)
         network_page = ttk.Frame(network_panel)
         network_page.pack(fill='x')
         account = ttk.Frame(account_panel)
@@ -327,7 +338,133 @@ class Manager:
     def tick(self):
         if not self.busy:
             self.refresh()
+            self.refresh_collection()
         self.root.after(3000,self.tick)
+
+    def build_collection_page(self, page):
+        form = ttk.Frame(page)
+        form.pack(fill='x')
+        form.columnconfigure(1, weight=1)
+        defaults = collection.defaults(ROOT, self.work_root)
+        saved = _load(self.collection_config)
+        self.collection_fields = {}
+        for i, (name, title) in enumerate((('pair', '采集配对目录'), ('model', 'QMT 采集模型'),
+                                            ('contracts', '股票与 ETF 合约资料'), ('adapters', 'QMT 插件运行目录'),
+                                            ('data_helper', 'WtDtHelper.dll'), ('work', '采集工作区'),
+                                            ('archive', '正式历史目录'), ('port', '本机监听端口'))):
+            picker = filedialog.askopenfilename if name in {'contracts', 'data_helper'} else (
+                filedialog.askdirectory if name in {'pair', 'work', 'archive', 'adapters'} else None)
+            value = saved.get(name, defaults.get(name, 18444))
+            if name == 'port' and saved:
+                try:
+                    value = network.settings(Path(saved['pair']))['port']
+                except (OSError, ValueError, KeyError):
+                    pass
+            self.collection_fields[name] = self.field(form, i, title, str(value), picker)
+        self.collection_status = ttk.Label(page, style='Muted.TLabel', wraplength=690, justify='left')
+        self.collection_status.pack(anchor='w', pady=8)
+        for actions in (
+                (('保存 / 生成采集配对', self.save_collection), ('安装采集 Agent', self.install_collection)),
+                (('启动采集 Proxy', lambda: self.collection_power(True)),
+                 ('停止采集 Proxy', lambda: self.collection_power(False)), ('启动 QuoteFactory', self.start_collection))):
+            row = ttk.Frame(page)
+            row.pack(anchor='w', pady=4)
+            for title, callback in actions:
+                self._button(row, title, callback)
+
+    def refresh_collection(self):
+        if self.section.get() != '全推采集' or not self.settings_page.winfo_manager():
+            return
+        try:
+            if not self.collection_config.exists():
+                self.collection_status.configure(text='尚未配置采集侧。首次安装前请在 QMT 创建并编译独立模型。')
+                return
+            cfg = collection.settings(self.collection_config)
+            state = ProxyRuntime(cfg['pair']).status()
+            linked = '已握手' if state['components'].get('qmt_agent_link') == 'ready' else '等待握手'
+            day = int(datetime.now(timezone(timedelta(hours=8))).strftime('%Y%m%d'))
+            receipt = _load(cfg['archive'] / f'qmt-archive-{day}.json')
+            progress = cfg['work'] / 'quote-factory/capture-status' / f'{day}.log'
+            lines = progress.read_text(encoding='ascii').splitlines() if progress.is_file() else []
+            last = next((line.split() for line in reversed(lines) if line.startswith('data ')), None)
+            latest = timestamp(int(last[1])) if last else '今日尚无记录'
+            archive = {'published': '已发布', 'pending': '部分待补'}.get(receipt.get('state'), '等待收盘归档')
+            self.collection_status.configure(text=f'{state["detail"]} · {linked}   最近 Tick {latest}   归档 {archive}')
+        except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+            self.collection_status.configure(text=f'采集侧状态无法读取　{error}')
+
+    def save_collection(self):
+        self.require()
+        values = {key: var.get().strip() for key, var in self.collection_fields.items()}
+        port = int(values.pop('port'))
+        if not 1 <= port <= 65535 or port == self.locations()['port']:
+            raise ValueError('采集端口须与业务端口不同，且在 1–65535 之间')
+        if values['model'].casefold() == self.model.casefold():
+            raise ValueError('采集模型须使用与现有业务模型不同的名字')
+        model_path(self.qmt, values['model'])
+        if any(not Path(values[key]).is_absolute() for key in collection.FIELDS - {'model'}):
+            raise ValueError('采集目录使用绝对路径')
+        pair = Path(values['pair']).resolve()
+        if pair.is_relative_to(self.pair) or self.pair.is_relative_to(pair):
+            raise ValueError('采集配对与现有业务配对须独立')
+        current = _load(self.collection_config)
+        locations = self.locations()
+        base = self.active_profile()
+        def save():
+            if current and current != values:
+                old = collection.settings(self.collection_config)
+                if ProxyRuntime(old['pair']).status()['pid']:
+                    raise ValueError('请先停止旧采集 Proxy')
+                if old['work'].exists():
+                    with _lease(old['work'] / 'collection.lock') as free:
+                        if not free:
+                            raise ValueError('请先退出旧行情采集控制台')
+            codes = collection.stock_scope(collection.read_contracts(Path(values['contracts'])))
+            if not pair.exists():
+                capture_profile = collection_profile(base, codes)
+                if pair == collection.defaults(ROOT, self.work_root)['pair']:
+                    pair.parent.mkdir(parents=True, exist_ok=True)
+                new_pair(pair, Path(locations['sdk']), Path(locations['license']), BASE_PROFILE,
+                         '127.0.0.1', 'localhost', port, approved_profile=json.dumps(capture_profile).encode())
+            from proxy.collection_profile import collection_symbols
+            verify_manifest(pair)
+            if (network.settings(pair)['port'] != port
+                    or collection_symbols(_load(pair/'proxy.json')['channel']['profile']) != frozenset(codes)):
+                raise ValueError('证券范围或端口与已有采集配对不同，请选择新的配对目录')
+            _save(self.collection_config, values)
+        self.job('正在保存独立的采集部署…', save, lambda _: self.refresh_collection())
+
+    def install_collection(self):
+        self.require()
+        cfg = collection.settings(self.collection_config)
+        target = model_path(self.qmt, cfg['model'])
+        existing = digest(_existing(target))
+        if existing is None:
+            raise ValueError(f'请先在 QMT 创建并编译「{cfg["model"]}」模型')
+        if cfg['model'].casefold() == self.model.casefold() or not messagebox.askokcancel(
+                '安装采集 Agent', f'请先停止该采集模型并关闭编辑器。安装到 {target}？', parent=self.root):
+            return
+        self.job('正在安装只读采集模型…', lambda: install_agent(cfg['pair'], self.qmt, cfg['model'], existing),
+                 lambda result: self.notice.set(result[0]))
+
+    def collection_power(self, start):
+        cfg = collection.settings(self.collection_config)
+        runtime = ProxyRuntime(cfg['pair'])
+        if not start and not messagebox.askokcancel('停止采集 Proxy', '停止后采集与盘后补数将断开。', parent=self.root):
+            return
+        self.job('正在启动采集 Proxy…' if start else '正在停止采集 Proxy…',
+                 runtime.start if start else runtime.stop, lambda _: self.refresh_collection())
+
+    def start_collection(self):
+        cfg = collection.settings(self.collection_config)
+        if ProxyRuntime(cfg['pair']).status()['state'] != 'ready':
+            raise ValueError('请先启动采集 Proxy')
+        if self.collection_process is not None and self.collection_process.poll() is None:
+            raise ValueError('行情采集控制台已经打开')
+        python = Path(sys.executable).with_name('python.exe')
+        self.collection_process = subprocess.Popen(
+            [str(python), '-I', '-B', str(ADAPTER/'qmt_proxy.py'), 'collection', 'run',
+             '--settings', str(self.collection_config)], cwd=ROOT, creationflags=subprocess.CREATE_NEW_CONSOLE)
 
     def reload(self):
         self.restart_generation = None
@@ -392,7 +529,7 @@ class Manager:
         return json.loads((self.pair/'proxy.json').read_bytes())['channel']['profile']
 
     def locations(self):
-        values = configuration.fields(ROOT, self.record)
+        values = configuration.fields(self.work_root, self.record)
         if self.runtime:
             net = network.settings(self.pair)
             values.update({k:net[k] for k in ('listen','server','port')})

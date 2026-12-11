@@ -65,12 +65,14 @@ def serve_pair(directory, public_dir, owner):
     from proxy.trades import TradeServices
     from proxy.services import Services
     from proxy.market import DEFAULTS, MarketServices
+    from proxy.collection_profile import collection_symbols
     from shm.channel import Channel
     from shm.logon import interactive_route_owner
     from proxy.public_status import PublicStatus, ProxyStatus, configuration_digest
     configuration = (directory/'proxy.json').read_bytes()
     cfg = dict(DEFAULTS)
     cfg.update(json.loads(configuration))
+    collection = collection_symbols(cfg['channel']['profile'])
     from manager.network import effective_network
     cfg['endpoint'], server_cert = effective_network(directory, cfg)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
@@ -86,9 +88,10 @@ def serve_pair(directory, public_dir, owner):
             pass
         service = Proxy(channel,cfg)
         service.pair_directory = directory
-        accounts_pb2_grpc.add_AccountQueryServiceServicer_to_server(service,server)
-        orders_pb2_grpc.add_OrderServiceServicer_to_server(service,server)
-        reports_pb2_grpc.add_TradeReportServiceServicer_to_server(service,server)
+        if collection is None:
+            accounts_pb2_grpc.add_AccountQueryServiceServicer_to_server(service,server)
+            orders_pb2_grpc.add_OrderServiceServicer_to_server(service,server)
+            reports_pb2_grpc.add_TradeReportServiceServicer_to_server(service,server)
         market_pb2_grpc.add_MarketDataServiceServicer_to_server(service,server)
         history_pb2_grpc.add_HistoryServiceServicer_to_server(service,server)
         reference_pb2_grpc.add_ReferenceDataServiceServicer_to_server(service,server)
@@ -102,11 +105,12 @@ def serve_pair(directory, public_dir, owner):
             try:
                 service.init_market()
                 resources.callback(service.close_market)
-                resources.callback(service.close_trades)
-                service.init_trades(directory)
+                if collection is None:
+                    resources.callback(service.close_trades)
+                    service.init_trades(directory)
                 server.start()
                 components = {'qmt_proxy': 'ready', 'qmt_agent_link': 'starting'}
-                if service.trade_worker is not None:
+                if getattr(service, 'trade_worker', None) is not None:
                     components['qmt_report_source'] = 'starting'
                 public.observe(ProxyStatus(channel, service))
                 public.update('ready', components)
@@ -119,9 +123,10 @@ def serve_pair(directory, public_dir, owner):
                     server.stop(cfg['rpc_timeout_seconds'])  # 截止前允许进行中的调用完成。
                     service.stop_market.set()
                     service._wake_market_readers()
-                    service.trade_stop.set()
-                    service.trade_poll_wake.set()
-                    service._wake_trade_readers()
+                    if collection is None:
+                        service.trade_stop.set()
+                        service.trade_poll_wake.set()
+                        service._wake_trade_readers()
 
                 with owner.watch_stop(shutdown):
                     try:

@@ -4,6 +4,7 @@
 #include "../common/RetainedValue.h"
 #include "../common/StreamWatchdog.h"
 #include <map>
+#include <fstream>
 #include "../sdk/Connection.h"
 #include "../../Includes/WTSDataDef.hpp"
 #include "../../Includes/WTSVariant.hpp"
@@ -33,6 +34,7 @@ public:
             auto cfg = settings->get("proxy");
             config_ = ConnectionConfig::fromVariant(cfg);
             client_ = loadClientId(std::filesystem::u8path(cfg->getString("client_id_file")));
+            capture_status_ = std::filesystem::u8path(settings->getString("capture_status_dir"));
             channel_ = openChannel(config_);
             quotes_ = wire::MarketDataService::NewStub(channel_);
             return true;
@@ -76,6 +78,46 @@ public:
 
 private:
     void log(const char* text) const { if (spi_) spi_->handleParserLog(wtp::LL_ERROR, text); }
+
+    void markCaptureGap(uint32_t day)
+    {
+        if (!day || day == capture_gap_day_) return;
+        std::ofstream file(capture_status_ / (std::to_string(day) + ".log"), std::ios::app);
+        file << "gap\n";
+        if (file) capture_gap_day_ = day;
+        else log("QMT capture gap status could not be written");
+    }
+
+    void captureGap()
+    {
+        if (capture_status_.empty()) return;
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto stamp = shanghaiTime(ms);
+        if (stamp.time >= 93000000 && stamp.time <= 151500000)
+            markCaptureGap(stamp.date);
+    }
+
+    void captureProgress(const wire::TickBatch& batch)
+    {
+        if (capture_status_.empty() || batch.ticks().empty()) return;
+        const auto& last = batch.ticks(batch.ticks_size() - 1);
+        if (last.trading_day() != capture_day_)
+        {
+            capture_day_ = last.trading_day();
+            capture_ticks_ = 0;
+            capture_next_ = {};
+        }
+        capture_ticks_ += batch.ticks_size();
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= capture_next_)
+        {
+            std::ofstream file(capture_status_ / (std::to_string(capture_day_) + ".log"), std::ios::app);
+            file << "data " << last.time_ms() << ' ' << capture_ticks_ << '\n';
+            if (!file) log("QMT capture progress could not be written");
+            capture_next_ = now + std::chrono::seconds(5);
+        }
+    }
 
     void update(const wtp::CodeSet& codes, bool add)
     {
@@ -170,20 +212,37 @@ private:
                 }
                 requireSource(selection.count(quote.instrument().stock_code()) != 0, "quote outside subscription");
                 WtRef<wtp::WTSTickData> row(new RetainedValue<wtp::WTSTickData>());
-                row->getTickStruct() = toWtTick(quote);
                 auto& tick = row->getTickStruct();
-                auto& previous = counters_[quote.instrument().stock_code()];
-                if (baseline && previous.day == tick.trading_date)
+                try
                 {
-                    requireSource(tick.total_volume >= previous.volume && tick.total_turnover >= previous.amount,
-                                  "QMT intraday quote counters regressed");
-                    tick.volume = tick.total_volume - previous.volume;
-                    tick.turn_over = tick.total_turnover - previous.amount;
+                    tick = toWtTick(quote);
+                    auto& previous = counters_[quote.instrument().stock_code()];
+                    if (baseline && previous.day == tick.trading_date)
+                    {
+                        requireSource(tick.total_volume >= previous.volume && tick.total_turnover >= previous.amount,
+                                      "QMT intraday quote counters regressed");
+                        tick.volume = tick.total_volume - previous.volume;
+                        tick.turn_over = tick.total_turnover - previous.amount;
+                    }
+                    else if (!capture_status_.empty() && baseline && tick.action_time < 93100000)
+                    {
+                        // 开盘第一条累计成交归入开盘分钟。盘中重连的缺口交给盘后核对。
+                        tick.volume = tick.total_volume;
+                        tick.turn_over = tick.total_turnover;
+                    }
+                    previous = {tick.trading_date, tick.total_volume, tick.total_turnover};
                 }
-                previous = {tick.trading_date, tick.total_volume, tick.total_turnover};
+                catch (const std::invalid_argument& ex)
+                {
+                    if (capture_status_.empty()) throw;
+                    markCaptureGap(quote.trading_day());
+                    log(ex.what());
+                    continue;
+                }
                 spi_->handleQuote(row.get(), 0);
             }
             if (batch.snapshot_complete()) baseline = true;
+            if (batch.kind() == wire::QUOTE_BATCH_KIND_INCREMENTAL) captureProgress(batch);
             cursor = batch.cursor();
         }
         return reader->Finish();
@@ -200,6 +259,7 @@ private:
         bool updating = false, baseline = false;
         try
         {
+            captureGap(); // 盘中启动时，起始快照不足以证明此前行情完整。
             while (!stopping_)
             {
                 std::set<std::string> desired;
@@ -264,12 +324,15 @@ private:
                     throw std::runtime_error(status.error_message());
                 if (status.error_code() == grpc::StatusCode::OUT_OF_RANGE)
                 {
+                    captureGap();
                     cursor.clear();
                     baseline = false;
-                    log("QMT quote cursor expired; fetching a new snapshot");
+                    counters_.clear();
+                    log("QMT quote cursor expired; resetting the quote baseline");
                 }
                 else if (status.error_code() == grpc::StatusCode::NOT_FOUND)
                 {
+                    captureGap();
                     key.clear_subscription_id();
                     key.set_revision(0);
                     applied.clear();
@@ -287,7 +350,7 @@ private:
                 wake_.wait_for(lock, std::chrono::seconds(1), [&] { return stopping_.load() || desired_ != desired; });
             }
         }
-        catch (const std::exception& ex) { log(ex.what()); }
+        catch (const std::exception& ex) { captureGap(); log(ex.what()); }
         if (!key.subscription_id().empty())
         {
             auto result = close(key);
@@ -310,6 +373,11 @@ private:
     std::shared_ptr<grpc::Channel> channel_;             // 本实例复用的 gRPC 通道。
     std::unique_ptr<wire::MarketDataService::Stub> quotes_; // 生成的行情客户端。
     std::string client_;                                // 实例跨重启复用的 UUID。
+    std::filesystem::path capture_status_;              // 可选的采集状态目录，由部署端准备。
+    uint32_t capture_day_ = 0;                          // 当前统计所属的来源交易日。
+    uint32_t capture_gap_day_ = 0;                      // 已记录行情缺口的交易日。
+    uint64_t capture_ticks_ = 0;                        // 当前进程处理的当日增量条数。
+    std::chrono::steady_clock::time_point capture_next_; // 下一次写入进度的最早时间。
     std::atomic<bool> connected_{false}, stopping_{false}; // 连接及排空状态。
     std::thread worker_;                                // 串行拥有订阅修订、读游标和 WT 行情回调。
     inline static thread_local LiveParser* current_ = nullptr; // 识别行情回调中的停机重入。

@@ -1,4 +1,4 @@
-"""Windows 发行包入口。校验公开材料，在当前用户目录安装固定依赖后启动管理器。"""
+"""Windows 发行包入口。校验公开材料，在程序目录安装固定依赖后启动管理器。"""
 import argparse
 from hashlib import sha256
 import json
@@ -17,7 +17,7 @@ def verify(root):
         manifest = json.load(stream)
     for name, expected in manifest.items():
         file = (root/name).resolve(strict=True)
-        if not file.is_relative_to(root) or sha256(file.read_bytes()).hexdigest() != expected:
+        if root not in file.parents or sha256(file.read_bytes()).hexdigest() != expected:
             raise ValueError(f'发行文件校验失败 {name}')
     return root/'src/QmtAdapters/distribution/windows-cp312.lock'
 
@@ -26,7 +26,7 @@ def runtime(lock, root):
     import msvcrt
     # 相同依赖和基解释器复用；更新时为新锁建立独立环境，已有 Proxy 继续持有原环境。
     identity = sha256(lock.read_bytes() + os.fsencode(sys.executable) + sys.version.encode()).hexdigest()
-    env = Path(os.environ['LOCALAPPDATA'])/'QmtProxyManager'/'runtimes'/identity
+    env = root/'runtimes'/identity
     env.parent.mkdir(parents=True, exist_ok=True)
     python = env/'Scripts/python.exe'
     ready = env/'installed'
@@ -60,7 +60,7 @@ def smoke(root):
     from shm import channel
     from manager import autostart
     from manager.desktop import Manager
-    with TemporaryDirectory() as folder:
+    with TemporaryDirectory(dir=root/'runtimes', prefix='.smoke-') as folder:
         if generate(Path(folder)):
             raise RuntimeError('gRPC 客户端生成失败')
         sys.path.insert(0, folder)

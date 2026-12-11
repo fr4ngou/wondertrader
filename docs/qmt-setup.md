@@ -15,7 +15,7 @@ py -3.12 -B scripts/qmt_build.py qmt-proxy --no-zip
 
 原命令名 `manager` 仍可作为别名使用。默认产物为 `build/qmt-proxy-manager/QmtProxyManager-win-x64.zip`。第一次打包会下载锁定版本的 Windows x64 wheel。已有完整 wheel 目录时可传 `--wheelhouse <目录>` 离线打包，另存到指定目录可传 `--output <目录>`。包中带管理器、Proxy、Agent 生成所需的源码和公开模板。私钥、账户配置和已配对的模型由部署机器保存。
 
-使用 `--no-zip` 时，直接生成 `build/qmt-proxy-manager/QmtProxyManager-win-x64`，其中的 `Start-QmtManager.cmd` 可直接运行。已有同名运行目录时，用 `--output` 指定新目录，保留旧目录中的配对和运行状态。
+使用 `--no-zip` 时，直接生成 `build/qmt-proxy-manager/QmtProxyManager-win-x64`，其中的 `Start-QmtManager.cmd` 可直接运行。重复执行会按发行清单更新程序、公共模板和依赖。配对、管理器设置、本机 Python 环境及采集数据留在原位。更新完成后重新打开管理器。要另建一套运行目录，可用 `--output` 指定 `build` 下的其他子目录。
 
 ## 在 QMT 电脑上部署并确认握手
 

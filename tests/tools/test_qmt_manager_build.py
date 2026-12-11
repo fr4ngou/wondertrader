@@ -27,17 +27,20 @@ class ManagerBuildTests(unittest.TestCase):
                     'src/QmtAdapters/manager/configuration.py', 'src/QmtAdapters/manager/onboarding.py',
                     'src/QmtAdapters/proxy/paper.py', 'src/QmtAdapters/proxy/paper_config.py',
                     'src/QmtAdapters/proxy/paper_ledger.py', 'src/QmtAdapters/proxy/pair.py', 'src/QmtAdapters/proxy/activity.py',
+                    'src/QmtAdapters/manager/collection.py', 'src/QmtAdapters/proxy/collection_archive.py',
+                    'dist/QuoteFactory/QuoteFactory.exe', 'dist/QuoteFactory/WtDataStorage.dll',
                     'proto/qmt/proxy/v1/history.proto', 'scripts/qmt_sdk_manifest.py',
                     'connectors/qmt_shm/host/guanheng_qmt_shm/memory_runtime.py'}
         self.assertFalse(expected.difference(files))
         license_data = files['src/QmtAdapters/distribution/CPYTHON-3.6.8-LICENSE.txt'].read_bytes()
         self.assertEqual(sha256(license_data).hexdigest(),
                          'b9a6d9320b8f2693e8d41e496ce56caadacaddcca9be2a64a61749278f425cf2')
+        public_basefiles = {'dist/common/stk_comms.json', 'dist/common/sessions.json', 'dist/common/holidays.json'}
         for name in files:
             self.assertNotIn('.qmt-runtime', name)
             self.assertNotIn(Path(name).suffix, ('.key', '.pem', '.db'))
             self.assertNotEqual(Path(name).name, 'strategy.py')
-            if Path(name).suffix == '.json':
+            if Path(name).suffix == '.json' and name not in public_basefiles:
                 self.assertTrue(name.endswith('.example.json'))
 
     def test_offline_build_failure_preserves_previous_archive(self):
@@ -63,6 +66,8 @@ class ManagerBuildTests(unittest.TestCase):
             wheel = b'wheel fixture'
             lock = sources / 'windows-cp312.lock'
             lock.write_text(f'fixture==1 --hash=sha256:{sha256(wheel).hexdigest()}\n')
+            script = root / 'launch.py'
+            script.write_text('first')
             output = root / 'output'
 
             def download(command, *, check):
@@ -70,18 +75,47 @@ class ManagerBuildTests(unittest.TestCase):
                 wheels.mkdir()
                 (wheels / 'fixture.whl').write_bytes(wheel)
 
-            with patch.object(builder, 'release_sources', return_value={builder.DIST.as_posix() + '/windows-cp312.lock': lock}), \
+            with patch.object(builder, 'release_sources', return_value={
+                    builder.DIST.as_posix() + '/windows-cp312.lock': lock, 'launch.py': script}), \
                     patch.object(subprocess, 'run', side_effect=download) as pip:
                 installed = builder.build(root, output, directory_only=True)
                 self.assertEqual(installed, output / builder.DIRECTORY)
                 self.assertFalse((output / builder.ARCHIVE).exists())
                 self.assertEqual(launcher.verify(installed), installed / builder.DIST / lock.name)
-                pair = installed / 'pair'
-                pair.mkdir()
-                with self.assertRaises(FileExistsError):
-                    builder.build(root, output, directory_only=True)
-                self.assertTrue(pair.is_dir())
-                self.assertEqual(pip.call_count, 1)
+                state = ('pair/client.key', 'manager-data/collection.json', 'collection/history/his/sample.dsb',
+                         'runtimes/fixed/installed')
+                for name in state:
+                    (installed/name).parent.mkdir(parents=True, exist_ok=True)
+                    (installed/name).write_text(name)
+                script.write_text('second')
+                self.assertEqual(builder.build(root, output, directory_only=True), installed)
+                self.assertEqual(launcher.verify(installed), installed / builder.DIST / lock.name)
+                self.assertEqual((installed/'launch.py').read_text(), 'second')
+                self.assertTrue(all((installed/name).read_text() == name for name in state))
+                self.assertEqual(pip.call_count, 2)
+
+    def test_directory_update_rolls_back_on_a_locked_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            old, new = root/'old', root/'new'
+            first = root/'first'
+            first.write_text('first')
+            second = root/'second'
+            second.write_text('second')
+            builder.write_directory(old, {'a.py': first, 'b.py': first})
+            builder.write_directory(new, {'a.py': second, 'b.py': second})
+            replace = builder.os.replace
+
+            def locked(src, dst):
+                if src == new/'b.py':
+                    raise PermissionError('locked')
+                replace(src, dst)
+
+            with patch.object(builder.os, 'replace', side_effect=locked), self.assertRaises(PermissionError):
+                builder.update_directory(new, old)
+            self.assertEqual((old/'a.py').read_text(), 'first')
+            self.assertEqual((old/'b.py').read_text(), 'first')
+            launcher.verify(old)
 
     def test_rebuild_replaces_runtime_and_failed_build_preserves_it(self):
         with tempfile.TemporaryDirectory() as folder:
