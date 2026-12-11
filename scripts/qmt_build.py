@@ -28,7 +28,7 @@ def build_runtime(build, deps, regression_probes=False, collection=False):
         subprocess.run(command, check=True)
         binaries = ['ParserQmtProxy.dll', 'TraderQmtProxy.dll', 'sdk/QmtProxySdk.dll']
         if collection:
-            binaries.extend(['QuoteFactory.exe', 'WtDataStorage/WtDataStorage.dll'])
+            binaries.extend(['QuoteFactory.exe', 'WtDataStorage.dll'])
         for source in (build/path for path in binaries):
             shutil.copy2(source, stage/source.name)
 

@@ -89,15 +89,12 @@ if (Test-Path -LiteralPath $cache -PathType Leaf) {
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)." }
 $targets = @('QmtProxySdk', 'ParserQmtProxy', 'TraderQmtProxy', 'QmtParserSmoke')
 if ($RegressionProbes) { $targets += @('QmtPluginProbe') }
-$collectionWriter = Join-Path $build 'WtDataStorage/WtDataStorage.dll'
-# The upstream WtDataStorage target does not override the Windows runtime output directory.
 if ($Collection) { $targets += @('QuoteFactory', 'WtDataStorage') }
 & $cmake --build $build --parallel $Jobs --target @targets
 if ($LASTEXITCODE -ne 0) { throw "CMake build failed ($LASTEXITCODE)." }
 
 foreach ($target in $targets) {
     $dir = if ($target -eq 'QmtProxySdk') { Join-Path $build 'sdk' } else { $build }
-    if ($target -eq 'WtDataStorage') { $dir = Split-Path $collectionWriter }
     $extension = if ($target -in @('QmtParserSmoke', 'QmtPluginProbe', 'QuoteFactory')) { 'exe' } else { 'dll' }
     Get-FileHash -LiteralPath (Join-Path $dir "$target.$extension") -Algorithm SHA256
 }
@@ -112,14 +109,12 @@ if ($RuntimeOutput) {
     $owned = @{}
     foreach ($name in $targets) {
         if ($name -like '*Smoke' -or $name -like '*Probe') { continue }
-        if ($name -in @('QuoteFactory', 'WtDataStorage')) { continue }
+        if ($name -eq 'QuoteFactory') { continue }
         $folder = if ($name -eq 'QmtProxySdk') { Join-Path $build 'sdk' } else { $build }
         $owned["$name.dll"] = $true
         $pending.Enqueue((Join-Path $folder "$name.dll"))
     }
     if ($Collection) {
-        $owned['WtDataStorage.dll'] = $true
-        $pending.Enqueue($collectionWriter)
         $pending.Enqueue((Join-Path $build 'QuoteFactory.exe'))
     }
     while ($pending.Count) {

@@ -72,6 +72,7 @@ if(QMT_BUILD_COLLECTION)
     target_compile_options(${component} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/D_HAS_STD_BYTE=0>)
   endforeach()
   target_link_libraries(WtDtCore Boost::thread)
+  set_target_properties(WtDataStorage PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
   # The standalone native executable uses neither vendor Parsers nor their post-build copy rules.
   add_executable(QuoteFactory ../QuoteFactory/main.cpp ../Common/mdump.cpp)
   target_compile_definitions(QuoteFactory PRIVATE _HAS_STD_BYTE=0)
