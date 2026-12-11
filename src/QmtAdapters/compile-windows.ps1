@@ -68,12 +68,17 @@ $compiler = Find-BuildTool 'cl.exe'
 Write-Host "MSVC $env:VCToolsVersion ($compiler), CMake $cmake, Ninja $ninja"
 $build = [IO.Path]::GetFullPath($BuildDirectory)
 $probes = if ($RegressionProbes) { 'ON' } else { 'OFF' }
-# Imported package paths persist in CMakeCache when switching dependency prefixes.
+# Imported package paths and the original worktree persist in CMakeCache.
 $fresh = @()
 $cache = Join-Path $build 'CMakeCache.txt'
 if (Test-Path -LiteralPath $cache -PathType Leaf) {
-    $entry = Get-Content -LiteralPath $cache | Where-Object { $_ -match '^CMAKE_PREFIX_PATH:[^=]+=' } | Select-Object -First 1
-    if (-not $entry -or ($entry -split '=', 2)[1].Replace('/', '\') -ne $deps) { $fresh += '--fresh' }
+    $lines = Get-Content -LiteralPath $cache
+    $entry = $lines | Where-Object { $_ -match '^CMAKE_PREFIX_PATH:[^=]+=' } | Select-Object -First 1
+    $source = $lines | Where-Object { $_ -match '^CMAKE_HOME_DIRECTORY:[^=]+=' } | Select-Object -First 1
+    if (-not $entry -or ($entry -split '=', 2)[1].Replace('/', '\') -ne $deps -or
+        -not $source -or ($source -split '=', 2)[1].Replace('/', '\') -ne $PSScriptRoot) {
+        $fresh += '--fresh'
+    }
 }
 & $cmake @fresh -S $PSScriptRoot -B $build -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_PREFIX_PATH=$deps" `
     "-DQMT_RAPIDJSON_INCLUDE=$RapidJsonInclude" `
