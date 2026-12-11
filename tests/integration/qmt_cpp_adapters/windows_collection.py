@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -17,7 +18,7 @@ sys.path[:0] = [str(ADAPTER), *(str(ROOT / 'connectors/qmt_shm' / area) for area
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('action', choices=('plugins', 'prepare', 'install', 'status', 'history'))
+    cli.add_argument('action', choices=('plugins', 'prepare', 'install', 'status', 'history', 'storage'))
     cli.add_argument('--manager', type=Path, default=BUILD/'qmt-proxy-manager/QmtProxyManager-win-x64')
     cli.add_argument('--qmt', type=Path, default=Path('C:/gjzqqmt'))
     cli.add_argument('--model', default='wtcollection')
@@ -91,6 +92,8 @@ def main():
     elif args.action == 'status':
         info = runtime.status()
         print('capture:', info['state'], info['components'].get('qmt_agent_link'), info['endpoint'])
+    elif args.action == 'storage':
+        verify_native_storage(cfg)
     else:
         if not args.day:
             cli.error('history 需要 --day')
@@ -117,6 +120,34 @@ def main():
             result = publish_day(Dsb(cfg['data_helper']), history, staging, scratch/'native-dsb', day, cfg['symbols'])
             print('Windows DSB round trip:', result['state'], 'pending', len(result['failures']))
             return int(result['state'] != 'published')
+
+
+def verify_native_storage(cfg):
+    from tempfile import TemporaryDirectory
+
+    from history.bars import Bar, HistoryResult, expected_recent
+    from proxy.collection_archive import Dsb, PERIODS, publish_day
+
+    day = 20261209
+
+    def mock_history(_code, period, start, end, *, as_of):
+        count = PERIODS[period][2]
+        stamps = expected_recent([day], period, start, min(end, as_of), count)
+        return HistoryResult(tuple(Bar(stamp, 2, 2, 2, 2, 100, 200) for stamp in stamps),
+                             'mock', True, 'mock-v1')
+
+    parent = BUILD/'collection-validation'
+    parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix='storage-mock-', dir=parent) as workspace:
+        staging = Path(workspace)/'input'
+        staging.mkdir()
+        (staging/'marker.ini').write_text(f'[markers]\nSD0930={day}\n', encoding='ascii')
+        result = publish_day(Dsb(cfg['data_helper']), SimpleNamespace(query=mock_history), staging,
+                             Path(workspace)/'native-dsb', day, cfg['symbols'])
+        expected = len(PERIODS) * len(cfg['symbols'])
+        if result['state'] != 'published' or len(result['finished']) != expected:
+            raise RuntimeError(f'原生 DSB mock 验收失败：{result["failures"]}')
+        print('Windows mock DSB round trip passed:', expected, 'symbol/period combinations')
 
 
 if __name__ == '__main__':
