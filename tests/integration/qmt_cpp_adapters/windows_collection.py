@@ -69,6 +69,7 @@ def main():
     cfg = collection.settings(settings_file)
     if any(not cfg[key].is_relative_to(BUILD.resolve()) for key in ('pair', 'work', 'archive')):
         cli.error('验收配对、工作区与归档都须位于当前工程 build 下')
+    sys.path.insert(0, str(cfg['pair']/'sdk'))
     runtime = ProxyRuntime(cfg['pair'])
     if args.action == 'prepare':
         from manager.runtime import _lease
@@ -97,7 +98,6 @@ def main():
     else:
         if not args.day:
             cli.error('history 需要 --day')
-        sys.path.insert(0, str(cfg['pair']/'sdk'))
         from history.bars import HistorySource, SHANGHAI, from_day
         from sdk.python_client import Client
         from proxy.collection_archive import Dsb, publish_day
