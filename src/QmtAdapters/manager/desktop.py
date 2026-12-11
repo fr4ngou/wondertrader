@@ -29,6 +29,16 @@ def timestamp(ms):
     return datetime.fromtimestamp(ms / 1000).strftime('%Y-%m-%d %H:%M:%S') if ms else '尚无记录'
 
 
+def agent_link_state(status):
+    component = (status.get('components') or {}).get('qmt_agent_link')
+    return component.get('state') if isinstance(component, dict) else component
+
+
+AGENT_LINK_LABELS = {
+    'ready': '已握手', 'starting': '等待握手', 'faulted': '连接中断', 'closed': '已关闭',
+}
+
+
 class Manager:
     def __init__(self, root):
         self.root = root
@@ -381,7 +391,7 @@ class Manager:
                 return
             cfg = collection.settings(self.collection_config)
             state = ProxyRuntime(cfg['pair']).status()
-            linked = '已握手' if state['components'].get('qmt_agent_link') == 'ready' else '等待握手'
+            linked = AGENT_LINK_LABELS.get(agent_link_state(state), '待确认握手')
             day = int(datetime.now(timezone(timedelta(hours=8))).strftime('%Y%m%d'))
             receipt = _load(cfg['archive'] / f'qmt-archive-{day}.json')
             progress = cfg['work'] / 'quote-factory/capture-status' / f'{day}.log'
@@ -562,12 +572,9 @@ class Manager:
                 or not 0 <= time.time()*1000-activity.get('published_at_ms',0) <= 15000):
             activity = {}
         self.projection = activity
-        rows = state.get('components') or {}
-        component = rows.get('qmt_agent_link', {})
-        link = component.get('state') if isinstance(component,dict) else component
+        link = agent_link_state(state)
         if link == 'ready' and self.first_seen is None:
             self.first_seen = self.db.first_handshake(self.config['route_id'],int(time.time()*1000))
-        role = {'ready':'已握手','starting':'等待握手','faulted':'连接中断','closed':'已关闭'}
         recent = activity.get('last_success_ms',{})
         streams = sum(v.get('active_streams',0) for v in activity.get('clients',{}).values())
         state_names = {'ready': '运行中', 'starting': '启动中', 'stopping': '停止中', 'stopped': '已停止',
@@ -591,7 +598,7 @@ class Manager:
             ('配对账户环境', environment, 'Alert' if environment == '实盘' else 'Neutral'),
             ('Proxy 服务', state_names.get(proxy_state, proxy_state),
              {'ready': 'Good', 'faulted': 'Alert'}.get(proxy_state, 'Neutral')),
-            ('QMT Agent', role.get(link, '待确认握手'),
+            ('QMT Agent', AGENT_LINK_LABELS.get(link, '待确认握手'),
              {'ready': 'Good', 'faulted': 'Alert'}.get(link, 'Neutral')),
             ('交易模式', mode, 'Alert' if old_proxy or writable else 'Neutral'))
         for title, value, tone in cards:

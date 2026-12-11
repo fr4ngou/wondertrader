@@ -116,9 +116,16 @@ def take_day(codec, source, staging, published, day, symbol, period, *, reconcil
     version = None
     if len(have) != count or reconcile:
         result = source.query(f'{market}.{code}', period, start, end, as_of=end)
+        # QMT may include an auction bar before the continuous trading window.
+        # The canonical WT archive uses the closed continuous-session labels above.
+        expected_labels = set(expected)
         corrected = {}
         for data in result.bars:
             key = label(data.start, period)
+            if key not in expected_labels:
+                continue
+            if key in corrected:
+                return False, None
             corrected[key] = Bar(date=key[0], time=key[1], open=data.open, high=data.high,
                                  low=data.low, close=data.close, vol=data.volume, money=data.amount)
         if not result.complete or tuple(corrected) != tuple(expected) or not all(map(valid, corrected.values())):

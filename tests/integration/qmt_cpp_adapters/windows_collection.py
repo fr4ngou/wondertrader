@@ -98,9 +98,9 @@ def main():
     else:
         if not args.day:
             cli.error('history 需要 --day')
-        from history.bars import HistorySource, SHANGHAI, from_day
+        from history.bars import HistorySource, SHANGHAI, expected_recent, from_day
         from sdk.python_client import Client
-        from proxy.collection_archive import Dsb, publish_day
+        from proxy.collection_archive import Dsb, PERIODS, publish_day
 
         day = int(args.day)
         start = datetime.combine(from_day(day), time.min, SHANGHAI)
@@ -111,7 +111,12 @@ def main():
                 prefix = 'SSE' if symbol.endswith('.SH') else 'SZSE'
                 for period in ('m1', 'm5', 'd1'):
                     result = history.query(f'{prefix}.{symbol[:6]}', period, start, end, as_of=end)
-                    print(symbol, period, len(result.bars), 'complete', result.complete, flush=True)
+                    expected = set(expected_recent([day], period, start, end, PERIODS[period][2]))
+                    actual = {bar.start for bar in result.bars}
+                    missing = [stamp.strftime('%H:%M') for stamp in sorted(expected - actual)]
+                    extra = [stamp.strftime('%H:%M') for stamp in sorted(actual - expected)]
+                    print(symbol, period, len(result.bars), 'complete', result.complete,
+                          'missing', missing[:4], 'extra', extra[:4], flush=True)
             # 验证历史补查到原生 DSB，保留正式区和真实 Writer 标记。
             scratch = BUILD/'collection-validation'/args.day
             staging = scratch/'input'

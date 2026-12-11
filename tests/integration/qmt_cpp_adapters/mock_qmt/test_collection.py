@@ -181,8 +181,9 @@ def test_archive_checks_marker_and_preserves_previous_file_on_missing_source(tmp
 
     start = datetime(2026, 12, 9, tzinfo=SHANGHAI)
     times = expected_recent([day], 'm1', start, start + timedelta(days=1), 240)
+    auction = times[0] - timedelta(minutes=1)
     source.query.return_value = HistoryResult(tuple(SourceBar(stamp, 2, 2, 2, 2, 100, 200)
-                                                     for stamp in times), 'qmt', True, 'source-v1')
+                                                     for stamp in (auction, *times)), 'qmt', True, 'source-v1')
     assert take_day(codec, source, workspace, final, day, CODE, 'm1') == (True, 'source-v1')
     assert [row.time for row in codec.read(final/relative)] == [old.time, *(label(t, 'm1')[1] for t in times)]
     first = (final/relative).read_bytes()
