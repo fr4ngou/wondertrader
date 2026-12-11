@@ -68,7 +68,7 @@ if(QMT_BUILD_COLLECTION)
   set(PLATFORM x64)
   foreach(component IN ITEMS WTSUtils WTSTools WtDtCore WtDataStorage)
     add_subdirectory("../${component}" "${component}")
-    target_link_libraries(${component} PRIVATE Boost::filesystem spdlog::spdlog_header_only)
+    target_link_libraries(${component} Boost::filesystem spdlog::spdlog_header_only)
     target_compile_options(${component} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/D_HAS_STD_BYTE=0>)
   endforeach()
   # The standalone native executable uses neither vendor Parsers nor their post-build copy rules.
