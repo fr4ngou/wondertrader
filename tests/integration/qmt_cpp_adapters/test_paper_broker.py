@@ -101,10 +101,15 @@ def until(check):
         time.sleep(0.01)
 
 
+PAPER_SOURCE = str(uuid.uuid4())
+TARGET = dict(source_id=PAPER_SOURCE, binding_id="paper-stock", active_trade_route="local_paper",
+              route_epoch=1, paper_ledger_generation="initial")
+
+
 def request(side=1, price="10", qty=100, expires_at_ms=STAMP + 30000):
     ident = str(uuid.uuid4())
     return order.PlaceLimitOrderRequest(
-        key=order.CommandKey(command_id=ident, binding_id="paper-stock"),
+        key=order.CommandKey(expected=TARGET, command_id=ident, binding_id="paper-stock"),
         instrument={"stock_code": ETF},
         side=side,
         quantity=qty,
@@ -122,7 +127,7 @@ class Fixture:
         (path / "client.id").write_text(self.ident)
         self.cfg = dict(
             channel={"profile": profile()},
-            source_id=str(uuid.uuid4()),
+            source_id=PAPER_SOURCE,
             workers=6,
             rpc_timeout_seconds=2,
             page_size=100,
@@ -222,7 +227,7 @@ def test_sdk_paper_route_and_restart(tmp_path):
         assert len(fills) == 1 and fills[0].quantity == 60
         assert fills[0].broker_order_id != first.key.command_id
         stream = client.reports.WatchTradeReports(
-            report.WatchTradeReportsRequest(binding_id="paper-stock", initial=1)
+            report.WatchTradeReportsRequest(expected=TARGET, binding_id="paper-stock", initial=1)
         )
         acceptance = next(stream).event
         assert acceptance.command_id == first.key.command_id and acceptance.order.status == 2
@@ -235,7 +240,7 @@ def test_sdk_paper_route_and_restart(tmp_path):
         assert client.orders.GetCommand(first.key).phase == 4
         assert len(client.accounts.ListFills(listing).fills) == 1
         stream = client.reports.WatchTradeReports(
-            report.WatchTradeReportsRequest(binding_id="paper-stock", after_cursor=cursor)
+            report.WatchTradeReportsRequest(expected=TARGET, binding_id="paper-stock", after_cursor=cursor)
         )
         assert next(stream).event.command_id == second.key.command_id
         stream.cancel()
@@ -247,7 +252,7 @@ def test_sdk_paper_route_and_restart(tmp_path):
         assert [(r.filled_quantity, r.status) for r in rows] == [(160, 3), (0, 2)]
         for req, row in zip((first, second), rows, strict=True):
             cancel = order.CancelOrderRequest(
-                key=order.CommandKey(binding_id="paper-stock", command_id=str(uuid.uuid4())),
+                key=order.CommandKey(expected=TARGET, binding_id="paper-stock", command_id=str(uuid.uuid4())),
                 broker_order_id=row.broker_order_id,
                 original_command_id=req.key.command_id,
                 expires_at_ms=STAMP + 30000,
@@ -500,7 +505,7 @@ def test_same_client_after_paper_reset(tmp_path, monkeypatch):
             host.client.orders.PlaceLimitOrder(first)
             host.tick(60)
             until(lambda: bool(host.client.accounts.ListFills(listing).fills))
-            stream = host.client.reports.WatchTradeReports(report.WatchTradeReportsRequest(binding_id="paper-stock", initial=1))
+            stream = host.client.reports.WatchTradeReports(report.WatchTradeReportsRequest(expected=TARGET, binding_id="paper-stock", initial=1))
             cursor = next(stream).event.cursor
             stream.cancel()
         finally:
@@ -526,18 +531,29 @@ def test_same_client_after_paper_reset(tmp_path, monkeypatch):
             assert client.accounts.GetAccount(balance).available_cash == "25000"
             assert not client.accounts.ListPositions(listing).positions
             assert not client.accounts.ListFills(listing).fills
-            replay = client.reports.WatchTradeReports(report.WatchTradeReportsRequest(binding_id="paper-stock", after_cursor=cursor))
+            replay = client.reports.WatchTradeReports(report.WatchTradeReportsRequest(expected=TARGET, binding_id="paper-stock", after_cursor=cursor))
+            with pytest.raises(grpc.RpcError) as gap:
+                next(replay)
+            assert gap.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+            with pytest.raises(grpc.RpcError) as stale:
+                client.orders.PlaceLimitOrder(first)
+            assert stale.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+            current = dict(TARGET, paper_ledger_generation=generation)
+            replay = client.reports.WatchTradeReports(report.WatchTradeReportsRequest(
+                expected=current, binding_id="paper-stock", after_cursor=cursor))
             with pytest.raises(grpc.RpcError) as gap:
                 next(replay)
             assert gap.value.code() == grpc.StatusCode.OUT_OF_RANGE
-            assert client.orders.PlaceLimitOrder(first).phase == 4
             duplicate = request()
+            duplicate.key.expected.paper_ledger_generation = generation
             duplicate.client_order_id = first.client_order_id
             with pytest.raises(grpc.RpcError) as conflict:
                 client.orders.PlaceLimitOrder(duplicate)
             assert conflict.value.code() == grpc.StatusCode.ALREADY_EXISTS
             assert not client.accounts.ListOrders(listing).orders
-            assert client.orders.PlaceLimitOrder(request()).phase == 4
+            new_request = request()
+            new_request.key.expected.paper_ledger_generation = generation
+            assert client.orders.PlaceLimitOrder(new_request).phase == 4
             assert client.accounts.GetAccount(balance).frozen_cash == "1012"
             assert not host.source.unexpected
         finally:

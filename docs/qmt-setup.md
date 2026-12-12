@@ -13,11 +13,11 @@
 `init.cmd` 顺序运行安装和构建，任一阶段失败都会停止。初始化只准备工程运行环境。配对和 Agent 安装在管理器里手动完成。
 
 1. 运行 `.\scripts\start-qmt-proxy.cmd`。在管理器中新建一个业务主通道，将初始交易路由选为「Proxy 本地仿真撮合」。参考端口为 `18443`。确认 QMT 的实际安装目录并填写本机资金账号。仿真资金可在「交易路由与账本」中查看。
-2. 需要全推采集时，在同一个管理器再建一个全推数据采集网关，使用另一个模型名和端口，例如 `18444`。全推实例只读，无需填写资金账号。[全推采集与盘后归档](qmt-market-collection.md)
+2. 需要全推采集时，在 QMT Proxy 管理器再建一个全推行情网关，使用独立模型名和端口，例如 `18444`。此实例只读，无需资金账号、合约表或原生插件。详见[全推采集与盘后归档](qmt-market-collection.md)。
 3. 在 QMT 中分别创建并编译对应的 Python 模型，保存后关闭编辑器。在管理器中选中各自的实例，安装 Agent 并启动 Proxy，再回 QMT 运行对应模型。确认每个实例都已握手。[Agent 安装与握手](#在-qmt-电脑上部署并确认握手)
-4. 运行 `.\scripts\start-guanheng.cmd`，打开 <http://127.0.0.1:18120/>。同机只有一个业务实例时，观衡自动接入它的行情和只读账户查询。
+4. 在观衡宿主运行 `.\scripts\start-guanheng-manager.cmd`。到「上游网关连接」登记业务只读连接，按需另增全推只读和策略交易连接。核验连接后，在「观衡服务」启动或重启 Web，默认地址为 <http://127.0.0.1:18120/>。没有 QMT 时仍可使用本地功能。
 
-初始化从证券目录生成全推用的 `build/contracts.json`，已有合约表会保留。新建全推实例时可直接核对向导中的合约表和 WtDtHelper 路径。若证券目录下载失败，可等网络恢复后重新运行 `scripts\setup.cmd`。
+同机部署也需要显式登记连接。分机时，前置机仅需下文的 QMT Proxy 发行包，观衡宿主负责构建和部署 WT 原生组件。初始化如已生成 `build/contracts.json`，可在观衡侧用作全推采集白名单。省略白名单时从全推 Proxy 的 `ListInstruments` 取得证券范围。
 
 需要分步安装、更新或验证时可使用下面的命令。
 
@@ -25,19 +25,23 @@
 - `build.cmd` 生成 QMT Proxy 运行目录并自检、发布观衡前端、编译行情与交易插件、SDK、QuoteFactory 和 Writer。单独更新可用 `build.cmd qmt-proxy`、`build.cmd guanheng`、`build.cmd adapters`。更新前先关闭相应程序。拉取代码后如果依赖或协议有变动，先重跑 setup。
 - `build.cmd check` 可选。检查管理器、观衡配置、两个样本回测和原生插件 mock。无需登录 QMT，不连接柜台，不启动在线策略。样本结果用临时目录。
 
-日常使用只需启动所需的程序。观衡和 WT 监控各占一个终端，按 Ctrl+C 退出。
+日常使用分别启动两个管理器。分机部署在各自宿主执行对应命令。
 
 ```powershell
 .\scripts\start-qmt-proxy.cmd
-.\scripts\start-guanheng.cmd
-.\scripts\start-wt-monitor.cmd
+.\scripts\start-guanheng-manager.cmd
 ```
 
-第一个命令打开管理器，实例是否自启取决于已有设置。加 `--check` 只检查发行包。观衡默认访问 <http://127.0.0.1:18120/>。原版 WtMonSvr 默认监听 `127.0.0.1:8080`，数据保存在 `build/wt-monitor`。两个 Web 服务均可加 `--port`。查看本地回测无需启动监控。同机只有一个业务实例时，观衡自动连接它，跳过全推实例。WT 监控连接仍需单独配置。初始化和启动观衡均不会给客户端增加交易授权，也不会启动在线策略。
+QMT Proxy 管理器按照每个实例的设置启动网关。加 `--check` 只检查发行包。观衡服务管理器默认监听本机 `18125`，托管观衡 Web、WtMonSvr、市场观察和行情采集。兼容命令 `start-guanheng.cmd` 和 `start-wt-monitor.cmd` 通过观衡服务管理器请求启动相应服务。默认 Web 端口为 `18120`，监控端口为 `8080`。关闭窗口后管理器继续在托盘运行，完全退出请使用对应管理器的退出入口。仅查看本地回测无需启动监控。
 
-启动时，脚本读取管理器的实例登记和公开行情能力。观衡后端使用业务配对内置的同一只读客户端和 gRPC 连接，按需查询行情以及资金、持仓、委托、成交。账户整轮成功后在内存中缓存 3 秒。切换本地仿真与柜台时，旧路由缓存失效，切换期间页面显示账户数据暂不可用，待新路由就绪后重新读取。观衡启动无需另开采集进程或配置账户快照文件。
+### 登记上游网关
 
-自动配置仅在本次运行生效，不改写 `guanheng.local.json`。已手工配置同一业务实例的内置客户端时，仍可自动补齐账户直查。已指定其他行情源或账户来源时沿用原设置。没有业务实例或有多个业务实例时，脚本会提示。创建或更换配对后请重启观衡。
+1. 在 QMT Proxy 管理器选择对应网关，打开「对外接入与证书」。分机时填写监听地址、观衡宿主实际访问的 DNS 名称或 IP 及端口，保存并重启 Proxy。由部署人员配置允许访问的主机。
+2. 在观衡服务管理器「上游网关连接」选择用途，点击「生成或查看 CSR」。业务只读和策略交易分别向业务网关申请，全推只读向全推行情网关申请。三组连接使用独立凭据。
+3. 在 QMT Proxy 管理器点击「签发客户端证书」，粘贴 CSR 并核对授权。将签发的客户端证书、CA 公钥证书和访问地址填回观衡服务管理器。通过独立渠道核对 CA 的 SHA-256 指纹，点击「核验并激活」。私钥留在各自的机器。同机可选择「同机快捷接入」，在观衡端使用签发目录中的 `client.json`、`ca.pem`、`client.pem`、`client.key` 接入，管理器会派生本地 `client.id`。
+4. 点击「探测运行状态」核对角色、Agent 和路由状态。轮换时创建新的 CSR，签发、激活并重启使用该连接的服务，确认使用新凭据后撤销旧证书。普通配置导出不包含私钥。
+
+观衡 Web 使用业务只读连接统一查询行情、资金、持仓、委托和成交。账户四项分别缓存，3 秒后在后台刷新，到 10 秒仍未刷新时该项失效。切换路由或重置仿真账本时丢弃旧代结果。页面会在身份确认后重新读取。无需部署独立账户采集进程。
 
 观衡的 `build/guanheng/.venv` 与策略、监控共用的 `build/wtpy` 都由同一个 3.12 创建，依赖各自隔离。wtpy 0.9.9.3 声明的 pandas 1.3.5 没有 3.12 对应的 wheel，安装脚本用 uv 的依赖覆盖功能选用 pandas 2.2.3 和 NumPy 1.26.4，沿用官方 wtpy 的 DLL。直接 pip 安装或 pip check 仍会按上游声明处理。QMT 内置 Agent 沿用券商终端自带的 Python。
 
@@ -69,7 +73,7 @@ $env:QMT_MANAGER_PYTHON = $python312
 
 1. 在安装 QMT 的 Windows x64 电脑上进入生成的运行目录，或把 ZIP 解压到独立目录。管理器需要 CPython 3.12 x64（安装时包含 venv 和 pip，界面采用本机环回 HTTP 服务 + Edge `--app` / 浏览器与 Win32 系统托盘，无需安装 Tcl/Tk）。QMT 配套的 3.6.8 解释器用于采集终端 SDK 信息。
 2. 在运行目录执行 `.\Start-QmtManager.cmd --check`。它用包内 wheel 准备本地环境并检查启动依赖，无需启动或登录 QMT。检查通过后，运行 `.\Start-QmtManager.cmd` 打开多实例管理器。配置了 Windows 登录自启时，登录任务会直接启动管理器并驻留托盘。
-3. 首次启动会自动认领既有单实例 `default_instance` 与 `collection/collection.json`，也可以通过「+ 新建实例」两步向导创建多套独立实例（每套实例独立绑定 QMT 安装目录、模型名与监听端口；如国金实盘、国金仿真、全推采集网关）。业务主通道配对在创建时固化完整行情、历史与账户/下单能力，之后可在「交易路由与账本」中随时切换 **Proxy 本地仿真撮合**（`trade_paper.sqlite3`）或 **直连 QMT 柜台**（`trade_qmt.sqlite3`），无需改动 QMT Agent；全推采集网关则在「数据采集与归档」中配置统一历史行情根目录（`storage_root`）与盘后 DSB 归档时间（默认 `16:00`）。
+3. 通过「+ 新建实例」创建业务主通道或全推行情网关。业务通道可在「交易路由与账本」切换本地仿真（`trade_paper.sqlite3`）或直连 QMT 柜台（`trade_qmt.sqlite3`）。切换前先停止在线策略，切换后重新核验交易身份并确认启动。全推网关仅承担行情推流和历史查询。升级时沿用有效配对，封存旧采集登记。旧固定范围配对要使用动态订阅时须新建全推配对并安装新模型。详见[采集交接](qmt-market-collection.md#旧版采集交接)。
 4. 创建配对前核对本机 QMT 安装目录，`C:\gjzqqmt` 只是默认路径。业务实例要填本机 QMT 资金账号，`000000` 仅为占位提示。全推实例不填账号。生成配对时，`strategy.py` 保存在配对目录，安装时才写入 QMT 模型目录。登录对应 QMT 后，在「模型研究」中新建与实例同名的 Python 模型，保存、编译并关闭编辑器。更新现有模型前先停止该模型并关闭编辑器。回到管理器对应实例的「QMT Agent 与配对」，点击「安装 / 更新 QMT Agent」，并在四步核验条中确认目录、模型和脚本一致。握手在下一步核对。
 5. 在管理器顶部启动 Proxy（支持开启「随管理器启动」与「崩溃自动拉起守护」），在 QMT 中打开刚安装的同名模型，用终端内置 Python 运行。回到「运行与拓扑」，分别确认 **Proxy 运行中**和 **QMT Agent 已握手连通**。如果一直等待握手，先核对 QMT 实际运行的模型名，以及安装的 Agent 和当前 Proxy 是否来自同一配对。
 
@@ -77,9 +81,9 @@ $env:QMT_MANAGER_PYTHON = $python312
 
 > **客户端权限与本机管理凭据安全边界**
 >
-> - **证书默认只读**：所有业务主通道内置本机客户端（`client.pem`）固定为只读，且通过管理器一键签发的新客户端证书默认以只读（`writes_enabled=False`）签发，供观衡行情与只读账户采集器安全复用。需要提交委托/撤单的 WT 在线策略，请在管理器对应实例的「对外接入与证书」中单独签发或显式切换为 **可交易** 证书；全推采集实例始终禁止签发可写证书。
+> - **证书默认只读**。观衡 Web 和行情采集分别使用独立只读证书。需要交易权限的 WT 策略使用专用证书，单独授权。全推网关不允许签发可写证书。
 > - **管理器运行时凭据隔离**：已驻留管理器通过单次启动票据（有效期 60 秒）唤醒，本机环回端口与管理 Token（`.manager-server-<hash>.json`）存放在当前登录用户的私有目录（Windows 为 `%LOCALAPPDATA%\Guanheng\QmtProxyManager`，POSIX 为 `0600` 权限目录），依赖操作系统用户目录 ACL 与本机其他账户隔离。
-> - **全推采集归档时间窗**：盘后 DSB 归档触发时间仅允许配置在 `15:30–23:59`（避免盘中误触发归档影响 `Writer` 写盘）。
+> - **同用户部署**只能按目录隔离凭据。需要操作系统强制隔离时，使用独立服务账户和目录访问控制。
 
 ## 构建 WT 侧的 C++ 插件
 
@@ -132,33 +136,21 @@ if result.complete:
 
 ## 观衡监控及回测归档
 
-按上方快速部署启动观衡。要在页面读取 WT 监控，将 `guanheng.local.json` 的 `native_wt_monitor_config` 指向私有 JSON，字段为 `endpoint`、`group_id`、`loginid`、`password`。也可用环境变量 `GUANHENG_NATIVE_WT_MONITOR_CONFIG` 指定路径。独立启动并交给观衡观察的旧策略组沿用 WtMonSvr 原登记。通过观衡首次启动 CTA 或 HFT 示例时，按下文「从观衡运行策略」开启控制，页面会自动登记绑定组。`endpoint` 使用本机地址，例如 `http://127.0.0.1:8080`。观衡系统状态页展示该组的进程、策略和已登记通道。已登记通道代表配置范围，通道连通性仍由 WT 的回调确认。
+在观衡服务管理器「WT 策略服务」中填写 WtMonSvr 登录材料路径、受管策略组、策略部署目录和解释器。配置内容见[观衡服务管理器说明](../apps/guanheng_manager/README.md)。发布后重启使用相应配置的服务。由 WtMonSvr / WatchDog 控制在线策略。独立调试 Web 时可通过 `native_wt_monitor_config` 指定本机私有登录配置。
 
-同机手工配置可使用管理器「对外接入与证书」给出的观衡配置片段。`qmt_account_pair_dir` 指向对应业务配对目录，账户直查从该目录核验当前路由，使用行情的 `qmt_market_client_config`。同机自动接入无需填写这些字段。
+观衡服务管理器按版本发布 `guanheng.local.json`、`collection.json`、`market_data.json` 和监控配置。通过 `GetRuntimeInfo` 获取当前连接的可用能力、账户和路由状态。同机和异机均无需读取前置机的 `proxy.json`、`.manager` 或配对内的 SDK 目录。
 
-既有异机部署可以继续使用独立采集器发布的账户快照。用上面的生成命令准备公开协议模块，两台机器无需共享服务端配对。以下文件路径使用绝对路径。
-
-| 环境变量 | 值 |
-| --- | --- |
-| `GUANHENG_QMT_CLIENT_STUBS` | 公开协议生成目录 |
-| `GUANHENG_QMT_MARKET_CLIENT_CONFIG` | 行情客户端的 mTLS JSON |
-| `GUANHENG_QMT_MARKET_CAPABILITIES_FILE` | 只含 `operations` 与 `calendar_coverage` 的 JSON，值来自当前 Proxy 的行情能力登记 |
-| `GUANHENG_ACCOUNT_SOURCE` | `qmt_proxy` |
-| `GUANHENG_QMT_ACCOUNT_SNAPSHOT_FILE` | 账户采集器的输出文件 |
-
-行情能力 JSON 示例为 `{"operations":["GetSnapshot","QueryBars","GetTradingDays"],"calendar_coverage":{"SH":[20240101,20261231],"SZ":[20240101,20261231]}}`。日期须匹配服务端真实覆盖。同机运行时，观衡可从 `qmt_market_pair_dir` 下的 `proxy.json` 读取能力，从 `sdk/` 加载协议桩。回测和行情共用这套桩，也可以用 `qmt_client_stubs` 单独指定桩目录。异机运行时请同时提供公开能力文件和桩目录。
-
-既有异机快照部署中，在观衡所在机器运行以下采集命令。`observer-account.json` 仅包含管理员提供的 `binding_id`、`source_id` 和 `account_environment`（`simulation` 或 `live`）。`--output` 与 Web 的账户快照路径一致。
+单独排查账户问题时，可在本机使用只读诊断脚本。`observer-account.json` 仅包含当前的 `binding_id`、`source_id` 和 `account_environment`。
 
 ```text
-python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <协议模块目录> --account-profile <observer-account.json> --client <账户客户端配置> --output <账户快照路径>
+python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <公开协议模块目录> --account-profile <observer-account.json> --client <只读客户端配置> --output <诊断输出路径>
 ```
 
 策略页显示 WtMonSvr 策略组登记和原版策略成交发布。交易记录页同时展示券商账户委托、成交和原版策略成交，两处保留各自来源。工程中的 CTA、HFT 和八 ETF 回测默认写入 `build/backtests/<策略名>/<运行编号>/`，成功后才出现在观衡回测页。观衡直接读取 WT 的原始 CSV，也可读取已有的归档。要更换公共根目录，在启动回测和观衡的环境中设置同一个绝对路径 `GUANHENG_BACKTEST_ARCHIVE_ROOT`。单独运行原版 wtpy 时，也可将观衡指向已有的 `outputs_bt` 目录。
 
 ### 独立运行目录的配置
 
-用 `--config` 指定观衡读取的私有 `guanheng.local.json`，后续配置都写入同一文件。省略 `--config` 时，观衡读取进程工作目录下的 `guanheng.local.json`。配置中的数据路径填写绝对路径。升级已有部署时继续使用原数据和配置路径。
+以下说明用于独立调试 Web。用 `--config` 指定私有 `guanheng.local.json`。省略时读取进程工作目录下的同名文件。数据路径填写绝对路径。受管部署请在观衡服务管理器发布配置，避免手动修改派生文件。
 
 快速部署在首次运行时生成 `build/guanheng/guanheng.local.json`，已填好策略入口、回测目录、协议桩和自选目录。前端发布在 `build/guanheng/dist`。配置更改后重启观衡。下文手动执行 uv 时，未全局安装可在 PowerShell 先执行 `$env:Path = "$PWD\build\deploy-tools\uv\Scripts;$env:Path"`。
 
@@ -186,13 +178,13 @@ python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <协�
 .\build\guanheng\.venv\Scripts\python.exe -I -B scripts/build_security_catalog.py --source baostock --output build/guanheng/security-catalog.json
 ```
 
-用 `start-guanheng.cmd` 启动时自动读取默认目录。自定义位置才需在观衡配置文件中把 `security_catalog_file` 设为生成文件的绝对路径。刷新后重启观衡。用 `/v1/ui/securities/search?query=510300` 检查是否返回沪深 300 ETF，再查看该证券快照和 K 线。目录只用于搜索，报价仍取自 QMT。
+受管部署在「观衡服务」点击「刷新证券目录」，默认使用管理器部署目录下的 `cache/security-catalog.json`。独立调试可将 `security_catalog_file` 设为上面生成的目录文件绝对路径。刷新后检查 `/v1/ui/securities/search?query=510300` 的搜索结果，再查看快照和 K 线。此目录用于搜索，采集标的按全推上游返回的目录核验。
 
 若来源断开且生成失败，可以沿用已有证券目录。没有目录的新部署可以先启动观衡、查看策略清单和运行本地示例回测，证券搜索等目录生成后再验证。
 
 行情页的自选列表使用 `GUANHENG_WATCHLIST_ROOT`。在 Windows 本地盘上先建好专用目录，再把绝对路径传给 Web 进程。市场观察页另读 `GUANHENG_OBSERVATION_ROOT`，应指向观察任务发布的目录，内含 `catalog_meta.json`、`state.sqlite3` 和 `datasets`。升级已有部署时复用原数据目录。
 
-首次部署若要采集观察指标，在私有 JSON 中填写 `data_root`，其绝对路径与 Web 配置的观察目录一致。从 `apps/guanheng` 执行下面的命令。单轮采集会登记随包指标定义，再运行启用的数据源任务。持续更新使用同一配置运行 `--daemon`。
+在观衡服务管理器「观衡服务」登记市场观察配置，`data_root` 填写管理器部署目录下 `observations` 的绝对路径，再点击「启动市场观察」。如需手工验证单轮采集，在停止受管采集后从 `apps/guanheng` 执行下面的命令。
 
 ```powershell
 uv run --locked --no-dev --extra qmt-market --extra observation-collection guanheng-observation --once --config D:/wondertrader/build/guanheng/observation.json
@@ -232,7 +224,7 @@ python -B tests/integration/qmt_cpp_adapters/wtpy_cta_trader.py --library "$runt
 
 ### 从观衡运行策略
 
-快速部署已指定 wtpy 解释器。若手动部署且未指定，页面回测默认使用启动观衡的 Python。如果该环境已经安装可用的 wtpy，直接启动观衡就能共用这个解释器，策略脚本无需配置路径。
+受管部署通过「WT 策略服务」配置在线和回测解释器。独立调试 Web 时可用下面的方式覆盖解释器。
 
 如果观衡和 wtpy 使用不同的 Python，在 `--config` 指定的同一文件中填入装有 wtpy 的解释器绝对路径。按工程根目录的示例启动时，修改 `build/guanheng/guanheng.local.json`。所有页面回测共用这一项。
 
@@ -248,11 +240,11 @@ python -B tests/integration/qmt_cpp_adapters/wtpy_cta_trader.py --library "$runt
 
 打开本机观衡的「回测记录 → 新建回测」，选择策略和起止日期，点击「运行回测」。CTA 和 HFT 示例使用随包历史样本，默认日期取自对应示例，八 ETF 使用配置的 QMT 历史源。完成后页面自动打开本次资金和成交报告；刷新任务页面可以继续查看进度。失败时按页面给出的任务编号在归档根的 `.jobs/<编号>/run.log` 查看引擎日志。
 
-需要从策略页启停时，在 `GUANHENG_NATIVE_WT_MONITOR_CONFIG` 指向的本机私有 JSON 中加入 `"allow_group_control": true`。保留原有的组名、端点和登录凭据，既有策略组仍可按原登记启停。CTA 和 HFT 示例支持从策略清单选择入口和参数，在确认启动时自动登记。打开「策略」，核对组名和终端绑定的账户，在页面确认启动或停止。进程状态由监控重新查询，交易就绪仍以 WT 的通道回调为准。每组的所有策略随该进程启停；需要独立启停的策略应各自运行在独立组中。当前观衡实例控制其配置的一个组。缺省监控配置只允许查看。
+受管部署在 WtMonSvr 登录材料中显式设置 `allow_group_control` 为 `true`，在「WT 策略服务」登记组配置。每个独立启停的策略使用独立组。打开观衡 Web 的「策略」，核对预览中的组、策略版本、路由、绑定和账本后确认启动。进程状态与交易就绪分别核实。缺省监控配置只允许查看。
 
 CTA 和 HFT 的 `strategy.json` 与策略入口同目录。声明 `backtest` 或 `online` 才提供相应模式，`entry` 省略时分别使用 `runBT.py` 或 `run.py`。参数类型可从默认值推断，显式 `type` 优先。页面修改只对本次运行生效。两个示例各接收一个交易标的；基准列表随启动参数保存，供业绩对比使用。回测还会把生效设置写入结果目录的 `run-settings.json`。
 
-在线启动需要本机 WtMonSvr 和允许控制的绑定组。新登记使用启动观衡的 Python，工作目录为策略目录。选择策略并确认后才写入 WatchDog。运行中的组不能切换参数，未由观衡创建的同名登记会保留。CTA 和 HFT 示例都需要在对应策略目录配置 online.local.json，默认只读。
+在线启动由 WatchDog 执行。运行中的组不能切换参数。CTA 和 HFT 示例都需要在对应策略目录配置 `online.local.json`，默认只读。受管启停要求先登记组，运行身份不明时不要重复启动。
 
 八 ETF 的回测与在线启动也使用策略清单。它固定八个交易标的，可以调整策略资金和每笔预留费用。在线入口使用 QMT 插件，首次部署先按[八 ETF 策略说明](../strategies/strategy_v1_wtpy/README.md)准备私有配置。观衡与 wtpy 分开安装时，可在观衡配置中的 `online_python` 指定 WatchDog 使用的解释器。
 
@@ -260,6 +252,6 @@ CTA 和 HFT 的 `strategy.json` 与策略入口同目录。声明 `backtest` 或
 
 在新建业务网关时选择「Proxy 本地仿真撮合」，或在该实例的「交易路由与账本」切换。此路由使用本机的 `trade_paper.sqlite3` 管理资金、持仓和委托，从 QMT 获取行情、历史和证券资料。WT Trader 使用该实例的 `binding_id` 和客户端凭据。内置客户端默认为只读，需要本地仿真下单时，在「对外接入与证书」中单独授权策略客户端。
 
-重新启动沿用 SQLite 中的现金、持仓、未完成委托和回报游标。初始资金和最低佣金以人民币元填写，佣金率和股票卖出印花税率以万分比填写。点「保存参数」保存配置，初始化已有账本时须单独执行重置。重置前先停 WT 策略和 Proxy，在「交易路由与账本」核对参数，点「归档并重置仿真账本」。管理器把旧账本备份到配对的 `.manager/`，用确认的参数启用空账本。QMT Agent 可以继续运行，重新启动 Proxy 和 WT 后沿用原连接地址、证书和账户绑定。旧回报游标失效。若 WT Trader 提示 `QMT report gap; restart WT`，它已自动清除旧游标，再启动一次 WT 即可从新账本核对资金和持仓。
+重新启动沿用 SQLite 中的现金、持仓、未完成委托和回报游标。初始化已有账本时须单独重置。先停止策略和 Proxy，在「交易路由与账本」核对参数并选择「归档并重置仿真账本」。管理器备份旧账本。重启 Proxy 后核实新账本代际与余额，重新确认策略启动。旧回报游标、未决命令和策略持仓状态不能跨账本沿用。
 
 撮合范围为沪深主板 A 股和沪深 ETF 的人民币限价单。下单先用 QMT 核验证券、最小价位和交易日；配对内的沪深日历须覆盖运行日期。采用上海时间，只在连续竞价时段受理新单、以新到的对手盘口撮合。价格优先，同价按受理顺序，可部分成交。买单冻结限价本金及费用，卖单冻结可卖份额。默认 T+1，可在设置中指定适用 T+0 的 ETF。剩余当日委托收盘撤销，停机跨日由下次启动补做。行情断开期间保持挂单，恢复后从新报价继续。成交价格受可见盘口深度约束，不模拟交易所队列、集合竞价及涨跌停排队。持仓估值优先使用查询时可取得的行情快照，行情不可用时沿用最近成交估值。

@@ -2,16 +2,19 @@
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import grpc
 from qmt.proxy.v1 import accounts_pb2 as account, accounts_pb2_grpc, common_pb2 as common
 from qmt.proxy.v1 import orders_pb2 as orders, orders_pb2_grpc, reports_pb2 as reports, reports_pb2_grpc
+from mock_trade_runtime import MockTradeRuntime, reference_pb2_grpc
 
 
-class RecoverySource(orders_pb2_grpc.OrderServiceServicer):
+class RecoverySource(MockTradeRuntime, orders_pb2_grpc.OrderServiceServicer):
     def __init__(self, path, day, timestamp, instrument):
         self.path = path
         self.day = day
@@ -27,9 +30,7 @@ class RecoverySource(orders_pb2_grpc.OrderServiceServicer):
         self.host = False
 
     def info(self, request):
-        assert request.binding_id == 'offline-test'
-        return account.AccountObservation(binding_id=request.binding_id, trading_day=self.day,
-                                           source_id='recovery-fixture', observed_at_ms=self.timestamp)
+        return self.account_info(request, self.day, self.timestamp)
 
     def GetAccount(self, request, context):
         return account.AccountBalance(observation=self.info(request), total_assets='900', available_cash='700')
@@ -54,6 +55,7 @@ class RecoverySource(orders_pb2_grpc.OrderServiceServicer):
         return account.FillPage(info=account.AccountPageInfo(observation=self.info(request)))
 
     def PlaceLimitOrder(self, req, context):
+        self.check_target(req.key, context)
         self.placements += 1
         if self.command is None:
             self.command = req
@@ -62,6 +64,7 @@ class RecoverySource(orders_pb2_grpc.OrderServiceServicer):
         return orders.CommandReceipt(key=req.key,phase=orders.COMMAND_PHASE_SDK_RETURNED)
 
     def CancelOrder(self, req, context):
+        self.check_target(req.key, context)
         assert req.original_command_id == self.command.key.command_id and req.broker_order_id == 'recovery-7'
         assert (self.path/'caught-up').exists() and self.day == 20260105
         self.cancels += 1
@@ -72,6 +75,7 @@ class RecoverySource(orders_pb2_grpc.OrderServiceServicer):
             rejection=reports.Rejection(operation=reports.Rejection.OPERATION_CANCEL, reason_code='external_fixture')))
 
     def WatchTradeReports(self, req, ctx):
+        self.check_target(req, ctx)
         self.watches.append(req.after_cursor)
         index = len(self.watches)
         def wait(name):
@@ -137,17 +141,22 @@ class RecoverySource(orders_pb2_grpc.OrderServiceServicer):
 def run_recovery(probe, path, tls, environment, day, stamp, instrument, trader_host=None, trader_library=None):
     server = grpc.server(ThreadPoolExecutor(max_workers=6))
     source = RecoverySource(path, day, stamp, instrument)
+    reference_pb2_grpc.add_ReferenceDataServiceServicer_to_server(source,server)
     accounts_pb2_grpc.add_AccountQueryServiceServicer_to_server(source,server)
     orders_pb2_grpc.add_OrderServiceServicer_to_server(source,server)
     reports_pb2_grpc.add_TradeReportServiceServicer_to_server(source,server)
-    port = server.add_secure_port('localhost:0',tls)
+    port = server.add_secure_port('127.0.0.1:0',tls)
     server.start()
     try:
-        subprocess.run([str(probe.resolve()),'localhost:'+str(port),str(path),'trade-recovery'],
+        subprocess.run([str(probe.resolve()),'127.0.0.1:'+str(port),str(path),'trade-recovery'],
                        env=environment,check=True,timeout=35)
         assert source.watches == [b'', b'', b'', b'2', b'3'], source.watches
         assert source.placements == 2 and source.cancels == 1
         assert source.snapshots == [(d,query) for d in [day,day,day,day+1] for query in ['positions','orders','fills']]
+        with closing(sqlite3.connect((path/'recovery.db').as_uri()+'?mode=ro', uri=True)) as db:
+            links = db.execute('SELECT r.run,b.broker,b.command FROM command_runs r '
+                               'JOIN broker_links b ON b.command=r.command').fetchall()
+            assert links == [(b'1'*32, b'recovery-7', source.command.key.command_id.encode())], links
         if trader_host:
             source.host = True
             source.day, source.timestamp = day, stamp
@@ -159,7 +168,7 @@ def run_recovery(probe, path, tls, environment, day, stamp, instrument, trader_h
                 session='DAY',holiday='CHINA',name='mock ETF',category=0,pricetick=.001,volscale=1)}}))
             (path/'recovery-contracts.json').write_text(json.dumps({'SSE':{'510300':dict(product='ETF',name='mock ETF',
                 exchg='SSE',opendate=20000101,expiredate=20991231)}}))
-            subprocess.run([str(trader_host.resolve()),'localhost:'+str(port),'TraderQmtProxy','offline-test','recovery'],
+            subprocess.run([str(trader_host.resolve()),'127.0.0.1:'+str(port),'TraderQmtProxy','offline-test','recovery'],
                            cwd=path, env=environment,check=True,timeout=15)
             print('Standard WT order local ID, undone quantity, positions and rollover replacement passed')
         print('Trader replay gate, order attribution after restart, intraday sell, rollover and idle watchdog passed')

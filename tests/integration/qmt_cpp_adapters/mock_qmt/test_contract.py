@@ -54,8 +54,11 @@ def leaves(message):
             yield field.name
 
 
+TARGET = dict(source_id='offline', binding_id=BINDING, active_trade_route='qmt_counter', route_epoch=1)
+
+
 def order_request(side=common.SIDE_BUY):
-    return orders.PlaceLimitOrderRequest(key=orders.CommandKey(binding_id=BINDING, command_id=uid()),
+    return orders.PlaceLimitOrderRequest(key=orders.CommandKey(expected=TARGET, binding_id=BINDING, command_id=uid()),
         client_order_id=uid(), client_tag='test', instrument=SYMBOL, side=side, quantity=100,
         limit_price='2.100', expires_at_ms=int(time.time()*1000)+60000)
 
@@ -133,7 +136,7 @@ class MockQmt(unittest.TestCase):
         # 有效回报心跳证明采集线程已取得这次模拟 Agent 的尾部，再运行写入场景。
         deadline = time.monotonic()+3
         while True:
-            stream = self.sdk.reports.WatchTradeReports(reports.WatchTradeReportsRequest(binding_id=BINDING, initial=1), timeout=3)
+            stream = self.sdk.reports.WatchTradeReports(reports.WatchTradeReportsRequest(expected=TARGET, binding_id=BINDING, initial=1), timeout=3)
             try:
                 self.assertTrue(next(stream).HasField('heartbeat'))
                 break
@@ -165,6 +168,16 @@ class MockQmt(unittest.TestCase):
                 finally:
                     result.cancel()
         self.assertEqual(caught.exception.code(), expected)
+
+    def test_runtime_info_and_legacy_write(self):
+        info = self.sdk.reference.GetRuntimeInfo(ref.RuntimeInfoRequest(), timeout=2)
+        self.assertEqual(info.api_version, 2)
+        self.assertEqual(info.account.active_trade_route, 'qmt_counter')
+        req = order_request()
+        req.key.ClearField('expected')
+        with self.assertRaises(grpc.RpcError) as denied:
+            self.sdk.orders.PlaceLimitOrder(req, timeout=2)
+        self.assertEqual(denied.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
 
     def test_history_and_reference(self):
         periods = {hist.BAR_PERIOD_MINUTE: ('1m',60000), hist.BAR_PERIOD_MINUTE_5: ('5m',300000),
@@ -441,7 +454,7 @@ class MockQmt(unittest.TestCase):
             self.assertEqual(self.call('GetCommand',req.key),result)
             self.assertEqual(self.call('PlaceLimitOrder',req),result)
             self.channel.worker.submit(self.term.report_fill,self.channel.namespace).result()
-            cancel = orders.CancelOrderRequest(key=orders.CommandKey(binding_id=BINDING,command_id=uid()),
+            cancel = orders.CancelOrderRequest(key=orders.CommandKey(expected=TARGET, binding_id=BINDING,command_id=uid()),
                 original_command_id=req.key.command_id,broker_order_id=self.term.orders[-1]['m_strOrderSysID'],
                 expires_at_ms=req.expires_at_ms)
             self.assert_rpc_error('CancelOrder',cancel,DENIED,self.readonly_client().orders.CancelOrder)
@@ -467,7 +480,7 @@ class MockQmt(unittest.TestCase):
             self.assertFalse(last.info.next_page_token)
             self.assertEqual(len(getattr(last,field)),1)
             self.assertNotEqual(getattr(last,field)[0],getattr(page,field)[0])
-        watch = reports.WatchTradeReportsRequest(binding_id=BINDING,initial=reports.REPLAY_START_EARLIEST_RETAINED)
+        watch = reports.WatchTradeReportsRequest(expected=TARGET, binding_id=BINDING,initial=reports.REPLAY_START_EARLIEST_RETAINED)
         stream = self.call('WatchTradeReports',watch)
         try:
             events = (frame.event for frame in stream if frame.HasField('event'))
@@ -501,16 +514,17 @@ class MockQmt(unittest.TestCase):
         placed = order_request()
         self.assertEqual(self.call('PlaceLimitOrder',placed).phase,orders.COMMAND_PHASE_SDK_RETURNED)
         place = order_request()
-        cancel = orders.CancelOrderRequest(key=dict(command_id=uid(), binding_id=BINDING),
+        cancel = orders.CancelOrderRequest(key=dict(command_id=uid(), binding_id=BINDING, expected=TARGET),
             original_command_id=placed.key.command_id,broker_order_id='broker-1',expires_at_ms=place.expires_at_ms)
         q = history_query()
         request = dict(GetInstrument=SYMBOL,GetTradingDays=ref.TradingDaysRequest(exchange='SH',first_day=DAY,last_day=DAY),
+            ListInstruments=ref.ListInstrumentsRequest(),
             QueryBars=hist.QueryBarsRequest(query=q,period=hist.BAR_PERIOD_DAY,adjustment=hist.ADJUSTMENT_RAW),
             QueryTicks=hist.QueryTicksRequest(query=q),QueryAdjustmentFactors=q,
             GetSnapshot=market.GetSnapshotRequest(instruments=[SYMBOL]),SetSubscription=sub,
             WatchTicks=market.WatchTicksRequest(subscription=handle),CloseSubscription=handle,
             GetAccount=accounts.AccountRequest(binding_id=BINDING),PlaceLimitOrder=place,CancelOrder=cancel,
-            GetCommand=placed.key,WatchTradeReports=reports.WatchTradeReportsRequest(binding_id=BINDING,initial=1))
+            GetCommand=placed.key,WatchTradeReports=reports.WatchTradeReportsRequest(expected=TARGET, binding_id=BINDING,initial=1))
         for name in ('ListPositions','ListOrders','ListFills'):
             request[name] = accounts.AccountListRequest(binding_id=BINDING)
         account = [('binding_id','foreign',DENIED)]
@@ -524,6 +538,7 @@ class MockQmt(unittest.TestCase):
             return [(path+k,v,expected) for k,v,expected in cases]
         bars = [('period',x,INVALID) for x in (0,123)]+[('adjustment',x,INVALID) for x in (0,123)]
         cases = dict(GetInstrument=[('stock_code','510300.sh',INVALID)],
+            ListInstruments=paging,
             GetTradingDays=[('exchange','SE',INVALID),('first_day',DAY+1,INVALID),('last_day',DAY-1,INVALID)],
             QueryBars=prefix('query.',window)+bars,
             QueryTicks=prefix('query.',window),QueryAdjustmentFactors=window,
@@ -541,6 +556,13 @@ class MockQmt(unittest.TestCase):
                             ('broker_order_id','',INVALID),('expires_at_ms',0,'expired')])
         for name in ('ListPositions','ListOrders','ListFills'):
             cases[name] = account+paging
+        cases['GetRuntimeInfo'] = []
+        for method, location in [('GetCommand', ''), ('WatchTradeReports', ''),
+                                 ('PlaceLimitOrder', 'key.'), ('CancelOrder', 'key.')]:
+            cases[method] = cases[method] + prefix(location + 'expected.', [
+                ('source_id', 'wrong-source', FAILED), ('binding_id', 'wrong-binding', FAILED),
+                ('active_trade_route', 'local_paper', FAILED), ('route_epoch', 2, FAILED),
+                ('paper_ledger_generation', 'wrong-ledger', FAILED)])
         self.assertEqual(set(cases), set(self.descriptors))
         for name, variants in cases.items():
             method = self.descriptors[name]
@@ -563,7 +585,7 @@ class MockQmt(unittest.TestCase):
                     setattr(target,parts[-1],value)
                     if expected == 'page':
                         result = self.call(name,req)
-                        self.assertFalse(result.info.next_page_token)
+                        self.assertFalse((result if name == 'ListInstruments' else result.info).next_page_token)
                     elif expected == 'expired':
                         receipt = self.call(name,req)
                         self.assertEqual((receipt.phase,receipt.reason_code),
@@ -630,7 +652,7 @@ class MockQmt(unittest.TestCase):
             env['order_callback'](self.term,dict(self.term.orders[-1],m_strAccountID='other'))
             env['orderError_callback'](self.term,dict(accountID=self.term.account,opType=23),'private text')
         self.channel.worker.submit(callbacks).result()
-        stream = self.call('WatchTradeReports',reports.WatchTradeReportsRequest(binding_id=BINDING,initial=1))
+        stream = self.call('WatchTradeReports',reports.WatchTradeReportsRequest(expected=TARGET, binding_id=BINDING,initial=1))
         try:
             events = (frame.event for frame in stream if frame.HasField('event'))
             accepted,filled,execution,rejected = (next(events) for _ in range(4))
@@ -640,7 +662,7 @@ class MockQmt(unittest.TestCase):
             self.assertEqual(rejected.rejection.reason_code,'qmt_order_error')
         finally:
             stream.cancel()
-        cancel = orders.CancelOrderRequest(key=dict(command_id=uid(), binding_id=BINDING),
+        cancel = orders.CancelOrderRequest(key=dict(command_id=uid(), binding_id=BINDING, expected=TARGET),
             original_command_id=req.key.command_id,broker_order_id='broker-1',expires_at_ms=req.expires_at_ms)
         self.assertEqual(self.call('CancelOrder',cancel).phase,orders.COMMAND_PHASE_NOT_CALLED)
         self.assertFalse(self.term.cancelled)

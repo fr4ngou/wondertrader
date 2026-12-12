@@ -46,6 +46,8 @@ class WindowsCommandsTest(unittest.TestCase):
         win.configure()
         win.GH.parent.mkdir(parents=True)
         win.GH.touch()
+        win.WT.parent.mkdir(parents=True, exist_ok=True)
+        win.WT.touch()
         old = win.WEB / 'dist/index.html'
         old.parent.mkdir()
         old.write_text('original')
@@ -59,8 +61,11 @@ class WindowsCommandsTest(unittest.TestCase):
             win.build('all')
         self.assertEqual(old.read_text(), 'updated')
         self.assertTrue(win.CONFIG.exists())
+        generated = ('--output', win.BUILD / 'qmt-stubs')
+        calendar = ('-B', win.ROOT / 'scripts/qmt_calendar.py')
         self.assertEqual([call.args[-2:] for call in run.call_args_list],
-                         [('qmt-proxy', '--no-zip'), (win.MANAGER, '--check'), ('adapters', '--collection')])
+                         [generated, calendar, ('qmt-proxy', '--no-zip'), (win.MANAGER, '--check'),
+                          generated, calendar, ('adapters', '--collection')])
 
     def test_proxy_uses_configured_mirror_without_exposing_private_credentials(self):
         win = self.commands
@@ -122,7 +127,7 @@ class WindowsCommandsTest(unittest.TestCase):
             win.setup_catalog()
             self.assertEqual(run.call_count, 2)
 
-    def test_no_business_or_multiple_business_instances_never_choose_collection(self):
+    def test_independent_guanheng_launch_uses_only_explicit_connection(self):
         import sqlite3
         from scripts.project_support.guanheng_start import launch_environment
         win = self.commands
@@ -141,11 +146,14 @@ class WindowsCommandsTest(unittest.TestCase):
                 db.commit()
                 with launch_environment(win.CONFIG, manager) as env:
                     self.assertEqual(env, {'GUANHENG_SECURITY_CATALOG_FILE': str(catalog)})
-            win.CONFIG.write_text('{"security_catalog_file":"custom.json","qmt_market_client_config":"manual"}')
-            with patch('scripts.project_support.guanheng_start._business') as lookup:
-                with launch_environment(win.CONFIG, manager) as env:
-                    self.assertEqual(env, {})
-                lookup.assert_not_called()
+            manual = str(win.WEB / 'client.json')
+            base = dict(security_catalog_file='custom.json', qmt_market_client_config=manual)
+            win.CONFIG.write_text(json.dumps(base))
+            with launch_environment(win.CONFIG, manager) as env:
+                self.assertEqual(env, {'GUANHENG_ACCOUNT_SOURCE': 'qmt_proxy'})
+            win.CONFIG.write_text(json.dumps(base | {'qmt_account_snapshot_file': 'legacy.json'}))
+            with launch_environment(win.CONFIG, manager) as env:
+                self.assertEqual(env, {})
             popen.assert_not_called()
 
     def test_baostock_skips_weekends_and_rejects_truncated_pages(self):

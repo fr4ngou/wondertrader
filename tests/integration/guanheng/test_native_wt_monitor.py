@@ -98,16 +98,13 @@ class MonitorTest(unittest.TestCase):
                         control = '/v1/ui/strategy-control'
                         start = dict(group_id='demo',action='start')
                         self.assertFalse(client.get(control).json()['enabled'])
-                        self.assertEqual(client.post(control,json=start).status_code,403)
+                        self.assertEqual(client.post(control,json=start).status_code,422)
                         path.write_text(json.dumps(dict(json.loads(path.read_bytes()), allow_group_control=True)))
                         self.assertTrue(client.get(control).json()['enabled'])
-                        self.assertEqual(client.post(control,json=dict(start,group_id='another')).status_code,403)
-                        self.assertEqual(client.post(control,json=start,headers={'origin':'http://elsewhere'}).status_code,403)
-                        for action in ('start','start','stop'):
-                            self.assertEqual(client.post(control,json=dict(start,action=action)).status_code,200)
-                            self.assertEqual(monitor.read(monotonic()+3)['running'], action=='start')
-                        self.assertEqual(calls.count('/mgr/startgrp'),1)
-                        self.assertEqual(calls.count('/mgr/stopgrp'),1)
+                        self.assertEqual(client.post(control,json=dict(start,group_id='another')).status_code,422)
+                        self.assertEqual(client.post(control,json=start,headers={'origin':'http://elsewhere'}).status_code,422)
+                        self.assertEqual(calls.count('/mgr/startgrp'),0)
+                        self.assertEqual(calls.count('/mgr/stopgrp'),0)
                         features = client.get('/v1/ui/capabilities').json()['features']
                         self.assertTrue(features['account']['available'])
                         self.assertTrue(features['execution']['available'])
@@ -117,7 +114,10 @@ class MonitorTest(unittest.TestCase):
                         self.assertEqual(overview['groups']['account']['rows'][0]['fields']['available']['value'], '700.00')
                         self.assertEqual(overview['groups']['position']['rows'][0]['fields']['quantity']['value'], 100)
                         catalog = client.get('/v1/ui/strategy-catalog').json()
-                        self.assertEqual([row['strategy_id'] for row in catalog['strategies']], ['mock_strategy'])
+                        self.assertEqual({row['strategy_id'] for row in catalog['strategies']},
+                                         {'mock_strategy', 'dual_thrust_etf', 'hft_if', 'resonance_v1'})
+                        self.assertEqual(next(row['strategy_version'] for row in catalog['strategies']
+                                              if row['strategy_id'] == 'resonance_v1'), 'resonance-regime-v1')
                         response = client.get('/v1/ui/native-wt/strategy-trades', params={'strategy_id': 'mock_strategy'})
                         self.assertEqual(response.status_code, 200)
                         self.assertEqual(response.json()['trades'][0]['volume'], 100)

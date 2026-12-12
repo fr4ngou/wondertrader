@@ -1,7 +1,7 @@
-# 观衡服务管理器设计方案（方案 B · 统一最终定稿版）
+# 观衡服务管理器设计与验收
 
 > [!NOTE]
-> 本文结合[合并评审](guanheng-manager-review.md)，规定方案 B 的双管理器职责、接入协议、配置发布与进程托管。观衡业务页面及 API 以[观衡 Web 客户端与服务端设计](guanheng-web-design.md)为准，两份设计按第七节同步开发、联合验收。第一版保留 WonderTrader 原生 C++ 内核。当前运行基线见[系统设计](system-design.md)与[部署与验证](qmt-setup.md)。
+> 本文结合[合并评审](guanheng-manager-review.md)，规定方案 B 的双管理器职责、接入协议、配置发布与进程托管。观衡业务页面及 API 以[观衡 Web 客户端与服务端设计](guanheng-web-design.md)为准，两份设计按第七节同步开发、联合验收。第一版保留 WonderTrader 原生 C++ 内核。本轮实现范围和待验项目见[联合交付记录](guanheng-joint-delivery.md)。运行基线见[系统设计](system-design.md)与[部署与验证](qmt-setup.md)。
 
 ---
 
@@ -107,7 +107,7 @@
 |---|---|
 | 策略确认前与实际启动之间路由/账本变化 | 策略启动前二次核验，不一致直接拒绝启动 |
 | 网络短暂断开 | 允许重连并重新核验身份五元组与基线 |
-| Proxy **同路由、同账本**重启（仅 `process_generation` 改变） | 废弃旧连接与在途样本，完整对账成功核实连续性后允许恢复（仍需处理 `OUT_OF_RANGE` / 对账流程） |
+| Proxy **同路由、同账本**重启（仅 `process_generation` 改变） | 废弃在途样本并停止写入。WT 已接收过基线时须停止策略、重新预览启动并完成四项对账，避免重复发布初始持仓 |
 | `local_paper` ↔ `qmt_counter` 路由切换 | **立即停止原策略写入并退出恢复**，即使两端均为空仓也禁止沿用旧状态；`WatchDog` 自动重启不得自动接受新路由，须重新确认启动 |
 | 账户绑定（`binding_id` / `source_id`）变化 | **立即停止交易**，拒绝加载原 `state.sqlite` 与 WT 目标持仓 |
 | 仿真账本重置（`paper_ledger_generation` 改变） | **立即停止交易**（哪怕 `route_epoch` 未变，也防止原策略沿用重置前持仓记忆）；重置中断未确认时禁止恢复写入 |
@@ -137,9 +137,10 @@ rpc GetRuntimeInfo(RuntimeInfoRequest) returns (RuntimeInfo);
 
 ### 2.3 gRPC 准入过载保护与撤单通道保障
 
-当前 [server.py](../src/QmtAdapters/proxy/server.py#L15-L38) 中长流与普通请求共用线程池，`StreamAdmission` 最多占 `workers - 1` 线程；单纯在慢查询方法内部等待信号量仍会占住工作线程，且 `CancelOrder` 还受 [shm/channel.py](../src/QmtAdapters/shm/channel.py#L127) 共享内存队列影响。
+[server.py](../src/QmtAdapters/proxy/server.py) 在 gRPC 处理函数入口对长流和普通 RPC 共用非阻塞名额。线程数不少于 6 时扣除两个名额，较小的池扣除一个，最低并发为 1。超额返回 `RESOURCE_EXHAUSTED`。`GetRuntimeInfo`、`GetCommand` 和 `CancelOrder` 不占这组名额。
 
-- **第一版过载方案**：在 gRPC 进入共享执行池前的 `ServerInterceptor` 准入层，统一统计长流与慢查询并发占用，超额请求**非阻塞直接返回可识别的繁忙状态（`RESOURCE_EXHAUSTED`）**，防止下游积压拖死探活与撤单；若后续需严格保证独立执行容量，再在进入共用执行池前隔离专用调度池。
+拦截器包裹的函数由共享线程池执行，请求仍可能先排队。撤单还要等待交易锁和共享内存队列。此设计限制慢调用并发，无法承诺独立线程或固定撤单延迟。若压测发现排队时间不可接受，应在调度层拆分执行池。
+
 - **验收与界面约束**：压测中分别测量状态查询（`GetRuntimeInfo`）、撤单接纳（`CancelOrder`）与模拟 Agent 回执的排队延迟、P95/P99 与拒绝率；界面与客户端**严禁把「撤单 RPC 已受理」直接展示成「撤单已成功」**（仍需以回报流为准）。
 
 ### 2.4 跨机默认 CSR 签发、本地 4 文件材料与管理器 Web 安全边界
@@ -163,7 +164,7 @@ rpc GetRuntimeInfo(RuntimeInfoRequest) returns (RuntimeInfo);
 | Web → Guanheng Manager | `POST /internal/strategy-preflight` | 只读核验已登记组、策略、版本和配置，不能指定任意文件、证书或地址 |
 | Guanheng Manager → Web | `GET /internal/activity`、`PUT /internal/drain/{id}`、`DELETE /internal/drain/{id}` | 查询活动摘要、暂停或恢复新任务准入，不能授权发单 |
 
-内部接口只走本机环回连接，校验目标 Host、请求方法和服务身份。每个受管部署按方向生成独立的高熵随机令牌，保存在限制访问的本机私有状态文件，按方向和接口授权。请求通过 Authorization 头携带令牌，接收方使用常量时间比对。拒绝浏览器来源的内部请求，浏览器票据和会话不能替代服务身份。令牌不写入普通配置、命令行、URL、日志和导出包。管理器重启先恢复现有服务身份，轮换时双方确认新版本再废弃旧值。身份失效时保留暂停状态并提示重新建立服务连接。
+内部接口只走本机环回连接，校验目标 Host、请求方法和服务身份。每个受管部署按方向生成独立的高熵随机令牌，保存在限制访问的本机私有状态文件，按方向和接口授权。请求通过 Authorization 头携带令牌，接收方使用常量时间比对。拒绝浏览器来源的内部请求，浏览器票据和会话不能替代服务身份。令牌不写入普通配置、命令行、URL、日志和导出包。管理器重启先恢复现有服务身份。轮换内部服务令牌前先按完整退出流程停妥两端，确认无残留进程后重新生成，不做在线热轮换。身份失效时保留暂停状态并提示重新建立服务连接。
 
 **预检分两次完成。** 首次由 Web 提交策略组、策略 ID、版本、配置版本和有效参数摘要。管理器自行解析受信清单、策略部署与执行开关，核验策略证书对应的来源、路由、授权和提交状态。只返回 `preflight_id`、期限、脱敏目标、执行模式和阻断原因。预检编号短期有效，管理器重启后未确认的预检失效。
 
@@ -173,7 +174,7 @@ Web 与策略发布端按同一版本、固定字段顺序编码第 2.1 节五�
 
 ### 2.5 公共协议桩解耦与一次性 Agent 升级
 
-- 当前 [server.py](../src/QmtAdapters/proxy/server.py#L59) 优先从 `pair/sdk` 导入协议模块，且 [manifest.py](../src/QmtAdapters/proxy/manifest.py#L10) 将生成源码纳入 `pair.json` 完整性校验。须调整为由 `QMT Proxy`、`Guanheng Manager`、观衡及客户端分别随程序发行版本加载匹配的公共协议桩（`qmt/proxy/v1`），**禁止原地替换受 `pair.json` 校验的旧配对文件**。
+- [server.py](../src/QmtAdapters/proxy/server.py) 从随包 proto 生成运行期桩，保留旧配对的完整性核验。 [manifest.py](../src/QmtAdapters/proxy/manifest.py#L10) 将生成源码纳入 `pair.json` 完整性校验。由 `QMT Proxy`、`Guanheng Manager`、观衡及客户端分别随程序发行版本加载匹配的公共协议桩（`qmt/proxy/v1`），**禁止原地替换受 `pair.json` 校验的旧配对文件**。
 - 新版增加跨版本兼容性检查（RPC 不存在、字段缺失、能力不足时的明确提示），且**旧静态 Agent 模型须完成一次性的模型生成与升级重装**（按全新部署验收）；完成此轮升级后，后续新增股票/ETF 上市与跨年度交易日历更新均无需再重装 QMT 中的 Agent。
 
 ---
@@ -208,7 +209,7 @@ Web 通过公共协议桩与业务只读连接取得运行身份，不再依赖�
   - **后端口径**：自路由切换或撤权时刻起，**下一次账户请求绝不返回旧代数据**；
   - **前端口径**：针对**在线可见页面**增加轻量路由/连接状态探测（或 SSE/事件通知），且窗口重获焦点时先核验状态；一旦检测到路由变化，**立即清空前端展示的资金、持仓、委托和成交**；若状态连接中断，立即显示「来源失联」提示，禁止继续将旧数值当作当前账户状态（无须为检测变化而每 1 秒重查全套账户数据）。
 - **跨机时钟同步与时间戳边界**：
-  - 双机部署启用 NTP 对时，前端与观衡后端通过通信往返时间（RTT）估算时钟偏差并设定告警/拒绝阈值；
+  - 双机部署启用 NTP 对时，管理器按往返中点估算偏差并展示。服务端时间在请求发出前 2 秒或收到回复后 2 秒以外时，标记上游异常，阻止账户回用与在线预检；
   - 统一校验 [qmt_account_observation.py](../apps/guanheng/guanheng_app/qmt_account_observation.py#L192) 与 [accountApi.ts](../apps/guanheng/console/src/workspace/accountApi.ts#L180)，分别记录并校验 **来源产生时间、本地收到时间、快照发布时间**；
   - 所有缓存过期计时统一使用**单调时钟**，且**严禁因为账户展示容忍 `10s` 旧缓存而延长任何交易命令的过期截止时间**。
 
@@ -251,9 +252,9 @@ Web 通过公共协议桩与业务只读连接取得运行身份，不再依赖�
 
 - **三层解耦全推订阅**：[agent/market.py](../src/QmtAdapters/agent/market.py#L302) 已具备沪深全市场订阅（`subscribe_whole_quote(['SH', 'SZ'])`），配对时只固定市场范围、沪深股票/ETF 类型规则与只读权限（**全推角色必须独立于当前订阅清单是否为空**）。`Guanheng Manager` 维护实际 `contracts.json`，全推 Proxy 合并下游订阅、校验权限并按实际订阅集合分发；继续保留全推通道历史查询接口的权限、时段与并发限制。
 - **`ListInstruments` 与盘前按日固化清单**：在 [reference.proto](../proto/qmt/proxy/v1/reference.proto) 新增 `ListInstruments`（明确分页、目录版本、产品类型与上市时间），结合证券资料校验真实产品类型而非仅靠正则。**每个交易日盘前固定并持久化当日采集证券清单（首笔行情落盘前写入工作区），当日归档回执（`qmt-archive-YYYYMMDD.json`）严格引用该日清单版本**：
-  - 支持工作日中增量扩入新上市标的、记录退市/未上市/已核实停牌（空响应不得直接视作停牌）；
+  - Proxy 支持盘中订阅增删。Writer 在首笔写入前冻结当日范围，盘中新增标的下一交易日纳入。记录已退市或尚未上市的标的，瞬时停牌标记不能证明全天停牌，未核实的缺口仍需补核；
   - **重跑历史某日补数时，只按该历史交易日固化的清单核对**，不会因为后续新股上市导致旧日归档报错。
-- **全链路版本化交易日历**：消除 [readonly.example.json](../src/QmtAdapters/proxy/readonly.example.json#L4) 到 `20261231` 的硬编码以及 [paper.py](../src/QmtAdapters/proxy/paper.py#L77-L87) 本地仿真券商校验遗漏。使用**单一版本化交易日历**同步覆盖：QMT Agent、QMT Proxy、本地仿真券商、`QuoteFactory`、盘后归档与 WT 策略/回测；明确维护方、来源校验、更新生效时点与回滚策略，日历覆盖未知时立即停止依赖该日期的操作并告警提示。
+- **全链路版本化交易日历**：[内置休市表](../src/QmtAdapters/proxy/readonly.example.json) 仅作初始覆盖。后续按[日历发布流程](qmt-market-collection.md)安装审核版本，重启 Proxy 后切换，SHM 握手配对保持不变。使用**单一版本化交易日历**同步覆盖：QMT Agent、QMT Proxy、本地仿真券商、`QuoteFactory`、盘后归档与 WT 策略/回测；明确维护方、来源校验、更新生效时点与回滚策略，日历覆盖未知时立即停止依赖该日期的操作并告警提示。
 
 ---
 

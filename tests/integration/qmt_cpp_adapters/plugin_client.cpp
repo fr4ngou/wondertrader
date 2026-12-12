@@ -26,6 +26,19 @@ namespace
 {
 void expect(bool ok, const char* reason) { if (!ok) throw std::runtime_error(reason); }
 
+void configureMockWrites(WTSVariant* cfg)
+{
+    WtRef<WTSVariant> target(WTSVariant::createObject());
+    target->append("source_id","offline");
+    target->append("binding_id","offline-test");
+    target->append("active_trade_route","local_paper");
+    target->append("route_epoch",7);
+    target->append("paper_ledger_generation","mock-ledger");
+    cfg->append("expected",target.get());
+    cfg->append("run_id","11111111111111111111111111111111");
+    cfg->append("writes_enabled",true);
+}
+
 class Contracts : public IBaseDataMgr
 {
 public:
@@ -172,7 +185,7 @@ void recoveryProbe(const std::string& endpoint,const std::filesystem::path& path
     cfg->append("proxy",proxy.get());
     cfg->append("state_db",(path/"recovery.db").u8string().c_str());
     cfg->append("binding_id","offline-test");
-    cfg->append("writes_enabled",true);
+    configureMockWrites(cfg.get());
     std::string originalEntrust;
     for (int session = 0; session < 4; ++session)
     {
@@ -261,7 +274,7 @@ void probe(const std::string& end,const std::filesystem::path& path)
 
     for (bool writes : {false,true})
     {
-        if (writes) cfg->append("writes_enabled",true);
+        if (writes) configureMockWrites(cfg.get());
         ITraderApi* trader=createTrader(); TraderSink sink(*trader);
         expect(trader->init(cfg.get()),"trader init failed"); trader->registerSpi(&sink);
         trader->connect();
@@ -294,9 +307,24 @@ void probe(const std::string& end,const std::filesystem::path& path)
     }
 }
 }
+#ifdef _WIN32
+int wmain(int argc,wchar_t** argv)
+#else
 int main(int argc,char** argv)
+#endif
 {
-    try { if(argc==4 && std::string(argv[3])=="trade-recovery") { recoveryProbe(argv[1],std::filesystem::u8path(argv[2])); return 0; }
-        if(argc!=3) return 2; probe(argv[1],std::filesystem::u8path(argv[2])); std::cout << "QMT plugin probe passed\n"; return 0;}
+    if (argc<3) return 2;
+    try {
+        const auto endpoint = std::filesystem::path(argv[1]).u8string();
+        if (endpoint.rfind("127.0.0.1:",0)!=0) return 2;
+        if (argc==4 && std::filesystem::path(argv[3])=="trade-recovery") {
+            recoveryProbe(endpoint,argv[2]);
+            return 0;
+        }
+        if (argc!=3) return 2;
+        probe(endpoint,argv[2]);
+        std::cout << "QMT plugin probe passed\n";
+        return 0;
+    }
     catch(const std::exception& ex) {std::cerr << ex.what() << '\n'; return 1;}
 }

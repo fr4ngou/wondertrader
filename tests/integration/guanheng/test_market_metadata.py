@@ -19,13 +19,12 @@ def test_pair_can_supply_market_profile_with_separate_backtest_stubs(tmp_path):
     (pair / "proxy.json").write_text(json.dumps({"channel": {"profile": profile}}))
 
     assert market_metadata(pair, "", "") == (bundled, profile)
-    assert market_metadata(pair, built, "") == (built, profile)
+    assert market_metadata(pair, built, "") == (built, None)
     assert protocol_directory(pair, "") == bundled
     published = tmp_path / "capabilities.json"
     published.write_text(json.dumps(profile))
     assert market_metadata("", built, published) == (built, profile)
-    with pytest.raises(ValueError):
-        market_metadata("", built, "")
+    assert market_metadata("", built, "") == (built, None)
     with pytest.raises(ValueError):
         market_metadata(pair, "", published)
 

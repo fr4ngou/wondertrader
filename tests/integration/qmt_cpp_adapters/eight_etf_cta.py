@@ -11,11 +11,10 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import grpc
+from plugin_rpc import credentials
 from qmt.proxy.v1 import history_pb2 as pb, history_pb2_grpc, reference_pb2 as ref, reference_pb2_grpc
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT/'src/QmtAdapters'))
-from proxy.identity import credentials
 
 START, END = date(2024, 9, 9), date(2024, 9, 13)
 SH = timezone(timedelta(hours=8))
@@ -96,6 +95,7 @@ def main():
         (root/'settings.json').write_text(json.dumps(settings))
         cmd.extend(['--settings', str(root/'settings.json')])
         env = dict(os.environ, PYTHONIOENCODING='utf-8', GUANHENG_BACKTEST_ARCHIVE_ROOT=str(root/'backtests'))
+        env.pop('GUANHENG_BACKTEST_JOB_RECEIPT', None)
         server.start()
         try:
             subprocess.run(cmd, check=True, env=env)

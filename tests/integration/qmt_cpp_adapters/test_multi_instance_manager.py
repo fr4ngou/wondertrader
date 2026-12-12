@@ -31,7 +31,6 @@ assert generate(Path(_sdk_tmp.name)) == 0
 sys.path.insert(0, _sdk_tmp.name)
 
 from guanheng_qmt_shm_agent.trading_contract import command_digest
-from manager.collection import read_contracts
 from manager.desktop import Manager
 from manager.service import ManagerController, ManagerHttpServer
 from manager.setup import Instances
@@ -384,7 +383,7 @@ def test_startup_icon_refresh_uses_existing_manager_shortcut(tmp_path: Path, mon
 
 
 def test_collection_acceptance_uses_dedicated_port_and_pair(tmp_path: Path, monkeypatch):
-    from manager import collection, runtime, setup
+    from manager import runtime, setup
 
     monkeypatch.setattr(sys, 'path', sys.path.copy())
     import windows_collection as acceptance
@@ -392,31 +391,26 @@ def test_collection_acceptance_uses_dedicated_port_and_pair(tmp_path: Path, monk
     build = tmp_path / 'build'
     manager = build / 'manager'
     manager.mkdir(parents=True)
-    helper = tmp_path / 'WtDtHelper.dll'
-    helper.touch()
     qmt = tmp_path / 'qmt'
     (qmt / 'python').mkdir(parents=True)
     monkeypatch.setattr(acceptance, 'BUILD', build)
     monkeypatch.setattr(acceptance, 'os', SimpleNamespace(name='nt'))
 
-    def collection_settings(path):
-        config = runtime._load(path)
-        return {**config, **{key: Path(config[key]) for key in ('pair', 'work', 'archive')}}
-
-    with (patch.object(setup, 'new_pair') as new_pair, patch.object(collection, 'prepare'),
-          patch.object(collection, 'settings', side_effect=collection_settings),
+    with (patch.object(setup, 'new_pair') as new_pair,
           patch.object(runtime, 'ProxyRuntime') as proxy_runtime):
         proxy_runtime.return_value.start.return_value = {'state': 'ready', 'endpoint': '127.0.0.1:19555'}
         proxy_runtime.return_value.status.return_value = {'state': 'ready', 'endpoint': '127.0.0.1:19555',
                                                           'components': {}}
         for action in ('prepare', 'status'):
             monkeypatch.setattr(sys, 'argv', ['windows_collection.py', action, '--manager', str(manager),
-                                            '--qmt', str(qmt), '--helper', str(helper), '--port', '19555'])
+                                            '--qmt', str(qmt), '--port', '19555'])
             acceptance.main()
         pair = build / 'collection-validation/proxy-19555/collection/pair'
         assert new_pair.call_count == 1
         assert new_pair.call_args.args[0] == pair
         assert new_pair.call_args.args[6] == 19555
+        assert 'symbols' not in json.loads(new_pair.call_args.kwargs['approved_profile'])['collection']
+        assert not (pair.parent / 'work').exists()
         assert [call.args[0] for call in proxy_runtime.call_args_list] == [pair, pair]
 
 
@@ -474,8 +468,13 @@ def test_legacy_migration_and_smoke_imports(tmp_path: Path):
         roles = sorted(i['role'] for i in boot['instances'])
         assert roles == ['business', 'collection']
         col_inst = next(i for i in boot['instances'] if i['role'] == 'collection')
-        assert col_inst['collection']['config']['storage_root'] == str(state_root / 'collection')
-        assert col_inst['collection']['config']['archive_time'] == '16:00'
+        assert 'collection' not in col_inst and 'collection_defaults' not in boot
+        assert col_inst['static_capabilities']['collection_symbol_count'] == 2
+        assert 'storage_root' not in json.dumps(ctrl.export_config())
+        assert col_cfg_path.is_file()
+        for entry in boot['instances']:
+            ctrl.delete_instance(entry['instance_id'])
+        assert store.migrate_legacy(state_root) == []
     finally:
         ctrl.close()
 
@@ -487,40 +486,10 @@ def test_wizard_agent_dual_route_collection_snippets_and_guardian(tmp_path: Path
     qmt_col = tmp_path / 'qmt-sim'
     (qmt_col / 'python').mkdir(parents=True)
 
-    contracts = _write_contracts_json(tmp_path / 'contracts.json')
-    adapters_dir = tmp_path / 'adapters'
-    adapters_dir.mkdir()
-    for dll in ('ParserQmtProxy.dll', 'QmtProxySdk.dll', 'QuoteFactory.exe', 'WtDataStorage.dll'):
-        (adapters_dir / dll).write_bytes(b'mock')
-    helper_dll = tmp_path / 'WtDtHelper.dll'
-    helper_dll.write_bytes(b'helper')
-    storage_root = tmp_path / 'market-storage'
-
-    qf_runs = []
-    archive_retries = []
-
-    def mock_qf_runner(cfg, job):
-        qf_runs.append((cfg, job))
-        running = {'flag': True}
-        return {'pid': 42424, 'is_running': lambda: running['flag'], 'stop': lambda: running.update(flag=False)}
-
-    def mock_publisher(cfg, day, reconcile=False):
-        archive_retries.append((day, reconcile))
-        receipt = {
-            'day': day,
-            'state': 'published',
-            'symbol_count': len(cfg['symbols']),
-            'failures': [],
-        }
-        (cfg['archive'] / f'qmt-archive-{day}.json').write_text(json.dumps(receipt), encoding='utf-8')
-        return receipt
-
     ctrl = ManagerController(
         state_root,
         sdk_collector=_mock_sdk_collector,
         pair_creator=_mock_pair_creator,
-        quotefactory_runner=mock_qf_runner,
-        archive_publisher=mock_publisher,
     )
     srv = ManagerHttpServer(ctrl)
     srv.start()
@@ -577,58 +546,27 @@ def test_wizard_agent_dual_route_collection_snippets_and_guardian(tmp_path: Path
                 'qmt': str(qmt_col),
                 'model': 'WT_COL_MODEL',
                 'port': 18544,
-                'contracts': str(contracts),
-                'storage_root': str(storage_root),
-                'archive_time': '16:30',
-                'adapters': str(adapters_dir),
-                'data_helper': str(helper_dll),
             },
         )
         assert code == 201
         col = json.loads(col_bytes)
         col_id = col['instance_id']
 
-        # Reject intraday archive time
-        code, _, _ = _http_request(
-            srv.base_url + f'/api/instances/{col_id}/collection/settings', method='POST', headers=hdrs,
-            body={'archive_time': '10:30'},
-        )
-        assert code == 400
-
-        # Start QuoteFactory and verify statemonitor.yaml proctime=1630 & dtcfg.json work/market
-        code, _, _ = _http_request(
-            srv.base_url + f'/api/instances/{col_id}/collection/quotefactory/start', method='POST', headers=hdrs, body={}
-        )
-        assert code == 200
-        assert len(qf_runs) == 1
-        monitor_yaml = (storage_root / 'work/quote-factory/statemonitor.yaml').read_text(encoding='utf-8')
-        assert 'proctime: 1630' in monitor_yaml
-        dtcfg = json.loads((storage_root / 'work/quote-factory/dtcfg.json').read_text(encoding='utf-8'))
-        assert Path(dtcfg['writer']['path']) == (storage_root / 'work/market').resolve()
-
-        # Seed partial DSB archive receipt and retry via API
-        partial_file = storage_root / 'history' / f'qmt-archive-{DAY}.json'
-        partial_file.parent.mkdir(parents=True, exist_ok=True)
-        partial_file.write_text(json.dumps({
-            'day': DAY,
-            'state': 'partial',
-            'symbol_count': 3,
-            'failures': [{'symbol': '510300.SH', 'reason': 'timeout'}],
-        }), encoding='utf-8')
-        code, _, boot_bytes = _http_request(srv.base_url + '/api/bootstrap', headers=hdrs)
-        assert code == 200
-        col_boot = next(i for i in json.loads(boot_bytes)['instances'] if i['instance_id'] == col_id)
-        assert col_boot['collection']['archive_receipts'][0]['state'] == 'pending'
-        assert col_boot['collection']['archive_receipts'][0]['failures'][0]['symbol'] == '510300.SH'
-
-        code, _, retry_bytes = _http_request(
-            srv.base_url + f'/api/instances/{col_id}/collection/archive/retry', method='POST', headers=hdrs,
-            body={'day': DAY, 'reconcile': True},
-        )
-        assert code == 200
-        assert archive_retries == [(DAY, True)]
-        retried_col = json.loads(retry_bytes)['instance']
-        assert retried_col['collection']['archive_receipts'][0]['state'] == 'published'
+        profile = json.loads((Path(col['pair']) / 'proxy.json').read_bytes())['channel']['profile']
+        assert profile['collection'] == {'markets': ['SH', 'SZ'], 'products': ['STOCK', 'ETF']}
+        assert 'ListInstruments' in profile['operations'] and not profile['writes_enabled']
+        assert 'collection' not in col and 'trade_route' not in col
+        assert col['static_capabilities']['role'] == 'collection'
+        model_file = qmt_col / 'python' / 'WT_COL_MODEL.py'
+        model_file.write_text('# mock compiled model')
+        ctrl.install_agent(col_id)
+        assert model_file.read_bytes() == (Path(col['pair']) / 'strategy.py').read_bytes()
+        for removed in ('settings', 'quotefactory/start', 'quotefactory/stop', 'archive/retry'):
+            code, _, _ = _http_request(
+                srv.base_url + f'/api/instances/{col_id}/collection/{removed}', method='POST', headers=hdrs, body={}
+            )
+            assert code == 404
+        assert not list(state_root.rglob('collection.json'))
 
         # 4. Issue read-only cert (default) + writable cert, verify alias, schema & cert isolation
         code, _, issue_ro_bytes = _http_request(
@@ -679,15 +617,14 @@ def test_wizard_agent_dual_route_collection_snippets_and_guardian(tmp_path: Path
         assert wt_online['client'] == issued_rw['client_json']
         assert wt_online['binding_id'] == 'gj-main'
         assert wt_online['enable_execution'] is False
-        assert wt_online['market_data_root'] == str((storage_root / 'work' / 'market').resolve())
-        assert wt_online['market_history_root'] == str((storage_root / 'history').resolve())
+        assert 'market_data_root' not in wt_online and 'market_history_root' not in wt_online
 
         gh_cfg = json.loads(snips['guanheng'])
         assert gh_cfg['qmt_market_client_config'] == issued_ro['client_json']
         assert gh_cfg['account_source'] == 'qmt_proxy'
-        assert gh_cfg['qmt_account_pair_dir'] == str(biz_pair)
+        assert 'qmt_account_pair_dir' not in gh_cfg and 'qmt_client_stubs' not in gh_cfg
         assert 'qmt_account_snapshot_file' not in gh_cfg
-        assert Path(gh_cfg['qmt_market_capabilities_file']).is_file()
+        assert 'qmt_market_capabilities_file' not in gh_cfg
         from guanheng_app.settings import ConsoleSettings
         ConsoleSettings(**gh_cfg)
 
@@ -705,13 +642,15 @@ def test_wizard_agent_dual_route_collection_snippets_and_guardian(tmp_path: Path
 
         try:
             with patch('proxy.trades.now_ms', return_value=STAMP), closing(Client(cjson_rw)) as client:
+                from qmt.proxy.v1 import accounts_pb2 as acct
+                _reconcile_baseline(client, acct, 'gj-main')
                 bal = client.accounts.GetAccount(acct.AccountRequest(binding_id='gj-main'))
                 assert bal.available_cash == '50000'
                 assert terminal.trade_calls == []  # Zero SHM trade calls in local_paper!
 
                 cmd_id = str(uuid.uuid4())
                 req = order.PlaceLimitOrderRequest(
-                    key=order.CommandKey(binding_id='gj-main', command_id=cmd_id),
+                    key=order.CommandKey(expected=_expected(client), binding_id='gj-main', command_id=cmd_id),
                     instrument={'stock_code': '510300.SH'},
                     side=1,
                     quantity=1000,
@@ -725,7 +664,7 @@ def test_wizard_agent_dual_route_collection_snippets_and_guardian(tmp_path: Path
 
                 # Read report cursor from local_paper ledger
                 stream = client.reports.WatchTradeReports(
-                    report.WatchTradeReportsRequest(binding_id='gj-main', initial=report.REPLAY_START_EARLIEST_RETAINED)
+                    report.WatchTradeReportsRequest(expected=_expected(client), binding_id='gj-main', initial=report.REPLAY_START_EARLIEST_RETAINED)
                 )
                 first_frame = next(stream)
                 assert first_frame.HasField('event')
@@ -746,7 +685,7 @@ def test_wizard_agent_dual_route_collection_snippets_and_guardian(tmp_path: Path
                 # Replaying stale local_paper cursor MUST trigger OUT_OF_RANGE!
                 with pytest.raises(grpc.RpcError) as exc_info:
                     stream2 = client.reports.WatchTradeReports(
-                        report.WatchTradeReportsRequest(binding_id='gj-main', after_cursor=paper_cursor)
+                        report.WatchTradeReportsRequest(expected=_expected(client), binding_id='gj-main', after_cursor=paper_cursor)
                     )
                     next(stream2)
                 assert exc_info.value.code() == grpc.StatusCode.OUT_OF_RANGE
@@ -820,10 +759,10 @@ def test_certificate_read_write_separation_rotate_and_set_writes(tmp_path: Path)
         from qmt.proxy.v1 import accounts_pb2 as acct, orders_pb2 as order
         from sdk.python_client import Client
 
-        def _order_req():
+        def _order_req(target=None):
             cid = str(uuid.uuid4())
             return order.PlaceLimitOrderRequest(
-                key=order.CommandKey(binding_id='auth-bind', command_id=cid),
+                key=order.CommandKey(expected=target, binding_id='auth-bind', command_id=cid),
                 instrument={'stock_code': '510300.SH'},
                 side=1,
                 quantity=100,
@@ -859,7 +798,8 @@ def test_certificate_read_write_separation_rotate_and_set_writes(tmp_path: Path)
 
                 # Live enable writes via set_writes without re-issuing cert!
                 ctrl.set_client_writes(biz_id, {'client_id': ro_res['client_id'], 'writes_enabled': True})
-                rec = c_ro.orders.PlaceLimitOrder(_order_req())
+                _reconcile_baseline(c_ro, acct, 'auth-bind')
+                rec = c_ro.orders.PlaceLimitOrder(_order_req(_expected(c_ro)))
                 assert rec.phase == 4
 
                 # Live revoke writes via set_writes -> immediately blocked again!
@@ -870,8 +810,10 @@ def test_certificate_read_write_separation_rotate_and_set_writes(tmp_path: Path)
 
             # Writable cert succeeds, and rotate/re-issue preserves writes_enabled=True
             with closing(Client(cjson_rw)) as c_rw:
+                from qmt.proxy.v1 import accounts_pb2 as acct
+                _reconcile_baseline(c_rw, acct, 'auth-bind')
                 assert c_rw.accounts.GetAccount(acct.AccountRequest(binding_id='auth-bind')).available_cash == '888888'
-                assert c_rw.orders.PlaceLimitOrder(_order_req()).phase == 4
+                assert c_rw.orders.PlaceLimitOrder(_order_req(_expected(c_rw))).phase == 4
         finally:
             stop()
 
@@ -896,6 +838,14 @@ def test_certificate_read_write_separation_rotate_and_set_writes(tmp_path: Path)
         assert reissued_pem.read_bytes() == rotated_pem.read_bytes()
     finally:
         ctrl.close()
+
+
+def _expected(client):
+    from qmt.proxy.v1.reference_pb2 import RuntimeInfoRequest
+    info = client.reference.GetRuntimeInfo(RuntimeInfoRequest(), timeout=2)
+    a = info.account
+    return dict(source_id=info.source_id, binding_id=a.binding_id, active_trade_route=a.active_trade_route,
+                route_epoch=a.route_epoch, paper_ledger_generation=a.paper_ledger_generation)
 
 
 def _reconcile_baseline(client, acct_pb2, binding_id: str) -> str:
@@ -936,10 +886,12 @@ def test_cursorless_route_switch_fencing(tmp_path: Path):
         cjson1 = _pointed_client_json(Path(rw_res['client_json']), svc1._test_port, tmp_path / 'epoch1.json')
         try:
             with closing(Client(cjson1)) as client:
+                from qmt.proxy.v1 import accounts_pb2 as acct
+                _reconcile_baseline(client, acct, 'epoch-bind')
                 cid0 = str(uuid.uuid4())
                 with patch('proxy.trades.now_ms', return_value=STAMP):
                     rec0 = client.orders.PlaceLimitOrder(order.PlaceLimitOrderRequest(
-                        key=order.CommandKey(binding_id='epoch-bind', command_id=cid0),
+                        key=order.CommandKey(expected=_expected(client), binding_id='epoch-bind', command_id=cid0),
                         instrument={'stock_code': '510300.SH'},
                         side=1,
                         quantity=100,
@@ -952,7 +904,7 @@ def test_cursorless_route_switch_fencing(tmp_path: Path):
                 with svc1.trade_lock, svc1.trade_db:
                     svc1._append('epoch-bind', {'trading_day': DAY, 'rejection': {'operation': 1, 'reason_code': 'test'}})
                 stream1 = client.reports.WatchTradeReports(
-                    report.WatchTradeReportsRequest(binding_id='epoch-bind', initial=report.REPLAY_START_EARLIEST_RETAINED)
+                    report.WatchTradeReportsRequest(expected=_expected(client), binding_id='epoch-bind', initial=report.REPLAY_START_EARLIEST_RETAINED)
                 )
                 counter_epoch1_cursor = next(stream1).event.cursor
                 stream1.cancel()
@@ -972,7 +924,7 @@ def test_cursorless_route_switch_fencing(tmp_path: Path):
                 assert client.accounts.GetAccount(acct.AccountRequest(binding_id='epoch-bind')).available_cash == '1000000'
                 with pytest.raises(grpc.RpcError) as exc1:
                     stream = client.reports.WatchTradeReports(
-                        report.WatchTradeReportsRequest(binding_id='epoch-bind', initial=report.REPLAY_START_EARLIEST_RETAINED)
+                        report.WatchTradeReportsRequest(expected=_expected(client), binding_id='epoch-bind', initial=report.REPLAY_START_EARLIEST_RETAINED)
                     )
                     next(stream)
                 assert exc1.value.code() == grpc.StatusCode.OUT_OF_RANGE
@@ -981,7 +933,7 @@ def test_cursorless_route_switch_fencing(tmp_path: Path):
                 calls_before_phase2_order = list(terminal.trade_calls)
                 with pytest.raises(grpc.RpcError) as exc2:
                     client.orders.PlaceLimitOrder(order.PlaceLimitOrderRequest(
-                        key=order.CommandKey(binding_id='epoch-bind', command_id=cid),
+                        key=order.CommandKey(expected=_expected(client), binding_id='epoch-bind', command_id=cid),
                         instrument={'stock_code': '510300.SH'},
                         side=1,
                         quantity=100,
@@ -997,7 +949,7 @@ def test_cursorless_route_switch_fencing(tmp_path: Path):
                 cid2 = str(uuid.uuid4())
                 with patch('proxy.trades.now_ms', return_value=STAMP):
                     rec2 = client.orders.PlaceLimitOrder(order.PlaceLimitOrderRequest(
-                        key=order.CommandKey(binding_id='epoch-bind', command_id=cid2),
+                        key=order.CommandKey(expected=_expected(client), binding_id='epoch-bind', command_id=cid2),
                         instrument={'stock_code': '510300.SH'},
                         side=1,
                         quantity=100,
@@ -1014,10 +966,12 @@ def test_cursorless_route_switch_fencing(tmp_path: Path):
         cjson2b = _pointed_client_json(Path(rw_res['client_json']), svc2b._test_port, tmp_path / 'epoch2b.json')
         try:
             with closing(Client(cjson2b)) as client:
+                from qmt.proxy.v1 import accounts_pb2 as acct
+                _reconcile_baseline(client, acct, 'epoch-bind')
                 cid2b = str(uuid.uuid4())
                 with patch('proxy.trades.now_ms', return_value=STAMP):
                     rec2b = client.orders.PlaceLimitOrder(order.PlaceLimitOrderRequest(
-                        key=order.CommandKey(binding_id='epoch-bind', command_id=cid2b),
+                        key=order.CommandKey(expected=_expected(client), binding_id='epoch-bind', command_id=cid2b),
                         instrument={'stock_code': '510300.SH'},
                         side=1,
                         quantity=100,
@@ -1040,7 +994,7 @@ def test_cursorless_route_switch_fencing(tmp_path: Path):
                 # 1. Stale epoch=1 cursor in trade_qmt.sqlite3 MUST fail with OUT_OF_RANGE!
                 with pytest.raises(grpc.RpcError) as exc_stale:
                     stream_stale = client.reports.WatchTradeReports(
-                        report.WatchTradeReportsRequest(binding_id='epoch-bind', after_cursor=counter_epoch1_cursor)
+                        report.WatchTradeReportsRequest(expected=_expected(client), binding_id='epoch-bind', after_cursor=counter_epoch1_cursor)
                     )
                     next(stream_stale)
                 assert exc_stale.value.code() == grpc.StatusCode.OUT_OF_RANGE
@@ -1062,7 +1016,7 @@ def test_cursorless_route_switch_fencing(tmp_path: Path):
                 # 4. Even after epoch=3 baseline reconciliation, stale epoch=1 cursor is STILL blocked!
                 with pytest.raises(grpc.RpcError) as exc_old_cursor:
                     stream_old = client.reports.WatchTradeReports(
-                        report.WatchTradeReportsRequest(binding_id='epoch-bind', after_cursor=counter_epoch1_cursor)
+                        report.WatchTradeReportsRequest(expected=_expected(client), binding_id='epoch-bind', after_cursor=counter_epoch1_cursor)
                     )
                     next(stream_old)
                 assert exc_old_cursor.value.code() == grpc.StatusCode.OUT_OF_RANGE
@@ -1070,7 +1024,7 @@ def test_cursorless_route_switch_fencing(tmp_path: Path):
                 # 5. Placing an order at epoch=3 now succeeds
                 cid3 = str(uuid.uuid4())
                 rec3 = client.orders.PlaceLimitOrder(order.PlaceLimitOrderRequest(
-                    key=order.CommandKey(binding_id='epoch-bind', command_id=cid3),
+                    key=order.CommandKey(expected=_expected(client), binding_id='epoch-bind', command_id=cid3),
                     instrument={'stock_code': '510300.SH'},
                     side=1,
                     quantity=100,
@@ -1085,8 +1039,7 @@ def test_cursorless_route_switch_fencing(tmp_path: Path):
         ctrl.close()
 
 
-def test_statemonitor_archive_time_dict_receipts_and_isolation(tmp_path: Path, monkeypatch):
-    """Verify archive_time bounds, SD0930 byte-exact statemonitor edit, dict receipts, and isolation."""
+def test_archive_time_and_gateway_isolation(tmp_path: Path):
     from manager import collection
     from manager.service import ApiError
 
@@ -1097,89 +1050,20 @@ def test_statemonitor_archive_time_dict_receipts_and_isolation(tmp_path: Path, m
     assert collection.parse_archive_time('15:30') == ('15:30', 15, 30, 1530)
     assert collection.parse_archive_time('16:00') == ('16:00', 16, 0, 1600)
 
-    # 2. Byte-exact statemonitor SD0930 replacement (preserving FD0900..FN2330 and CRLF)
     state_root = tmp_path / 'state'
     qmt1 = tmp_path / 'qmt1'
     qmt2 = tmp_path / 'qmt2'
     qmt1.mkdir()
     qmt2.mkdir()
-    contracts = _write_contracts_json(tmp_path / 'contracts.json')
-    adapters_dir = tmp_path / 'adapters'
-    adapters_dir.mkdir()
-    for dll in ('ParserQmtProxy.dll', 'QmtProxySdk.dll', 'QuoteFactory.exe', 'WtDataStorage.dll'):
-        (adapters_dir / dll).write_bytes(b'mock')
-    helper_dll = tmp_path / 'WtDtHelper.dll'
-    helper_dll.write_bytes(b'helper')
-
     ctrl = ManagerController(state_root, sdk_collector=_mock_sdk_collector, pair_creator=_mock_pair_creator)
     try:
-        col1 = ctrl.create_instance({
+        ctrl.create_instance({
             'role': 'collection',
             'name': '全推实例1',
             'qmt': str(qmt1),
             'model': 'WT_COL_1',
             'port': 18560,
-            'contracts': str(contracts),
-            'archive_time': '16:45',
-            'adapters': str(adapters_dir),
-            'data_helper': str(helper_dll),
         })
-        cfg1 = collection.settings_from_dict(col1['collection']['config'])
-        job1 = collection.prepare(cfg1)
-
-        orig_bytes = (ROOT / 'dist/QuoteFactory/statemonitor.yaml').read_bytes()
-        out_bytes = (job1 / 'statemonitor.yaml').read_bytes()
-        expected_bytes = orig_bytes.replace(
-            b'SD0930:\r\n    closetime: 1515\r\n    inittime: 915\r\n    name: \xe8\x82\xa1\xe7\x99\xbd0930\r\n    proctime: 1600',
-            b'SD0930:\r\n    closetime: 1515\r\n    inittime: 915\r\n    name: \xe8\x82\xa1\xe7\x99\xbd0930\r\n    proctime: 1645',
-        )
-        assert out_bytes == expected_bytes
-
-        # Missing SD0930 section raises ValueError cleanly
-        bad_dist = tmp_path / 'bad_dist'
-        (bad_dist / 'dist/QuoteFactory').mkdir(parents=True)
-        (bad_dist / 'dist/common').mkdir(parents=True)
-        for f in ('logcfgdt.yaml',):
-            (bad_dist / 'dist/QuoteFactory' / f).write_bytes((ROOT / 'dist/QuoteFactory' / f).read_bytes())
-        (bad_dist / 'dist/QuoteFactory/statemonitor.yaml').write_bytes(b'FD0900:\r\n    proctime: 1600\r\n')
-        for f in ('stk_comms.json', 'sessions.json', 'holidays.json'):
-            (bad_dist / 'dist/common' / f).write_bytes((ROOT / 'dist/common' / f).read_bytes())
-        monkeypatch.setattr(collection, 'ROOT', bad_dist)
-        with pytest.raises(ValueError, match='SD0930'):
-            collection.prepare(cfg1)
-        monkeypatch.undo()
-
-        # 3. Dict-shaped failures from collection_archive.py normalize cleanly
-        arch_dir = Path(cfg1['archive'])
-        arch_dir.mkdir(parents=True, exist_ok=True)
-        (arch_dir / f'qmt-archive-{DAY}.json').write_text(json.dumps({
-            'schema': 'qmt.collection-publication.v1',
-            'day': DAY,
-            'state': 'pending',
-            'symbols': ['510300.SH', '600519.SH'],
-            'failures': {'510300.SH/1m': 'source_incomplete'},
-        }), encoding='utf-8')
-        receipts = collection.list_archive_receipts(cfg1['work'], arch_dir)['receipts']
-        assert receipts[0]['state'] == 'pending'
-        assert receipts[0]['symbol_count'] == 2
-        assert receipts[0]['failure_count'] == 1
-        assert receipts[0]['failures'][0]['symbol'] == '510300.SH'
-        assert receipts[0]['failures'][0]['period'] == '1m'
-
-        # 4. Isolation: duplicate storage_root rejected, duplicate (qmt, model) rejected, rollback on add failure
-        with pytest.raises(ApiError, match='重叠'):
-            ctrl.create_instance({
-                'role': 'collection',
-                'name': '全推实例2',
-                'qmt': str(qmt2),
-                'model': 'WT_COL_2',
-                'port': 18561,
-                'contracts': str(contracts),
-                'storage_root': col1['collection']['config']['storage_root'],
-                'adapters': str(adapters_dir),
-                'data_helper': str(helper_dll),
-            })
-
         with pytest.raises(ApiError, match='覆盖'):
             ctrl.create_instance({
                 'role': 'business',
@@ -1410,11 +1294,13 @@ def test_paper_fault_and_cancel_during_report_interruption(tmp_path: Path):
 
         try:
             with patch('proxy.trades.now_ms', return_value=STAMP), closing(Client(cjson_p)) as cp:
+                from qmt.proxy.v1 import accounts_pb2 as acct
+                _reconcile_baseline(cp, acct, 'pf-bind')
                 svc_p.paper_fault = True
                 cid_pf = str(uuid.uuid4())
                 with pytest.raises(grpc.RpcError) as exc_pf:
                     cp.orders.PlaceLimitOrder(order.PlaceLimitOrderRequest(
-                        key=order.CommandKey(binding_id='pf-bind', command_id=cid_pf),
+                        key=order.CommandKey(expected=_expected(cp), binding_id='pf-bind', command_id=cid_pf),
                         instrument={'stock_code': '510300.SH'},
                         side=1,
                         quantity=100,
@@ -1443,9 +1329,11 @@ def test_paper_fault_and_cancel_during_report_interruption(tmp_path: Path):
         cjson_q = _pointed_client_json(Path(rw_qmt['client_json']), svc_q._test_port, tmp_path / 'cq.json')
         try:
             with closing(Client(cjson_q)) as cq:
+                from qmt.proxy.v1 import accounts_pb2 as acct
+                _reconcile_baseline(cq, acct, 'cancel-bind')
                 orig_cid = str(uuid.uuid4())
                 rec1 = cq.orders.PlaceLimitOrder(order.PlaceLimitOrderRequest(
-                    key=order.CommandKey(binding_id='cancel-bind', command_id=orig_cid),
+                    key=order.CommandKey(expected=_expected(cq), binding_id='cancel-bind', command_id=orig_cid),
                     instrument={'stock_code': '510300.SH'},
                     side=1,
                     quantity=100,
@@ -1463,7 +1351,7 @@ def test_paper_fault_and_cancel_during_report_interruption(tmp_path: Path):
                     blocked_cid = str(uuid.uuid4())
                     with pytest.raises(grpc.RpcError) as exc_blocked:
                         cq.orders.PlaceLimitOrder(order.PlaceLimitOrderRequest(
-                            key=order.CommandKey(binding_id='cancel-bind', command_id=blocked_cid),
+                            key=order.CommandKey(expected=_expected(cq), binding_id='cancel-bind', command_id=blocked_cid),
                             instrument={'stock_code': '510300.SH'},
                             side=1,
                             quantity=100,
@@ -1476,7 +1364,7 @@ def test_paper_fault_and_cancel_during_report_interruption(tmp_path: Path):
                     # Risk-reducing CancelOrder MUST succeed even while reports are unavailable!
                     cancel_cid = str(uuid.uuid4())
                     cancel_rec = cq.orders.CancelOrder(order.CancelOrderRequest(
-                        key=order.CommandKey(binding_id='cancel-bind', command_id=cancel_cid),
+                        key=order.CommandKey(expected=_expected(cq), binding_id='cancel-bind', command_id=cancel_cid),
                         original_command_id=orig_cid,
                         broker_order_id='brk-cancel-1',
                         expires_at_ms=int(time.time() * 1000) + 60000,
@@ -1489,24 +1377,17 @@ def test_paper_fault_and_cancel_during_report_interruption(tmp_path: Path):
         ctrl.close()
 
 
-def test_guardian_crash_loop_circuit_breaker_route_lock_and_collection_delete_guard(tmp_path: Path):
-    """Cover crash-loop pause at 5, update_paper_broker route preservation, corrupted route error, rotate inheritance, and QF delete guard."""
+def test_guardian_crash_loop_circuit_breaker_and_route_lock(tmp_path: Path):
     from manager.service import ApiError
     from proxy.collection_archive import Dsb, publish_day
 
     state_root = tmp_path / 'state'
     qmt_dir = tmp_path / 'qmt'
     qmt_dir.mkdir()
-    qf_running = {'active': True}
-
-    def _mock_qf_runner(cfg, job):
-        return {'is_running': lambda: qf_running['active'], 'stop': lambda: qf_running.__setitem__('active', False), 'pid': 77777}
-
     ctrl = ManagerController(
         state_root,
         sdk_collector=_mock_sdk_collector,
         pair_creator=_mock_pair_creator,
-        quotefactory_runner=_mock_qf_runner,
     )
     try:
         biz = ctrl.create_instance({
@@ -1560,36 +1441,6 @@ def test_guardian_crash_loop_circuit_breaker_route_lock_and_collection_delete_gu
         boot = ctrl.bootstrap()
         biz_boot = next(i for i in boot['instances'] if i['instance_id'] == biz_id)
         assert biz_boot['guardian_paused'] is True
-
-        # 4. Collection instance cannot be removed while QuoteFactory is running
-        contracts_file = tmp_path / 'contracts.json'
-        contracts_file.write_text(
-            json.dumps({'SSE': {'510300': {'product': 'ETF', 'name': '沪深300ETF'}}, 'SZSE': {}}),
-            encoding='utf-8',
-        )
-        adapters_dir = tmp_path / 'adapters-col'
-        adapters_dir.mkdir()
-        for dll in ('ParserQmtProxy.dll', 'QmtProxySdk.dll', 'QuoteFactory.exe', 'WtDataStorage.dll'):
-            (adapters_dir / dll).write_bytes(b'mock')
-        helper = tmp_path / 'WtDtHelper.dll'
-        helper.write_bytes(b'dummy')
-        col = ctrl.create_instance({
-            'role': 'collection',
-            'name': '运行中采集禁止删除',
-            'qmt': str(qmt_dir),
-            'model': 'WT_COL_DEL',
-            'port': 18595,
-            'contracts': str(contracts_file),
-            'adapters': str(adapters_dir),
-            'data_helper': str(helper),
-            'storage_root': str(tmp_path / 'col-storage'),
-        })
-        col_id = col['instance_id']
-        ctrl.start_quotefactory(col_id)
-        with pytest.raises(ApiError, match='QuoteFactory'):
-            ctrl.delete_instance(col_id)
-        ctrl.stop_quotefactory(col_id)
-        assert ctrl.delete_instance(col_id)['removed'] == col_id
 
         # 5. publish_day stops cleanly at symbol boundary when should_stop becomes True
         staging = tmp_path / 'pub-stage'
@@ -2002,7 +1853,7 @@ def test_proxy_write_locked_until_route_committed_startup_convergence_and_existi
                 cid_blocked = str(uuid.uuid4())
                 with pytest.raises(grpc.RpcError) as exc_uncommitted:
                     client.orders.PlaceLimitOrder(order.PlaceLimitOrderRequest(
-                        key=order.CommandKey(binding_id='commit-bind', command_id=cid_blocked),
+                        key=order.CommandKey(expected=_expected(client), binding_id='commit-bind', command_id=cid_blocked),
                         instrument={'stock_code': '510300.SH'},
                         side=1,
                         quantity=100,
@@ -2018,7 +1869,7 @@ def test_proxy_write_locked_until_route_committed_startup_convergence_and_existi
                 assert committed['committed_generation'] == pending_gen
                 cid_ok = str(uuid.uuid4())
                 rec_ok = client.orders.PlaceLimitOrder(order.PlaceLimitOrderRequest(
-                    key=order.CommandKey(binding_id='commit-bind', command_id=cid_ok),
+                    key=order.CommandKey(expected=_expected(client), binding_id='commit-bind', command_id=cid_ok),
                     instrument={'stock_code': '510300.SH'},
                     side=1,
                     quantity=100,
@@ -2072,23 +1923,13 @@ def test_proxy_write_locked_until_route_committed_startup_convergence_and_existi
         pre_storage.mkdir()
         sentinel_file = pre_storage / 'collection.json'
         sentinel_file.write_text('{"sentinel": "keep-me"}\n', encoding='utf-8')
-        contracts_file = _write_contracts_json(tmp_path / 'contracts-existing.json')
-        adapters_dir = tmp_path / 'adapters-existing'
-        adapters_dir.mkdir()
-        for dll in ('ParserQmtProxy.dll', 'QmtProxySdk.dll', 'QuoteFactory.exe', 'WtDataStorage.dll'):
-            (adapters_dir / dll).write_bytes(b'mock')
-        helper = tmp_path / 'WtDtHelper-existing.dll'
-        helper.write_bytes(b'dummy')
-        with pytest.raises(ApiError, match='已存在采集配置文件'):
+        with pytest.raises(ApiError, match='观衡管理器'):
             ctrl.create_instance({
                 'role': 'collection',
                 'name': '禁止覆盖旧配置',
                 'qmt': str(qmt_dir),
                 'model': 'WT_COL_SAFE',
                 'port': 18622,
-                'contracts': str(contracts_file),
-                'adapters': str(adapters_dir),
-                'data_helper': str(helper),
                 'storage_root': str(pre_storage),
             })
         assert sentinel_file.read_text(encoding='utf-8') == '{"sentinel": "keep-me"}\n'
@@ -2096,8 +1937,7 @@ def test_proxy_write_locked_until_route_committed_startup_convergence_and_existi
         ctrl.close()
 
 
-def test_switch_public_sync_failure_nonfatal_and_save_collection_preserves_existing(tmp_path: Path):
-    """Cover non-fatal public-file sync warning after route commit, and preserving existing collection.json on settings edit."""
+def test_switch_public_sync_failure_nonfatal(tmp_path: Path):
     from manager.service import ManagerHttpServer
 
     state_root = tmp_path / 'state'
@@ -2173,7 +2013,7 @@ def test_switch_public_sync_failure_nonfatal_and_save_collection_preserves_exist
                 assert _reconcile_baseline(client, acct, 'sync-bind') == '700000'
                 cid = str(uuid.uuid4())
                 rec = client.orders.PlaceLimitOrder(order.PlaceLimitOrderRequest(
-                    key=order.CommandKey(binding_id='sync-bind', command_id=cid),
+                    key=order.CommandKey(expected=_expected(client), binding_id='sync-bind', command_id=cid),
                     instrument={'stock_code': '510300.SH'},
                     side=1,
                     quantity=100,
@@ -2187,63 +2027,6 @@ def test_switch_public_sync_failure_nonfatal_and_save_collection_preserves_exist
             if 'stop' in live_svc_holder:
                 live_svc_holder['stop']()
 
-        # 2. Collection instance: editing storage_root to a dir with pre-existing collection.json MUST be rejected
-        contracts_file = _write_contracts_json(tmp_path / 'contracts-edit.json')
-        adapters_dir = tmp_path / 'adapters-edit'
-        adapters_dir.mkdir()
-        for dll in ('ParserQmtProxy.dll', 'QmtProxySdk.dll', 'QuoteFactory.exe', 'WtDataStorage.dll'):
-            (adapters_dir / dll).write_bytes(b'mock')
-        helper = tmp_path / 'WtDtHelper-edit.dll'
-        helper.write_bytes(b'dummy')
-
-        storage_a = tmp_path / 'col-storage-a'
-        col = ctrl.create_instance({
-            'role': 'collection',
-            'name': '编辑采集隔离测试',
-            'qmt': str(qmt_dir),
-            'model': 'WT_COL_EDIT_SAFE',
-            'port': 18632,
-            'contracts': str(contracts_file),
-            'adapters': str(adapters_dir),
-            'data_helper': str(helper),
-            'storage_root': str(storage_a),
-        })
-        col_id = col['instance_id']
-
-        storage_b = tmp_path / 'col-storage-b'
-        storage_b.mkdir()
-        existing_b = storage_b / 'collection.json'
-        sentinel_b = '{"sentinel": "keep-existing-collection"}\n'
-        existing_b.write_text(sentinel_b, encoding='utf-8')
-
-        st_err, _, raw_err = _http_request(
-            f'{srv.base_url}/api/instances/{col_id}/collection/settings',
-            method='POST', headers=headers, body={'storage_root': str(storage_b)},
-        )
-        assert st_err == 400
-        assert '已存在采集配置文件' in json.loads(raw_err.decode('utf-8'))['error']
-        assert existing_b.read_text(encoding='utf-8') == sentinel_b
-        saved_after_reject = ctrl.instances.get_collection_config(col_id)
-        assert Path(saved_after_reject['storage_root']).resolve() == storage_a.resolve()
-
-        # Updating archive_time within the instance's OWN storage_root (storage_a) MUST still succeed
-        st_same, _, raw_same = _http_request(
-            f'{srv.base_url}/api/instances/{col_id}/collection/settings',
-            method='POST', headers=headers, body={'archive_time': '17:15'},
-        )
-        assert st_same == 200
-        assert json.loads(raw_same.decode('utf-8'))['collection']['archive_time'] == '17:15'
-        assert json.loads((storage_a / 'collection.json').read_text(encoding='utf-8'))['archive_time'] == '17:15'
-
-        # Switching storage_root to a clean empty directory storage_c MUST succeed
-        storage_c = tmp_path / 'col-storage-c'
-        st_new, _, raw_new = _http_request(
-            f'{srv.base_url}/api/instances/{col_id}/collection/settings',
-            method='POST', headers=headers, body={'storage_root': str(storage_c), 'archive_time': '17:30'},
-        )
-        assert st_new == 200
-        assert Path(json.loads(raw_new.decode('utf-8'))['collection']['storage_root']).resolve() == storage_c.resolve()
-        assert json.loads((storage_c / 'collection.json').read_text(encoding='utf-8'))['archive_time'] == '17:30'
     finally:
         srv.close()
         ctrl.close()
@@ -2363,79 +2146,9 @@ def test_runtime_ready_timeout_failure_lock_release_events_and_preferences(tmp_p
         ctrl.close()
 
 
-def test_concurrent_collection_root_edit_and_frontend_action_sync(tmp_path: Path):
-    """Cover concurrent collection storage_root edits to one empty dir, and frontend route update when post-switch bootstrap fails."""
+def test_frontend_action_sync(tmp_path: Path):
     import shutil
     import subprocess
-    from manager.service import ManagerHttpServer
-
-    # 1. Two collection instances racing to change storage_root to the SAME empty directory
-    state_root = tmp_path / 'state'
-    qmt1 = tmp_path / 'qmt1'
-    qmt2 = tmp_path / 'qmt2'
-    qmt1.mkdir()
-    qmt2.mkdir()
-    contracts = _write_contracts_json(tmp_path / 'contracts-race.json')
-    adapters_dir = tmp_path / 'adapters-race'
-    adapters_dir.mkdir()
-    for dll in ('ParserQmtProxy.dll', 'QmtProxySdk.dll', 'QuoteFactory.exe', 'WtDataStorage.dll'):
-        (adapters_dir / dll).write_bytes(b'mock')
-    helper = tmp_path / 'WtDtHelper-race.dll'
-    helper.write_bytes(b'dummy')
-
-    ctrl = ManagerController(state_root, sdk_collector=_mock_sdk_collector, pair_creator=_mock_pair_creator)
-    srv = ManagerHttpServer(ctrl, port=0)
-    srv.start()
-    try:
-        headers = {'X-Qmt-Manager-Token': srv.token}
-        storage_1 = tmp_path / 'col-1'
-        storage_2 = tmp_path / 'col-2'
-        col1 = ctrl.create_instance({
-            'role': 'collection', 'name': '采集1', 'qmt': str(qmt1), 'model': 'WT_COL_R1', 'port': 18651,
-            'contracts': str(contracts), 'adapters': str(adapters_dir), 'data_helper': str(helper), 'storage_root': str(storage_1),
-        })
-        col2 = ctrl.create_instance({
-            'role': 'collection', 'name': '采集2', 'qmt': str(qmt2), 'model': 'WT_COL_R2', 'port': 18652,
-            'contracts': str(contracts), 'adapters': str(adapters_dir), 'data_helper': str(helper), 'storage_root': str(storage_2),
-        })
-
-        shared_empty = tmp_path / 'shared-empty-target'
-        shared_empty.mkdir()
-        barrier = threading.Barrier(2)
-        outcomes = []
-
-        def _edit_to_shared(cid: str):
-            barrier.wait(timeout=5.0)
-            st, _, raw = _http_request(
-                f'{srv.base_url}/api/instances/{cid}/collection/settings',
-                method='POST', headers=headers, body={'storage_root': str(shared_empty)},
-            )
-            outcomes.append((cid, st, json.loads(raw.decode('utf-8'))))
-
-        t1 = threading.Thread(target=_edit_to_shared, args=(col1['instance_id'],))
-        t2 = threading.Thread(target=_edit_to_shared, args=(col2['instance_id'],))
-        t1.start()
-        t2.start()
-        t1.join(timeout=8.0)
-        t2.join(timeout=8.0)
-
-        assert len(outcomes) == 2
-        ok_items = [o for o in outcomes if o[1] == 200]
-        err_items = [o for o in outcomes if o[1] == 400]
-        assert len(ok_items) == 1 and len(err_items) == 1
-        winner_id = ok_items[0][0]
-        loser_id = err_items[0][0]
-
-        winner_pair = Path(ctrl._require_instance(winner_id)['pair']).resolve()
-        loser_orig_root = storage_1 if loser_id == col1['instance_id'] else storage_2
-        assert Path(json.loads((shared_empty / 'collection.json').read_text(encoding='utf-8'))['pair']).resolve() == winner_pair
-        assert Path(ctrl.instances.get_collection_config(winner_id)['storage_root']).resolve() == shared_empty.resolve()
-        assert Path(ctrl.instances.get_collection_config(loser_id)['storage_root']).resolve() == loser_orig_root.resolve()
-        assert not (shared_empty / '.claiming-collection.lock').exists()
-    finally:
-        srv.close()
-        ctrl.close()
-
     # 2. Frontend app.js test via Node: if POST /trade-route succeeds (200) then GET /api/bootstrap fails (500),
     # UI MUST immediately reflect the returned qmt_counter route AND toast the refresh error separately.
     node_bin = shutil.which('node')
@@ -2698,13 +2411,20 @@ def test_guanheng_account_direct_query_keeps_routes_separate(tmp_path, monkeypat
             mark_ready('local_paper')
             (control / 'network.json').write_text(json.dumps(dict(server='127.0.0.1', port=svc._test_port)))
             config = tmp_path / 'guanheng.local.json'
-            original = json.dumps(dict(qmt_client_stubs=str(pair / 'sdk')))
+            material = json.loads((pair / 'client.json').read_bytes())
+            for name in ('ca_file', 'cert_file', 'key_file', 'client_id_file'):
+                material[name] = str((pair / material[name]).resolve())
+            material['endpoint'] = f'127.0.0.1:{svc._test_port}'
+            connection = tmp_path / 'client.json'
+            connection.write_text(json.dumps(material))
+            original = json.dumps(dict(qmt_client_stubs=str(pair / 'sdk'),
+                                       qmt_market_client_config=str(connection)))
             config.write_text(original)
             with patch('subprocess.Popen') as launch, launch_environment(config, manager) as env:
                 with patch.dict(os.environ, env):
                     settings = ConsoleSettings.load(config)
                 assert settings.account_source == 'qmt_proxy'
-                assert settings.qmt_account_pair_dir == str(pair)
+                assert not settings.qmt_account_pair_dir
                 assert not settings.qmt_account_snapshot_file
                 assert settings.uses_qmt_market
                 launch.assert_not_called()
@@ -2743,7 +2463,11 @@ def test_guanheng_account_direct_query_keeps_routes_separate(tmp_path, monkeypat
                         assert paper['status'] == 'complete'
                         assert source(paper)['environment'] == 'simulation'
                         assert balance(paper) == '1000000'
-                        assert read() == paper
+                        cached = read()
+                        assert balance(cached) == balance(paper)
+                        assert source(cached) == source(paper)
+                        assert web.get('/v1/ui/account/context').json()['scope_id'] == source(cached)['scope_id']
+                        assert 0 < cached['groups']['account']['valid_for_ms'] <= 10000
                         assert rpc.call_count == 4
                         assert 'GetAccount' not in terminal.calls
 
@@ -2768,7 +2492,7 @@ def test_guanheng_account_direct_query_keeps_routes_separate(tmp_path, monkeypat
                     assert terminal.calls.count('GetAccount') == 1
 
                     # 第一项查询完成后切路由，必须丢弃整轮。
-                    account.expires = 0
+                    account.batches.clear()
                     original_batch = account._batch
                     def switch_during_round(kind, *args):
                         batch = original_batch(kind, *args)
@@ -2786,19 +2510,65 @@ def test_guanheng_account_direct_query_keeps_routes_separate(tmp_path, monkeypat
         ctrl.close()
 
 
-def test_collection_wizard_discovers_installed_sources(tmp_path, monkeypatch):
-    project = tmp_path / 'project with spaces'
-    manager = project / 'build/qmt-proxy-manager/QmtProxyManager-win-x64'
-    (project / 'scripts').mkdir(parents=True)
-    (project / 'scripts/qmt_build.py').touch()
-    monkeypatch.setattr('manager.service.ROOT', manager)
-    ctrl = ManagerController(manager, sdk_collector=_mock_sdk_collector, pair_creator=_mock_pair_creator)
+def test_retire_old_config_requires_free_lock_and_exited_native_process(tmp_path):
+    import os
+    from manager.runtime import _lease
+
+    store = Instances(tmp_path)
+    work = tmp_path / 'data' / 'work'
+    job = work / 'quote-factory'
+    job.mkdir(parents=True)
+    raw = json.dumps({'work': str(work)})
+    with closing(sqlite3.connect(store.file)) as db, db:
+        db.execute('CREATE TABLE collection_configs(instance_id TEXT PRIMARY KEY, settings_json TEXT NOT NULL)')
+        db.execute('INSERT INTO collection_configs VALUES (?, ?)', ('legacy', raw))
+    with _lease(work / 'collection.lock') as acquired:
+        assert acquired
+        with pytest.raises(RuntimeError, match='仍被占用'):
+            ManagerController(tmp_path)
+    status = job / 'quotefactory.status.json'
+    status.write_text(json.dumps({'state': 'running', 'pid': os.getpid()}))
+    with pytest.raises(RuntimeError, match='尚未核实'):
+        ManagerController(tmp_path)
+    status.write_text(json.dumps({'state': 'stopped', 'pid': None}))
+    ctrl = ManagerController(tmp_path)
     try:
-        assert ctrl.bootstrap()['collection_defaults'] == {'contracts': '', 'data_helper': ''}
-        contracts = _write_contracts_json(project / 'build/contracts.json')
-        helper = project / 'build/wtpy/Lib/site-packages/wtpy/wrapper/x64/WtDtHelper.dll'
-        helper.parent.mkdir(parents=True)
-        helper.touch()
-        assert ctrl.bootstrap()['collection_defaults'] == {'contracts': str(contracts), 'data_helper': str(helper)}
+        assert 'collection_defaults' not in ctrl.bootstrap()
+        assert 'storage_root' not in json.dumps(ctrl.export_config())
+        with closing(sqlite3.connect(store.file)) as db:
+            assert db.execute("SELECT settings_json FROM legacy_collection_configs").fetchone() == (raw,)
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='collection_configs'").fetchone()
+    finally:
+        ctrl.close()
+
+
+def test_full_push_remote_csr_issue_never_creates_private_key_on_gateway(tmp_path):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from manager.service import ApiError
+
+    root = tmp_path / 'state'
+    ctrl = ManagerController(root, sdk_collector=_mock_sdk_collector, pair_creator=_mock_pair_creator)
+    try:
+        col = ctrl.create_instance({'role': 'collection', 'qmt': str(tmp_path / 'qmt')})
+        assert col['network']['port'] == 18444 and col['model'] == 'WT_QMT_COLLECTION'
+        csr = identity.initialize(tmp_path / 'remote')
+        before = set(root.rglob('*.key'))
+        payload = {'csr': csr.read_text(), 'alias': '观衡全推'}
+        with pytest.raises(ApiError, match='布尔值'):
+            ctrl.issue_client(col['instance_id'], {**payload, 'writes_enabled': 'false'})
+        with pytest.raises(ApiError, match='只读'):
+            ctrl.issue_client(col['instance_id'], {**payload, 'writes_enabled': True})
+        issued = ctrl.issue_client(col['instance_id'], payload)
+        assert not issued['writes_enabled'] and 'PRIVATE KEY' not in json.dumps(issued)
+        assert before == set(root.rglob('*.key'))
+        assert 'bundle_dir' not in issued and 'client_json' not in issued
+        ca = x509.load_pem_x509_certificate(issued['ca'].encode())
+        assert issued['ca_sha256'] == ca.fingerprint(hashes.SHA256()).hex()
+        cert = x509.load_pem_x509_certificate(issued['certificate'].encode())
+        cert.verify_directly_issued_by(ca)
+        assert cert.public_key() == x509.load_pem_x509_csr(csr.read_bytes()).public_key()
+        assert issued['server'] == 'localhost' and issued['port'] == 18444
+        assert not next(c for c in issued['instance']['clients'] if c['client_id'] == issued['client_id'])['bindings']
     finally:
         ctrl.close()

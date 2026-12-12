@@ -29,13 +29,13 @@ class ManagerBuildTests(unittest.TestCase):
                     'src/QmtAdapters/manager/configuration.py', 'src/QmtAdapters/manager/onboarding.py',
                     'src/QmtAdapters/proxy/paper.py', 'src/QmtAdapters/proxy/paper_config.py',
                     'src/QmtAdapters/proxy/paper_ledger.py', 'src/QmtAdapters/proxy/pair.py', 'src/QmtAdapters/proxy/activity.py',
-                    'src/QmtAdapters/manager/collection.py', 'src/QmtAdapters/proxy/collection_archive.py',
-                    'dist/QuoteFactory/logcfgdt.yaml', 'dist/QuoteFactory/statemonitor.yaml',
+                    'src/QmtAdapters/proxy/collection_profile.py', 'src/QmtAdapters/proxy/exchange_calendar.py',
                     'proto/qmt/proxy/v1/history.proto', 'scripts/qmt_sdk_manifest.py',
                     'connectors/qmt_shm/host/guanheng_qmt_shm/memory_runtime.py'}
         self.assertFalse(expected.difference(files))
-        self.assertNotIn('dist/QuoteFactory/QuoteFactory.exe', files)
-        self.assertNotIn('dist/QuoteFactory/WtDataStorage.dll', files)
+        self.assertNotIn('src/QmtAdapters/manager/collection.py', files)
+        self.assertNotIn('src/QmtAdapters/proxy/collection_archive.py', files)
+        self.assertFalse(any(name.startswith('dist/QuoteFactory/') for name in files))
         license_data = files['src/QmtAdapters/distribution/CPYTHON-3.6.8-LICENSE.txt'].read_bytes()
         self.assertEqual(sha256(license_data).hexdigest(),
                          'b9a6d9320b8f2693e8d41e496ce56caadacaddcca9be2a64a61749278f425cf2')

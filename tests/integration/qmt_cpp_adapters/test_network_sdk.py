@@ -17,7 +17,8 @@ import grpc
 
 ROOT = Path(__file__).resolve().parents[3]
 BASE = ROOT/'src/QmtAdapters'
-sys.path[:0] = [str(BASE),str(ROOT/'connectors/qmt_shm/agent'),str(ROOT/'connectors/qmt_shm/host')]
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(BASE),
+                str(ROOT/'connectors/qmt_shm/agent'), str(ROOT/'connectors/qmt_shm/host')]
 from proxy.generate import generate
 generated = tempfile.TemporaryDirectory()
 assert generate(Path(generated.name)) == 0
@@ -48,6 +49,52 @@ class NetworkService(MarketServices,Services):
 
 
 class TestNetwork(unittest.TestCase):
+    def test_trader_mock_runtime_and_recovery_use_the_same_bound_identity(self):
+        from plugin_rpc import DAY, STAMP, INSTRUMENT, Source as PluginSource
+        from trader_recovery_rpc import RecoverySource
+        from qmt.proxy.v1 import accounts_pb2 as account, accounts_pb2_grpc, common_pb2 as common
+        from qmt.proxy.v1 import reference_pb2 as ref, reference_pb2_grpc
+
+        with tempfile.TemporaryDirectory() as temp, ThreadPoolExecutor(max_workers=4) as pool:
+            folder = Path(temp)
+            client_id = str(uuid.uuid4())
+            keys = {}
+            credentials(keys.__setitem__, client_id)
+            tls = grpc.ssl_server_credentials([(keys['server.key'], keys['server.pem'])], keys['ca.pem'], True)
+            client = grpc.ssl_channel_credentials(keys['ca.pem'], keys['client.key'], keys['client.pem'])
+            for source in (PluginSource(client_id), RecoverySource(folder, DAY, STAMP, INSTRUMENT)):
+                server = grpc.server(pool)
+                reference_pb2_grpc.add_ReferenceDataServiceServicer_to_server(source, server)
+                accounts_pb2_grpc.add_AccountQueryServiceServicer_to_server(source, server)
+                reports_pb2_grpc.add_TradeReportServiceServicer_to_server(source, server)
+                port = server.add_secure_port('127.0.0.1:0', tls)
+                server.start()
+                try:
+                    with grpc.secure_channel(f'127.0.0.1:{port}', client) as channel:
+                        runtime = reference_pb2_grpc.ReferenceDataServiceStub(channel)
+                        info = runtime.GetRuntimeInfo(ref.RuntimeInfoRequest(), timeout=3)
+                        self.assertEqual((info.role, info.api_version), ('business', 2))
+                        self.assertIn('bound_commands', info.capabilities)
+                        obs = accounts_pb2_grpc.AccountQueryServiceStub(channel).GetAccount(
+                            account.AccountRequest(binding_id=info.account.binding_id), timeout=3).observation
+                        self.assertEqual(info.process_generation, obs.process_generation)
+                        target = common.TradeIdentity(**source.identity)
+                        for key, value in source.identity.items():
+                            self.assertEqual(getattr(info if key == 'source_id' else info.account, key), value)
+                            self.assertEqual(getattr(obs, key), value)
+                        watch = reports_pb2_grpc.TradeReportServiceStub(channel).WatchTradeReports
+                        request = reports.WatchTradeReportsRequest(binding_id=target.binding_id, expected=target,
+                            initial=reports.REPLAY_START_EARLIEST_RETAINED)
+                        stream = watch(request, timeout=3)
+                        self.assertTrue(next(stream).HasField('heartbeat'))
+                        stream.cancel()
+                        request.expected.route_epoch += 1
+                        with self.assertRaises(grpc.RpcError) as refused:
+                            next(watch(request, timeout=3))
+                        self.assertEqual(refused.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                finally:
+                    server.stop(0).wait()
+
     def test_manifest_detects_changed_missing_and_unexpected_sdk_sources(self):
         from proxy.manifest import build_manifest, verify_manifest
         with tempfile.TemporaryDirectory() as temp:

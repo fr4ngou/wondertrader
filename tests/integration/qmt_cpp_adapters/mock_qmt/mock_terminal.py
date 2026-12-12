@@ -41,6 +41,8 @@ class Terminal:
         self.cancelled = []
         self.orders = []
         self.fills = []
+        self.sectors = {'沪深A股': ['000001.SZ'], '沪深ETF': [CODE]}
+        self.instruments = {}
 
     def set_account(self, account):
         assert account == self.account
@@ -73,7 +75,10 @@ class Terminal:
         return [day for day in (DAY, DAY+1) if int(start) <= day <= int(end)]
 
     def get_instrument_detail(self, code):
-        return dict(InstrumentID=code[:6], ExchangeID=code[-2:], PriceTick=0.001)
+        return self.instruments.get(code, dict(InstrumentID=code[:6], ExchangeID=code[-2:], PriceTick=0.001))
+
+    def get_stock_list_in_sector(self, sector):
+        return list(self.sectors[sector])
 
     def get_full_tick(self, stock_code):
         return {code: self.tick for code in stock_code}

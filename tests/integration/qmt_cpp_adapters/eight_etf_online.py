@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import json
 
-from eight_etf_cta import ROOT, Market, calendar, SH
+from eight_etf_cta import ROOT, CODES, Market, calendar, pb, SH
 sys.path.insert(0, str(ROOT/'strategies/strategy_v1_wtpy'))
 from launch_settings import effective_settings
 from online import Online, check_recovery, wt_symbol, SYMBOLS
@@ -75,6 +75,7 @@ def main():
         check_recovery(folder, journal.read(), account.snapshot(0))
         tick(st)
         st.calculate(ctx)
+        assert source.queries == {(s, a) for s in CODES for a in (pb.ADJUSTMENT_RAW, pb.ADJUSTMENT_FORWARD_RATIO)}
         assert not ctx.sent and not journal.read()
         now += timedelta(minutes=1)
         st.execution_enabled = True

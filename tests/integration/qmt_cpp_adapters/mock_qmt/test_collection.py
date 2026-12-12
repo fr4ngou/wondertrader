@@ -3,6 +3,7 @@ from contextlib import ExitStack, closing
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -10,10 +11,12 @@ from uuid import uuid4
 import grpc
 import pytest
 
-from .test_contract import ADAPTER, AgentChannel, Client, CODE, DEFAULTS, OPEN, accounts, common, credentials, hist, market, serve
+from .test_contract import (ADAPTER, AgentChannel, Client, CODE, DEFAULTS, OPEN, accounts, common,
+                            credentials, hist, market, ref, serve)
 from history.bars import Bar as SourceBar, HistoryResult, SHANGHAI, expected_recent
 from proxy.collection_archive import Bar, label, publish_day, take_day
-from proxy.collection_profile import collection_profile
+from proxy.collection_profile import collection_profile, collection_symbols
+from proxy.identity import activate, initialize, issue
 
 
 def start(stack, root, profile, **overrides):
@@ -42,6 +45,169 @@ def request(sdk, *codes):
 
 def next_ticks(stream):
     return next(frame.batch for frame in stream if frame.HasField('batch') and frame.batch.ticks)
+
+
+def test_dynamic_directory_frozen_pages_membership_and_source_identity(tmp_path):
+    base = json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes())
+    profile = collection_profile(base)
+    assert 'symbols' not in profile['collection'] and collection_symbols(profile) == frozenset()
+    with pytest.raises(ValueError):
+        collection_symbols(dict(profile, writes_enabled=True))
+    with pytest.raises(ValueError):
+        collection_symbols(dict(profile, collection={'markets': ['SH', 'SZ', 'BJ'], 'products': ['ETF']}))
+    with ExitStack() as stack:
+        sdk, source = start(stack, tmp_path/'capture', profile)
+        runtime = sdk.reference.GetRuntimeInfo(ref.RuntimeInfoRequest(), timeout=2)
+        assert runtime.role == 'collection' and not runtime.HasField('account')
+        assert 'ListInstruments' in runtime.operations and not runtime.instrument_version
+        with pytest.raises(grpc.RpcError) as denied:
+            sdk.market.GetSnapshot(market.GetSnapshotRequest(instruments=[common.Instrument(stock_code=CODE)]),
+                                   timeout=2)
+        assert denied.value.code() == grpc.StatusCode.PERMISSION_DENIED
+        terminal = source.terminal
+        terminal.sectors['沪深A股'] += ['000001.SZ', '430001.BJ']
+        terminal.instruments['000001.SZ'] = dict(InstrumentID='000001', ExchangeID='SZ',
+            OpenDate=19910403, ExpireDate=99999999, ProductType=-1, IsTrading=False)
+        terminal.instruments[CODE] = dict(InstrumentID='510300', ExchangeID='SH', OpenDate=20120528,
+            ExpireDate=20270105)
+        terminal.is_suspended_stock = Mock(side_effect=lambda code, mode: True if (code, mode) == (CODE, 1) else None)
+        first = sdk.reference.ListInstruments(ref.ListInstrumentsRequest(page_size=1), timeout=2)
+        stock, = first.instruments
+        assert stock.product_type == 'STOCK' and stock.listing_day == 19910403
+        assert not stock.is_trading and not stock.HasField('is_suspended') and not stock.HasField('delisting_day')
+        assert first.next_page_token
+        terminal.sectors['沪深ETF'].append('159915.SZ')
+        updated = sdk.reference.ListInstruments(ref.ListInstrumentsRequest(), timeout=2)
+        assert [i.instrument.stock_code for i in updated.instruments] == ['000001.SZ', '159915.SZ', CODE]
+        assert updated.instrument_version != first.instrument_version
+        req = ref.ListInstrumentsRequest(page_size=1, page_token=first.next_page_token)
+        second = sdk.reference.ListInstruments(req, timeout=2)
+        etf, = second.instruments
+        assert etf.product_type == 'ETF' and etf.is_suspended and etf.delisting_day == 20270105
+        assert second.instrument_version == first.instrument_version and not second.next_page_token
+        assert sdk.reference.GetRuntimeInfo(ref.RuntimeInfoRequest(), timeout=2).instrument_version == updated.instrument_version
+        req.page_size = 2
+        with pytest.raises(grpc.RpcError) as denied:
+            sdk.reference.ListInstruments(req, timeout=2)
+        assert denied.value.code() == grpc.StatusCode.PERMISSION_DENIED
+        terminal.instruments[CODE]['ExchangeID'] = 'SZ'
+        with pytest.raises(grpc.RpcError) as malformed:
+            sdk.reference.ListInstruments(ref.ListInstrumentsRequest(), timeout=2)
+        assert malformed.value.code() == grpc.StatusCode.DATA_LOSS
+
+
+def test_dynamic_capture_two_clients_live_addition_and_removal(tmp_path):
+    profile = collection_profile(json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes()))
+    pair, remote = tmp_path/'capture', tmp_path/'other'
+    with ExitStack() as stack:
+        sdk, source = start(stack, pair, profile)
+        issue(pair, initialize(remote), remote/'issued.pem')
+        port = int(json.loads((pair/'client-active.json').read_bytes())['endpoint'].split(':')[-1])
+        other = stack.enter_context(closing(Client(activate(remote, remote/'issued.pem', pair/'ca.pem',
+                                                            '127.0.0.1', port))))
+        terminal = source.terminal
+        terminal.subscribe_whole_quote = Mock(return_value=1)
+        terminal.unsubscribe_quote = Mock()
+        page = sdk.reference.ListInstruments(ref.ListInstrumentsRequest(page_size=1), timeout=2)
+        with pytest.raises(grpc.RpcError) as denied:
+            other.reference.ListInstruments(ref.ListInstrumentsRequest(page_size=1,
+                                            page_token=page.next_page_token), timeout=2)
+        assert denied.value.code() == grpc.StatusCode.PERMISSION_DENIED
+        first = sdk.market.SetSubscription(request(sdk, CODE), timeout=2)
+        # 代码外观合法但未被终端列为 ETF，不能据此授权，也不能干扰现有订阅。
+        new = '159915.SZ'
+        with pytest.raises(grpc.RpcError) as denied:
+            other.market.SetSubscription(request(other, new), timeout=2)
+        assert denied.value.code() == grpc.StatusCode.PERMISSION_DENIED
+        terminal.sectors['沪深ETF'].append(new)
+        second = other.market.SetSubscription(request(other, new), timeout=2)
+        streams = []
+        for client, key in ((sdk, first), (other, second)):
+            stream = client.market.WatchTicks(market.WatchTicksRequest(subscription=key), timeout=3)
+            stack.callback(stream.cancel)
+            streams.append(stream)
+            baseline = next(stream).batch
+            assert baseline.snapshot_complete and not baseline.ticks
+        terminal.subscribe_whole_quote.assert_called_once()
+        markets, callback = terminal.subscribe_whole_quote.call_args.args
+        assert markets == ['SH', 'SZ']
+        callback({CODE: terminal.tick, new: terminal.tick, '000001.SZ': {'malformed': True}})
+        for stream, code in zip(streams, [CODE, new]):
+            assert [t.instrument.stock_code for t in next_ticks(stream).ticks] == [code]
+        sdk.market.CloseSubscription(first, timeout=2)
+        terminal.unsubscribe_quote.assert_not_called()
+        callback({CODE: {'malformed': True}, new: terminal.tick})
+        assert next_ticks(streams[1]).ticks[0].instrument.stock_code == new
+        other.market.CloseSubscription(second, timeout=2)
+        terminal.unsubscribe_quote.assert_called_once_with(1)
+        assert sdk.reference.GetRuntimeInfo(ref.RuntimeInfoRequest(), timeout=2).role == 'collection'
+
+
+def test_dynamic_directory_spans_multiple_shm_reads_and_rejects_conflicts(tmp_path):
+    profile = collection_profile(json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes()))
+    with ExitStack() as stack:
+        sdk, source = start(stack, tmp_path/'capture', profile, page_size=512, rpc_timeout_seconds=10)
+        source.terminal.sectors['沪深A股'] = [f'{600000 + n}.SH' for n in range(7000)]
+        source.terminal.sectors['沪深ETF'] += ['520550.SH', '530060.SH']
+        page = sdk.reference.ListInstruments(ref.ListInstrumentsRequest(), timeout=10)
+        codes = [row.instrument.stock_code for row in page.instruments]
+        version = page.instrument_version
+        while page.next_page_token:
+            page = sdk.reference.ListInstruments(ref.ListInstrumentsRequest(page_token=page.next_page_token), timeout=2)
+            assert page.instrument_version == version
+            codes.extend(row.instrument.stock_code for row in page.instruments)
+        assert codes == sorted(source.terminal.sectors['沪深A股'] + source.terminal.sectors['沪深ETF'])
+        source.terminal.sectors['沪深A股'].append(CODE)
+        with pytest.raises(grpc.RpcError) as conflict:
+            sdk.reference.ListInstruments(ref.ListInstrumentsRequest(), timeout=2)
+        assert conflict.value.code() == grpc.StatusCode.DATA_LOSS
+        source.terminal.sectors['沪深A股'] = ['000001.SZ']
+        source.terminal.instruments[CODE] = dict(InstrumentID='510300', ExchangeID='SH', ProductType=1)
+        with pytest.raises(grpc.RpcError) as conflict:
+            sdk.market.SetSubscription(request(sdk, CODE), timeout=2)
+        assert conflict.value.code() == grpc.StatusCode.DATA_LOSS
+        assert not source.terminal.handles
+
+
+def test_dynamic_history_rejects_during_session_and_serializes_after_close(tmp_path):
+    from proxy import services
+
+    class Clock(datetime):
+        hour_now = 10
+
+        @classmethod
+        def now(cls, tz):
+            return cls(2024, 1, 4, cls.hour_now, tzinfo=tz)
+
+    profile = collection_profile(json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes()))
+    entered, resume = threading.Event(), threading.Event()
+    with ExitStack() as stack, patch.object(services, 'datetime', Clock):
+        sdk, source = start(stack, tmp_path/'capture', profile)
+        req = hist.QueryBarsRequest(period=hist.BAR_PERIOD_MINUTE, adjustment=hist.ADJUSTMENT_RAW,
+                                    query=dict(instrument=dict(stock_code=CODE),
+                                               range=dict(start_ms=OPEN, end_ms=OPEN+120000)))
+        with pytest.raises(grpc.RpcError) as closed:
+            sdk.history.QueryBars(req, timeout=2)
+        assert closed.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+        assert not source.terminal.reads
+        Clock.hour_now = 16
+        normal = source.terminal.get_market_data_ex
+
+        def slow_read(**kwargs):
+            entered.set()
+            assert resume.wait(2)
+            return normal(**kwargs)
+
+        source.terminal.get_market_data_ex = slow_read
+        first = sdk.history.QueryBars.future(req, timeout=3)
+        try:
+            assert entered.wait(1)
+            with pytest.raises(grpc.RpcError) as busy:
+                sdk.history.QueryBars(req, timeout=1)
+            assert busy.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+        finally:
+            resume.set()
+        assert len(first.result().bars) == 2
 
 
 def test_full_feed_and_business_subscriptions_are_independent(tmp_path):
@@ -127,7 +293,8 @@ def test_capture_burst_preserves_order_and_business_query(tmp_path):
         assert actual == [row['time'] for row in raw]
 
 
-def test_capture_history_uses_its_own_source_after_close(tmp_path):
+@pytest.mark.parametrize('symbols', [[CODE], None], ids=['legacy', 'dynamic'])
+def test_capture_history_uses_its_own_source_after_close(tmp_path, symbols):
     from proxy import services
 
     class ClosedMarket(datetime):
@@ -137,7 +304,7 @@ def test_capture_history_uses_its_own_source_after_close(tmp_path):
 
     base = json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes())
     with ExitStack() as stack, patch.object(services, 'datetime', ClosedMarket):
-        sdk, source = start(stack, tmp_path/'capture', collection_profile(base, [CODE]))
+        sdk, source = start(stack, tmp_path/'capture', collection_profile(base, symbols))
         source.terminal.missing = True
         req = hist.QueryBarsRequest(period=hist.BAR_PERIOD_MINUTE, adjustment=hist.ADJUSTMENT_RAW,
                                     query=dict(instrument=dict(stock_code=CODE),
@@ -192,8 +359,6 @@ def test_archive_checks_marker_and_preserves_previous_file_on_missing_source(tmp
 
 
 def test_archive_retry_completes_only_pending_periods(tmp_path):
-    from manager.collection import pending_days
-
     stage, final = tmp_path/'stage', tmp_path/'final'
     stage.mkdir()
     day = 20261209
@@ -209,45 +374,74 @@ def test_archive_retry_completes_only_pending_periods(tmp_path):
     source = SimpleNamespace(query=Mock(side_effect=history))
     first = publish_day(Files(), source, stage, final, day, [CODE])
     assert first['state'] == 'pending' and first['failures'] == {f'{CODE}/m5': 'source_incomplete'}
-    assert pending_days({'archive': final}, tmp_path, day) == [day]
+    receipt = final / f'qmt-archive-{day}.json'
+    assert json.loads(receipt.read_bytes())['state'] == 'pending'
     affected.clear()
     source.query.reset_mock()
     second = publish_day(Files(), source, stage, final, day, [CODE])
     assert second['state'] == 'published' and len(second['finished']) == 3
     assert second['source_versions'] == {f'{CODE}/{period}': 'v1' for period in ('m1', 'm5', 'd1')}
     assert [call.args[1] for call in source.query.call_args_list] == ['m5']
-    assert pending_days({'archive': final}, tmp_path, day) == []
+    assert json.loads(receipt.read_bytes())['state'] == 'published'
     source.query.reset_mock()
     publish_day(Files(), source, stage, final, day, [CODE], refresh=True)
     assert source.query.call_count == 3
 
 
-def test_prepare_native_factory_uses_private_staging_and_capture_credentials(tmp_path):
-    from manager import collection, network
+def test_prepare_native_factory_uses_private_staging_and_capture_credentials(tmp_path, monkeypatch):
+    import os
+    from datetime import time
 
-    pair, plugins = tmp_path/'pair', tmp_path/'plugins'
-    pair.mkdir()
+    monkeypatch.syspath_prepend(str(ADAPTER.parents[1] / 'apps/guanheng_manager'))
+    from guanheng_manager import collection
+
+    client, plugins = tmp_path/'fullpush', tmp_path/'plugins'
+    client.mkdir()
     plugins.mkdir()
-    paths = {key: key for key in ('cert_file', 'ca_file', 'key_file', 'client_id_file')}
+    paths = {key: str(client/key) for key in ('cert_file', 'ca_file', 'key_file', 'client_id_file')}
     for name in paths.values():
-        (pair/name).touch()
-    (pair/'client.json').write_text(json.dumps(dict(paths, endpoint='localhost:1')))
-    for filename in ('ParserQmtProxy.dll', 'QmtProxySdk.dll', 'TraderQmtProxy.dll', 'WtDtHelper.dll',
-                     'QuoteFactory.exe', 'WtDataStorage.dll'):
+        Path(name).touch()
+    (client/'client.json').write_text(json.dumps(dict(paths, endpoint='localhost:18444')))
+    windows = os.name == 'nt'
+    parser_name = 'ParserQmtProxy.dll' if windows else 'libParserQmtProxy.so'
+    trader = 'TraderQmtProxy.dll' if windows else 'libTraderQmtProxy.so'
+    binary = 'QuoteFactory.exe' if windows else 'QuoteFactory'
+    helper = 'WtDtHelper.dll' if windows else 'libWtDtHelper.so'
+    for filename in (parser_name, trader, helper, 'WtDataStorage.dll' if windows else 'libWtDataStorage.so'):
         (plugins/filename).touch()
-    (plugins/'QuoteFactory.exe').write_bytes(b'collector from the plugin runtime')
+    (plugins/binary).write_bytes(b'collector from the plugin runtime')
     contracts = tmp_path/'contracts.json'
     contracts.write_text(json.dumps({'SSE': {'510300': {'product': 'ETF'}}, 'SZSE': {}}))
-    cfg = dict(pair=pair, work=tmp_path/'work', archive=tmp_path/'history', adapters=plugins,
-               data_helper=plugins/'WtDtHelper.dll', contracts=contracts, symbols={CODE}, holidays=[20261209])
-    with patch.object(network, 'settings', return_value={'server': 'localhost', 'port': 18444}):
-        job = collection.prepare(cfg)
+    cfg = dict(storage_root=str(tmp_path), receipts_dir='', client_config=str(client / 'client.json'))
+    work, job, _ = collection.locations(cfg)
+    job.mkdir(parents=True)
+    calendar = {'version': 'v1', 'calendar_weekday_closures': {'SH': [20261209], 'SZ': [20261209]}}
+    spec = dict(binaries=plugins, data_helper=plugins/helper, contracts=contracts, archive_after=time(16, 45))
+    with patch('guanheng_manager.instrument_scope.verified_scope', return_value=(json.loads(contracts.read_bytes()), 'v1', {})):
+        manifest = collection._manifest(cfg, spec, 20261210, calendar)
+    collection._prepare(cfg, spec, manifest, calendar)
+    template = (collection.ROOT / 'dist/QuoteFactory/statemonitor.yaml').read_bytes()
+    before, section = template.split(b'SD0930:', 1)
+    expected = before + b'SD0930:' + section.replace(b'proctime: 1600', b'proctime: 1645', 1)
+    assert (job / 'statemonitor.yaml').read_bytes() == expected
     native = json.loads((job/'dtcfg.json').read_bytes())
     parser, = native['parsers']
     assert parser['module'] == 'ParserQmtProxy' and parser['code'] == 'SSE.510300'
     assert parser['proxy']['endpoint'] == 'localhost:18444'
-    assert parser['proxy']['cert_file'] == str(pair/'cert_file')
-    assert native['writer']['path'] == str(cfg['work']/'market')
+    assert parser['proxy']['cert_file'] == str(client/'cert_file')
+    assert native['writer']['path'] == str(work/'market')
     assert '20261209' in json.loads((job/'holidays.json').read_bytes())['CHINA']
-    assert (job/'parsers/ParserQmtProxy.dll').is_file() and not (job/'TraderQmtProxy.dll').exists()
-    assert (job/'QuoteFactory.exe').read_bytes() == b'collector from the plugin runtime'
+    assert (job/'parsers'/parser_name).is_file() and not (job/trader).exists()
+    assert (job/binary).read_bytes() == b'collector from the plugin runtime'
+
+    # The manager must retry pending days and skip already published matching manifests.
+    with patch('proxy.collection_archive.archived_through', return_value=manifest['day']), \
+            patch('sdk.python_client.Client'), patch('proxy.collection_archive.Dsb'), \
+            patch('proxy.collection_archive.publish_day', return_value={'state': 'published', 'failures': {}}) as publish:
+        receipt = tmp_path / 'history' / 'qmt-archive-20261210.json'
+        receipt.write_text(json.dumps({'state': 'pending', 'manifest_version': manifest['version']}))
+        assert collection.archived(cfg, spec)
+        assert publish.call_args.kwargs['manifest_version'] == manifest['version']
+        receipt.write_text(json.dumps({'state': 'published', 'manifest_version': manifest['version']}))
+        assert not collection.archived(cfg, spec)
+        publish.assert_called_once()

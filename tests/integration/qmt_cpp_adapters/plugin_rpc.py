@@ -17,7 +17,8 @@ import grpc
 from google.protobuf.empty_pb2 import Empty
 
 # 从本次检出的协议生成桩，测试证书、账户和客户端身份全部由临时目录独立持有。
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'src/QmtAdapters'))
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parents[2] / 'src/QmtAdapters')]
 from proxy.generate import generate
 from proxy.identity import credentials
 stubs = tempfile.TemporaryDirectory()
@@ -28,13 +29,14 @@ from qmt.proxy.v1 import accounts_pb2 as account
 from qmt.proxy.v1 import accounts_pb2_grpc, common_pb2 as common
 from qmt.proxy.v1 import market_pb2 as market, market_pb2_grpc, orders_pb2 as orders, orders_pb2_grpc
 from qmt.proxy.v1 import reports_pb2 as reports, reports_pb2_grpc
+from mock_trade_runtime import MockTradeRuntime, reference_pb2_grpc
 
 DAY = 20260105
 STAMP = int(datetime(2026, 1, 5, 2, tzinfo=timezone.utc).timestamp()) * 1000
 INSTRUMENT = common.Instrument(stock_code='510300.SH')
 
 
-class Source:
+class Source(MockTradeRuntime):
     def __init__(self, client_id):
         self.client_id = client_id
         self.changed = threading.Condition()
@@ -107,11 +109,8 @@ class Source:
         self.snapshot_reads += 1
         return market.SnapshotResult(ticks=[self.smoke_tick])
 
-    @staticmethod
-    def observation(request):
-        assert request.binding_id == 'offline-test'
-        return account.AccountObservation(binding_id=request.binding_id, trading_day=DAY,
-                                           source_id='offline', observed_at_ms=STAMP)
+    def observation(self, request):
+        return self.account_info(request, DAY, STAMP)
 
     def GetAccount(self, request, context):
         if self.host_probe:
@@ -146,6 +145,7 @@ class Source:
         return account.FillPage(info=account.AccountPageInfo(observation=self.observation(request)))
 
     def PlaceLimitOrder(self, req, context):
+        self.check_target(req.key, context)
         assert req.limit_price == '4.25' and req.quantity == 100 and req.side == common.SIDE_BUY and req.client_tag == 'test.1'
         with self.changed:
             assert req.key.command_id not in self.commands and req.key.command_id != req.client_order_id
@@ -164,6 +164,7 @@ class Source:
         context.abort(grpc.StatusCode.UNAVAILABLE, 'simulated reply loss')
 
     def GetCommand(self, req, context):
+        self.check_target(req, context)
         with self.changed:
             self.lookup += 1
             if req.command_id not in self.commands:
@@ -171,6 +172,7 @@ class Source:
             return self.commands[req.command_id]
 
     def CancelOrder(self, req, context):
+        self.check_target(req.key, context)
         with self.changed:
             assert req.original_command_id in self.commands and req.broker_order_id == 'demo-7'
             assert req.key.command_id not in self.commands
@@ -181,7 +183,7 @@ class Source:
             return result
 
     def WatchTradeReports(self, req, ctx):
-        assert req.binding_id == 'offline-test'
+        self.check_target(req, ctx)
         offset = int(req.after_cursor or b'0')
         if not offset:
             assert req.initial == reports.REPLAY_START_EARLIEST_RETAINED
@@ -211,17 +213,18 @@ def run(probe, parser_smoke=None, parser_library=None, trader_host=None, trader_
         credentials(lambda name, payload: (out / name).write_bytes(payload), client_id)
         server = grpc.server(ThreadPoolExecutor(max_workers=8))
         source = Source(client_id)
-        for register in (accounts_pb2_grpc.add_AccountQueryServiceServicer_to_server,
+        for register in (reference_pb2_grpc.add_ReferenceDataServiceServicer_to_server,
+                         accounts_pb2_grpc.add_AccountQueryServiceServicer_to_server,
                          market_pb2_grpc.add_MarketDataServiceServicer_to_server,
                          orders_pb2_grpc.add_OrderServiceServicer_to_server,
                          reports_pb2_grpc.add_TradeReportServiceServicer_to_server):
             register(source, server)
         pem = lambda name: (out/name).read_bytes()
         tls = grpc.ssl_server_credentials([(pem('server.key'), pem('server.pem'))], pem('ca.pem'), require_client_auth=True)
-        port = server.add_secure_port('localhost:0', tls)
+        port = server.add_secure_port('127.0.0.1:0', tls)
         server.start()
         try:
-            subprocess.run([str(probe.resolve()), 'localhost:'+str(port), str(out)], check=True, timeout=60, env=child_env)
+            subprocess.run([str(probe.resolve()), '127.0.0.1:'+str(port), str(out)], check=True, timeout=60, env=child_env)
             assert source.dispatches == ['place','cancel','cancel'] and source.lookup >= 1
             assert len(source.sets) == len(source.closed) == 1
             assert source.cursors == [b'', b'first', b'']
@@ -229,7 +232,7 @@ def run(probe, parser_smoke=None, parser_library=None, trader_host=None, trader_
             run_recovery(probe,out,tls,child_env,DAY,STAMP,INSTRUMENT,trader_host,trader_library)
             if parser_smoke:
                 config = out/'client.json'
-                config.write_text(json.dumps(dict(endpoint='localhost:'+str(port),ca_file=str(out/'ca.pem'),
+                config.write_text(json.dumps(dict(endpoint='127.0.0.1:'+str(port),ca_file=str(out/'ca.pem'),
                     cert_file=str(out/'client.pem'), key_file=str(out/'client.key'),client_id_file=str(out/'client.uuid'),
                     timeout_ms=5000)))
                 source.smoke_tick = common.Tick(instrument=INSTRUMENT,time_ms=STAMP,trading_day=DAY,
@@ -255,12 +258,12 @@ def run(probe, parser_smoke=None, parser_library=None, trader_host=None, trader_
                     name = module+'.dll' if os.name=='nt' else 'lib'+module+'.so'
                     shutil.copyfile(trader_library.resolve(),plugins/name)
                 for module,binding,expected in (('TraderQmtProxy','offline-test','ready'),
-                        ('TraderQmtProxy','unauthorized','rejected'), ('TraderQmtProxy','offline-test','rejected'),
+                        ('TraderQmtProxy','unauthorized','invalid'), ('TraderQmtProxy','offline-test','rejected'),
                         ('LegacyTraderFixture','offline-test','legacy'), ('MissingModule','offline-test','invalid'),
                         ('','offline-test','invalid')):
                     source.reject_positions = binding=='offline-test' and expected=='rejected'
                     source.host_queries.clear()
-                    result = subprocess.run([str(trader_host.resolve()),'localhost:'+str(port),module,binding,expected],
+                    result = subprocess.run([str(trader_host.resolve()),'127.0.0.1:'+str(port),module,binding,expected],
                                             cwd=out,timeout=15,env=child_env)
                     assert result.returncode==0, (module,binding,expected,source.host_queries)
                     if expected in ('ready','legacy'):

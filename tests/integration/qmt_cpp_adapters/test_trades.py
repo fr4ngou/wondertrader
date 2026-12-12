@@ -44,6 +44,11 @@ class Context:
         self.account = account
 
 
+def common_target():
+    from qmt.proxy.v1.common_pb2 import TradeIdentity
+    return TradeIdentity(source_id='fake', binding_id='fixture', active_trade_route='qmt_counter', route_epoch=1)
+
+
 class Harness(TradeServices, Services):
     def principal(self, ctx):
         return self.client
@@ -125,6 +130,7 @@ class TradeTest(unittest.TestCase):
         req = orders.PlaceLimitOrderRequest(side=1,quantity=100,limit_price='02.100',
                client_order_id=str(uuid.uuid4()),expires_at_ms=int(time.time()*1000)+60000)
         req.key.command_id,req.key.binding_id = str(uuid.uuid4()),'fixture'
+        req.key.expected.CopyFrom(common_target())
         req.instrument.stock_code = '510300.SH'
         return req
 
@@ -264,6 +270,7 @@ class TradeTest(unittest.TestCase):
         cancel = orders.CancelOrderRequest(original_command_id=req.key.command_id,
                                            broker_order_id='wrong-broker', expires_at_ms=req.expires_at_ms)
         cancel.key.binding_id,cancel.key.command_id = 'fixture',str(uuid.uuid4())
+        cancel.key.expected.CopyFrom(common_target())
         self.assertEqual(self.service.CancelOrder(cancel,self.ctx).phase,3)
         self.assertEqual(len(self.calls),1)
         cancel.key.command_id,cancel.broker_order_id = str(uuid.uuid4()),'broker-1'
@@ -299,6 +306,7 @@ class TradeTest(unittest.TestCase):
         cancel = orders.CancelOrderRequest(original_command_id=request.key.command_id,
             broker_order_id='broker-1', expires_at_ms=request.expires_at_ms)
         cancel.key.binding_id, cancel.key.command_id = 'fixture', str(uuid.uuid4())
+        cancel.key.expected.CopyFrom(common_target())
         trade_mode.change(Path(self.tmp.name), 'fake', True, False)
         with self.assertRaisesRegex(SourceError, 'PERMISSION_DENIED'):
             self.service.CancelOrder(cancel,self.ctx)
@@ -381,6 +389,7 @@ class TradeTest(unittest.TestCase):
         cancel=orders.CancelOrderRequest(original_command_id=req.key.command_id,broker_order_id='broker-1',
                                          expires_at_ms=req.expires_at_ms)
         cancel.key.binding_id,cancel.key.command_id='fixture',str(uuid.uuid4())
+        cancel.key.expected.CopyFrom(common_target())
         self.assertEqual(self.service.CancelOrder(cancel,self.ctx).phase,5)
         self.assertEqual(self.service.CancelOrder(cancel,self.ctx).phase,5)
         cancel.key.command_id=str(uuid.uuid4())
@@ -405,7 +414,7 @@ class TradeTest(unittest.TestCase):
         self.assertEqual(len(self.calls),1)
         self.service.trade_observed = time.monotonic()-10
         with self.assertRaisesRegex(SourceError,'UNAVAILABLE'):
-            next(self.service.WatchTradeReports(reports.WatchTradeReportsRequest(binding_id='fixture',initial=1),self.ctx))
+            next(self.service.WatchTradeReports(reports.WatchTradeReportsRequest(expected=common_target(), binding_id='fixture',initial=1),self.ctx))
 
     def test_report_replay_fill_identity_and_gap(self):
         self.cfg['operations'].append('PollTradeReports')   # 单步推进源和 Journal 以检验每个边界。
@@ -417,7 +426,7 @@ class TradeTest(unittest.TestCase):
         self.source.on_trade_report('fill',self.fill)
         self.source.on_trade_report('fill',self.fill)
         self.service._pump_once()
-        query = reports.WatchTradeReportsRequest(binding_id='fixture',initial=1)
+        query = reports.WatchTradeReportsRequest(expected=common_target(), binding_id='fixture',initial=1)
         stream = self.service.WatchTradeReports(query,self.ctx)
         order,fill = next(stream).event,next(stream).event
         self.assertEqual(order.command_id,req.key.command_id)

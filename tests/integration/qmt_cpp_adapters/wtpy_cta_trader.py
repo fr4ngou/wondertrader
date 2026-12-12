@@ -13,7 +13,9 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[3]
-BASE = Path(__file__).resolve().parent / 'fixtures/native_history'
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+BASE = HERE / 'fixtures/native_history'
 
 
 def run_engine(sdk_library):
@@ -70,11 +72,13 @@ def run_mock(library, sdk_library, parser_library):
         INSTRUMENT, STAMP, DAY, Source, accounts_pb2_grpc, common, credentials, grpc, market_pb2_grpc, orders_pb2_grpc, reports_pb2_grpc, stubs,
     )
 
-    from qmt.proxy.v1 import history_pb2, history_pb2_grpc
+    from qmt.proxy.v1 import history_pb2, history_pb2_grpc, reference_pb2_grpc
     from wtpy_native_history import midnight_ms
     from datetime import date
 
     class ReadOnlySource(Source, history_pb2_grpc.HistoryServiceServicer):
+        allow_commands = False
+
         def QueryBars(self, request, context):
             assert request.query.instrument == INSTRUMENT
             assert request.period == history_pb2.BAR_PERIOD_DAY
@@ -123,7 +127,8 @@ def run_mock(library, sdk_library, parser_library):
         source.smoke_tick = common.Tick(instrument=INSTRUMENT, time_ms=STAMP, trading_day=DAY,
                                        last=4.25, volume=200, amount=850)
         server = grpc.server(executor)
-        for register in (accounts_pb2_grpc.add_AccountQueryServiceServicer_to_server,
+        for register in (reference_pb2_grpc.add_ReferenceDataServiceServicer_to_server,
+                         accounts_pb2_grpc.add_AccountQueryServiceServicer_to_server,
                          orders_pb2_grpc.add_OrderServiceServicer_to_server,
                          reports_pb2_grpc.add_TradeReportServiceServicer_to_server,
                          market_pb2_grpc.add_MarketDataServiceServicer_to_server,
@@ -131,13 +136,13 @@ def run_mock(library, sdk_library, parser_library):
             register(source, server)
         tls = grpc.ssl_server_credentials([((work/'server.key').read_bytes(), (work/'server.pem').read_bytes())],
                                           (work/'ca.pem').read_bytes(), require_client_auth=True)
-        port = server.add_secure_port('localhost:0', tls)
+        port = server.add_secure_port('127.0.0.1:0', tls)
         server.start()
         try:
             files = {key: str(BASE / name) for key, name in (
                 ('commodity', 'commodities.json'), ('contract', 'contracts.json'),
                 ('session', 'sessions.json'), ('holiday', 'holidays.json'))}
-            proxy = dict(endpoint=f'localhost:{port}', timeout_ms=3000, client_id_file=str(client_id),
+            proxy = dict(endpoint=f'127.0.0.1:{port}', timeout_ms=3000, client_id_file=str(client_id),
                          ca_file=str(work/'ca.pem'), cert_file=str(work/'client.pem'), key_file=str(work/'client.key'))
             for key, value in {
                 'commodity': {'CFFEX': {'IF': dict(
@@ -157,7 +162,7 @@ def run_mock(library, sdk_library, parser_library):
                           binding_id='offline-test', state_db=str(work/'trader-state.db'), proxy=proxy, writes_enabled=False)])
             (work/'wt.json').write_text(json.dumps(config), encoding='ascii')
             log = work / 'engine-output.log'
-            command = [sys.executable, '-B', str(Path(__file__).resolve()), '--engine',
+            command = [sys.executable, '-I', '-B', str(Path(__file__).resolve()), '--engine',
                        '--sdk-library', str(sdk_library)]
             with log.open('wb') as output, subprocess.Popen(
                     command, cwd=work, stdout=output, stderr=subprocess.STDOUT) as child:

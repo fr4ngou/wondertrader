@@ -1,9 +1,13 @@
 """页面请求到示例构造函数的离线联测；引擎与 WatchDog 均为测试替身。"""
+from hashlib import sha256
 import json
+import os
+from time import monotonic, sleep, time
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from threading import Thread
 from uuid import uuid4
 
 import pytest
@@ -12,16 +16,75 @@ from fastapi.testclient import TestClient
 from guanheng_app import wt_run_control as control
 from guanheng_app.app import create_app
 from guanheng_app.native_wt_monitor import NativeWtMonitor
+from guanheng_app.job_publication import digest
 from guanheng_app.settings import ConsoleSettings, SettingsFileError
+from guanheng_app.strategy_control import StrategyControl
+
+
+CONTROL = '/v1/ui/strategy-control'
+
+
+def eventually(client, url, expected):
+    deadline = monotonic()+10
+    while monotonic() < deadline:
+        record = client.get(url).json()
+        if record.get('state') == expected:
+            return record
+        if record.get('state') == 'failed':
+            break
+        sleep(.05)
+    raise AssertionError(record)
+
+
+def confirm(client, body):
+    response = client.post(CONTROL+'/preview', json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()['blockers'] == []
+    command = dict(group_id=body['group_id'], tab_id=body['tab_id'], action='start',
+                   preview_id=response.json()['preview_id'], operation_id=uuid4().hex)
+    response = client.post(CONTROL, json=command)
+    assert response.status_code == 200, response.text
+    return command, eventually(client, CONTROL+'/operations/'+command['operation_id'], 'succeeded')
+
+
+def preflight(root, tmp_path):
+    def check(payload, _deadline):
+        if 'run_id' not in payload:
+            return dict(preflight_id='test', expires_at=int(time())+40, target={'role': 'business'},
+                        execution_mode='read_only', blocking_reasons=[])
+        run = payload['run_id']
+        manifest = control.demo_manifest(root, payload['strategy_id'], 'online')
+        folder = manifest.folder
+        deployment = (folder/'online.local.json').read_bytes()
+        market = tmp_path/'market_data.json'
+        market.write_text(json.dumps(dict(version=payload['config_version'])))
+        identity = dict(source_id='fixture', binding_id='mock', active_trade_route='local_paper',
+                        route_epoch=1, paper_ledger_generation='ledger')
+        description = dict(payload, **identity, client_config=str(tmp_path/'client.json'),
+                           enable_execution=json.loads(deployment).get('enable_execution', False),
+                           identity_digest=digest([1, *identity.values()]), market_data_config=str(market),
+                           deployment_digest=sha256(deployment).hexdigest(),
+                           manifest_digest=sha256((folder/'strategy.json').read_bytes()).hexdigest(),
+                           entry_digest=sha256((folder/manifest.entry).read_bytes()).hexdigest())
+        target = tmp_path/'runs'/run/'expected.json'
+        target.parent.mkdir(parents=True)
+        target.write_text(json.dumps(description))
+        return dict(run_id=run, descriptor_ref=run+'/expected.json',
+                    descriptor_digest=sha256(target.read_bytes()).hexdigest())
+    return check
 
 
 @pytest.fixture
-def deployment(tmp_path, monkeypatch):
+def deployment(tmp_path, monkeypatch, engine, key):
     original = Path(ConsoleSettings().strategy_root)
+    monkeypatch.syspath_prepend(str(original.parent/'apps/guanheng_manager'))
+    from guanheng_manager.http import ManagerServer
+    from guanheng_manager.service import Manager
+    from guanheng_manager.state import Store, private_root, read, write
+
     root = tmp_path/'strategies'
     demos = root/'wtpy_demos'
-    for engine in ('cta', 'hft'):
-        shutil.copytree(original/'wtpy_demos'/engine, demos/engine)
+    shutil.copytree(original/'wtpy_demos'/engine, demos/engine)
     shutil.copytree(original/'wtpy_demos/common', demos/'common')
     shutil.copyfile(original/'wtpy_demos/qmt_online.py', demos/'qmt_online.py')
     (demos/'storage').mkdir()
@@ -29,16 +92,20 @@ def deployment(tmp_path, monkeypatch):
     lib = tmp_path/"qmt-fixture.mock"
     lib.touch()
     pc = dict(endpoint='localhost:1', timeout_ms=100)
-    for key in ('ca_file','cert_file','key_file','client_id_file'):
-        pc[key] = key
-        (tmp_path/key).write_text(key)
-    (tmp_path/'client.json').write_text(json.dumps(pc))
-    for engine in ('cta','hft'):
-        (demos/engine/'online.local.json').write_text(json.dumps(dict(
-            client=str(tmp_path/'client.json'), binding_id='mock', sdk_library=str(lib),
-            parser_library=str(lib), trader_library=str(lib), stubs=str(tmp_path),
-            holidays=str(demos/'common/holidays.json'))))
-    shutil.copyfile(original/'backtest_paths.py', root/'backtest_paths.py')
+    store = Store(tmp_path)
+    generation = uuid4().hex
+    connection = tmp_path/'connections/strategy'/generation
+    connection.mkdir(parents=True)
+    for name in ('ca_file','cert_file','key_file','client_id_file'):
+        pc[name] = name
+        (connection/name).write_text(name)
+    write(connection/'client.json', pc)
+    write(demos/engine/'online.local.json', dict(
+        client=str(connection/'client.json'), binding_id='mock', sdk_library=str(lib),
+        parser_library=str(lib), trader_library=str(lib), stubs=str(tmp_path),
+        holidays=str(demos/'common/holidays.json')))
+    for filename in ('backtest_paths.py','market_data.py','online_runtime.py','attribution.py'):
+        shutil.copyfile(original/filename, root/filename)
     # 替身模块只放入本测试创建的子进程 Python 路径。
     fake = tmp_path/'fake'
     fake.mkdir()
@@ -49,7 +116,21 @@ def deployment(tmp_path, monkeypatch):
     for pkg in ('sdk', 'history'):
         (fake/pkg).mkdir()
         (fake/pkg/'__init__.py').touch()
-    (fake/'sdk/python_client.py').write_text('class Client:\n def __init__(self,p): pass\n def close(self): pass\n')
+    proto = fake/'qmt/proxy/v1'
+    proto.mkdir(parents=True)
+    (proto/'reference_pb2.py').write_text('class RuntimeInfoRequest: pass')
+    (fake/'sdk/python_client.py').write_text('''
+from types import SimpleNamespace
+class Client:
+    def __init__(self,p):
+        self.timeout, self.reference = 1, self
+    def close(self): pass
+    def GetRuntimeInfo(self, request, timeout):
+        account = SimpleNamespace(binding_id='mock', active_trade_route='local_paper', route_epoch=1,
+                                  paper_ledger_generation='ledger', route_committed=True, writes_enabled=True)
+        return SimpleNamespace(account=account, role='business', api_version=2, capabilities=['bound_commands'], source_id='fixture',
+                               agent_ready=True, process_generation='proc', HasField=lambda k: k=='account')
+''')
     (fake/'history/bars.py').write_text('from datetime import timezone\nSHANGHAI=timezone.utc\nclass HistorySource:\n def __init__(self,c): pass\n')
     (fake/'history/wtpy_loader.py').write_text('class QmtHistoryLoader:\n def __init__(self,*a,**kw): pass\n')
     (fake/'wtpy.py').write_text("""
@@ -75,34 +156,60 @@ class WtEngine:
     def commitConfig(self): pass
     def record(self, strategy, **options):
         self.strategy = strategy
-        Path(os.environ['MOCK_CAPTURE']).write_text(json.dumps(dict(attributes=vars(strategy),options=options,config=getattr(self,"config",None),loader=getattr(self,"loader",False))))
+        Path(os.environ['MOCK_CAPTURE']).write_text(json.dumps(dict(attributes={k:v for k,v in vars(strategy).items() if k not in ('heartbeat','history')},options=options,config=getattr(self,"config",None),loader=getattr(self,"loader",False))))
     set_hft_strategy = set_cta_strategy = add_cta_strategy = add_hft_strategy = record
-    def run(self, *_): raise SystemExit(0)
+    def run(self, *_): pass
     def run_backtest(self):
         result = Path(self.kw['outDir'])/self.strategy.name()
         result.mkdir()
+        (result/'trades.csv').write_text('code,time,direct,action,price,qty,fee,usertag\\n')
         (result/'funds.csv').write_text('date,closeprofit,positionprofit,dynbalance,fee\\n20210104,0,0,0,0\\n')
     def release_backtest(self): pass
 WtBtEngine = WtEngine
 """)
-    monkeypatch.setenv('PYTHONPATH', str(fake))
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join([str(fake), str(original.parent/'apps/guanheng'),
+                                                      os.environ.get('PYTHONPATH', '')]))
     monkeypatch.setenv('MOCK_CAPTURE', str(tmp_path/'capture.json'))
-    config = tmp_path/'monitor.json'
-    config.write_text(json.dumps(dict(endpoint='http://localhost:1', loginid='mock', password='mock',
-                                      group_id='mock-sim', allow_group_control=True)))
-    deployment_config = tmp_path/'guanheng.local.json'
-    deployment_config.write_text(json.dumps(dict(
-        strategy_root=str(root), native_wt_monitor_config=str(config),
-        backtest_python=sys.executable, backtest_archive_root=str(tmp_path/'archive'))))
-    settings = ConsoleSettings.load(deployment_config)
-    with TestClient(create_app(settings), base_url='http://localhost', client=('127.0.0.1', 3000),
-                    headers={'origin':'http://localhost'}) as client:
-        yield client, demos
+    credentials = tmp_path/'monitor.json'
+    write(credentials, dict(loginid='mock', password='mock', group_id='mock-sim', allow_group_control=True))
+    previous, config = store.current()
+    registration = dict(strategy_id=key, strategy_version='v1', directory='wtpy_demos/'+engine)
+    version = store.publish(config | dict(
+        wt_credentials_file=str(credentials), strategy_root=str(root), wt_python=sys.executable,
+        strategies={'mock-sim':registration}, connections={'strategy':generation}), previous)
+    generated = read(store.config/str(version)/'guanheng.local.json')
+    settings = ConsoleSettings(**dict(generated, backtest_archive_root=str(tmp_path/'archive')))
+
+    def runtime_info(path, _stubs):
+        assert path == connection/'client.json'
+        return dict(role='business', api_version=2, capabilities=['bound_commands'], source_id='fixture',
+                    agent_ready=True, process_generation='proc', account=dict(
+                        binding_id='mock', active_trade_route='local_paper', route_epoch='1',
+                        paper_ledger_generation='ledger', route_committed=True, writes_enabled=True))
+
+    manager = Manager(store, private_root(tmp_path, mock=True), runtime_info=runtime_info)
+    with ManagerServer(0, manager) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        children = []
+        try:
+            for name, value in manager.web_env(version).items():
+                monkeypatch.setenv(name, value)
+            with TestClient(create_app(settings), base_url='http://localhost', client=('127.0.0.1', 3000),
+                            headers={'origin':'http://localhost'}) as client:
+                yield client, demos, children, manager
+        finally:
+            server.shutdown()
+            worker.join()
+            for child in children:
+                if child.poll() is None:
+                    child.terminate()
+                    child.wait(timeout=4)
 
 
 @pytest.mark.parametrize('engine,key,param,value', [('cta','dual_thrust_etf','days',8),('hft','hft_if','freq',3)])
 def test_defaults_custom_entry_and_effective_parameters(deployment, tmp_path, monkeypatch, engine,key,param,value):
-    client, demos = deployment
+    client, demos, children, manager = deployment
     folder = demos/engine
     file = folder/'strategy.json'
     spec = json.loads(file.read_bytes())
@@ -123,11 +230,7 @@ def test_defaults_custom_entry_and_effective_parameters(deployment, tmp_path, mo
         backtest['slippage'] = {'value':3,'unit':'bps'}
     url = '/v1/ui/backtest-jobs/' + str(uuid4())
     assert client.put(url,json=backtest).status_code == 200
-    from time import monotonic, sleep
-    deadline = monotonic()+10
-    while client.get(url).json()['state'] == 'running' and monotonic() < deadline:
-        sleep(.05)
-    assert client.get(url).json()['state'] == 'completed'
+    eventually(client, url, 'completed')
     archive, = (tmp_path/'archive'/key).glob('*/run-settings.json')
     assert json.loads(archive.read_bytes())['parameters'][param] == value
     capture = tmp_path/'capture.json'
@@ -146,7 +249,10 @@ def test_defaults_custom_entry_and_effective_parameters(deployment, tmp_path, mo
         if route == 'qrygrp': return {'groups': list(groups.values())}
         if route == 'qrymons': return {'schedules': watches}
         gid = body.get('groupid','mock-sim')
-        if route == 'qrymon': return {'config':watches.get(gid)}
+        if route == 'qrymon':
+            if gid not in groups:
+                raise ValueError('组合不存在')
+            return {'config':watches.get(gid)}
         mutations.append(route)
         if route == 'addgrp':
             groups[gid] = dict(body, id=gid,running=False)
@@ -155,16 +261,31 @@ def test_defaults_custom_entry_and_effective_parameters(deployment, tmp_path, mo
         elif route == 'startgrp':
             w = watches[gid]
             # 跟随原版 WatchDog 的 argv 拆分方式，只执行临时目录中的替身引擎。
-            subprocess.run([w['path'], *w['param'].split(' ')], cwd=w['folder'], check=True, timeout=5)
+            child = subprocess.Popen([w['path'], *w['param'].split(' ')], cwd=w['folder'])
+            children.append(child)
+            status = tmp_path/'runs'/json.loads((Path(w['folder'])/w['param'].split()[-1]).read_bytes())['run_id']/'status.json'
+            deadline = monotonic()+4
+            while child.poll() is None and monotonic() < deadline and not (status.is_file() and capture.exists()):
+                sleep(.02)
+            assert child.poll() is None and status.is_file() and capture.exists()
+            groups[gid]['pid'] = child.pid
             groups[gid]['running'] = True
         elif route == 'stopgrp':
+            children[-1].terminate()
+            children[-1].wait(timeout=4)
             groups[gid]['running'] = False
         else:
             pytest.fail(route)
         return {}
     monkeypatch.setattr(NativeWtMonitor, '_post', mock_post)
-    route = '/v1/ui/strategy-control'
-    online = dict(options,group_id='mock-sim',action='start', instruments=['SSE.STK.600000'])
+    version = manager.store.current()[0]
+    assert manager.read_wt(version, 1)['running'] is False
+    watches['mock-sim'] = {'id': 'mock-sim'}
+    assert manager.read_wt(version, 1)['running'] is None
+    assert client.get(CONTROL).json()['current_run']['state'] == 'unknown'
+    watches.clear()
+    route = CONTROL+'/preview'
+    online = dict(options,group_id='mock-sim',tab_id=uuid4().hex, instruments=['SSE.STK.600000'])
     assert control.demo_manifest(demos.parent, key, 'online').describe()['instruments'] == ['SSE.ETF.510300']
     assert client.post(route,json=dict(online,group_id='unknown')).status_code == 403
     assert client.post(route,json=dict(online,parameters={'unknown':1})).status_code == 422
@@ -173,19 +294,22 @@ def test_defaults_custom_entry_and_effective_parameters(deployment, tmp_path, mo
         assert client.post(route,json=dict(online,parameters={'isForStk':False})).status_code == 422
     assert not mutations
     file.write_text(json.dumps(dict(spec, online={'entry':'../unsafe.py'})))
-    assert client.post(route,json=online).status_code == 503
+    assert client.post(route,json=online).status_code == 409
     assert not mutations
     file.write_text(json.dumps(spec))
     groups['mock-sim'] = dict(id='mock-sim',info='manual',running=False)
-    assert client.post(route,json=online).status_code == 409
+    assert client.post(route,json=online).json()['blockers']
     groups.clear()
     capture.unlink()
-    response = client.post(route,json=online)
-    assert response.status_code == 200, response.text
+    command, started = confirm(client, online)
     assert mutations == ['addgrp','cfgmon','startgrp']
     seen = check_capture(value, 'SSE.STK.600000')
     assert seen['config']['parsers'][0]['module'] == 'ParserQmtProxy'
     trader, = seen['config']['traders']
+    assert trader['run_id'] == started['run_id']
+    assert trader['expected'] == dict(source_id='fixture',binding_id='mock',active_trade_route='local_paper',
+                                      route_epoch=1,paper_ledger_generation='ledger')
+    assert client.get(CONTROL).json()['current_run']['state'] == 'running'
     assert trader['module'] == 'TraderQmtProxy' and trader['writes_enabled'] is False
     assert trader['binding_id'] == 'mock' and seen['loader'] == (engine == 'cta')
     if engine == 'hft':
@@ -195,16 +319,35 @@ def test_defaults_custom_entry_and_effective_parameters(deployment, tmp_path, mo
         assert seen['config']['executers'] == []
     watch = watches['mock-sim']
     assert NativeWtMonitor._registered_settings(groups['mock-sim'], watch)['parameters'][param] == value
+    # Web 重启后，只有与持久化启动操作完全匹配的登记才可接回。
+    original = client.app.state.strategy_control
+    reopened = StrategyControl(original.settings, NativeWtMonitor(original.monitor.config_path),
+                               original.admission, None, runs_root=original.runs_root)
+    assert reopened.current_run(monotonic()+2)['state'] == 'running'
+    argument = watch['param']
+    previous = folder/argument.split()[-1]
+    changed = json.loads(previous.read_bytes()) | {'descriptor_digest': 'f'*64}
+    raw = json.dumps(changed, sort_keys=True).encode()
+    replacement = previous.with_name(sha256(b'mock-sim/'+raw).hexdigest()+'.json')
+    replacement.write_bytes(raw)
+    watch['param'] = argument.replace(previous.name, replacement.name)
+    conflict = reopened.current_run(monotonic()+2)
+    assert conflict['state'] == 'unknown' and conflict['target_conflict']
+    watch['param'] = argument
     assert watch['path'] == sys.executable
     assert watch['param'].split()[0] == (custom if mode=='online' else default_entry)
-    assert client.post(route,json=online).status_code == 200
+    assert client.post(CONTROL,json=command).json() == started
     assert mutations.count('startgrp') == 1
     updated = dict(online,parameters={param:value+1})
-    assert client.post(route,json=updated).status_code == 409
-    assert client.post(route,json=dict(group_id='mock-sim',action='stop')).status_code == 200
+    assert client.post(route,json=updated).json()['blockers']
+    stop = dict(group_id='mock-sim', action='stop', run_id=started['run_id'], operation_id=uuid4().hex)
+    assert client.post(CONTROL, json=stop).status_code == 200
+    eventually(client, CONTROL+'/operations/'+stop['operation_id'], 'succeeded')
     private = folder/'online.local.json'
     private.write_text(json.dumps(dict(json.loads(private.read_bytes()), enable_execution=True)))
-    assert client.post(route,json=updated).status_code == 200
+    capture.unlink()
+    _, second = confirm(client, updated)
+    assert second['run_id'] != started['run_id']
     seen = check_capture(value+1, 'SSE.STK.600000')
     assert seen['config']['traders'][0]['writes_enabled']
     if engine == 'cta':
@@ -224,7 +367,12 @@ def test_eight_etf_settings_and_private_deployment(tmp_path, monkeypatch):
     groups = []
     monkeypatch.setattr(NativeWtMonitor,'start_selected',
         lambda self, deadline, group, manifest, values, exe: groups.append(values) or {'group_id':group})
-    config = ConsoleSettings(strategy_root=str(tmp_path), native_wt_monitor_config=str(tmp_path/'monitor.json'))
+    (tmp_path/'monitor.json').write_text(json.dumps(dict(group_id='mock',allow_group_control=True)))
+    monkeypatch.setattr(NativeWtMonitor, 'registration', lambda self, deadline: dict(
+        group_id='mock', registered=bool(groups), running=bool(groups),
+        snapshot=dict(settings=groups[-1], run_id=groups[-1]['run_id']) if groups else None))
+    config = ConsoleSettings(strategy_root=str(tmp_path), runs_root=str(tmp_path/'runs'),
+                             native_wt_monitor_config=str(tmp_path/'monitor.json'))
     with TestClient(create_app(config), base_url='http://localhost',client=('127.0.0.1',3000),
                     headers={'origin':'http://localhost'}) as client:
         for mode in ('online','backtest'):
@@ -234,11 +382,12 @@ def test_eight_etf_settings_and_private_deployment(tmp_path, monkeypatch):
                 manifest.settings(RunOptions(instruments=['SSE.ETF.510300']))
             with pytest.raises(ValueError):
                 manifest.settings(RunOptions(parameters={'capital':5, 'fee_reserve':5}))
-        request = dict(group_id='mock', action='start',strategy='resonance_v1', parameters={'capital':750000})
-        route = '/v1/ui/strategy-control'
-        assert client.post(route,json=request).status_code == 503 and not groups
+        client.app.state.strategy_control.preflight = preflight(tmp_path, tmp_path)
+        client.app.state.strategy_control.config_version = 1
+        request = dict(group_id='mock', tab_id=uuid4().hex, strategy='resonance_v1', parameters={'capital':750000})
+        assert client.post(CONTROL+'/preview',json=request).json()['blockers'] and not groups
         (target/'online.local.json').write_text('{}')
-        assert client.post(route,json=request).status_code == 200
+        confirm(client, request)
         assert groups[0]['entry']=='run.py' and groups[0]['parameters']['capital']==750000
 
 

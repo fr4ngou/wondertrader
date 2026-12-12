@@ -2,16 +2,18 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep, time_ns
 from uuid import uuid4
 from eight_etf_cta import ROOT, CODES, Market, SH
-from plugin_rpc import (Source, account, accounts_pb2_grpc, credentials, grpc, market, market_pb2_grpc,
+from plugin_rpc import (Source, accounts_pb2_grpc, credentials, grpc, market, market_pb2_grpc,
                         reports_pb2_grpc, orders_pb2_grpc, stubs)
 from qmt.proxy.v1 import history_pb2 as bars, history_pb2_grpc, reference_pb2_grpc
 
@@ -22,10 +24,8 @@ class Mock(Source, Market):
         Market.__init__(self)
         self.host_probe = True
 
-    @staticmethod
-    def observation(request):
-        return account.AccountObservation(binding_id='offline-test', source_id='offline',
-            trading_day=int(datetime.now(SH).strftime('%Y%m%d')), observed_at_ms=time_ns()//1000000)
+    def observation(self, request):
+        return self.account_info(request, int(datetime.now(SH).strftime('%Y%m%d')), time_ns()//1000000)
 
     def SetSubscription(self, request, context):
         assert context.auth_context()['x509_common_name'] == [self.client_id.encode()]
@@ -54,13 +54,54 @@ class Mock(Source, Market):
         context.abort(grpc.StatusCode.PERMISSION_DENIED, 'read only')
 
 
+def stage_launch(work, deployment, identity):
+    # Launch 要求部署与策略同目录。只复制代码和公共样本，不接触本机在线部署与账户状态。
+    folder = work/'strategies/strategy_v1_wtpy'
+    original = ROOT/'strategies/strategy_v1_wtpy'
+    folder.mkdir(parents=True)
+    for pattern in ('*.py', '*/**/*.py', 'strategy.json', 'basefiles/*.json'):
+        for source in original.glob(pattern):
+            target = folder/source.relative_to(original)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+    for name in ('strategies/online_runtime.py', 'strategies/attribution.py', 'strategies/market_data.py',
+                 'strategies/wtpy_demos/cta/actpolicy.yaml', 'dist/WtRunnerCta/logcfg.yaml'):
+        (work/name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT/name, work/name)
+    sys.path.insert(0, str(ROOT/'strategies'))
+    from online_runtime import FIELDS, digest
+    entry, manifest = folder/'run.py', folder/'strategy.json'
+    config, shared = folder/'online.local.json', work/'market.json'
+    config.write_text(json.dumps(deployment))
+    shared.write_text('{"version": 1}')
+    spec = json.loads(manifest.read_bytes())
+    values = dict(strategy=spec['id'], entry=entry.name, instruments=spec['instruments'],
+                  benchmarks=spec['benchmarks'], parameters={k: v['default'] for k, v in spec['parameters'].items()})
+    run = uuid4().hex
+    common = dict(run_id=run, strategy_version='mock', config_version=1, parameters_digest=digest(values))
+    expected = dict(**identity, **common, strategy_id=spec['id'], enable_execution=deployment['enable_execution'],
+                    identity_digest=digest([1, *(identity[key] for key in FIELDS)]),
+                    client_config=deployment['client'], market_data_config=str(shared),
+                    deployment_digest=sha256(config.read_bytes()).hexdigest(),
+                    manifest_digest=sha256(manifest.read_bytes()).hexdigest(),
+                    entry_digest=sha256(entry.read_bytes()).hexdigest())
+    descriptor = work/run/'expected.json'
+    descriptor.parent.mkdir()
+    descriptor.write_text(json.dumps(expected))
+    settings = work/'settings.json'
+    settings.write_text(json.dumps(dict(**values, **common, runs_root=str(work), descriptor_ref=run+'/expected.json',
+                                      descriptor_digest=sha256(descriptor.read_bytes()).hexdigest())))
+    return entry, settings, descriptor.parent/'status.json'
+
+
 def main(args):
     with TemporaryDirectory() as temp, ThreadPoolExecutor(12) as pool:
-        work = Path(temp)
+        work = Path(temp).resolve()
         ident = str(uuid4())
         credentials(lambda name, data: (work/name).write_bytes(data), ident)
         (work/'client.id').write_text(ident)
         mock = Mock(ident)
+        mock.allow_commands = args.mock_executor
         server = grpc.server(pool)
         for register in (accounts_pb2_grpc.add_AccountQueryServiceServicer_to_server,
                          market_pb2_grpc.add_MarketDataServiceServicer_to_server,
@@ -76,25 +117,29 @@ def main(args):
         try:
             (work/'client.json').write_text(json.dumps(dict(endpoint=f'127.0.0.1:{port}',timeout_ms=5000,
                 ca_file='ca.pem',key_file='client.key',cert_file='client.pem',client_id_file='client.id')))
-            deployment = dict(client='client.json', binding_id='offline-test', source_id='offline',
+            deployment = dict(client=str(work/'client.json'), binding_id='offline-test', source_id='offline',
                 sdk_library=str(args.sdk_library.resolve()), parser_library=str(args.parser_library.resolve()),
                 trader_library=str(args.trader_library.resolve()), stubs=stubs.name,
                 holidays=str(Path(__file__).resolve().parent/'fixtures/native_history/holidays.json'),
                 enable_execution=args.mock_executor)
             if args.dependency_dir:
                 deployment['dependency_dir'] = str(args.dependency_dir.resolve())
-            config = work/'online.local.json'
-            config.write_text(json.dumps(deployment))
+            entry, settings, status = stage_launch(work, deployment, mock.identity)
             log = work/'child.log'
-            with log.open('wb') as out, subprocess.Popen([sys.executable, '-B', str(ROOT/'strategies/strategy_v1_wtpy/run.py'),
-                    '--deployment',str(config)],cwd=work, stdout=out, stderr=subprocess.STDOUT,
-                    env=dict(os.environ,PYTHONIOENCODING='utf8')) as proc:
+            paths = os.pathsep.join(map(str, (ROOT/'src/QmtAdapters', ROOT/'apps/guanheng')))
+            with log.open('wb') as out, subprocess.Popen([sys.executable, '-B', str(entry),
+                    '--settings',str(settings)],cwd=work, stdout=out, stderr=subprocess.STDOUT,
+                    env=dict(os.environ,PYTHONIOENCODING='utf8', PYTHONPATH=paths)) as proc:
                 try:
                     deadline = monotonic()+45
+                    logs = [log]
                     while proc.poll() is None and monotonic()<deadline:
                         logs = list(work.rglob('*.log'))
-                        if (any('Trading channel ready' in f.read_text(errors='replace') for f in logs)
-                                and mock.sets and set.union(*mock.sets)==CODES and len(mock.queries)==16
+                        # 日线按交易时段内的首组完整 Tick 请求，启动验收不依赖当地时钟。
+                        state = json.loads(status.read_bytes()) if status.is_file() else {}
+                        if (state.get('initialization')=='ready' and state.get('runtime_state')=='running'
+                                and any('Trading channel ready' in f.read_text(errors='replace') for f in logs)
+                                and mock.sets and set.union(*mock.sets)==CODES
                                 and (not args.mock_executor or any('exec' in str(f.parent).lower() for f in logs))):
                             break
                         sleep(.1)
@@ -107,7 +152,7 @@ def main(args):
                     proc.wait()
         finally:
             server.stop(0).wait()
-        print('PASS 八 ETF run.py：原版 CTA、真实 Parser/Trader、八证券订阅、日线加载与模拟账户就绪')
+        print('PASS 八 ETF run.py：受管运行、原版 CTA、真实 Parser/Trader、八证券订阅与模拟账户就绪')
 
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)

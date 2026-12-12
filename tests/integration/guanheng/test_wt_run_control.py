@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from guanheng_app.app import create_app
 from guanheng_app.settings import ConsoleSettings
-from guanheng_app import wt_run_control
+from guanheng_app import backtest_jobs
 
 
 def browser(settings):
@@ -34,17 +34,17 @@ def test_interpreter_config(tmp_path, monkeypatch):
     assert ConsoleSettings.load().backtest_python == '/old/env/python'
     path = tmp_path/'guanheng.local.json'
     path.write_text(json.dumps({'backtest_python': sys.executable}), encoding='utf-8-sig')
-    assert wt_run_control.BacktestJobs(ConsoleSettings.load()).python == sys.executable
+    assert backtest_jobs.BacktestJobs(ConsoleSettings.load()).python == sys.executable
 
     alternate = tmp_path/'other.json'
     alternate.write_text('{"backtest_python":""}')
-    monkeypatch.setattr(wt_run_control, 'find_spec', lambda name: None)
-    jobs = wt_run_control.BacktestJobs(ConsoleSettings.load(alternate))
+    monkeypatch.setattr(backtest_jobs, 'find_spec', lambda name: None)
+    jobs = backtest_jobs.BacktestJobs(ConsoleSettings.load(alternate))
     assert jobs.python == sys.executable
     assert '未安装 wtpy' in jobs.availability('dual_thrust_etf')
 
     alternate.write_text('{"backtest_python":"missing/python"}')
-    assert '路径无效' in wt_run_control.BacktestJobs(ConsoleSettings.load(alternate)).availability('hft_if')
+    assert '路径无效' in backtest_jobs.BacktestJobs(ConsoleSettings.load(alternate)).availability('hft_if')
     for invalid in ('', '[]', '{"wrong_key":"private_value"}'):
         alternate.write_text(invalid)
         with pytest.raises(ValueError, match='other.json') as error:
