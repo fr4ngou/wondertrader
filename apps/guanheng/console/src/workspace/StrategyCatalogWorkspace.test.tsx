@@ -3,13 +3,14 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import StrategyCatalogWorkspace from './StrategyCatalogWorkspace'
+import { useLiveStrategyPerformance } from './liveStrategyApi'
 vi.mock('./StrategyDetails',()=>({default:({strategy}:{strategy:{strategy_id:string}})=><p>运行归属：{strategy.strategy_id}</p>}))
 const runtime = vi.hoisted(() => ({ online: false, offline: '' }))
-vi.mock('./liveStrategyApi', () => ({ useLiveStrategyPerformance: (strategy?: {strategy_id:string}) => ({
+vi.mock('./liveStrategyApi', () => ({ useLiveStrategyPerformance: vi.fn((strategy?: {strategy_id:string}) => ({
  data: { state: runtime.online && strategy?.strategy_id === 'resonance-regime-v1' ? 'available' : strategy?.strategy_id === runtime.offline ? 'not_current' : 'waiting',
  reason: '当前WT未发布所选策略身份。',
  current: { is_current: runtime.online && strategy?.strategy_id === 'resonance-regime-v1', key_matches: runtime.online && strategy?.strategy_id === 'resonance-regime-v1', scope_id: 'synthetic' }, coverage: {history_scope_id:'synthetic'} },
- isError: false, isPending: false, refetch: vi.fn() }) }))
+ isError: false, isPending: false, refetch: vi.fn() })) }))
 vi.mock('./StrategyTargetHistory', () => ({ default: ({ strategy }: { strategy: { strategy_id: string } }) => <p>目标归属：{strategy.strategy_id}</p> }))
 vi.mock('./LiveStrategyPerformance', () => ({ default: () => <p>实际线上观察图表</p> }))
 const clients:QueryClient[]=[]
@@ -99,4 +100,21 @@ test('精确当前线上策略默认展示运行与持仓，仍可打开线上�
  fireEvent.change(screen.getByLabelText('选择策略'),{target:{value:'other'}})
  expect(screen.queryByText('线上运行 · 已核验')).toBeNull()
  expect(await screen.findByText('运行归属：other')).toBeVisible()
+})
+
+test('没有版本的原生回测保留报告入口，跳过线上观察和目标记录请求', async () => {
+  stubCatalog({ ...catalog, strategies: [] })
+  const client = new QueryClient()
+  clients.push(client)
+  client.setQueryData(['native-backtest-archive-summaries'], {
+    ...emptyArchive, runs: [{ summary: { strategy: { id: 'dual_thrust_etf', version: '未记录' } } }],
+  })
+  render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/strategies?view=targets']}>
+    <StrategyCatalogWorkspace />
+  </MemoryRouter></QueryClientProvider>)
+  expect(await screen.findByRole('region', {name:'仅有回测记录'})).toBeVisible()
+  expect(useLiveStrategyPerformance).toHaveBeenLastCalledWith(undefined)
+  expect(screen.queryByText(/目标归属/)).toBeNull()
+  expect(screen.getByRole('link', { name: '查看该策略回测 →' })).toHaveAttribute('href',
+    '/backtests?strategy=' + encodeURIComponent('dual_thrust_etf@未记录'))
 })

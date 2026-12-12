@@ -15,7 +15,10 @@ export default function StrategyCatalogWorkspace() {
   const selection = useStrategySelection(archive.data?.runs)
   const [params, setParams] = useSearchParams()
   const selected = selection.selected
-  const live = useLiveStrategyPerformance(selected)
+  // 原生回测可能只有目录名，缺失的版本无法匹配线上策略。
+  const archiveOnly = selected?.historyOnly && ![selected.strategy_id, selected.strategy_version]
+    .every(value => value && /^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$/.test(value))
+  const live = useLiveStrategyPerformance(archiveOnly ? undefined : selected)
   const online = !!live.data?.current.is_current && !live.isError
   const hasObservation = live.data?.state === 'available' && live.data.current.key_matches
   const selectedView = params.get('view') ?? 'runtime'
@@ -37,7 +40,9 @@ export default function StrategyCatalogWorkspace() {
       </div>
     </header>
     {archive.isError ? <p role="status">历史版本目录暂不可用。<button onClick={() => void archive.refetch()}>重读历史版本</button></p> : null}
-    {selected ? <>
+    {archiveOnly ? <StrategyObservationStatus title="仅有回测记录"
+      message="这份回测没有可匹配的线上策略标识和版本。可通过「查看该策略回测」查看资金和成交。" />
+      : selected ? <>
       <div className="strategy-selected"><h2>{selected.display_name}</h2><span>{selected.strategy_version === null ? '版本未提供' : `版本 ${selected.strategy_version}`} </span>
         {online ? <span className="strategy-live-badge" role="status">线上运行 · 已核验</span>
           : <span className="strategy-offline-badge" role="status">{offlineLabel}</span>}

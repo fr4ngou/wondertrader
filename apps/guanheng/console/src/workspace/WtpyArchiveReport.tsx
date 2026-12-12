@@ -55,6 +55,7 @@ export default function WtpyArchiveReport({ entry, mainSelector, comparison }: {
     {first.isError ? <p role="alert">原生资金与成交读取失败。<button onClick={() => void first.refetch()}>重新读取报告</button></p> : null}
     {report && chart && day ? <>
       <div className="bt-report-meta">{report.schema === 'guanheng.wtpy-backtest-view.v2' ? report.display_name : report.strategy.id} · {report.strategy.version} · 行情来源：{report.schema === 'guanheng.wtpy-backtest-view.v2' ? originLabels[report.provenance.kind] : '未记录'}</div>
+      {report.strategy.id === 'dual_thrust_etf' && <p className="bt-muted">随附的 Dual Thrust 样本使用演示价格和 10,000 倍合约乘数。下方盈亏按 WT 原始结果显示，与仿真账户资金无关。</p>}
       {comparison && right.isPending && <p role="status">正在读取对比报告…</p>}
       {comparison && right.isError && <p role="alert">对比报告读取失败。<button onClick={() => void right.refetch()}>重新读取对比报告</button></p>}
       <WtpyRunContext entry={entry} report={report} comparison={comparison && right.data ? { entry: comparison, report: right.data } : undefined} />

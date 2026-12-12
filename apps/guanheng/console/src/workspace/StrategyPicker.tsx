@@ -94,7 +94,7 @@ export function StrategyPicker({ selection, archivePending = false }: {
     </select></label>
     <label>选择版本<select value={selected ? strategyKey(selected) : ''} disabled={!group} onChange={event => selectVersion(event.target.value)}>
       {!group ? <option value="">请先选择策略</option> : null}
-      {group?.versions.map(item => <option key={strategyKey(item)} value={strategyKey(item)}>{item.strategy_version === null ? '版本未提供' : `v${item.strategy_version}`}{item.catalog_status === 'registered' ? ' · 已登记' : item.historyOnly ? ' · 历史' : ''}</option>)}
+      {group?.versions.map(item => <option key={strategyKey(item)} value={strategyKey(item)}>{(item.strategy_version === null || item.strategy_version === '未记录') ? '版本未提供' : `v${item.strategy_version}`}{item.catalog_status === 'registered' ? ' · 已登记' : item.historyOnly ? ' · 历史' : ''}</option>)}
     </select></label>
     {query.isError ? <div role="alert">策略目录读取失败。<button onClick={() => void query.refetch()}>重新读取策略</button></div> : null}
     {query.isSuccess && !groups.size && !archivePending ? <p role="status">当前没有登记策略。</p>
