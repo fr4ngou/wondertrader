@@ -101,6 +101,10 @@ async function exit(action) {
   if (['resumed', 'completed'].includes(result.state)) {
     feedback(summary[result.state]);
     $('exit-dialog').close();
+    if (result.state === 'completed' && closeManager) {
+      document.body.textContent = '观衡服务管理器已退出，可以关闭此窗口。';
+      window.close();
+    }
   }
 }
 

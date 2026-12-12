@@ -169,6 +169,24 @@ def _proxy_loader(sdk, code, period, target, start, cutoff):
 
 def configure_backtest(engine, manifest, values, args, output, stack):
     cfg = market_config(manifest, 'backtest', values)
+    loader = _configure_replay(engine, manifest, values, args, output, stack, cfg)
+    # sample_csv 是 WT 的回放模式，随包的 HFT 逐笔样本实际为 DSB。
+    # 混合模式只走一条历史读取通道，须记录检查本地覆盖后的选择。
+    if cfg['mode'] == 'sample_csv':
+        source = 'sample_tick_dsb' if manifest['engine'] == 'hft' else 'sample_csv'
+    else:
+        source = 'qmt_proxy' if loader is not None else 'wt_local'
+    replay = dict(source=source)
+    if args.start:
+        replay.update(start=int(args.start.strftime('%Y%m%d0930')), end=int(args.end.strftime('%Y%m%d1500')))
+        engine.configBacktest(replay['start'], replay['end'])
+    if values is not None:
+        settings = dict(values, replay=replay)
+        (output/'run-settings.json').write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding='utf8')
+    return loader
+
+
+def _configure_replay(engine, manifest, values, args, output, stack, cfg):
     mode = cfg['mode']
     if mode == 'sample_csv':
         engine.init('../common', 'configbt.yaml')

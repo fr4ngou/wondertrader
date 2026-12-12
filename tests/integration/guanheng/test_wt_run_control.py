@@ -112,7 +112,7 @@ with backtest_run('dual_thrust_etf') as run:
         assert reopened.get(url).json()==job
 
 
-@pytest.mark.parametrize('strategy,start,end',[('dual_thrust_etf','2019-01-03','2019-01-04'),
+@pytest.mark.parametrize('strategy,start,end',[('dual_thrust_etf','2019-01-02','2019-01-08'),
                                              ('hft_if','2021-01-04','2021-01-04')])
 def test_installed_native_engine_through_web(tmp_path, strategy, start, end):
     interpreter=os.environ.get('WTPY_TEST_PYTHON')
@@ -121,7 +121,10 @@ def test_installed_native_engine_through_web(tmp_path, strategy, start, end):
     settings = ConsoleSettings(backtest_archive_root=str(tmp_path),backtest_python=interpreter)
     with browser(settings) as client:
         url='/v1/ui/backtest-jobs/'+str(uuid4())
-        assert client.put(url,json=dict(strategy=strategy,start=start,end=end)).status_code==200
+        choice, = [item for item in client.get('/v1/ui/backtest-jobs').json() if item['id'] == strategy]
+        assert choice['market_data'] == {'mode': 'sample_csv'}
+        assert choice['strategy_version'] == 'v1'
+        assert client.put(url,json=dict(strategy=strategy, strategy_version='v1', start=start,end=end)).status_code==200
         job=wait_report(client,url)
         assert job['state']=='completed'
         entry,=client.get('/v1/ui/backtest/archive-summaries').json()['runs']
@@ -130,3 +133,14 @@ def test_installed_native_engine_through_web(tmp_path, strategy, start, end):
                           params={'receipt_sha256':entry['receipt_sha256']}).json()
         days=[r['date'] for r in report['funds']]
         assert days[0]==start.replace('-','') and days[-1]==end.replace('-','')
+        assert report['strategy'] == entry['summary']['strategy'] == dict(id=strategy, version='v1')
+        assert report['initial_capital_cny'] is None
+        assert report['configuration']['start'] == int(days[0]+'0930')
+        assert report['configuration']['end'] == int(days[-1]+'1500')
+        assert report['provenance']['parameters'] == {k: f['default'] for k, f in choice['parameters'].items()}
+        if strategy == 'dual_thrust_etf':
+            assert report['native_engine'] == 'CTA' and len(days) == 5 and report['trades']['total'] == 80
+            assert (report['provenance']['kind'], report['source']) == ('local_csv', 'WT 示例 CSV')
+        else:
+            assert report['native_engine'] == 'HFT'
+            assert (report['provenance']['kind'], report['source']) == ('local_archive', 'WT 示例逐笔 DSB')

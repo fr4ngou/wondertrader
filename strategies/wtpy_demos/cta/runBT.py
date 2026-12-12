@@ -34,14 +34,10 @@ if __name__ == "__main__":
     manifest = json.loads(Path('strategy.json').read_bytes())
     strategy = create_strategy(values)
     with backtest_run(strategy.name()) as run, ExitStack() as stack:
-        if values is not None:
-            (run/"run-settings.json").write_text(json.dumps(values, ensure_ascii=False, indent=2), encoding="utf-8")
         engine = WtBtEngine(EngineType.ET_CTA, logCfg="../common/logcfgbt.yaml",
                             outDir=str(run))
         stack.callback(engine.release_backtest)
         loader = configure_backtest(engine, manifest, values, args, run, stack)
-        if args.start:
-            engine.configBacktest(int(args.start.strftime('%Y%m%d0930')), int(args.end.strftime('%Y%m%d1500')))
         slippage = (values or {}).get("slippage", {})
         engine.set_cta_strategy(strategy, slippage=slippage.get("value", 0),
                                 isRatioSlp=slippage.get("unit") == "bps")

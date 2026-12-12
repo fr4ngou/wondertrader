@@ -162,8 +162,9 @@ class WtEngine:
     def run_backtest(self):
         result = Path(self.kw['outDir'])/self.strategy.name()
         result.mkdir()
-        (result/'trades.csv').write_text('code,time,direct,action,price,qty,fee,usertag\\n')
-        (result/'funds.csv').write_text('date,closeprofit,positionprofit,dynbalance,fee\\n20210104,0,0,0,0\\n')
+        fields = 'tag,fee,barno' if self.strategy.name() == 'dual_thrust_etf' else 'fee,usertag'
+        (result/'trades.csv').write_text('code,time,direct,action,price,qty,'+fields+'\\n')
+        (result/'funds.csv').write_text(f'date,closeprofit,positionprofit,dynbalance,fee\\n{self.dates[0]//10000},0,0,0,0\\n')
     def release_backtest(self): pass
 WtBtEngine = WtEngine
 """)
@@ -220,19 +221,42 @@ def test_defaults_custom_entry_and_effective_parameters(deployment, tmp_path, mo
     (folder/spec[mode]['entry']).rename(folder/custom)
     spec[mode]['entry'] = custom
     default_entry = spec[other].pop('entry')
+    spec['backtest']['market_data']['storage_root'] = 'private-directory'
     file.write_text(json.dumps(spec))
     choices = {c['id']:c for c in client.get('/v1/ui/backtest-jobs').json()}
     assert choices[key]['entry'] == (custom if mode == 'backtest' else default_entry)
     assert choices[key]['parameters'][param]['type'] == 'integer'
+    assert choices[key]['market_data'] == {'mode': 'sample_csv'}
     options = dict(strategy=key, instruments=['TEST.CODE'], benchmarks=['REF1','REF2'], parameters={param:value})
     backtest = dict(options,start=spec['backtest']['start'],end=spec['backtest']['end'])
     if engine == 'cta':
         backtest['slippage'] = {'value':3,'unit':'bps'}
     url = '/v1/ui/backtest-jobs/' + str(uuid4())
     assert client.put(url,json=backtest).status_code == 200
-    eventually(client, url, 'completed')
+    job = eventually(client, url, 'completed')
     archive, = (tmp_path/'archive'/key).glob('*/run-settings.json')
-    assert json.loads(archive.read_bytes())['parameters'][param] == value
+    saved = json.loads(archive.read_bytes())
+    assert saved['parameters'][param] == value
+    entry, = client.get('/v1/ui/backtest/archive-summaries').json()['runs']
+    assert entry['run_id'] == job['run_id']
+    report_url = '/v1/ui/backtest/archive/'+job['run_id']+'/wtpy'
+    query = dict(receipt_sha256=entry['receipt_sha256'])
+    report = client.get(report_url, params=query).json()
+    assert report['strategy'] == entry['summary']['strategy'] == dict(id=key, version='v1')
+    assert report['native_engine'] == engine.upper()
+    assert report['provenance']['parameters'] == saved['parameters']
+    assert report['provenance']['kind'] == ('local_csv' if engine == 'cta' else 'local_archive')
+    assert report['source'] == ('WT 示例 CSV' if engine == 'cta' else 'WT 示例逐笔 DSB')
+    assert 'private-directory' not in json.dumps(report)
+    # 旧设置可恢复版本与参数，未发布的来源保持未知。设置原件变化须令旧分页摘要失效。
+    del saved['replay']
+    saved['strategy_version'] = 'v0'
+    archive.write_text(json.dumps(saved))
+    assert client.get(report_url, params=query).status_code == 409
+    legacy, = client.get('/v1/ui/backtest/archive-summaries').json()['runs']
+    old = client.get(report_url, params=dict(receipt_sha256=legacy['receipt_sha256'])).json()
+    assert old['strategy']['version'] == 'v0' and old['provenance']['parameters'][param] == value
+    assert old['source'] == '未记录' and old['provenance']['kind'] == 'unspecified'
     capture = tmp_path/'capture.json'
     def check_capture(edited, code="TEST.CODE"):
         seen = json.loads(capture.read_bytes())

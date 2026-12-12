@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { afterEach, expect, test, vi } from 'vitest'
@@ -38,11 +38,53 @@ test('新建回测继承已选版本，确认前只预览，完成后打开回�
   fireEvent.change(screen.getByLabelText('间隔'), { target: { value: '12' } })
   fireEvent.click(screen.getByRole('button', { name: '预览回测参数' }))
   expect(screen.getByRole('heading', { name: '确认回测参数' })).toBeVisible()
+  const confirmation = within(screen.getByRole('region', { name: '回测参数预览' }))
+  expect(confirmation.getByText('间隔')).toBeVisible()
+  expect(confirmation.queryByText('行情来源')).toBeNull()
   expect(submit).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: '确认运行回测' }))
   await waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith({ strategy: 'hft_if', strategy_version: '1.0',
     start: '2021-01-04', end: '2021-01-04', instruments: ['CFFEX.IF.HOT'], benchmarks: [], parameters: { freq: 12 } }))
   expect(await screen.findByText('?run=' + 'a'.repeat(32))).toBeVisible()
+  cache.clear()
+})
+
+test('回测预览按清单展示行情和参数，修改滑点后提交原生单位和原始参数', async () => {
+  const submit = vi.fn()
+  const strategy = { ...hft, strategy_id: 'dual_thrust_etf', display_name: 'ETF 示例' }
+  const cta = { ...runner, id: strategy.strategy_id, engine: 'cta', market_data: { mode: 'sample_csv' }, instruments: ['SSE.ETF.510300'],
+    parameters: {
+      period: { label: 'K 线周期', type: 'string', default: 'm5' },
+      barCnt: { label: '每次读取 K 线数', type: 'integer', default: 50 },
+      days: { label: '突破计算窗口（根）', type: 'integer', default: 30 },
+      isForStk: { label: '股票交易模式', type: 'boolean', default: true, editable: false },
+    } }
+  vi.stubGlobal('fetch', vi.fn(async (path, options) => {
+    if (path.endsWith('/backtest-jobs')) return Response.json([cta])
+    if (options.method === 'PUT') submit(JSON.parse(options.body))
+    return Response.json({ state: 'running' })
+  }))
+  const research = { strategy: 'dual_thrust_etf@1.0', report: 'old', start: runner.start, end: runner.end,
+    values: { period: 'm5', barCnt: 50, days: 30, isForStk: false } }
+  const cache = show(<BacktestLauncher selectedStrategy={strategy} research={research} />)
+  await screen.findByLabelText('K 线周期')
+  fireEvent.click(screen.getByRole('button', { name: '预览回测参数' }))
+  const confirmation = screen.getByRole('region', { name: '回测参数预览' })
+  for (const text of ['行情来源', '本地示例行情', '0 跳', 'K 线周期', '5 分钟', '每次读取 K 线数', '50 根', '突破计算窗口（根）', '30', '股票交易模式', '是']) {
+    expect(within(confirmation).getAllByText(text)[0]).toBeVisible()
+  }
+  expect(confirmation).not.toHaveTextContent(/period|barCnt|days|isForStk|true|false|ticks|[{}]/)
+  fireEvent.click(within(confirmation).getByText('与报告参数比较'))
+  expect(within(confirmation).getByText('报告 否 → 本次 是')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: '返回修改' }))
+  fireEvent.change(screen.getByLabelText('模拟滑点'), { target: { value: '3' } })
+  fireEvent.change(screen.getByLabelText('滑点单位'), { target: { value: 'bps' } })
+  fireEvent.click(screen.getByRole('button', { name: '预览回测参数' }))
+  expect(screen.getByText('万分之 3')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: '确认运行回测' }))
+  await waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith({ strategy: cta.id, strategy_version: '1.0',
+    start: runner.start, end: runner.end, instruments: cta.instruments, benchmarks: [], slippage: { value: 3, unit: 'bps' },
+    parameters: { period: 'm5', barCnt: 50, days: 30, isForStk: true } }))
   cache.clear()
 })
 

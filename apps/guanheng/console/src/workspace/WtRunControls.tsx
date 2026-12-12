@@ -105,7 +105,7 @@ async function request<T>(path: string, method = 'GET', body?: unknown, signal?:
   return result
 }
 
-function allowedChoice(choices: Choice[] | undefined, selected?: SelectedStrategy) {
+function allowedChoice<T extends Choice>(choices: T[] | undefined, selected?: SelectedStrategy) {
   if (!selected || selected.historyOnly) return undefined
   return Array.isArray(choices) ? choices.find(item => item.id === selected.strategy_id
     && (item.strategy_version ?? null) === selected.strategy_version) : undefined
@@ -121,13 +121,47 @@ function taskIsTerminal(state?: JobState) {
   return state === 'completed' || state === 'failed' || state === 'cancelled'
 }
 
+const backtestSources = {
+  sample_csv: '本地示例行情', wt_local: 'WT 本地行情', wt_local_with_qmt: 'WT 本地行情（QMT 补齐）', qmt_proxy: 'QMT 代理',
+}
+type BacktestChoice = Choice & { market_data?: { mode: keyof typeof backtestSources } }
+type BacktestPreview = {
+  key: string; strategy: string; item: BacktestChoice
+  body: {
+    strategy: string; strategy_version?: string; start: string; end: string
+    instruments?: string[]; benchmarks?: string[]; parameters?: Record<string, unknown>
+    slippage?: { value: number; unit: FormDataEntryValue | null }
+  }
+}
+
+function backtestValue(key: string, value: unknown) {
+  if (value == null) return '未记录'
+  if (typeof value === 'boolean') return value ? '是' : '否'
+  if (key === 'period' && typeof value === 'string') {
+    const match = /^([md])(\d+)$/.exec(value)
+    if (match) return `${match[2]} ${match[1] === 'm' ? '分钟' : '天'}`
+  }
+  if (key === 'barCnt' && typeof value === 'number') return `${value} 根`
+  return String(value)
+}
+
+function BacktestParameters({ preview, research }: { preview: BacktestPreview; research?: ResearchParameters }) {
+  const { item, body } = preview
+  const fields = Object.entries(body.parameters ?? {}).filter(([key, value]) => !research || value !== research.values[key])
+  if (!fields.length) return research ? <p>参数与报告一致。</p> : null
+  return <dl className="run-summary-values">{fields.map(([key, value]) => <div key={key}>
+    <dt>{item.parameters?.[key]?.label ?? key}</dt>
+    <dd>{research ? `报告 ${backtestValue(key, research.values[key])} → 本次 ` : ''}{backtestValue(key, value)}</dd>
+  </div>)}</dl>
+}
+
 export function BacktestLauncher({ selectedStrategy, research }: { selectedStrategy?: SelectedStrategy; research?: ResearchParameters }) {
   const [params, setParams] = useSearchParams()
   const job = params.get('job')
   const { permissions } = useWorkspaceAccess()
   const [form, setForm] = useState(Boolean(research))
   const [filter, setFilter] = useState('')
-  const [preview, setPreview] = useState<{ key: string; strategy: string; body: Record<string, unknown> }>()
+  const [preview, setPreview] = useState<BacktestPreview>()
   const [cancel, setCancel] = useState<string>()
   const [sending, setSending] = useState(false)
   const busy = useRef(false)
@@ -136,7 +170,7 @@ export function BacktestLauncher({ selectedStrategy, research }: { selectedStrat
   const [error, setError] = useState('')
   const client = useQueryClient()
   const allowed = permissions?.backtest.enabled !== false
-  const choices = useQuery({ queryKey: ['backtest-runners'], queryFn: ({ signal }) => request<Choice[]>('backtest-jobs', 'GET', undefined, signal),
+  const choices = useQuery({ queryKey: ['backtest-runners'], queryFn: ({ signal }) => request<BacktestChoice[]>('backtest-jobs', 'GET', undefined, signal),
     enabled: form && allowed, retry: false })
   const status = useQuery({ queryKey: ['backtest-job', job], enabled: Boolean(job),
     queryFn: ({ signal }) => request<Job>('backtest-jobs/' + encodeURIComponent(job!), 'GET', undefined, signal), retry: false,
@@ -161,6 +195,8 @@ export function BacktestLauncher({ selectedStrategy, research }: { selectedStrat
   const selectionKey = selectedStrategy && strategyKey(selectedStrategy)
   const reused = research?.strategy === selectionKey ? research : undefined
   const visiblePreview = preview?.strategy === selectionKey ? preview : undefined
+  const marketMode = visiblePreview?.item.market_data?.mode
+  const slippage = visiblePreview?.body.slippage
   const selected = allowedChoice(choices.data, selectedStrategy)
   function openJob(key?: string) {
     if (!visible.current) return
@@ -173,7 +209,7 @@ export function BacktestLauncher({ selectedStrategy, research }: { selectedStrat
     const start = String(data.get('start')), end = String(data.get('end'))
     if (end < start) { setError('结束日期早于开始日期'); return }
     setError('')
-    setPreview({ key: crypto.randomUUID(), strategy: selectionKey,
+    setPreview({ key: crypto.randomUUID(), strategy: selectionKey, item: selected,
       body: { strategy: selected.id, strategy_version: selected.strategy_version ?? undefined, start, end, ...formOptions(selected, data) } })
   }
   function setWorking(next: boolean) { busy.current = next; setSending(next) }
@@ -231,13 +267,14 @@ export function BacktestLauncher({ selectedStrategy, research }: { selectedStrat
     {visiblePreview ? <section className="surface-card run-summary" aria-label="回测参数预览">
       <h2>确认回测参数</h2><p>{selectedStrategy?.display_name} · {selectedStrategy?.strategy_version ?? '版本未提供'}</p>
       <ParameterList values={{ 开始日期: visiblePreview.body.start, 结束日期: visiblePreview.body.end,
-        ...(selected?.entry ? { 启动脚本: selected.entry } : {}),
-        ...(visiblePreview.body.instruments ? { 交易标的: (visiblePreview.body.instruments as string[]).join('、') } : {}),
-        ...(visiblePreview.body.benchmarks ? { 业绩基准: (visiblePreview.body.benchmarks as string[]).join('、') || '无' } : {}),
-        ...(visiblePreview.body.slippage ? { 模拟滑点: visiblePreview.body.slippage } : {}),
-        ...(visiblePreview.body.parameters as Record<string, unknown>),
+        ...(visiblePreview.item.entry ? { 启动脚本: visiblePreview.item.entry } : {}),
+        ...(marketMode && Object.hasOwn(backtestSources, marketMode) ? { 行情来源: backtestSources[marketMode] } : {}),
+        ...(visiblePreview.body.instruments ? { 交易标的: visiblePreview.body.instruments.join('、') } : {}),
+        ...(visiblePreview.body.benchmarks ? { 业绩基准: visiblePreview.body.benchmarks.join('、') || '无' } : {}),
+        ...(slippage ? { 模拟滑点: slippage.unit === 'bps' ? `万分之 ${slippage.value}` : `${slippage.value} 跳` } : {}),
       }} />
-      {reused ? <details><summary>与报告参数比较</summary><ParameterList values={researchDifferences(reused, visiblePreview.body.parameters)} /></details> : null}
+      <BacktestParameters preview={visiblePreview} />
+      {reused ? <details><summary>与报告参数比较</summary><BacktestParameters preview={visiblePreview} research={reused} /></details> : null}
       <div className="run-actions"><button onClick={() => void launch()} disabled={sending || !allowed}>确认运行回测</button>
         <button onClick={() => setPreview(undefined)} disabled={sending}>返回修改</button></div>
     </section> : null}
@@ -276,12 +313,6 @@ function keepOperation(key?: string) {
   catch { /* 当前页面仍可按原操作编号核对。 */ }
 }
 const operationStates = { accepted: '已接收', running: '执行中', succeeded: '已核实完成', failed: '失败', unknown: '待核实' } as const
-
-function researchDifferences(research: ResearchParameters, parameters: unknown) {
-  if (!parameters || typeof parameters !== 'object') return {}
-  return Object.fromEntries(Object.entries(parameters).filter(([key, value]) => value !== research.values[key]).map(([key, value]) =>
-    [key, `报告 ${String(research.values[key] ?? '未记录')} → 本次 ${String(value)}`]))
-}
 
 export function GroupControl({ group, currentRun, selectedStrategy, refresh }: {
   group?: string; currentRun?: CurrentRun | null; selectedStrategy?: SelectedStrategy; refresh: () => void

@@ -1,6 +1,6 @@
 """回测成功后发布整份运行目录。原生 CSV 只写一次。"""
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -20,7 +20,7 @@ def _write_record(path, contents):
 def backtest_run(strategy):
     """独占创建本次目录；完成前保留运行标志，避免展示半份结果。"""
     root = os.environ.get("GUANHENG_BACKTEST_ARCHIVE_ROOT") or Path(__file__).resolve().parents[1]/"build/backtests"
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d-%H%M%S-%f")
     if not strategy or strategy in (".", "..") or Path(strategy).name != strategy:
         raise ValueError("策略名须为单个目录名")
     root = Path(root).resolve()

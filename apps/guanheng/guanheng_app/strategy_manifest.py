@@ -65,11 +65,16 @@ class Manifest:
         self.settings(RunOptions())
 
     def describe(self):
+        section = self.data[self.mode]
+        public = {key: section[key] for key in ('start', 'end') if key in section}
+        market = section.get('market_data')
+        if self.mode == 'backtest' and isinstance(market, dict) and market.get('mode') in (
+                'sample_csv', 'wt_local', 'wt_local_with_qmt', 'qmt_proxy'):
+            public['market_data'] = {'mode': market['mode']}
         return dict(id=self.data['id'], name=self.data['name'], engine=self.data['engine'],
                     entry=self.entry.as_posix(), instruments=self.instruments,
                     fixed_instruments=self.data.get('fixed_instruments', False),
-                    benchmarks=self.data['benchmarks'], parameters=self.fields,
-                    **{k: v for k, v in self.data[self.mode].items() if k in ('start', 'end')})
+                    benchmarks=self.data['benchmarks'], parameters=self.fields, **public)
 
     def settings(self, overrides):
         instruments = self.instruments if overrides.instruments is None else overrides.instruments

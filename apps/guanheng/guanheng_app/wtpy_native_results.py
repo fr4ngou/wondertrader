@@ -29,6 +29,39 @@ def _started_at(name):
 HFT_TRADES = ('code', 'time', 'direct', 'action', 'price', 'qty', 'fee', 'usertag')
 HFT_SIGNALS = ('time', 'action', 'position', 'price')
 HFT_CLOSES = archive.DATASETS['closes'][1][:-2]
+DEMO_ENGINES = {'dual_thrust_etf': 'CTA', 'hft_if': 'HFT'}
+DEMO_SOURCES = {
+    'sample_csv': ('local_csv', 'WT 示例 CSV'),
+    'sample_tick_dsb': ('local_archive', 'WT 示例逐笔 DSB'),
+    'wt_local': ('local_archive', 'WT 本地 DSB'),
+    'qmt_proxy': ('qmt_terminal', 'qmt_proxy'),
+}
+
+
+def _demo_metadata(settings, strategy, engine):
+    """仅公开本次运行记录的字段，旧归档不从当前安装的清单补版本或来源。"""
+    if (not isinstance(settings, dict) or settings.get('strategy', strategy) != strategy
+            or DEMO_ENGINES[strategy] != engine or not isinstance(settings.get('parameters'), dict)):
+        raise ValueError('示例回测设置与 WT 原件不符')
+    meta = dict(parameters=settings['parameters'])
+    if 'strategy_version' in settings:
+        if not archive._readable(settings['strategy_version']):
+            raise ValueError('示例回测版本无效')
+        meta['strategy_version'] = settings['strategy_version']
+    if 'replay' in settings:
+        replay = settings['replay']
+        if not isinstance(replay, dict) or replay.get('source') not in DEMO_SOURCES:
+            raise ValueError('示例回测读取通道无效')
+        meta['kind'], meta['source'] = DEMO_SOURCES[replay['source']]
+        if 'start' in replay or 'end' in replay:
+            for key in ('start', 'end'):
+                if type(replay.get(key)) is not int:
+                    raise ValueError('示例回测时间无效')
+                archive._stamp(str(replay[key]), '%Y%m%d%H%M')
+                meta[key] = replay[key]
+            if meta['end'] <= meta['start']:
+                raise ValueError('示例回测时间范围无效')
+    return meta
 
 
 def _directories(parent):
@@ -180,7 +213,9 @@ def read(root, directory, run_id, check, *, dataset=None, offset=0, limit=0, sum
         run = directory.parent
         if run.name == 'outputs_bt':
             run = run.parent
-    if strategy_name == 'resonance_v1' and run.is_relative_to(root.resolve()):
+    if strategy_name in DEMO_ENGINES and run.is_relative_to(root.resolve()) and (run/'run-settings.json').is_file():
+        meta = _demo_metadata(supplementary(run, 'run-settings.json'), strategy_name, engine)
+    elif strategy_name == 'resonance_v1' and run.is_relative_to(root.resolve()):
         if (run/'result.json').is_file():
             meta = supplementary(run, 'result.json')
             if not isinstance(meta, dict) or meta.get('strategy_id') != 'resonance-regime-v1':
@@ -203,7 +238,7 @@ def read(root, directory, run_id, check, *, dataset=None, offset=0, limit=0, sum
     navs = [(capital or 0)+_fraction(row['dynbalance']) for row in funds]
     strategy = dict(id=meta.get('strategy_id', strategy_name), version=meta.get('strategy_version','未记录'))
     start, end = meta.get('start', int(min(funds[0]['date'], first_trade or funds[0]['date'])+'0000')), meta.get('end', int(max(funds[-1]['date'], last_trade or funds[-1]['date'])+'2359'))
-    label = ('八 ETF 共振' if meta else strategy_name) + ' · ' + engine
+    label = ('八 ETF 共振' if strategy_name == 'resonance_v1' and meta else strategy_name) + ' · ' + engine
     config = dict(label=label, name=strategy_name, start=start, end=end, max_seconds=None, session_sha256=digest)
     item = dict(run_id=run_id, scope=archive.SCOPE, owner_id=None, request_id=None, receipt_sha256=digest,
                 report_sha256=digest, record_count=len(funds), configuration=config, started_at_local=_started_at(run.name))
@@ -215,7 +250,7 @@ def read(root, directory, run_id, check, *, dataset=None, offset=0, limit=0, sum
                   points=[[r['date'],_money(n)] for r,n in zip(funds,navs)], funds=funds,
                   trades=dict(total=total, offset=offset, items=trades), datasets=sizes,
                   configuration=dict(start=start,end=end,porter_sha256=meta.get('porter_sha256')),
-                  provenance=dict(kind='unspecified', adjustment=meta.get('adjustment','未记录'),
+                  provenance=dict(kind=meta.get('kind','unspecified'), adjustment=meta.get('adjustment','未记录'),
                       snapshot_sha256=meta.get('market_sha256'), parameters=meta.get('parameters',{}),
                       **{k:meta.get(k) for k in ('history_start','history_end','fees_sha256')}))
     page = dict(run_id=run_id, receipt_sha256=digest, dataset=dataset, total=sizes.get(dataset), offset=offset, items=selected)

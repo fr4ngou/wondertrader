@@ -1,7 +1,6 @@
 """Start the real managed ASGI server with no trading or QMT connection."""
 import socket
 from http.client import HTTPConnection
-import subprocess
 import sys
 from pathlib import Path
 from time import monotonic, sleep
@@ -28,13 +27,15 @@ def test_web_service_drain_roundtrip(tmp_path):
     store.publish(config, version)
     manager = Manager(store, private_root(store.root, True))
     manager.port = config['manager_port']
-    version, cmd, cwd, env = manager.spec('web')
+    version, _ = store.current()
     settings = store.config / str(version) / 'guanheng.local.json'
     write(settings, read(settings) | dict(backtest_archive_root=str(tmp_path / 'archive')))
     token = manager.web_token
-    log = tmp_path/'web.log'
-    with log.open('wb') as stream:
-        web = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=stream, stderr=stream)
+    log = store.root / 'logs/web.log'
+    manager.guardian.start('web')
+    manager.guardian.tick('web')
+    web = manager.guardian.units['web'].process
+    assert web is not None, manager.guardian.snapshot()
     try:
         end = monotonic() + 12
         while True:
@@ -65,6 +66,11 @@ def test_web_service_drain_roundtrip(tmp_path):
         assert loopback_http(port, 'DELETE', '/internal/drain/'+key, token)['active_drain_id'] is None
         catalog = loopback_http(port, 'GET', '/v1/ui/strategy-catalog')
         assert {row['strategy_id'] for row in catalog['strategies']} >= {'resonance_v1','dual_thrust_etf','hft_if'}
+        assert manager.exit('prepare')['state'] == 'prepared'
+        assert manager.exit('continue')['state'] == 'completed', log.read_text(errors='replace')
+        assert web.poll() is not None
+        with pytest.raises(OSError):
+            loopback_http(port, 'GET', '/health', timeout=1)
     finally:
-        web.terminate()
-        web.wait(timeout=10)
+        if web.poll() is None:
+            manager.guardian.stop('web', timeout=5)

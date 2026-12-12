@@ -251,11 +251,13 @@ class Guardian:
                 marker = Path(work) / 'work/quote-factory/quotefactory.stop'
                 if marker.parent.is_dir():
                     marker.touch()
+            signal_failed = False
             try:
                 self._signal(pid, birth)
             except (OSError, subprocess.SubprocessError):
-                unit.state, unit.reason = 'stop_timeout', '无法发送优雅停止信号'
-                return False
+                # Windows 控制台广播也可能使发送工具非零退出。以目标的
+                # PID 与创建时间核验结果为准，允许服务完成自己的清理。
+                signal_failed = True
         deadline = monotonic() + timeout
         while monotonic() < deadline:
             with self.lock:
@@ -267,7 +269,8 @@ class Guardian:
                     return True
             self.stop_event.wait(.2)
         with self.lock:
-            unit.state, unit.reason = 'stop_timeout', '等待进程退出超时'
+            unit.state = 'stop_timeout'
+            unit.reason = '停止信号未确认，进程仍在运行' if signal_failed else '等待进程退出超时'
         return False
 
     @staticmethod

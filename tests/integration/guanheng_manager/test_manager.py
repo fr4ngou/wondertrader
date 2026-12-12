@@ -108,6 +108,37 @@ def test_ticket_origin_controllers_and_resumable_exit(running):
     assert not any(row['pid'] for row in app.guardian.snapshot().values())
 
 
+def test_stop_rechecks_target_after_signal_helper_error(running, monkeypatch):
+    app, _ = running
+    signal = app.guardian._signal
+
+    def sent_but_failed(pid, birth):
+        signal(pid, birth)
+        raise OSError('signal helper exited')
+
+    monkeypatch.setattr(app.guardian, '_signal', sent_but_failed)
+    assert app.guardian.stop('web', timeout=5)
+
+
+def test_resume_after_web_exit_still_checks_wt(running, monkeypatch):
+    app, _ = running
+    assert app.exit('prepare', close=False)['state'] == 'prepared'
+    stop = app.guardian.stop
+
+    def late_stop(name):
+        assert stop(name)
+        return name != 'web'
+
+    monkeypatch.setattr(app.guardian, 'stop', late_stop)
+    assert app.exit('continue') == {'state': 'stop_timeout', 'remaining': ['web']}
+    monkeypatch.setattr(app.guardian, 'stop', stop)
+    monkeypatch.setattr(app, 'read_wt', lambda *_: {'running': True})
+    assert app.exit('continue')['state'] == 'waiting'
+    monkeypatch.setattr(app, 'read_wt', lambda *_: {'running': False})
+    assert app.exit('continue')['state'] == 'completed'
+    assert app.intent()['web_drained']
+
+
 def test_config_atomic_publication_and_preflight_single_run(tmp_path):
     store = Store(tmp_path)
     version, config = store.current()

@@ -133,13 +133,16 @@ class Manager:
         env = os.environ.copy()
         if name == 'web':
             env.update(self.web_env(version))
-        env['TZ'] = 'Asia/Shanghai'
+        # Windows CRT 不解析 IANA 区域名，错误的 TZ 会令 WT 使用 UTC。
+        env['TZ'] = 'CST-8' if os.name == 'nt' else 'Asia/Shanghai'
         launcher = ROOT / 'scripts/guanheng_manager.py'
+        # 托盘入口使用 pythonw，子服务需要独立的隐藏控制台接收停止事件。
+        worker = str(Path(sys.executable).with_name('python.exe')) if os.name == 'nt' else sys.executable
         if self.mock:
-            return version, [sys.executable, '-B', str(launcher), 'mock-unit', name, str(root), str(folder),
+            return version, [worker, '-B', str(launcher), 'mock-unit', name, str(root), str(folder),
                              str(config.get(f'{name}_port', 0))], root, env
         python = (config['wt_python'] if name == 'wt_monitor' else config['web_python']
-                  if name in ('web', 'observation') else sys.executable)
+                  if name in ('web', 'observation') else worker)
         if not Path(python).is_file():
             return None
         command = [python, '-B', str(launcher), 'unit', name, str(root), str(folder),
@@ -229,7 +232,12 @@ class Manager:
     def activity(self, intent, method='GET'):
         units = self.guardian.snapshot()
         web_drained = bool(intent.get('web_drained'))
-        if units['web']['pid'] or units['web']['desired'] or web_drained:
+        web = units['web']
+        # 已核准并发送停止请求后，Web 可能在上一次等待超时后才退出。
+        # 此时保留原暂停编号供下次启动恢复，继续独立核验 WT 与归档。
+        web_stopped = (intent.get('state') == 'stopping' and not web['desired']
+                       and web['pid'] is None and web['state'] == 'stopped')
+        if not web_stopped and (web['pid'] or web['desired'] or web_drained):
             route = '/internal/activity' if method == 'GET' else '/internal/drain/' + intent['id']
             result = self.web(method, route)
             if method == 'PUT':
@@ -243,7 +251,7 @@ class Manager:
         wt = self.read_wt(version, 2)
         configured = read(self.store.config / str(version) / 'native_wt_monitor_config.json').get('loginid')
         wt_unknown = bool((configured or units['wt_monitor']['pid']) and (wt is None or type(wt.get('running')) is not bool))
-        return {**result, 'wt_running': bool(wt and wt.get('running')),
+        return {**result, 'web_stopped': web_stopped, 'wt_running': bool(wt and wt.get('running')),
                 'wt_unknown': wt_unknown, 'archiving': self.archive_busy()}
 
     def exit(self, action, close=True):
@@ -289,14 +297,14 @@ class Manager:
             if intent['state'] == 'stopping' and 'web' in intent['remaining']:
                 state = self.activity(intent)
                 if (not state['complete'] or state['wt_unknown'] or state['wt_running'] or state['archiving']
-                        or (intent['web_drained'] and state['active_drain_id'] != intent['id'])
+                        or (intent['web_drained'] and not state['web_stopped'] and state['active_drain_id'] != intent['id'])
                         or any(state[key] for key in ('active_strategies', 'backtest_tasks', 'pending_operations'))):
                     return {'state': 'waiting', 'activity': state}
             intent = intent | {'state': 'stopping'}
             write(self.intent_file, intent, private=True)
             for name in tuple(intent['remaining']):
                 if not self.guardian.stop(name):
-                    return {'state': 'stop_timeout', 'remaining': intent['remaining']}
+                    return {'state': 'stop_timeout', 'remaining': [name]}
                 intent['remaining'].remove(name)
                 write(self.intent_file, intent, private=True)
             write(self.intent_file, intent | {'state': 'completed'}, private=True)
