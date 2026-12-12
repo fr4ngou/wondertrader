@@ -26,8 +26,9 @@ MONITOR = BUILD / 'wt-monitor'
 MANAGER = BUILD / 'qmt-proxy-manager/QmtProxyManager-win-x64/launch.py'
 WT = BUILD / 'wtpy/Scripts/python.exe'
 GH = WEB / '.venv/Scripts/python.exe'
-NODE = 'node-v22.19.0-win-x64'
-NODE_SHA256 = 'ea3fad0e67a991d8477d8c01344b56e69c676ccb733f065b22436994b1253f86'
+NODE_VERSION = '22.22.2'
+NODE = f'node-v{NODE_VERSION}-win-x64'
+NODE_SHA256 = '7c93e9d92bf68c07182b471aa187e35ee6cd08ef0f24ab060dfff605fcc1c57c'
 
 
 def run(*args, cwd=ROOT, **kwargs):
@@ -39,14 +40,16 @@ def npm(*args):
     directory = TOOLS / NODE
     node = shutil.which('node.exe')
     if not directory.exists() and node and Path(node).with_name('npm.cmd').is_file():
+        # 与 console 锁定的 jsdom 支持范围一致。
         version = subprocess.check_output([node, '-v'], text=True).strip().lstrip('v')
-        if tuple(map(int, version.split('.')[:2])) >= (22, 19):
+        number = tuple(map(int, version.split('-')[0].split('.')))
+        if (22, 22, 2) <= number < (23,) or (24, 15, 0) <= number < (25,) or number >= (26,):
             directory = Path(node).parent
     if not directory.exists():
         print('Downloading Node.js ...', flush=True)
         with TemporaryDirectory(dir=TOOLS) as tmp:
             archive = Path(tmp) / 'node.zip'
-            with urlopen(f'https://nodejs.org/dist/v22.19.0/{NODE}.zip', timeout=90) as src:
+            with urlopen(f'https://nodejs.org/dist/v{NODE_VERSION}/{NODE}.zip', timeout=90) as src:
                 with archive.open('wb') as out:
                     shutil.copyfileobj(src, out)
             with archive.open('rb') as stream:
