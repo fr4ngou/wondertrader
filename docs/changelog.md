@@ -61,7 +61,7 @@
 |---|---|---|
 | [service.py](../src/QmtAdapters/manager/service.py) | 新增 | `ManagerController`（多实例 CRUD、两步建配对、双模式路由切换、四步 Agent 核验/安装、一键客户端证书签发、三类接入配置片段生成、QuoteFactory 启停与回补）、`Guardian` 守护循环与 `ManagerHttpServer` |
 | [tray.py](../src/QmtAdapters/manager/tray.py) | 新增 | 基于 Win32 `ctypes`（`Shell_NotifyIconW`）的系统托盘图标与 Edge `--app` 无边框应用窗口拉起（POSIX 下为安全空实现） |
-| [web/index.html](../src/QmtAdapters/manager/web/index.html)<br>[web/styles.css](../src/QmtAdapters/manager/web/styles.css)<br>[web/app.js](../src/QmtAdapters/manager/web/app.js) | 新增 | 100% 离线 Web UI（零外部 CDN、无 `.json` 资源文件），提供多实例侧边栏、对称四标签、双模式路由切换、DSB 归档详情展开/重试、浅色/暗黑/跟随系统皮肤与两步新建向导 |
+| [web/index.html](../src/QmtAdapters/manager/web/index.html)<br>[web/styles.css](../src/QmtAdapters/manager/web/styles.css)<br>[web/app.js](../src/QmtAdapters/manager/web/app.js)<br>[web/favicon.svg](../src/QmtAdapters/manager/web/favicon.svg)<br>[web/favicon.ico](../src/QmtAdapters/manager/web/favicon.ico) | 新增 | 100% 离线 Web UI（零外部 CDN、无 `.json` 资源文件），提供多实例侧边栏、对称四标签、双模式路由切换、DSB 归档详情展开/重试、浅色/暗黑/跟随系统皮肤、两步新建向导及统一矢量/多尺寸品牌图标 |
 | [setup.py](../src/QmtAdapters/manager/setup.py) | 修改 | 新增 `managed_instances`、`collection_configs`、`manager_preferences` 数据表、`migrate_legacy()` 自动迁移与 `create_pair_with_collector()` |
 | [capabilities.py](../src/QmtAdapters/manager/capabilities.py) | 修改 | 新增 `business_profile()` 与 `describe_static_capabilities()`；将 `tkinter` 导入延后至旧组件初始化，支持无 Tcl/Tk 环境运行 |
 | [collection.py](../src/QmtAdapters/manager/collection.py) | 修改 | 支持统一 `storage_root` 与 `archive_time`（联动修改 `statemonitor.yaml` `proctime`），新增 `list_archive_receipts()` 与 `retry_archive()` |
@@ -74,7 +74,7 @@
 
 | 文件 | 变更类型 | 变更内容 |
 |---|---|---|
-| [qmt_manager_build.py](../scripts/project_support/qmt_manager_build.py) | 修改 | 将 `proxy/trade_route.py`、`manager/service.py`、`manager/tray.py`、`examples/account_monitor.py` 及 `manager/web/{index.html,styles.css,app.js}` 纳入发行源码清单 |
+| [qmt_manager_build.py](../scripts/project_support/qmt_manager_build.py) | 修改 | 将 `proxy/trade_route.py`、`manager/service.py`、`manager/tray.py`、`examples/account_monitor.py` 及 `manager/web/{index.html,styles.css,app.js,favicon.svg,favicon.ico}` 纳入发行源码清单 |
 | [test_multi_instance_manager.py](../tests/integration/qmt_cpp_adapters/test_multi_instance_manager.py) | 新增 | 覆盖 HTTP 安全边界、旧版迁移、两步向导与四步 Agent、真实 mTLS gRPC 双路由切换与 `OUT_OF_RANGE` 熔断、`storage_root`/`archive_time`/待补重试、别名与配置片段及 Guardian 故障拉起 |
 | [overview.md](overview.md)、[extension-modules.md](extension-modules.md)、[qmt-setup.md](qmt-setup.md)、[qmt-market-collection.md](qmt-market-collection.md)、[README.md](README.md) | 修改 | 同步更新架构概览、模块索引、部署指引与版本演进记录 |
 
@@ -110,5 +110,5 @@
    - 启动 `QuoteFactory` 包装进程先占用工作区独占锁并在 Windows 下设置 `CREATE_NEW_PROCESS_GROUP`；停止时写 `quotefactory.stop`、发送 `CTRL_BREAK_EVENT`，`publish_day` 在标的处理循环内感知停止标记并即时持久化已归档进度后提前退出，外层管理器等待 `35s`（大于内层 `25s` 收尾预算）后再兜底清理进程树，并校验 PID 存活状态。
 5. **守护并发锁、唤醒票据与无 Tk 发行检查**：
    - [service.py](../src/QmtAdapters/manager/service.py)：引入每实例 `RLock`，Guardian 与手工启停/切路由/参数保存串行并在加锁后重新核对期望运行态；Guardian 对直接启动抛错及「拉起后未稳态运行即再次崩溃」两类失败均累计退避，连续 5 次自动熔断暂停（持续 `ready` 10 分钟或手动启动清零）。
-   - [desktop.py](../src/QmtAdapters/manager/desktop.py)、[qmt_manager.py](../src/QmtAdapters/qmt_manager.py) 与 [service.py](../src/QmtAdapters/manager/service.py)：`.manager-server-<hash>.json`（端口与本机 Token）迁至当前用户私有目录（Windows 为 `%LOCALAPPDATA%\Guanheng\QmtProxyManager`，POSIX `0600`），依赖系统用户目录 ACL 保护；唤醒已运行管理器通过 `POST /api/system/ticket` 签发有效期 60 秒的单次票据；开机/桌面启动失败会写入日志并在 Windows 弹出 `MessageBoxW`。
+   - [desktop.py](../src/QmtAdapters/manager/desktop.py)、[qmt_manager.py](../src/QmtAdapters/qmt_manager.py)、[tray.py](../src/QmtAdapters/manager/tray.py)、[autostart.py](../src/QmtAdapters/manager/autostart.py) 与 [service.py](../src/QmtAdapters/manager/service.py)：`.manager-server-<hash>.json`（端口与本机 Token）迁至当前用户私有目录（Windows 为 `%LOCALAPPDATA%\Guanheng\QmtProxyManager`，POSIX `0600`），依赖系统用户目录 ACL 保护；唤醒已运行管理器通过 `POST /api/system/ticket` 签发有效期 60 秒的单次票据；开机/桌面启动失败会写入日志并在 Windows 弹出 `MessageBoxW`；新增统一离线品牌图标（[favicon.svg](../src/QmtAdapters/manager/web/favicon.svg) 与含 16/32/48/256 层的 [favicon.ico](../src/QmtAdapters/manager/web/favicon.ico)），接通 Web 顶栏与标签页、Edge `--app` 窗口、Win32 系统托盘与自启 `.lnk` 快捷方式图标。
    - [launch.py](../src/QmtAdapters/distribution/launch.py) 与 [web/app.js](../src/QmtAdapters/manager/web/app.js)：移除发行自检对 `tkinter.Tcl()` 的依赖；兼容字典形 `qmt_agent_link.state == 'ready'`；3 秒轮询在表单聚焦或存在未保存改动时跳过重绘，实例改名与移除收纳进顶部 `⋯` 菜单；`import_config` 自动认领导出的孤立合法配对并上报缺失目标的模板。

@@ -291,7 +291,7 @@ class Instances:
     def get_preferences(self):
         defaults_map = {
             'theme': 'light',
-            'default_qmt_dir': r'C:\gjzqqt',
+            'default_qmt_dir': r'C:\gjzqqmt',
         }
         with self._connect() as db:
             for k, v in db.execute('SELECT key, value_json FROM manager_preferences'):

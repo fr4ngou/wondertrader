@@ -9,6 +9,7 @@ from pathlib import Path
 import threading
 import urllib.request
 
+from .autostart import refresh_manager_icon
 from .runtime import _lease, _load, _save
 from .setup import ROOT, working_root
 from .service import ManagerController, ManagerHttpServer
@@ -87,6 +88,11 @@ class Manager:
             if self._wake_existing_if_running():
                 return False
             raise RuntimeError('已有另一个 QMT Proxy 管理器实例正在启动或持有锁')
+
+        try:
+            refresh_manager_icon()
+        except (OSError, ValueError):
+            logging.warning('更新登录自启图标失败', exc_info=True)
 
         self.controller = ManagerController(self.state_root)
         self.server = ManagerHttpServer(self.controller, port=self.port)

@@ -13,6 +13,13 @@ py -3.12 -B scripts/qmt_build.py qmt-proxy --no-zip
 
 已安装 Python 3.12 但没有 Windows 的 `py` 启动器时，可用该解释器的完整路径代替 `py -3.12`。先运行 `python --version` 确认当前终端使用的版本；策略的 Python 3.10 环境单独保留。
 
+```powershell
+$python312 = 'C:\path\to\python312\python.exe'
+& $python312 --version
+& $python312 -B scripts/qmt_build.py qmt-proxy --no-zip
+$env:QMT_MANAGER_PYTHON = $python312
+```
+
 原命令名 `manager` 仍可作为别名使用。默认产物为 `build/qmt-proxy-manager/QmtProxyManager-win-x64.zip`。第一次打包会下载锁定版本的 Windows x64 wheel。已有完整 wheel 目录时可传 `--wheelhouse <目录>` 离线打包，另存到指定目录可传 `--output <目录>`。包中带管理器、Proxy、Agent 生成所需的源码和公开模板。私钥、账户配置和已配对的模型由部署机器保存。
 
 使用 `--no-zip` 时，直接生成 `build/qmt-proxy-manager/QmtProxyManager-win-x64`，其中的 `Start-QmtManager.cmd` 可直接运行。重复执行会按发行清单更新程序、公共模板和依赖。配对、管理器设置、本机 Python 环境及采集数据留在原位。更新完成后重新打开管理器。要另建一套运行目录，可用 `--output` 指定 `build` 下的其他子目录。
@@ -20,9 +27,9 @@ py -3.12 -B scripts/qmt_build.py qmt-proxy --no-zip
 ## 在 QMT 电脑上部署并确认握手
 
 1. 在安装 QMT 的 Windows x64 电脑上进入生成的运行目录，或把 ZIP 解压到独立目录。管理器需要 CPython 3.12 x64（安装时包含 venv 和 pip，界面采用本机环回 HTTP 服务 + Edge `--app` / 浏览器与 Win32 系统托盘，无需安装 Tcl/Tk）。QMT 配套的 3.6.8 解释器用于采集终端 SDK 信息。
-2. 在解压目录运行 `.\Start-QmtManager.cmd --check`。它用包内 wheel 准备本地环境并检查启动依赖。检查通过后，运行 `.\Start-QmtManager.cmd` 打开多实例管理器（也支持 `--minimized` 静默驻留托盘并按各实例的「随管理器启动」与「崩溃自动拉起守护」拉起网关）。
+2. 在运行目录执行 `.\Start-QmtManager.cmd --check`。它用包内 wheel 准备本地环境并检查启动依赖，无需启动或登录 QMT。检查通过后，运行 `.\Start-QmtManager.cmd` 打开多实例管理器。配置了 Windows 登录自启时，登录任务会直接启动管理器并驻留托盘。
 3. 首次启动会自动认领既有单实例 `default_instance` 与 `collection/collection.json`，也可以通过「+ 新建实例」两步向导创建多套独立实例（每套实例独立绑定 QMT 安装目录、模型名与监听端口；如国金实盘、国金仿真、全推采集网关）。业务主通道配对在创建时固化完整行情、历史与账户/下单能力，之后可在「交易路由与账本」中随时切换 **Proxy 本地仿真撮合**（`trade_paper.sqlite3`）或 **直连 QMT 柜台**（`trade_qmt.sqlite3`），无需改动 QMT Agent；全推采集网关则在「数据采集与归档」中配置统一历史行情根目录（`storage_root`）与盘后 DSB 归档时间（默认 `16:00`）。
-4. 在对应 QMT「模型研究」中新建与实例同名的 Python 模型，保存、编译并关闭编辑器。回到管理器对应实例的「QMT Agent 与配对」，点击「安装 / 更新 QMT Agent」，并在四步核验条中确认目录、模型、脚本一致与共享内存握手。
+4. 选择实际安装目录，例如国金 QMT 的 `C:\gjzqqmt`。登录对应 QMT 后，在「模型研究」中新建与实例同名的 Python 模型，保存、编译并关闭编辑器。回到管理器对应实例的「QMT Agent 与配对」，点击「安装 / 更新 QMT Agent」，并在四步核验条中确认目录、模型和脚本一致。握手在下一步核对。
 5. 在管理器顶部启动 Proxy（支持开启「随管理器启动」与「崩溃自动拉起守护」），在 QMT 中打开刚安装的同名模型，用终端内置 Python 运行。回到「运行与拓扑」，分别确认 **Proxy 运行中**和 **QMT Agent 已握手连通**。如果一直等待握手，先核对 QMT 实际运行的模型名，以及安装的 Agent 和当前 Proxy 是否来自同一配对。
 
 异机 WT 客户端还需配置可访问的监听地址并登记客户端证书，见[SDK 使用说明](../src/QmtAdapters/sdk/README.md)。多版本 Python 的选择和升级时如何保留配对，见[随包部署说明](../src/QmtAdapters/distribution/README.txt)。
@@ -70,7 +77,7 @@ loader = QmtHistoryLoader(history, preload_start, preload_end, as_of=preload_cut
 engine.set_extended_data_loader(loader)
 ```
 
-实盘 `WtEngine` 和回测 `WtBtEngine` 的注册方式相同。策略照常调用 `ctx.stra_get_bars(code, 'd1', 60, isMain=True)`。给需要自动补数的客户端授予历史下载权限，并在配对的「账户与能力」中确认需要下载的周期。只查终端已有历史时，使用未授予补数权限的客户端证书。观衡行情也沿用这套配置，授权与操作方式见 [SDK 客户端登记](../src/QmtAdapters/sdk/README.md)。如果 WT 直接返回自己的短缓存，本次调用不会触发外部查询，预加载区间应覆盖策略所需的历史。
+实盘 `WtEngine` 和回测 `WtBtEngine` 的注册方式相同。策略照常调用 `ctx.stra_get_bars(code, 'd1', 60, isMain=True)`。在管理器的「对外接入与证书」中给客户端授予历史下载权限后，Proxy 会对配对允许下载的周期自动补数。只查终端已有历史时，使用未授予补数权限的客户端证书。观衡行情也沿用这套配置，授权操作见 [SDK 客户端登记](../src/QmtAdapters/sdk/README.md)。如果 WT 直接返回自己的短缓存，本次调用不会触发外部查询，预加载区间应覆盖策略所需的历史。
 
 预加载区间为带时区的半开区间。在线给 `preload_cutoff` 传入返回当前交易时钟的函数，回测给它传入回放区间的最后可见时刻，原生回放器负责随回放推进交付预载数据。WT 回调只带合约、周期和 feeder。可继续用 `stra_get_bars(..., isMain=True)` 注册 CTA 主周期。动态要求足够根数的逻辑使用同一份查询接口：
 
@@ -110,7 +117,19 @@ python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <协�
 
 ### 独立运行目录的配置
 
-如果观衡从工程之外的安装目录或构建目录启动，用 `--config` 指定私有的 `guanheng.local.json`。填写各页面所需的绝对路径。升级已有部署时继续使用原数据和配置路径。
+用 `--config` 指定观衡读取的私有 `guanheng.local.json`，后续配置都写入同一文件。省略 `--config` 时，观衡读取进程工作目录下的 `guanheng.local.json`。配置中的数据路径填写绝对路径。升级已有部署时继续使用原数据和配置路径。
+
+从工程根目录部署时，可用 `build/guanheng` 存放运行环境和配置，前端仍在 `apps/guanheng/console` 构建。先在 `build/guanheng/guanheng.local.json` 写入本机配置，再启动观衡。
+
+```powershell
+$env:UV_PROJECT_ENVIRONMENT = Join-Path (Get-Location).Path 'build\guanheng\.venv'
+uv sync --project apps/guanheng --locked --no-dev --extra qmt-market
+npm.cmd --prefix apps/guanheng/console ci
+npm.cmd --prefix apps/guanheng/console run build
+& .\build\guanheng\.venv\Scripts\guanheng-console.exe `
+    --config build/guanheng/guanheng.local.json `
+    --static-directory apps/guanheng/console/dist
+```
 
 | 配置字段 | 用途 |
 | --- | --- |
@@ -122,7 +141,7 @@ python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <协�
 
 重启观衡后，先搜索一只证券并查看快照和日线，再打开市场观察图表、策略列表和一份既有回测报告。策略清单与实际启停分开验证，后者仍需要正确配置的 WtMonSvr。
 
-行情页的分时、1 分 K 和 5 分 K 默认显示当天，休市日显示最近一个交易日。分钟 K 线可以切换到近 5 或 20 个交易日，也可以在图上用滚轮缩放，缩到当前范围之外时加载更长区间。「更早」和「较新」按所选交易日数翻页。交易日由 QMT 提供，图表只读 QMT 终端已缓存的 K 线，缺失的日期仍留在查询窗口里。
+行情页的分时、1 分 K 和 5 分 K 默认显示当天，休市日显示最近一个交易日。分钟 K 线可以切换到近 5 或 20 个交易日，也可以在图上用滚轮缩放，缩到当前范围之外时加载更长区间。「更早」和「较新」按所选交易日数翻页。交易日由 QMT 提供。Proxy 先查 QMT 已缓存的 K 线，遇到缺口且客户端和周期都有下载权限时，自动下载再查询。仍缺失的日期留在查询窗口里。
 
 ## 原版策略示例
 
@@ -133,17 +152,19 @@ python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <协�
 行情页顶部的证券搜索读取本地证券目录。首次部署或需要刷新简称时，在工程根目录执行以下命令。生成器分页读取东方财富的沪深股票、ETF 和指数代码表，生成带拼音的本地文件，成功后才替换旧目录。
 
 ```powershell
-uv run --script scripts/build_security_catalog.py --output D:\GuanhengData\security-catalog.json
+uv run --script scripts/build_security_catalog.py --output build/guanheng/security-catalog.json
 ```
 
-在观衡启动目录的 `guanheng.local.json` 中将 `security_catalog_file` 设为该文件的绝对路径，重启观衡。用 `/v1/ui/securities/search?query=510300` 检查是否返回沪深 300 ETF，再查看该证券快照和 K 线。目录只用于搜索，报价仍取自 QMT。
+在 `--config` 指定的观衡配置文件中，把 `security_catalog_file` 设为生成文件的绝对路径，然后重启观衡。用 `/v1/ui/securities/search?query=510300` 检查是否返回沪深 300 ETF，再查看该证券快照和 K 线。目录只用于搜索，报价仍取自 QMT。
+
+若来源断开且生成失败，可以沿用已有证券目录。没有目录的新部署可以先启动观衡、查看策略清单和运行本地示例回测，证券搜索等目录生成后再验证。
 
 行情页的自选列表使用 `GUANHENG_WATCHLIST_ROOT`。在 Windows 本地盘上先建好专用目录，再把绝对路径传给 Web 进程。市场观察页另读 `GUANHENG_OBSERVATION_ROOT`，应指向观察任务发布的目录，内含 `catalog_meta.json`、`state.sqlite3` 和 `datasets`。升级已有部署时复用原数据目录。
 
 首次部署若要采集观察指标，在私有 JSON 中填写 `data_root`，其绝对路径与 Web 配置的观察目录一致。从 `apps/guanheng` 执行下面的命令。单轮采集会登记随包指标定义，再运行启用的数据源任务。持续更新使用同一配置运行 `--daemon`。
 
 ```powershell
-uv run --locked --extra qmt-market --extra observation-collection guanheng-observation --once --config D:/GuanhengData/observation.json
+uv run --locked --no-dev --extra qmt-market --extra observation-collection guanheng-observation --once --config D:/wondertrader/build/guanheng/observation.json
 ```
 
 Web 重启后，访问 `/v1/ui/market-observation/catalog` 核对指标目录，访问 `/v1/ui/market-observation/updates` 查看采集状态。目录可读只说明指标已登记，具体指标的覆盖日期和行数取决于采集结果。QMT 证券行情页可以独立使用。
@@ -182,7 +203,7 @@ python -B tests/integration/qmt_cpp_adapters/wtpy_cta_trader.py --library "$runt
 
 从页面启动 CTA、HFT 或八 ETF 回测时，默认使用启动观衡的 Python。如果该环境已经安装可用的 wtpy，直接启动观衡就能共用这个解释器，策略脚本无需配置路径。
 
-如果沿用上文分开的 Python 3.12 和 wtpy 环境，在启动观衡的目录（按本文步骤为 `apps/guanheng`）创建 `guanheng.local.json`，填入装有 wtpy 的解释器绝对路径。所有页面回测共用这一项。
+如果观衡和 wtpy 使用不同的 Python，在 `--config` 指定的同一文件中填入装有 wtpy 的解释器绝对路径。按工程根目录的示例启动时，修改 `build/guanheng/guanheng.local.json`。所有页面回测共用这一项。
 
 ```json
 {
@@ -206,8 +227,8 @@ CTA 和 HFT 的 `strategy.json` 与策略入口同目录。声明 `backtest` 或
 
 ## 本地仿真券商
 
-管理器的「账户与能力」可选择「本地仿真」。此配对使用虚拟资金账户 `paper-stock`，初始资金以人民币元填写，佣金和股票卖出税率以万分比填写。每笔委托的最低佣金只收一次，部分成交按累计成交额计费。交易开关和客户端证书授权沿用 Proxy 的管理方式。QMT 中的模型只提供行情、历史和证券资料。WT Trader 使用此配对的客户端凭据及绑定名 `paper-stock`。
+在新建业务网关时选择「Proxy 本地仿真撮合」，或在该实例的「交易路由与账本」切换。此路由使用本机的 `trade_paper.sqlite3` 管理资金、持仓和委托，从 QMT 获取行情、历史和证券资料。WT Trader 使用该实例的 `binding_id` 和客户端凭据。内置客户端默认为只读，需要本地仿真下单时，在「对外接入与证书」中单独授权策略客户端。
 
-新配对初始只读。重新启动沿用 SQLite 中的现金、持仓、未完成委托和回报游标。重置时先停 WT 策略和 Proxy，在「账户与能力」核对资金和费率，点「重新初始化仿真账户」。管理器在原配对内归档旧账本到 `.manager/paper-*.sqlite3`，按页面上确认的参数启用空账本。QMT Agent 可以继续运行。重新启动 Proxy 和 WT 即可沿用原连接地址、证书、账户绑定及读写开关。旧回报游标已失效。若现有 WT Trader 提示 `QMT report gap; restart WT`，它已自动清除旧游标，再启动一次 WT 即可从新账本核对资金和持仓。在已有仿真配对中点「保存下次初始化参数」只保存草稿，当前账本的资金、费率和持仓均沿用原值。
+重新启动沿用 SQLite 中的现金、持仓、未完成委托和回报游标。初始资金和最低佣金以人民币元填写，佣金率和股票卖出印花税率以万分比填写。点「保存参数」保存配置，初始化已有账本时须单独执行重置。重置前先停 WT 策略和 Proxy，在「交易路由与账本」核对参数，点「归档并重置仿真账本」。管理器把旧账本备份到配对的 `.manager/`，用确认的参数启用空账本。QMT Agent 可以继续运行，重新启动 Proxy 和 WT 后沿用原连接地址、证书和账户绑定。旧回报游标失效。若 WT Trader 提示 `QMT report gap; restart WT`，它已自动清除旧游标，再启动一次 WT 即可从新账本核对资金和持仓。
 
 撮合范围为沪深主板 A 股和沪深 ETF 的人民币限价单。下单先用 QMT 核验证券、最小价位和交易日；配对内的沪深日历须覆盖运行日期。采用上海时间，只在连续竞价时段受理新单、以新到的对手盘口撮合。价格优先，同价按受理顺序，可部分成交。买单冻结限价本金及费用，卖单冻结可卖份额。默认 T+1，可在设置中指定适用 T+0 的 ETF。剩余当日委托收盘撤销，停机跨日由下次启动补做。行情断开期间保持挂单，恢复后从新报价继续。成交价格受可见盘口深度约束，不模拟交易所队列、集合竞价及涨跌停排队。持仓估值优先使用查询时可取得的行情快照，行情不可用时沿用最近成交估值。

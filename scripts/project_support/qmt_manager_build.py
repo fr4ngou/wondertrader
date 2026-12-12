@@ -38,7 +38,7 @@ def release_sources(root):
             raise ValueError(f'缺少发行源码 {prefix}')
         paths.extend(files)
     paths.extend(ADAPTER/'manager'/name for name in MANAGER_MODULES)
-    paths.extend(ADAPTER/'manager/web'/name for name in ('index.html', 'styles.css', 'app.js'))
+    paths.extend(ADAPTER/'manager/web'/name for name in ('index.html', 'styles.css', 'app.js', 'favicon.svg', 'favicon.ico'))
     paths.extend((ADAPTER/'proxy/activity.py', ADAPTER/'proxy/trade_mode.py', ADAPTER/'proxy/trade_route.py',
                   ADAPTER/'proxy/paper.py', ADAPTER/'proxy/paper_config.py', ADAPTER/'proxy/paper_ledger.py',
                   ADAPTER/'shm/logon.py', ADAPTER/'proxy/collection_profile.py',

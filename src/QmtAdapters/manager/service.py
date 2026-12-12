@@ -1974,6 +1974,8 @@ class ManagerHttpServer:
                     '/index.html': ('index.html', 'text/html; charset=utf-8'),
                     '/styles.css': ('styles.css', 'text/css; charset=utf-8'),
                     '/app.js': ('app.js', 'application/javascript; charset=utf-8'),
+                    '/favicon.svg': ('favicon.svg', 'image/svg+xml'),
+                    '/favicon.ico': ('favicon.ico', 'image/x-icon'),
                 }
                 if rel_path not in mapping:
                     self._send_json(404, {'error': '资源不存在'})

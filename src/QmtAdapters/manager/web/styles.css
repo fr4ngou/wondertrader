@@ -63,6 +63,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--bg-app); col
   padding: 0 18px; background: var(--bg-surface); border-bottom: 1px solid var(--border);
 }
 .topbar-left { display: flex; align-items: center; gap: 10px; }
+.brand-icon {
+  width: 32px; height: 32px; border-radius: 8px; display: block; flex: 0 0 auto;
+  box-shadow: var(--shadow-sm);
+}
 .brand-mark {
   width: 30px; height: 30px; border-radius: 7px; background: var(--accent); color: #fff;
   display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 15px;

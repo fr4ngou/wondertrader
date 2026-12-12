@@ -24,6 +24,7 @@ class ManagerBuildTests(unittest.TestCase):
         files = builder.release_sources(ROOT)
         expected = {'launch.py', 'Start-QmtManager.cmd', 'src/QmtAdapters/manager/desktop.py',
                     'src/QmtAdapters/examples/account_monitor.py',
+                    'src/QmtAdapters/manager/web/favicon.svg', 'src/QmtAdapters/manager/web/favicon.ico',
                     'src/QmtAdapters/manager/appearance.py', 'src/QmtAdapters/manager/capabilities.py',
                     'src/QmtAdapters/manager/configuration.py', 'src/QmtAdapters/manager/onboarding.py',
                     'src/QmtAdapters/proxy/paper.py', 'src/QmtAdapters/proxy/paper_config.py',

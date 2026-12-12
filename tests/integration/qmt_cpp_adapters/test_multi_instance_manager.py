@@ -11,6 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 import urllib.error
 import urllib.request
@@ -348,15 +349,75 @@ def test_http_security_assets_and_ticket(tmp_path: Path):
         assert code == 200
         assert 'Set-Cookie' not in hdrs2
 
-        # Offline CSS & JS served cleanly with zero CDN URLs
+        # Offline CSS, JS & brand icons served cleanly with zero CDN URLs
         for asset in ('/styles.css', '/app.js'):
             code, _, body = _http_request(srv.base_url + asset)
             assert code == 200
             text = body.decode('utf-8')
             assert 'cdn.tailwindcss' not in text and 'fonts.googleapis' not in text
+
+        from manager import autostart, tray
+        assert tray.ICON_PATH.is_file() and autostart.ICON_FILE.is_file()
+        code, hdrs_svg, svg_bytes = _http_request(srv.base_url + '/favicon.svg')
+        assert code == 200 and 'image/svg+xml' in hdrs_svg.get('Content-Type', '')
+        assert b'</svg>' in svg_bytes
+        code, hdrs_ico, ico_bytes = _http_request(srv.base_url + '/favicon.ico')
+        assert code == 200 and 'image/x-icon' in hdrs_ico.get('Content-Type', '')
+        assert ico_bytes[:6] == b'\x00\x00\x01\x00\x04\x00'
     finally:
         srv.close()
         ctrl.close()
+
+
+def test_startup_icon_refresh_uses_existing_manager_shortcut(tmp_path: Path, monkeypatch):
+    from manager import autostart
+
+    monkeypatch.setattr(autostart, 'os', SimpleNamespace(name='nt'))
+    link, owner, target, args = autostart._manager_spec(tmp_path)
+    with patch.object(autostart, '_shell_link', return_value=False) as shell_link:
+        autostart.refresh_manager_icon(tmp_path)
+        shell_link.assert_not_called()
+        link.write_bytes(b'shortcut owned by a different installation')
+        autostart.refresh_manager_icon(tmp_path)
+        shell_link.assert_called_once_with(link, owner, target, args, 'refresh-icon')
+    assert link.read_bytes() == b'shortcut owned by a different installation'
+
+
+def test_collection_acceptance_uses_dedicated_port_and_pair(tmp_path: Path, monkeypatch):
+    from manager import collection, runtime, setup
+
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    import windows_collection as acceptance
+
+    build = tmp_path / 'build'
+    manager = build / 'manager'
+    manager.mkdir(parents=True)
+    helper = tmp_path / 'WtDtHelper.dll'
+    helper.touch()
+    qmt = tmp_path / 'qmt'
+    (qmt / 'python').mkdir(parents=True)
+    monkeypatch.setattr(acceptance, 'BUILD', build)
+    monkeypatch.setattr(acceptance, 'os', SimpleNamespace(name='nt'))
+
+    def collection_settings(path):
+        config = runtime._load(path)
+        return {**config, **{key: Path(config[key]) for key in ('pair', 'work', 'archive')}}
+
+    with (patch.object(setup, 'new_pair') as new_pair, patch.object(collection, 'prepare'),
+          patch.object(collection, 'settings', side_effect=collection_settings),
+          patch.object(runtime, 'ProxyRuntime') as proxy_runtime):
+        proxy_runtime.return_value.start.return_value = {'state': 'ready', 'endpoint': '127.0.0.1:19555'}
+        proxy_runtime.return_value.status.return_value = {'state': 'ready', 'endpoint': '127.0.0.1:19555',
+                                                          'components': {}}
+        for action in ('prepare', 'status'):
+            monkeypatch.setattr(sys, 'argv', ['windows_collection.py', action, '--manager', str(manager),
+                                            '--qmt', str(qmt), '--helper', str(helper), '--port', '19555'])
+            acceptance.main()
+        pair = build / 'collection-validation/proxy-19555/collection/pair'
+        assert new_pair.call_count == 1
+        assert new_pair.call_args.args[0] == pair
+        assert new_pair.call_args.args[6] == 19555
+        assert [call.args[0] for call in proxy_runtime.call_args_list] == [pair, pair]
 
 
 def test_legacy_migration_and_smoke_imports(tmp_path: Path):

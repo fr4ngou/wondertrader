@@ -575,7 +575,7 @@
         <div class="form-grid" style="margin-top:14px">
           <div class="form-row">
             <label class="form-label">本实例 QMT 安装目录</label>
-            <input class="input mono" id="agent-qmt" value="${esc(inst.qmt || '')}" placeholder="例如 C:\\gjzqqt">
+            <input class="input mono" id="agent-qmt" value="${esc(inst.qmt || '')}" placeholder="例如 C:\\gjzqqmt">
           </div>
           <div class="form-row">
             <label class="form-label">QMT Python 模型名</label>
@@ -1188,7 +1188,7 @@
     const draft = {
       role: 'business',
       name: '国金实盘主通道',
-      qmt: prefs.default_qmt_dir || 'C:\\gjzqqt',
+      qmt: prefs.default_qmt_dir || 'C:\\gjzqqmt',
       model: defaultModel,
       port: String(nextPort),
       listen: '127.0.0.1',

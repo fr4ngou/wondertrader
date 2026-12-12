@@ -10,6 +10,9 @@ import threading
 import webbrowser
 
 
+ICON_PATH = Path(__file__).resolve().parent / 'web' / 'favicon.ico'
+
+
 def find_edge_binary() -> Path | None:
     if os.name != 'nt':
         return None
@@ -92,6 +95,10 @@ class SystemTray:
         TPM_BOTTOMALIGN = 0x0020
         TPM_LEFTALIGN = 0x0000
         IDI_APPLICATION = 32512
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        SM_CXSMICON = 49
+        SM_CYSMICON = 50
         ID_OPEN = 1001
         ID_QUIT = 1002
 
@@ -99,6 +106,10 @@ class SystemTray:
         shell32 = ctypes.windll.shell32
         kernel32 = ctypes.windll.kernel32
         hinstance = kernel32.GetModuleHandleW(None)
+        user32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        user32.LoadImageW.restype = wintypes.HICON
+        user32.DestroyIcon.argtypes = [wintypes.HICON]
+        user32.DestroyIcon.restype = wintypes.BOOL
 
         WNDPROC = ctypes.WINFUNCTYPE(wintypes.LPARAM, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 
@@ -168,13 +179,20 @@ class SystemTray:
 
         hwnd = user32.CreateWindowExW(0, class_name, 'QmtProxyManagerTray', 0, 0, 0, 0, 0, 0, 0, hinstance, 0)
         self._hwnd = hwnd
+        custom_hicon = None
+        if ICON_PATH.is_file():
+            cx = user32.GetSystemMetrics(SM_CXSMICON) or 16
+            cy = user32.GetSystemMetrics(SM_CYSMICON) or 16
+            custom_hicon = user32.LoadImageW(0, str(ICON_PATH), IMAGE_ICON, cx, cy, LR_LOADFROMFILE)
+            if not custom_hicon:
+                custom_hicon = None
         nid = NOTIFYICONDATAW()
         nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
         nid.hWnd = hwnd
         nid.uID = 1
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         nid.uCallbackMessage = WM_TRAY
-        nid.hIcon = user32.LoadIconW(0, IDI_APPLICATION)
+        nid.hIcon = custom_hicon if custom_hicon else user32.LoadIconW(0, IDI_APPLICATION)
         nid.szTip = self.tooltip[:127]
         shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
         try:
@@ -184,4 +202,6 @@ class SystemTray:
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
             shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+            if custom_hicon:
+                user32.DestroyIcon(custom_hicon)
             self._hwnd = None

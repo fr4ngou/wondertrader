@@ -28,11 +28,11 @@ QuoteFactory 使用 C++ Parser 连接采集端口，接收有序增量后交给�
 
 ```powershell
 py -3.12 -B scripts/qmt_build.py adapters --collection
-py -3.12 -B scripts/qmt_build.py qmt-proxy --no-zip --output build/qmt-proxy-collection
+py -3.12 -B scripts/qmt_build.py qmt-proxy --no-zip
 ```
 
-1. 启动新目录中的 `QmtProxyManager-win-x64\Start-QmtManager.cmd`。多实例管理器会自动认领已有的业务与采集实例，也可通过左下角/顶部「+ 新建实例」两步向导创建独立的 **全推数据采集网关**（支持与业务通道绑定不同的 QMT 目录与监听端口）。Windows 时区设为北京时间，`QuoteFactory` 状态机按本机时间安排初始化和归档。
-2. 在新建或既有的全推采集实例中，进入 **「数据采集与归档」** 标签页：合约资料选当前 WT 格式的沪深股票与 ETF 清单，形如 `{"SSE":{"510300":{"code":"510300","exchg":"SSE","product":"ETF"}},"SZSE":{}}`；原生插件目录选本次 `build/qmt-adapters/runtime`；`WtDtHelper.dll` 取自原版 Windows x64 `wtpy` 环境的 `wtpy\wrapper\x64`。配置统一的历史行情根目录 `storage_root`（自动派生 `work` 盘中工作区与 `history` 正式归档目录）以及 **盘后 DSB 自动归档时间** `archive_time`（默认 `16:00`，校验禁止设置在 `09:15–15:15` 盘中时段，保存并准备时自动写入 `statemonitor.yaml` 的 `SD0930.proctime`）。采集端口默认 `18444`，仅监听本机，须与业务端口不同。
+1. 启动 `build\qmt-proxy-manager\QmtProxyManager-win-x64\Start-QmtManager.cmd`。业务与采集共用同一个管理器程序目录。通过「+ 新建实例」向导创建 **全推数据采集网关**，为它指定独立的配对、模型名和监听端口。Windows 时区设为北京时间，`QuoteFactory` 按本机时间安排初始化和归档。
+2. 打开采集实例的 **「数据采集与归档」**。合约资料选 WT 格式的沪深股票与 ETF 清单，形如 `{"SSE":{"510300":{"code":"510300","exchg":"SSE","product":"ETF"}},"SZSE":{}}`。原生插件目录选本次构建的 `build/qmt-adapters/runtime`。`WtDtHelper.dll` 取自 Windows x64 `wtpy` 的 `wtpy\wrapper\x64`。给 `storage_root` 填写工程 `build` 下的绝对路径，管理器在其中建立 `work` 盘中工作区与 `history` 正式归档目录。**盘后 DSB 自动归档时间**默认 `16:00`，可设为 `15:30–23:59`，保存并准备时写入 `statemonitor.yaml` 的 `SD0930.proctime`。采集端口默认 `18444`，仅监听本机，须与业务端口不同。
 3. 在对应 QMT「模型研究」中新建 `WT_QMT_COLLECTION`，或使用管理器填写的其他专用模型名。保存、编译并关闭编辑器后，在管理器 **「QMT Agent 与配对」** 标签页通过四步核验条并点击 **「安装 / 更新 QMT Agent」**，启动采集 Proxy 并在 QMT 运行专用模型，在 **「运行与拓扑」** 确认共享内存已握手连通。
 4. 开盘前在 **「数据采集与归档」** 点击 **「启动 QuoteFactory」**。盘中可查看最近 `capture-status` 与 `<storage_root>\work\market\rt`；默认生成分钟线和日线，原始 Tick 文件归档关闭。保留 `QuoteFactory` 运行至设定的 `archive_time` 之后，系统自动将盘中数据核对并发布至 `<storage_root>\history`；可在同页「盘后 DSB 归档回执与核对」列表展开 `qmt-archive-YYYYMMDD.json` 查看失败标的明细，并点击 **「立即重试待补」** 或 **「全量重新核对」**。
 
@@ -54,4 +54,8 @@ py -3.12 -B scripts/qmt_build.py qmt-proxy --no-zip --output build/qmt-proxy-col
 - 在 Windows 验证真实共享内存和 QuoteFactory 落盘，使用八 ETF 和股票样本对照真实 QMT 行情。确认收盘补数后的文件能被原生 WT Reader 和回测读取。
 - 开盘期间观察全推接收量、丢失区间和重连，记录满载时业务 RPC 的 P95、P99。采集侧验证使用只读凭据。
 
-Windows 验收脚本在独立采集目录使用沪深各一只 ETF。使用管理器安装好的 Python 执行 `tests/integration/qmt_cpp_adapters/windows_collection.py`，`plugins` 运行原生插件 mock，`prepare` 生成并启动测试配对。`storage` 使用模拟行情验证原生 DSB 写入及回读，可在 Agent 未启动时执行。按前文在 QMT 里保存并编译 `wtcollection` 模型后运行 `install`。运行该模型后，用 `status` 核验握手，再用 `history --day YYYYMMDD` 验证真实历史查询与原生 DSB 回读。验收 DSB 写入 `build/collection-validation`，真实采集归档由 QuoteFactory 的收盘标记触发。
+Windows 验收脚本在独立采集目录使用沪深各一只 ETF。使用管理器安装好的 Python 执行 `tests/integration/qmt_cpp_adapters/windows_collection.py`。`plugins` 运行原生插件 mock，要求构建适配器时加 `--regression-probes`。`storage --helper <WtDtHelper.dll 的完整路径>` 用模拟行情验证原生 DSB 写入与回读，只需指定 Windows x64 的 DLL，无需事先建立采集配对或登录 QMT。
+
+真实链路从 `prepare --helper <WtDtHelper.dll 的完整路径>` 开始。该命令启动独立验收 Proxy，默认监听 `127.0.0.1:18445`。如端口已被占用，用 `--port <空闲端口>` 指定，后续 `install`、`status` 和 `history` 也使用同一个 `--port`。各端口的配对、工作区和验收归档保存在 `build/collection-validation/proxy-<端口>`。
+
+在 QMT 里保存并编译专用的 `wtcollection` 模型后运行 `install`。运行该模型后，用 `status` 核验握手，再用 `history --day YYYYMMDD` 验证真实历史查询和 DSB 回读。正式采集归档由 QuoteFactory 的收盘标记触发。

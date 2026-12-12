@@ -11,6 +11,8 @@ from tempfile import TemporaryDirectory
 
 from .runtime import ENTRY, _control_root, _lease, _load, _regular, _save
 
+ICON_FILE = Path(__file__).resolve().parent / 'web' / 'favicon.ico'
+
 
 def _startup_folder():
     folder = ctypes.create_unicode_buffer(260)
@@ -32,8 +34,8 @@ def _spec(pair, public_dir):
 
 
 def _shell_link(link, owner, target, args, action):
-    # 固定脚本不拼接路径。安装/撤销时才运行 Shell COM，状态轮询只核对文件摘要。
-    program = """
+    # 固定脚本不拼接路径。状态轮询按文件摘要复用上次的 COM 检查结果。
+    program = r"""
 $ErrorActionPreference = 'Stop'
 $link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:QPM_LINK)
 if ($env:QPM_ACTION -eq 'create') {
@@ -41,15 +43,29 @@ if ($env:QPM_ACTION -eq 'create') {
     $link.Arguments = $env:QPM_ARGS
     $link.WorkingDirectory = [IO.Path]::GetDirectoryName($env:QPM_TARGET)
     $link.Description = $env:QPM_OWNER
+    if ($env:QPM_ICON) {
+        $link.IconLocation = $env:QPM_ICON
+    }
     $link.Save()
 } elseif (($link.Description -cne $env:QPM_OWNER) -or ($link.TargetPath -ine $env:QPM_TARGET) -or
-          ($link.Arguments -cne $env:QPM_ARGS)) { exit 2 }
+          ($link.Arguments -cne $env:QPM_ARGS)) {
+    exit 2
+} elseif ($env:QPM_ACTION -eq 'refresh-icon' -and $env:QPM_ICON -and
+          (($link.IconLocation -replace ',\s*0$', ',0') -ine $env:QPM_ICON)) {
+    $link.IconLocation = $env:QPM_ICON
+    $link.Save()
+}
 """
     powershell = Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
-    env = dict(os.environ, QPM_LINK=str(link), QPM_OWNER=owner, QPM_TARGET=target, QPM_ARGS=args, QPM_ACTION=action)
-    result = subprocess.run([str(powershell), '-NoProfile', '-NonInteractive', '-STA', '-Command', program],
-                            env=env, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-    if result.returncode == 2 and action == 'inspect':
+    icon_loc = str(ICON_FILE) + ',0' if ICON_FILE.is_file() else ''
+    env = dict(os.environ, QPM_LINK=str(link), QPM_OWNER=owner, QPM_TARGET=target, QPM_ARGS=args, QPM_ACTION=action, QPM_ICON=icon_loc)
+    try:
+        result = subprocess.run([str(powershell), '-NoProfile', '-NonInteractive', '-STA', '-Command', program],
+                                env=env, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
+                                timeout=5 if action == 'refresh-icon' else None)
+    except subprocess.TimeoutExpired as exc:
+        raise OSError('更新 Windows 快捷方式图标超时') from exc
+    if result.returncode == 2 and action in ('inspect', 'refresh-icon'):
         return False
     if result.returncode:
         raise OSError('Windows 快捷方式操作失败')
@@ -129,6 +145,16 @@ def manager_enabled(folder=None):
     _regular(link)
     digest = hashlib.sha256(link.read_bytes()).hexdigest()
     return _matches(link, owner, target, args, digest)
+
+
+def refresh_manager_icon(folder=None):
+    """启动时更新属于当前安装目录的既有快捷方式图标。"""
+    if os.name != 'nt' or not ICON_FILE.is_file():
+        return
+    link, owner, target, args = _manager_spec(folder)
+    if link.exists():
+        _regular(link)
+        _shell_link(link, owner, target, args, 'refresh-icon')
 
 
 def configure_manager(enable, folder=None):
