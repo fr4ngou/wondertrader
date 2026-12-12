@@ -22,6 +22,9 @@ export function accountReadView(current: AccountOverview, previous?: AccountRead
       : [source.agent_id, source.session_id, source.generation]
     return [JSON.stringify([source.kind, source.account_label, source.environment, ...identity])]
   }))].sort()
+  // 路由未确认时 Proxy 没有可核验来源，不能继续沿用上一代账户数据。
+  if (!sources.length && accountKinds.some(kind =>
+    previous?.current.groups[kind].source?.kind === 'qmt_proxy_observation')) previous = undefined
   const scope = sources.length ? JSON.stringify(sources) : previous?.scope ?? null
   const complete = previous?.scope === scope ? { ...previous.complete } : {}
   for (const kind of accountKinds) {

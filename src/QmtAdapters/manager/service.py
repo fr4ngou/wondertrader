@@ -1765,7 +1765,7 @@ class ManagerController:
             'qmt_market_capabilities_file': str(cap_file),
             'wt_current_file': str(Path(enriched['runtime'].get('public_dir', '')) / 'CURRENT.json'),
             'account_source': 'qmt_proxy',
-            'qmt_account_snapshot_file': str(self.state_root / f'account-snapshot-{instance_id}.json'),
+            'qmt_account_pair_dir': str(pair_path),
         }
 
         trade_env = self._effective_account_environment(pair_path, profile)
@@ -1775,11 +1775,12 @@ class ManagerController:
             'account_environment': trade_env,
         }
         observer_profile_path = self.state_root / f'observer-account-{instance_id}.json'
+        observer_snapshot = self.state_root / f'account-snapshot-{instance_id}.json'
         monitor_script = (ROOT / 'src/QmtAdapters/examples/account_monitor.py').resolve()
         readonly_observer_cmd = (
             f'"{sys.executable}" -B "{monitor_script}" --standalone '
             f'--stubs "{pair_path / "sdk"}" --account-profile "{observer_profile_path}" '
-            f'--client "{ro_bundle["client_json"]}" --output "{guanheng["qmt_account_snapshot_file"]}"'
+            f'--client "{ro_bundle["client_json"]}" --output "{observer_snapshot}"'
         )
 
         return {

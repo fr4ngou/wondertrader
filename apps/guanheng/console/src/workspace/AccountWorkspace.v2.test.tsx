@@ -51,7 +51,7 @@ it('总览只列经核实运行的策略，金额和浮盈按完整账户持仓�
   }
 })
 
-it('QMT Proxy 快照展示仿真来源及委托成交，缺失字段保持未知', async () => {
+it('QMT Proxy 展示仿真来源及委托成交，切换中清除上一代数据', async () => {
   const old = records()
   const time = '2026-11-26T02:00:00Z'
   const source = { kind: 'qmt_proxy_observation', scope_id: 'a'.repeat(32), environment: 'simulation' }
@@ -60,7 +60,11 @@ it('QMT Proxy 快照展示仿真来源及委托成交，缺失字段保持未知
     groups: Object.fromEntries(Object.entries(old.groups).map(([kind, group]) => [kind, { ...group, source,
       execution_started_at: null, execution_finished_at: null, request_id: null, result_sha256: null,
       received_at: time, published_at: time, revision: 1 }])) }
-  validateAccountOverview(account)
+  const first = accountReadView(validateAccountOverview(account))
+  const switching = validateAccountOverview({ ...account, status: 'unavailable', runtime_state: 'starting',
+    groups: Object.fromEntries(Object.entries(account.groups).map(([kind, group]) => [kind, { ...group,
+      status: 'unavailable', source: null, rows: [], received_at: null, published_at: null, revision: null }])) })
+  expect(accountReadView(switching, first).complete).toEqual({})
   vi.stubGlobal('fetch', vi.fn(async () => response(account)))
   mount('trading-records')
   expect(await screen.findByText('QMT Proxy · 仿真盘')).toBeVisible()

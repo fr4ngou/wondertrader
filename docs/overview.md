@@ -53,16 +53,13 @@ flowchart TB
     subgraph wtHost["策略与监控运行环境 (Windows / Linux x64)"]
         WT["wtpy 在线或回测引擎 (ParserQmtProxy / TraderQmtProxy / 历史加载器)"]
         MonSvr["WtMonSvr (WatchDog)"]
-        AccMon["只读账户采集器"]
         GH["观衡 Web 终端 (FastAPI + React)"]
         BTDir["build/backtests 原生 CSV 归档"]
         WT <-->|"gRPC / mTLS"| ProxyBiz
         WT --> MonSvr
         WT --> BTDir
-        ProxyBiz -->|"只读快照"| AccMon
-        ProxyBiz -->|"行情与 K 线"| GH
+        ProxyBiz -->|"行情、K 线及只读账户查询"| GH
         MonSvr -->|"策略组与启停"| GH
-        AccMon -->|"账户快照"| GH
         BTDir -->|"资金曲线与成交"| GH
     end
 ```
@@ -95,7 +92,7 @@ flowchart TB
 观衡在 [apps/guanheng/](../apps/guanheng) 下提供生命周期独立于策略进程的 Web 服务（FastAPI 后端 [app.py](../apps/guanheng/guanheng_app/app.py) + React/TS 前端 [App.tsx](../apps/guanheng/console/src/App.tsx)），并由 [guanheng_market_client](../integrations/guanheng_market_client) 与 [observer-read-side](../packages/observer-read-side) 提供行情与策略数据解读能力：
 
 - **策略组观测与运行控制**：[native_wt_monitor.py](../apps/guanheng/guanheng_app/native_wt_monitor.py) 对接 `WtMonSvr` 展示策略组进程、通道就绪状态与策略成交，并在开启控制开关后支持本机同源启停 WatchDog 策略组；[wt_run_control.py](../apps/guanheng/guanheng_app/wt_run_control.py) 支持从页面按清单发起回测任务。
-- **独立账户观测**：独立只读采集器 [account_monitor.py](../src/QmtAdapters/examples/account_monitor.py) 定时从 Proxy 拉取资金、持仓、委托与成交快照，策略停机后仍可持续观察，且界面严格区分“券商账户成交”与“策略自身发布的成交”。
+- **只读账户查询**：[qmt_account_observation.py](../apps/guanheng/guanheng_app/qmt_account_observation.py) 复用行情连接，按需向业务 Proxy 查询资金、持仓、委托与成交。策略停机后仍可查询。页面分别展示账户成交与策略自身发布的成交。
 - **原生回测直读**：[wtpy_native_results.py](../apps/guanheng/guanheng_app/wtpy_native_results.py) 直接扫描 `build/backtests/<策略名>/<运行编号>/` 下 `WtBtEngine` 产出的原始 CSV（依据表头自动区分 CTA 与 HFT），呈现资金曲线与逐笔明细。
 - **证券行情、自选与市场观察**：配套 [build_security_catalog.py](../scripts/build_security_catalog.py) 生成带拼音的沪深股票/ETF/指数本地搜索目录，支持自选股维护、经 [qmt_market.py](../apps/guanheng/guanheng_app/qmt_market.py) 直连 Proxy 的分时及多交易日滚轮缩放 K 线图表，以及独立采集运行的市场观察指标看板（`guanheng-observation`）。
 

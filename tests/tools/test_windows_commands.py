@@ -139,11 +139,11 @@ class WindowsCommandsTest(unittest.TestCase):
             for count in (0, 2):
                 db.executemany("INSERT INTO managed_instances VALUES (?, 'business', 'biz')", [(i,) for i in range(count)])
                 db.commit()
-                with launch_environment(win.CONFIG, manager, win.GH, 'observer') as env:
+                with launch_environment(win.CONFIG, manager) as env:
                     self.assertEqual(env, {'GUANHENG_SECURITY_CATALOG_FILE': str(catalog)})
             win.CONFIG.write_text('{"security_catalog_file":"custom.json","qmt_market_client_config":"manual"}')
             with patch('scripts.project_support.guanheng_start._business') as lookup:
-                with launch_environment(win.CONFIG, manager, win.GH, 'observer') as env:
+                with launch_environment(win.CONFIG, manager) as env:
                     self.assertEqual(env, {})
                 lookup.assert_not_called()
             popen.assert_not_called()

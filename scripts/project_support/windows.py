@@ -259,8 +259,7 @@ def main():
     elif args.command == 'start-guanheng':
         sys.path.insert(0, str(SUPPORT))
         from guanheng_start import launch_environment
-        observer = ROOT / 'src/QmtAdapters/examples/account_monitor.py'
-        with launch_environment(CONFIG, MANAGER.parent, GH, observer) as env:
+        with launch_environment(CONFIG, MANAGER.parent) as env:
             run(GH, '-I', '-B', '-m', 'guanheng_app', '--config', CONFIG, '--static-directory', WEB / 'dist',
                 '--port', str(args.port), cwd=WEB, env=env)
     else:

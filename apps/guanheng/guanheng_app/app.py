@@ -22,6 +22,7 @@ from .contracts import MAX_VERSIONS as CONFIGURATION_MAX_VERSIONS
 from .runtime_status_routes import router as status_router
 from .wt_runtime_observation import router as wt_runtime_router
 from .wt_business_observation import router as wt_business_router
+from .qmt_account_observation import REQUEST_SECONDS as QMT_ACCOUNT_REQUEST_SECONDS
 from .backtest_readonly import router as backtest_router, REQUEST_SECONDS as BACKTEST_REQUEST_SECONDS
 from .strategy_catalog import strategy_catalog
 from .wt_run_control import router as run_control_router
@@ -90,6 +91,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
     @asynccontextmanager
     async def lifespan(application):
         application.state.qmt_market = None
+        application.state.qmt_account = None
         application.state.reader = BoundedReader()
         # 切换报告时，原两项读取可能仍在收尾；为新绩效和记录各留等待位。
         # 继续单线程读取原件，避免与行情/账户共用读取线程。
@@ -117,7 +119,16 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
                         configured.qmt_market_pair_dir, configured.qmt_market_client_config,
                         stubs=configured.qmt_client_stubs, capabilities=configured.qmt_market_capabilities_file)
                 except (OSError, ImportError, KeyError, TypeError, ValueError, RuntimeError):
-                    # 行情连接初始化失败时，账户、策略状态和回测继续可用。
+                    # 行情连接初始化失败时，策略状态和回测继续可用。
+                    pass
+            if (configured.account_source == "qmt_proxy" and configured.qmt_account_pair_dir
+                    and application.state.qmt_market is not None):
+                from .qmt_account_observation import QmtAccount
+
+                try:
+                    application.state.qmt_account = QmtAccount(application.state.qmt_market, configured.qmt_account_pair_dir)
+                except (OSError, ImportError, KeyError, TypeError, ValueError):
+                    # 账户配置错误时保留行情服务，账户接口单独报告不可用。
                     pass
             if configured.observation_root:
                 try:
@@ -267,7 +278,8 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
                    ["1m","1d","1w","1mo"] if configured.wondertrader_history_semantics == "source" else ["1m","5m"])
         business=bool(configured.wt_current_file) or all((configured.wt_status_file,configured.wt_control_id,configured.wt_instance_id))
         execution = business or native_monitor is not None
-        account = bool(configured.qmt_account_snapshot_file) if configured.account_source == "qmt_proxy" else business
+        account = (bool(configured.qmt_account_pair_dir or configured.qmt_account_snapshot_file)
+                   if configured.account_source == "qmt_proxy" else business)
         return {"read_only":True,"features":{
             "minute_chart":{"available":available,"periods":periods,"timeout_seconds":configured.wondertrader_market_timeout_seconds,
                             "reason":None if available else "QMT Proxy 行情配置不可用" if proxy else "尚未配置WT行情读取连接",
@@ -275,7 +287,8 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
             "daily_chart":{"available":available and (proxy or configured.wondertrader_history_semantics=="source"),"periods":["1d","1w","1mo"],"read_only":True,"reason":None if available else "尚未配置WT日线读取连接"},
             "backtest":{"available":bool(configured.backtest_archive_root),"read_only":True,"reason":None if configured.backtest_archive_root else "尚未配置WT已保存的回测报告"},
             "personal_watchlist":application.state.watchlist_owner.capability() if application.state.watchlist_owner else {"available":False,"editable":False,"max_items":WATCHLIST_MAX_ITEMS,"scope":"personal-observation","affects_strategy":False,"reason":UNCONFIGURED},
-            "account":{"available":account,"read_only":True,"scope":"account","datatypes":["position","order","deal","account"],"timeout_seconds":2,"reason":None if account else "尚未配置账户观察读取连接"},
+            "account":{"available":account,"read_only":True,"scope":"account","datatypes":["position","order","deal","account"],
+                       "timeout_seconds":QMT_ACCOUNT_REQUEST_SECONDS if application.state.qmt_account else 2,"reason":None if account else "尚未配置账户观察读取连接"},
             "operations":{"available":True,"read_only":True,"reason":None},
             "market_observation":{"available":application.state.observation_owner is not None,"read_only":True,"scope":"independent-observation","executable":False,"reason":None if application.state.observation_owner else "尚未配置独立市场观察数据"},
             "security_search":securities.capability(),

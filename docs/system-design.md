@@ -1,6 +1,6 @@
 # 观衡交易系统设计
 
-策略在 WonderTrader 中运行，QMT 提供券商行情和交易通道，观衡用来查看运行状态、账户和回测结果。三者可以分开部署。比如关掉策略后，只要 QMT、Proxy 和账户采集器还在运行，观衡仍能查行情，也能显示新采集的账户快照。
+策略在 WonderTrader 中运行，QMT 提供券商行情和交易通道，观衡用来查看运行状态、账户和回测结果。三者可以分开部署。比如关掉策略后，只要 QMT 和 Proxy 还在运行，观衡仍能查询行情和账户。
 
 ## 一笔数据怎样到达策略
 
@@ -85,14 +85,12 @@ Trader 首次登录时先读取资金、持仓、委托和成交。四项数据�
 ```mermaid
 flowchart LR
     M["WtMonSvr"] -->|策略组、通道登记、策略成交| G["观衡"]
-    Q["QMT Proxy"] -->|行情快照与历史 K 线| G
-    Q --> C["只读账户采集器"]
-    C -->|资金、持仓、委托、成交快照| G
+    Q["QMT Proxy"] -->|行情、历史 K 线与只读账户查询| G
     BT["WtBtEngine 输出原生 CSV"] --> I["build/backtests 中的独立运行目录"]
     I -->|资金曲线、逐笔成交等| G
 ```
 
-看“策略有没有运行”，读 WtMonSvr 对该策略组的进程观察。没有登记对应 WatchDog 观察项时，页面显示“未监测”。通道列表说明组里登记了哪些通道，是否已就绪以 WT 回调为准。看“账户现在有多少资金和持仓”，读采集器最近一次成功发布的快照。账户成交和某个策略发布的成交各有来源，页面分别展示。[监控接口](../apps/guanheng/guanheng_app/native_wt_monitor.py) · [账户采集器](../src/QmtAdapters/examples/account_monitor.py)
+看“策略有没有运行”，读 WtMonSvr 对该策略组的进程观察。没有登记对应 WatchDog 观察项时，页面显示“未监测”。通道列表说明组里登记了哪些通道，是否已就绪以 WT 回调为准。看“账户现在有多少资金和持仓”，由观衡后端用行情的只读连接向业务 Proxy 查询。账户缓存按 Proxy 进程与路由代际隔离，路由切换期间暂不展示旧账本。账户成交和某个策略发布的成交各有来源，页面分别展示。[监控接口](../apps/guanheng/guanheng_app/native_wt_monitor.py) · [账户查询](../apps/guanheng/guanheng_app/qmt_account_observation.py)
 
 每次回测的原件保存在 `build/backtests/<策略名>/<运行编号>/`。运行编号记录回测机器的本地启动时间。观衡在同一策略版本下按启动时间倒序列出报告，同时显示回测覆盖的历史区间。旧结果继续原地读取，缺少启动时间的报告排在有时间的报告之后。观衡直接扫描这些目录，用 CSV 表头区分 CTA 和 HFT；原有带收据的归档也可以读取。未记录本金时页面显示净盈亏。行情页则直接用只读客户端访问 Proxy，所以停止策略不会切断页面查询。[原生回测读取](../apps/guanheng/guanheng_app/wtpy_native_results.py) · [行情查询](../apps/guanheng/guanheng_app/qmt_market.py)
 

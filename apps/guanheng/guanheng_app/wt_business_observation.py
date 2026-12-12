@@ -170,11 +170,12 @@ def observe_strategy(configuration,deadline,strategy_id=None,*,include_activity=
 
 
 def router(settings, securities=None, market_client_factory=None):
-    """两业务GET共用原App读池/2秒D；失败503由浏览器保留同查询成功结果。"""
+    """账户与策略查询共用 Web 读池，各自在请求截止内完成。"""
     import asyncio
     from fastapi import APIRouter,HTTPException,Request
     from fastapi.responses import JSONResponse
     from .operations import utc_now
+    from .qmt_account_observation import REQUEST_SECONDS, observe_proxy_account, project_account_view
     configuration,invalid=None,False
     try:configuration=RuntimeObservationConfig.from_settings(settings)
     except (ValueError,TypeError):invalid=True
@@ -190,14 +191,22 @@ def router(settings, securities=None, market_client_factory=None):
                 or selected is not None and not re.fullmatch(r'[A-Za-z0-9_.+@-]{1,64}',selected))
                 or request.headers.get('content-length','0')!='0' or request.headers.get('transfer-encoding')):
             raise HTTPException(422,'业务观察查询参数无效')
-        future=None;deadline=monotonic()+2
+        direct = request.app.state.qmt_account if not strategy and settings.account_source == "qmt_proxy" else None
+        future = None
+        deadline = monotonic() + (REQUEST_SECONDS if direct is not None else 2)
         try:
             if invalid and (strategy or settings.account_source != 'qmt_proxy'):
                 raise ValueError('invalid WT reading configuration')
             if strategy:operation=lambda config,cutoff:observe_strategy(config,cutoff,selected)
             elif settings.account_source == 'qmt_proxy':
-                from .qmt_account_observation import observe_proxy_account
-                operation = lambda _config, cutoff: observe_proxy_account(settings.qmt_account_snapshot_file, cutoff)
+                if settings.qmt_account_pair_dir:
+                    if direct is None:
+                        operation = lambda _config, _cutoff: project_account_view(
+                            reason="QMT Proxy 账户连接不可用，请核对只读配对", runtime_state="unconfigured")
+                    else:
+                        operation = lambda _config, cutoff: direct.observe(cutoff)
+                else:
+                    operation = lambda _config, cutoff: observe_proxy_account(settings.qmt_account_snapshot_file, cutoff)
             elif settings.account_source=='wt_account_publication':
                 from .account_publication import observe_published_account
                 operation=observe_published_account

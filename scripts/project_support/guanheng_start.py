@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import subprocess
 from tempfile import TemporaryDirectory
 
 
@@ -111,43 +110,19 @@ def _configure(config, manager, runtime, env):
     if not specified('wt_current_file', 'wt_status_file', 'wt_instance_catalog'):
         env['GUANHENG_WT_CURRENT_FILE'] = str(pair.with_name(pair.name + '-status') / 'CURRENT.json')
     print(f'观衡行情使用业务实例 {instance} 的本机只读客户端', flush=True)
-    if specified('account_source', 'qmt_account_snapshot_file'):
+    account_source = settings.get('account_source', env.get('GUANHENG_ACCOUNT_SOURCE', 'qmt_proxy'))
+    if account_source != 'qmt_proxy' or specified('qmt_account_snapshot_file', 'qmt_account_pair_dir'):
         return
-    profile = manager / f'observer-account-{instance}.json'
-    route = _read(pair / '.manager/trade_route.json')
-    if route.get('mode') != 'local_paper' or route.get('switch_state') != 'committed':
-        print('当前未启用本地仿真，跳过自动账户采集', flush=True)
-        return
-    account = _read(profile)
-    if account.get('account_environment') != 'simulation' or not account.get('binding_id'):
-        raise ValueError('本地仿真账户信息尚未同步')
-    return ['--stubs', stubs, '--client', client, '--account-profile', profile,
-            '--local-paper', pair / '.manager']
+    env.update(GUANHENG_ACCOUNT_SOURCE='qmt_proxy', GUANHENG_QMT_ACCOUNT_PAIR_DIR=str(pair))
+    print('观衡账户与行情共用业务实例的本机只读客户端', flush=True)
 
 
 @contextmanager
-def launch_environment(config, manager, python, observer):
+def launch_environment(config, manager):
     env = os.environ.copy()
-    process = None
     with TemporaryDirectory(dir=config.parent, prefix='.session-') as directory:
-        runtime = Path(directory)
         try:
-            args = _configure(config, manager, runtime, env)
-            if args:
-                snapshot = runtime / 'account-snapshot.json'
-                process = subprocess.Popen([python, '-I', '-B', observer, *args, '--output', snapshot],
-                                           cwd=config.parent, stdin=subprocess.PIPE)
-                env.update(GUANHENG_ACCOUNT_SOURCE='qmt_proxy', GUANHENG_QMT_ACCOUNT_SNAPSHOT_FILE=str(snapshot))
-                print('已启动本地仿真账户只读采集', flush=True)
+            _configure(config, manager, Path(directory), env)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             print(f'观衡自动配置未完成，其他功能仍可使用。{exc}', flush=True)
-        try:
-            yield env
-        finally:
-            if process is not None:
-                process.stdin.close()
-                try:
-                    process.wait(timeout=12)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+        yield env
