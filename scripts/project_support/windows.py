@@ -95,18 +95,50 @@ def setup_catalog():
     print('证券搜索暂不可用。网络恢复后请重新运行 scripts\\setup.cmd。', flush=True)
 
 
+def setup_contracts():
+    """从初始化生成的沪深名单派生 WT 合约表，保留已经在用的采集范围。"""
+    target = BUILD / 'contracts.json'
+    catalog = WEB / 'security-catalog.json'
+    if target.exists() or not catalog.is_file():
+        return
+    from proxy.collection_profile import STOCK_OR_ETF
+
+    exchanges = {'SH': 'SSE', 'SZ': 'SZSE'}
+    products = {'stock': 'STK', 'etf': 'ETF'}
+    contracts = {market: {} for market in exchanges.values()}
+    for row in json.loads(catalog.read_bytes())['securities']:
+        product = products.get(row['security_type'])
+        code, exchange = row['code'], row['exchange']
+        if not product or not STOCK_OR_ETF.fullmatch(f'{code}.{exchange}'):
+            continue
+        market = exchanges[exchange]
+        contracts[market][code] = dict(code=code, exchg=market, name=row['name'], product=product)
+    if not all(contracts.values()):
+        raise ValueError('证券目录缺少沪深合约，未生成采集清单')
+    with TemporaryDirectory(dir=BUILD) as tmp:
+        pending = Path(tmp) / target.name
+        pending.write_text(json.dumps(contracts, ensure_ascii=False), encoding='utf-8')
+        pending.rename(target)
+    print('WT contracts:', {k: len(v) for k, v in contracts.items()}, target, flush=True)
+
+
+def pip_index():
+    index = os.environ.get('PIP_INDEX_URL') or subprocess.run(
+        [sys.executable, '-I', '-m', 'pip', 'config', 'get', 'global.index-url'],
+        capture_output=True, text=True).stdout.strip()
+    parsed = urlsplit(index)
+    if parsed.scheme == 'https' and parsed.hostname and not (parsed.username or parsed.password or parsed.query or parsed.fragment):
+        print('Python package index:', parsed.hostname, flush=True)
+        return index
+
+
 def pip_environment():
     """uv 不读 pip.ini。保留显式 uv 配置，否则沿用 pip 的 HTTPS 源。"""
     env = os.environ.copy()
     if env.get('UV_DEFAULT_INDEX') or env.get('UV_INDEX_URL'):
         return env
-    index = env.get('PIP_INDEX_URL') or subprocess.run(
-        [sys.executable, '-I', '-m', 'pip', 'config', 'get', 'global.index-url'],
-        capture_output=True, text=True).stdout.strip()
-    parsed = urlsplit(index)
-    if parsed.scheme == 'https' and parsed.hostname and not (parsed.username or parsed.password or parsed.query):
+    if index := pip_index():
         env['UV_DEFAULT_INDEX'] = index
-        print('Python package index:', parsed.hostname, flush=True)
     return env
 
 
@@ -141,6 +173,8 @@ def setup():
     npm('ci', '--no-audit', '--no-fund')
     configure()
     setup_catalog()
+    sys.path.insert(0, str(ROOT / 'src/QmtAdapters'))
+    setup_contracts()
     print('Setup complete. Next: scripts\\build.cmd')
 
 
@@ -170,7 +204,9 @@ def publish_console():
 def build(target):
     script = ROOT / 'scripts/qmt_build.py'
     if target in ('all', 'qmt-proxy'):
-        run(sys.executable, '-B', script, 'qmt-proxy', '--no-zip')
+        index = pip_index()
+        options = ['--index-url', index] if index else []
+        run(sys.executable, '-B', script, 'qmt-proxy', '--no-zip', *options)
         run(sys.executable, '-I', '-B', MANAGER, '--check')
     if target in ('all', 'guanheng'):
         if not GH.is_file():

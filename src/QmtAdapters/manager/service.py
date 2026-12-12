@@ -693,6 +693,7 @@ class ManagerController:
 
     def bootstrap(self) -> dict:
         rows = self.instances.list_managed()
+        sources = collection.defaults(ROOT, self.state_root)
         prefs = self.instances.get_preferences()
         prefs['manager_autostart'] = autostart.manager_enabled(self.autostart_folder)
         instances_payload = [self._build_instance_payload(r) for r in rows]
@@ -702,6 +703,7 @@ class ManagerController:
             'schema': 'qmt.manager-ui.v1',
             'state_root': str(self.state_root),
             'preferences': prefs,
+            'collection_defaults': {key: sources[key] for key in ('contracts', 'data_helper')},
             'guardian': {
                 'running': bool(self._guardian_thread and self._guardian_thread.is_alive()),
                 'events': events,

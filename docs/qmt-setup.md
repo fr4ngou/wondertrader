@@ -12,9 +12,11 @@
 
 `init.cmd` 顺序运行安装和构建，任一阶段失败都会停止。完成后运行 `scripts\start-qmt-proxy.cmd`，在管理器中创建实例，按下文安装并运行 Agent。最后运行 `scripts\start-guanheng.cmd`。初始化不会创建账户配对，也不会往 QMT 模型目录写文件。
 
+初始化从证券目录生成全推用的 `build/contracts.json`，已有合约表会保留。新建全推实例时可直接核对向导中的合约表和 WtDtHelper 路径。若证券目录下载失败，可等网络恢复后重新运行 `scripts\setup.cmd`。
+
 需要分步安装、更新或验证时可使用下面的命令。
 
-- `setup.cmd` 自动找 Python 3.12，安装工程专用 uv、wtpy、观衡与前端依赖，生成协议桩和首次运行配置。本机 Node.js 不满足前端依赖时，自动从官网获取 Node.js 22.22.2 Windows x64 并核对 SHA-256。工具放在 `build/deploy-tools`，不用切换系统默认 Python，也不用提前安装 py 或 uv。wtpy 和观衡安装时优先使用显式设置的 uv 源，其次沿用 pip 的公开 HTTPS 源（如阿里云）。观衡仍核对锁文件中的版本和哈希。QMT Proxy 发行包继续独立校验并使用锁定的 wheel。
+- `setup.cmd` 自动找 Python 3.12，安装工程专用 uv、wtpy、观衡与前端依赖，生成协议桩和首次运行配置。本机 Node.js 不满足前端依赖时，自动从官网获取 Node.js 22.22.2 Windows x64 并核对 SHA-256。工具放在 `build/deploy-tools`，不用切换系统默认 Python，也不用提前安装 py 或 uv。wtpy 和观衡安装时优先使用显式设置的 uv 源，其次沿用 pip 的公开 HTTPS 源（如阿里云）。观衡仍核对锁文件中的版本和哈希。QMT Proxy 首次构建优先用本机 pip 的公开 HTTPS 源，下载失败后重试 PyPI。所有 wheel 仍按锁文件校验，后续构建优先复用已验证的本地文件。
 - `build.cmd` 生成 QMT Proxy 运行目录并自检、发布观衡前端、编译行情与交易插件、SDK、QuoteFactory 和 Writer。单独更新可用 `build.cmd qmt-proxy`、`build.cmd guanheng`、`build.cmd adapters`。更新前先关闭相应程序。拉取代码后如果依赖或协议有变动，先重跑 setup。
 - `build.cmd check` 可选。检查管理器、观衡配置、两个样本回测和原生插件 mock。无需登录 QMT，不连接柜台，不启动在线策略。样本结果用临时目录。
 

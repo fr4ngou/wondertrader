@@ -62,6 +62,16 @@ class ManagerBuildTests(unittest.TestCase):
             self.assertEqual(list(output.iterdir()), [archive])
             self.assertEqual(archive.read_bytes(), b'prior release')
 
+    def test_mirror_fallback_keeps_hash_verification(self):
+        mirror = 'https://mirror.example.org/simple'
+        with tempfile.TemporaryDirectory() as folder, patch.object(builder, 'release_sources', return_value={}), \
+                patch.object(subprocess, 'run', side_effect=subprocess.CalledProcessError(1, ['pip'])) as pip:
+            with self.assertRaises(subprocess.CalledProcessError):
+                builder.build(ROOT, Path(folder), index_url=mirror)
+            self.assertEqual([c.args[0][-1] for c in pip.call_args_list], [mirror, 'https://pypi.org/simple'])
+            for call in pip.call_args_list:
+                self.assertIn('--require-hashes', call.args[0])
+
     def test_directory_build_is_verifiable_and_preserves_existing_install(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()

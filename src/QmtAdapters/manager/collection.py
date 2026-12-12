@@ -63,9 +63,13 @@ def defaults(root, state_root):
     collection = state_root / 'collection'
     # 安装目录可以在 build 的任意子目录里。
     project = next((path for path in (root, *root.parents) if (path / 'scripts/qmt_build.py').is_file()), root)
+    helper = project / 'build/wtpy/Lib/site-packages/wtpy/wrapper/x64/WtDtHelper.dll'
+    contracts = project / 'build/contracts.json'
     return dict(pair=collection / 'pair', model='WT_QMT_COLLECTION', storage_root=collection,
                 work=collection / 'work', archive=collection / 'history', archive_time=DEFAULT_ARCHIVE_TIME,
-                adapters=project / 'build/qmt-adapters/runtime', data_helper='', contracts='')
+                adapters=project / 'build/qmt-adapters/runtime',
+                data_helper=str(helper) if helper.is_file() else '',
+                contracts=str(contracts) if contracts.is_file() else '')
 
 
 def read_contracts(path):

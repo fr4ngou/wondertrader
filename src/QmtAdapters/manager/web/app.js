@@ -1173,6 +1173,7 @@
 
   function openNewInstanceWizard() {
     const prefs = (state.bootstrap && state.bootstrap.preferences) || {};
+    const sources = (state.bootstrap && state.bootstrap.collection_defaults) || {};
     const existing = (state.bootstrap && state.bootstrap.instances) || [];
     const usedPorts = new Set(existing.map((i) => Number(i.network && i.network.port)).filter((n) => n > 0));
     let nextPort = 18443;
@@ -1197,10 +1198,10 @@
       binding_id: 'gjzq-live',
       environment: 'live',
       initial_route: 'local_paper',
-      contracts: '',
+      contracts: sources.contracts || '',
       storage_root: '',
       archive_time: '16:00',
-      data_helper: '',
+      data_helper: sources.data_helper || '',
     };
 
     function renderWizard() {
@@ -1306,7 +1307,7 @@
             </div>
             <div class="form-row span-2">
               <label class="form-label">统一行情根目录 storage_root（自动派生 work 与 history）</label>
-              <input class="input mono" id="wiz-storage" value="${esc(draft.storage_root)}" placeholder="留空则使用管理器默认 collection 目录">
+              <input class="input mono" id="wiz-storage" value="${esc(draft.storage_root)}" placeholder="留空则使用本实例目录下的 storage">
             </div>
             <div class="form-row">
               <label class="form-label">盘后 DSB 归档时间 (HH:MM)</label>

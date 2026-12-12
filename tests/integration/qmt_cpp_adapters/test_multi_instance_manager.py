@@ -2741,3 +2741,21 @@ def test_guanheng_auto_connection_uses_business_pair_and_observes_paper_only(tmp
             stop()
     finally:
         ctrl.close()
+
+
+def test_collection_wizard_discovers_installed_sources(tmp_path, monkeypatch):
+    project = tmp_path / 'project with spaces'
+    manager = project / 'build/qmt-proxy-manager/QmtProxyManager-win-x64'
+    (project / 'scripts').mkdir(parents=True)
+    (project / 'scripts/qmt_build.py').touch()
+    monkeypatch.setattr('manager.service.ROOT', manager)
+    ctrl = ManagerController(manager, sdk_collector=_mock_sdk_collector, pair_creator=_mock_pair_creator)
+    try:
+        assert ctrl.bootstrap()['collection_defaults'] == {'contracts': '', 'data_helper': ''}
+        contracts = _write_contracts_json(project / 'build/contracts.json')
+        helper = project / 'build/wtpy/Lib/site-packages/wtpy/wrapper/x64/WtDtHelper.dll'
+        helper.parent.mkdir(parents=True)
+        helper.touch()
+        assert ctrl.bootstrap()['collection_defaults'] == {'contracts': str(contracts), 'data_helper': str(helper)}
+    finally:
+        ctrl.close()

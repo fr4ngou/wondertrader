@@ -51,7 +51,7 @@ class WindowsCommandsTest(unittest.TestCase):
         old.write_text('original')
         new = win.APP / 'console/dist/index.html'
         new.parent.mkdir(parents=True)
-        with patch.object(win, 'npm'), patch.object(win, 'run') as run:
+        with patch.object(win, 'npm'), patch.object(win, 'pip_index', return_value=None), patch.object(win, 'run') as run:
             with self.assertRaises(ValueError):
                 win.build('guanheng')
             self.assertEqual(old.read_text(), 'original')
@@ -61,6 +61,35 @@ class WindowsCommandsTest(unittest.TestCase):
         self.assertTrue(win.CONFIG.exists())
         self.assertEqual([call.args[-2:] for call in run.call_args_list],
                          [('qmt-proxy', '--no-zip'), (win.MANAGER, '--check'), ('adapters', '--collection')])
+
+    def test_proxy_uses_configured_mirror_without_exposing_private_credentials(self):
+        win = self.commands
+        index = 'https://mirrors.aliyun.com/pypi/simple/'
+        with patch.dict(os.environ, {'PIP_INDEX_URL': index}), patch.object(win, 'run') as run:
+            win.build('qmt-proxy')
+            self.assertEqual(run.call_args_list[0].args[-2:], ('--index-url', index))
+            for url in ('https://user:password@example.com/', 'http://example.com/', 'https://example.com/?token=x'):
+                os.environ['PIP_INDEX_URL'] = url
+                self.assertIsNone(win.pip_index())
+
+    def test_contracts_only_include_supported_stock_and_etf_and_preserve_custom_scope(self):
+        import sys
+        win = self.commands
+        win.configure()
+        rows = [dict(code=c, exchange=e, security_type=t, name='名称') for c, e, t in (
+            ('000300', 'SH', 'index'), ('510300', 'SH', 'etf'), ('002594', 'SZ', 'stock'),
+            ('501001', 'SH', 'etf'))]
+        (win.WEB/'security-catalog.json').write_text(json.dumps(dict(securities=rows)))
+        with patch.object(sys, 'path', [str(SCRIPT.parents[2]/'src/QmtAdapters'), *sys.path]):
+            win.setup_contracts()
+        target = win.BUILD/'contracts.json'
+        data = json.loads(target.read_bytes())
+        self.assertEqual(list(data['SSE']), ['510300'])
+        self.assertEqual(data['SSE']['510300']['product'], 'ETF')
+        self.assertEqual(data['SZSE']['002594'], dict(code='002594', exchg='SZSE', product='STK', name='名称'))
+        target.write_text('custom')
+        win.setup_contracts()
+        self.assertEqual(target.read_text(), 'custom')
 
     def test_check_uses_offline_demos_and_separate_archives(self):
         win = self.commands

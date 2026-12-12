@@ -147,7 +147,7 @@ def update_directory(candidate, destination):
         raise
 
 
-def build(root, output, wheelhouse=None, *, directory_only=False):
+def build(root, output, wheelhouse=None, *, directory_only=False, index_url=None):
     root = root.resolve(strict=True)
     sources = release_sources(root)
     output = output.resolve()
@@ -169,9 +169,16 @@ def build(root, output, wheelhouse=None, *, directory_only=False):
             wheelhouse = destination/'wheels'
         if wheelhouse is not None:
             command.extend(['--no-index', '--find-links', str(wheelhouse.resolve(strict=True))])
+            subprocess.run(command, check=True)
         else:
-            command.extend(['--index-url', 'https://pypi.org/simple'])
-        subprocess.run(command, check=True)
+            official = 'https://pypi.org/simple'
+            try:
+                subprocess.run([*command, '--index-url', index_url or official], check=True)
+            except subprocess.CalledProcessError:
+                if not index_url or index_url.rstrip('/') == official:
+                    raise
+                print('镜像下载未完成，改用 PyPI 获取锁定的依赖', flush=True)
+                subprocess.run([*command, '--index-url', official], check=True)
         for wheel in wheels.glob('*.whl'):
             sources['wheels/' + wheel.name] = wheel
         locked = {line.rsplit(':', 1)[1] for line in (root/DIST/'windows-cp312.lock').read_text().splitlines()

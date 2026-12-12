@@ -56,6 +56,7 @@ def main():
     proxy = commands.add_parser('qmt-proxy', aliases=['manager'], help='生成 QMT Proxy 服务、管理器和 Agent 生成材料')
     proxy.add_argument('--output', type=Path, default=ROOT/'build/qmt-proxy-manager')
     proxy.add_argument('--wheelhouse', type=Path)
+    proxy.add_argument('--index-url', help='从指定镜像下载锁定的依赖，失败时重试 PyPI')
     proxy.add_argument('--no-zip', action='store_true', help='直接生成可运行目录，不创建 ZIP')
     adapters = commands.add_parser('adapters')
     adapters.add_argument('--output', type=Path, default=ROOT/'build/qmt-adapters')
@@ -65,7 +66,8 @@ def main():
     args = parser.parse_args()
     if args.target in ('qmt-proxy', 'manager'):
         try:
-            print(qmt_manager_build.build(ROOT, args.output, args.wheelhouse, directory_only=args.no_zip))
+            print(qmt_manager_build.build(ROOT, args.output, args.wheelhouse, directory_only=args.no_zip,
+                                          index_url=args.index_url))
         except FileExistsError as error:
             proxy.error(str(error))
         return
