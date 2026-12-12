@@ -16,7 +16,7 @@ ADAPTER = Path('src/QmtAdapters')
 DIST = ADAPTER / 'distribution'
 DIRECTORY = 'QmtProxyManager-win-x64'
 ARCHIVE = DIRECTORY + '.zip'
-MANAGER_MODULES = ('appearance.py', 'autostart.py', 'capabilities.py', 'collection.py', 'configuration.py', 'onboarding.py', 'desktop.py', 'install.py', 'network.py', 'runtime.py', 'setup.py')
+MANAGER_MODULES = ('appearance.py', 'autostart.py', 'capabilities.py', 'collection.py', 'configuration.py', 'onboarding.py', 'desktop.py', 'install.py', 'network.py', 'runtime.py', 'service.py', 'setup.py', 'tray.py')
 CONNECTORS = ('connectors/qmt_shm/host/guanheng_qmt_shm',
               'connectors/qmt_shm/agent/guanheng_qmt_shm_agent')
 
@@ -25,6 +25,7 @@ def release_sources(root):
     """只收发行源码和公共模板；真实配对、证书、账户及现场生成的模型都属于运行实例。"""
     paths = [Path('LICENSE'), Path('scripts/qmt_sdk_manifest.py'),
              ADAPTER/'qmt_manager.py', ADAPTER/'qmt_proxy.py', ADAPTER/'sdk/python_client.py',
+             ADAPTER/'examples/account_monitor.py',
              ADAPTER/'proxy/requirements.txt', ADAPTER/'proxy/readonly.example.json',
              ADAPTER/'proxy/account-reports.readonly.example.json', DIST/'CPYTHON-3.6.8-LICENSE.txt',
              DIST/'windows-cp312.lock']
@@ -37,9 +38,11 @@ def release_sources(root):
             raise ValueError(f'缺少发行源码 {prefix}')
         paths.extend(files)
     paths.extend(ADAPTER/'manager'/name for name in MANAGER_MODULES)
-    paths.extend((ADAPTER/'proxy/activity.py', ADAPTER/'proxy/trade_mode.py', ADAPTER/'proxy/paper.py',
-                  ADAPTER/'proxy/paper_config.py', ADAPTER/'proxy/paper_ledger.py', ADAPTER/'shm/logon.py',
-                  ADAPTER/'proxy/collection_profile.py', ADAPTER/'proxy/collection_archive.py', ADAPTER/'history/bars.py'))
+    paths.extend(ADAPTER/'manager/web'/name for name in ('index.html', 'styles.css', 'app.js'))
+    paths.extend((ADAPTER/'proxy/activity.py', ADAPTER/'proxy/trade_mode.py', ADAPTER/'proxy/trade_route.py',
+                  ADAPTER/'proxy/paper.py', ADAPTER/'proxy/paper_config.py', ADAPTER/'proxy/paper_ledger.py',
+                  ADAPTER/'shm/logon.py', ADAPTER/'proxy/collection_profile.py',
+                  ADAPTER/'proxy/collection_archive.py', ADAPTER/'history/bars.py'))
     paths.extend(Path('dist/QuoteFactory')/name for name in
                  ('logcfgdt.yaml', 'statemonitor.yaml'))
     paths.extend(Path('dist/common')/name for name in ('stk_comms.json', 'sessions.json', 'holidays.json'))

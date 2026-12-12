@@ -168,6 +168,10 @@ class ProxyOwner:
 class ProxyRuntime:
     """本机管理端只向持有本配对的具体进程代发送停止请求，从不凭 PID 结束进程。"""
 
+    START_TIMEOUT_SECONDS = 10.0
+    START_READY_TIMEOUT_SECONDS = 30.0
+    FAILED_SWITCH_RELEASE_SECONDS = 5.0
+
     def __init__(self, pair_directory, public_status_dir=None):
         self.pair = Path(pair_directory).resolve(strict=True)
         self.public_dir = (Path(public_status_dir).resolve() if public_status_dir is not None
@@ -215,6 +219,8 @@ class ProxyRuntime:
                       detail=descriptions.get(state, descriptions['unknown']), generation=generation,
                       public_dir=record.get('public_dir') or str(self.public_dir), log_file=str(self.log_file),
                       trade_mode_scope=record.get('trade_mode_scope') if active else None,
+                      active_trade_route=record.get('trade_route') if active else None,
+                      last_error=record.get('error'),
                       public_control=record.get('public_control') if active and state == 'ready' else None,
                       endpoint=record.get('endpoint') if active and state == 'ready' else None)
         control = record.get('public_control')
@@ -252,16 +258,24 @@ class ProxyRuntime:
                 raise TimeoutError('本实例正在处理另一项启停操作，请刷新状态')
             time.sleep(.05)
 
+    def _ensure_route_confirmed(self):
+        from proxy import trade_route
+        cur = trade_route.read_route(self.pair)
+        if cur and cur.get('switch_state', 'committed') != 'committed':
+            raise RuntimeError('上次交易路由切换未确认完成，请先重新执行路由切换确认目标模式后再启动 Proxy')
+
     def start(self):
         from proxy.manifest import verify_manifest
         verify_manifest(self.pair)
+        self._ensure_route_confirmed()
         with self._command():
             return self._start()
 
-    def _start(self):
-        running, _ = self._snapshot()
-        if running:
-            return self.status()
+    def _start(self, *, generation=None, require_ready=False, expected_route=None, timeout_seconds=None):
+        if not require_ready:
+            running, _ = self._snapshot()
+            if running:
+                return self.status()
         if self.last_child is not None:
             # 旧服务已交回独占锁，还要收回本窗口持有的进程句柄再替换它。
             try:
@@ -269,24 +283,45 @@ class ProxyRuntime:
             except subprocess.TimeoutExpired as exc:
                 raise TimeoutError('上次启动器仍在退出，请刷新后重试') from exc
             self.last_child = None
-        generation = str(uuid4())
+        generation = generation or str(uuid4())
         child = self.last_child = self._spawn(generation)
-        # 只等启动所有权交接。端口、Agent、业务读取随后由状态窗口分别展示。
-        deadline = time.monotonic() + 10
+        # 普通启动等所有权交接（10s）；路由切换需等待冷启动/gRPC/账本初始化及上报目标路由（默认 30s）。
+        wait_seconds = (
+            float(timeout_seconds) if timeout_seconds is not None
+            else float(self.START_READY_TIMEOUT_SECONDS if require_ready else self.START_TIMEOUT_SECONDS)
+        )
+        deadline = time.monotonic() + wait_seconds
         while True:
             value = self.status()
-            # Windows venv launcher 可以启动另一个 PID 承载解释器；以独占配对中
-            # 本次随机启动代和 owner 写入的 PID 为准，不能与 launcher PID 强行相等。
-            if value['generation'] == generation and value['pid'] is not None:
-                return value
+            if not require_ready:
+                if value['generation'] == generation and value['pid'] is not None:
+                    return value
+            else:
+                if (value['generation'] == generation
+                        and value.get('state') == 'ready'
+                        and value['pid'] is not None
+                        and (expected_route is None or value.get('active_trade_route') == expected_route)):
+                    return value
+                if value['generation'] == generation and value.get('state') == 'faulted':
+                    raise RuntimeError('Proxy 切换路由启动失败，请查看 ' + str(self.log_file))
             exitcode = child.poll()
             if exitcode is not None:
-                if value['pid'] is not None:
+                if not require_ready and value['pid'] is not None:
                     return value  # 同时直接运行 serve，真正的锁持有人胜出。
-                if exitcode or value['generation'] == generation:
+                if require_ready:
+                    value = self.status()
+                    if (value['generation'] == generation
+                            and value.get('state') == 'ready'
+                            and value['pid'] is not None
+                            and (expected_route is None or value.get('active_trade_route') == expected_route)):
+                        return value
+                    if value['pid'] is None or value['generation'] != generation:
+                        raise RuntimeError('Proxy 启动失败，请查看 ' + str(self.log_file))
+                elif exitcode or value['generation'] == generation:
                     raise RuntimeError('Proxy 启动失败，请查看 ' + str(self.log_file))
             if time.monotonic() >= deadline:
-                raise TimeoutError('Proxy 尚未确认启动，请刷新状态并查看 ' + str(self.log_file))
+                msg = 'Proxy 尚未就绪确认目标路由，请刷新状态并查看 ' if require_ready else 'Proxy 尚未确认启动，请刷新状态并查看 '
+                raise TimeoutError(msg + str(self.log_file))
             time.sleep(.05)
 
     def stop(self):
@@ -332,6 +367,7 @@ class ProxyRuntime:
         """只等本次捕获的旧代交还资源；同时从命令行启动的新代不会被停止。"""
         from proxy.manifest import verify_manifest
         verify_manifest(self.pair)
+        self._ensure_route_confirmed()
         with self._command():
             old = self._stop()
             if old['state'] in ('stopped', 'faulted') and old['pid'] is None:
@@ -367,6 +403,87 @@ class ProxyRuntime:
                 verify_manifest(self.pair)
                 profile = _load(self.pair/'proxy.json')['channel']['profile']
                 return reset_offline(self.pair, profile, parameters, expected_generation, self.root)
+
+    def _wait_stopped(self, expected_generation: str):
+        deadline = time.monotonic() + self._shutdown_budget()
+        while True:
+            active, record = self._snapshot()
+            if not active:
+                return
+            if record.get('generation') != expected_generation:
+                raise RuntimeError('旧 Proxy 运行身份已变化，请刷新状态后重试')
+            if time.monotonic() >= deadline:
+                raise TimeoutError('旧 Proxy 仍在释放资源，请查看私有日志并刷新状态')
+            time.sleep(.1)
+
+    def switch_trade_route(self, mode, paper_broker=None):
+        """两阶段切换交易路由（local_paper <-> qmt_counter），失败后不自动切入未确认路由。"""
+        from proxy import trade_route
+        from proxy.manifest import verify_manifest
+        if mode not in trade_route.ROUTE_MODES:
+            raise ValueError(f'不支持的交易路由模式: {mode!r}')
+        verify_manifest(self.pair)
+        profile = _load(self.pair / 'proxy.json')['channel']['profile']
+        if trade_route.is_legacy_paper_only(profile):
+            raise ValueError('旧版纯本地仿真配对不支持切换柜台路由，请新建双模式业务实例')
+        with self._command():
+            active, _ = self._snapshot()
+            if not active:
+                route = trade_route.write_route(
+                    self.pair, mode, paper_broker=paper_broker, updated_at_ms=int(time.time() * 1000)
+                )
+                try:
+                    status = self.status()
+                except Exception:
+                    status = {'state': 'stopped', 'pid': None}
+                return {'route': route, 'status': status}
+
+            old = self._stop()
+            if old.get('state') not in ('stopped', 'faulted') or old.get('pid') is not None:
+                self._wait_stopped(old['generation'])
+
+            next_gen = str(uuid4())
+            trade_route.begin_switch(
+                self.pair, mode, paper_broker=paper_broker, pending_generation=next_gen,
+                updated_at_ms=int(time.time() * 1000),
+            )
+            try:
+                status = self._start(generation=next_gen, require_ready=True, expected_route=mode)
+                if status.get('state') != 'ready' or status.get('active_trade_route') != mode:
+                    raise TimeoutError(f'Proxy 尚未就绪确认目标路由 {mode}（当前状态: {status.get("state")}）')
+                route = trade_route.commit_switch(self.pair, updated_at_ms=int(time.time() * 1000))
+                return {'route': route, 'status': status}
+            except Exception as exc:
+                try:
+                    stop_marker = self.root / ('stop-' + next_gen)
+                    _regular(stop_marker)
+                    stop_marker.touch(exist_ok=True)
+                    self._stop()
+                except Exception:
+                    pass
+                if self.last_child is not None and self.last_child.poll() is None:
+                    self.last_child.terminate()
+                    try:
+                        self.last_child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self.last_child.kill()
+                        self.last_child.wait(timeout=2)
+                    self.last_child = None
+                # Windows 下 venv 启动器可能派生独立解释器 PID 持锁；短暂轮询等待新代释放独占锁。
+                release_deadline = time.monotonic() + float(self.FAILED_SWITCH_RELEASE_SECONDS)
+                while time.monotonic() < release_deadline:
+                    try:
+                        active_rem, rec_rem = self._snapshot()
+                    except Exception:
+                        break
+                    if not active_rem or rec_rem.get('generation') != next_gen:
+                        break
+                    time.sleep(.05)
+                try:
+                    trade_route.fail_switch(self.pair, error=str(exc), updated_at_ms=int(time.time() * 1000))
+                except Exception:
+                    pass
+                raise
 
     def autostart_enabled(self):
         from .autostart import enabled

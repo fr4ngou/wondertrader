@@ -103,3 +103,55 @@ def export_file(path, locations, profile):
         os.replace(staged, path)
     finally:
         staged.unlink(missing_ok=True)
+
+
+SCHEMA_V3 = 'qmt.manager-settings.v3'
+
+
+def export_bundle(instances_store, state_root):
+    """导出新版多实例管理器脱敏配置（不含私钥/证书/资金账号敏感信息）。"""
+    rows = instances_store.list_managed()
+    exported_instances = []
+    for row in rows:
+        pair_path = Path(row['pair'])
+        proxy_cfg = json.loads((pair_path / 'proxy.json').read_bytes()) if (pair_path / 'proxy.json').is_file() else {}
+        profile = (proxy_cfg.get('channel') or {}).get('profile') or {}
+        binding = profile.get('trade_binding') or {}
+        from manager.network import settings as network_settings
+        net = network_settings(pair_path) if (pair_path / 'proxy.json').is_file() else {
+            'listen': '127.0.0.1', 'server': 'localhost', 'port': 18443
+        }
+        entry = {
+            'instance_id': row['instance_id'],
+            'name': row['name'],
+            'role': row['role'],
+            'pair': row['pair'],
+            'qmt': row['qmt'],
+            'model': row['model'],
+            'sdk': row['sdk'],
+            'license': row['license'],
+            'start_with_manager': bool(row['start_with_manager']),
+            'auto_restart_guard': bool(row['auto_restart_guard']),
+            'network': net,
+            'binding_id': binding.get('binding_id') or '',
+            'account_environment': binding.get('account_environment') or 'live',
+        }
+        if row['role'] == 'collection':
+            col_cfg = instances_store.get_collection_config(row['instance_id'])
+            if col_cfg:
+                entry['collection'] = col_cfg
+        exported_instances.append(entry)
+    return {
+        'schema': SCHEMA_V3,
+        'preferences': instances_store.get_preferences(),
+        'instances': exported_instances,
+    }
+
+
+def parse_bundle(raw_text):
+    obj = json.loads(raw_text)
+    if isinstance(obj, dict) and obj.get('schema') == SCHEMA_V3:
+        if not isinstance(obj.get('instances'), list):
+            raise ValueError('多实例配置缺少 instances 列表')
+        return obj
+    return parse(raw_text)

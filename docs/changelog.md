@@ -1,0 +1,114 @@
+# 版本演进与修改历史
+
+本文记录基于 WonderTrader 官方基线 `08b230dd`（`08b230dd05facf6d650d949bfe51054115a2ecb1`）进行二次开发以来，关键架构重构与功能演进的修改历史，便于追溯设计决策、模块变更与兼容性边界。
+
+---
+
+## 2026-12-12 · QMT Proxy 多实例管理器重构与双账本运行时路由架构
+
+### 一、背景与解决的旧版痛点
+
+在多券商/多账户与全市场采集并行的实际运行场景下，旧版基于 Tkinter 的单实例 QMT Proxy 管理器存在以下结构性问题：
+
+1. **单实例耦合与「全推采集」强行拼接**：旧版只纳管单一 `default_instance`，后续以侧边栏页签形式叠加「全推采集」，实际采集是独立配对与独立 Proxy 进程，在界面中被混为一体，也无法同时管理国金实盘/国金仿真两套软件目录或多个业务实例。
+2. **「本地仿真」与「QMT 柜台」绑定在 Agent 脚本内**：旧版通过能力编辑向导生成含或不含 `paper_broker` 的配对，切换仿真与实盘不仅需要重建配对，还需重新安装 QMT Agent 脚本，流程繁琐。
+3. **冗余的双层交易写入控制**：管理器端提供全局「交易写入」总开关，与策略配置（`online.local.json`）中的 `enable_execution` 职责重叠。
+4. **采集路径拆分与归档时间硬编码**：盘中工作区（`work`）与正式归档目录（`history`）由用户手动分填两个绝对路径，容易配错与 WT 内核的读取路径；盘后 DSB 归档时间硬编码为 `16:00`；页面同时重复出现启停 Proxy 按钮；待补归档缺少失败标的展开查看与一键重跑入口。
+5. **客户端凭据管理缺乏辨识度**：mTLS 客户端仅以 UUID 展示，缺少业务别名；缺乏针对 WT 在线策略、观衡与只读账户采集器的开箱即用配置片段生成。
+
+---
+
+### 二、核心架构与交互变更
+
+#### 新旧架构对比
+
+| 维度 | 旧版实现 | 本次重构后版本 |
+|---|---|---|
+| **交互载体与皮肤** | 单实例 Tkinter 桌面窗口（依赖 Tcl/Tk） | 本机 `127.0.0.1` 环回 HTTP 服务 + Edge `--app` / 浏览器 + Win32 `Shell_NotifyIconW` 系统托盘；支持 **浅色 / 暗黑 / 跟随系统** 三档离线皮肤（零新增第三方 wheel、零外部 CDN） |
+| **实例模型** | 单一 `default_instance` 叠加「全推采集」页签 | 统一多实例清单（`business` 业务主通道 / `collection` 全推采集网关），每个实例独立绑定 QMT 目录、模型名、配对目录与监听端口；新增「随管理器启动」与「崩溃自动拉起守护（Guardian）」 |
+| **旧版迁移** | 仅读取旧全局或本机单实例登记 | 启动时 `migrate_legacy()` 自动将既有 `default_instance` 与 `collection/collection.json` 无损迁入多实例体系 |
+| **Agent 静态能力** | 界面暴露零散能力复选框与「重配向导」 | 由实例角色在新建配对时冻结：`business` 固化全量行情、历史（`1m`/`5m`/`1d`）与账户/下单能力（**不含 `paper_broker`**）；`collection` 固化纯只读全推能力 |
+| **仿真 ↔ 实盘切换** | 需修改配对并重装 QMT Agent | 运行时 **二选一路由切换**（`local_paper` ↔ `qmt_counter`），自动平滑重启 Proxy，**QMT Agent 无需任何改动** |
+| **交易账本与熔断** | 单账本 `trade.sqlite3` + 全局 `trade_mode` 开关 | 双 SQLite 账本物理隔离：`trade_paper.sqlite3` vs `trade_qmt.sqlite3`；采用 **证书级读写分离**（`writes_enabled` 默认 `False`）拦截只读证书写操作，策略端另配 `enable_execution`；路由切换递增 `route_epoch`，未在新路由完成 `GetAccount` 对账的客户端（含无游标重放与直接下单）统一触发 `OUT_OF_RANGE` / `FAILED_PRECONDITION` 熔断 |
+| **全推采集与归档** | 手填 `work`/`archive`、固定 `16:00`、仅状态摘要 | 统一 `storage_root` 自动派生 `work`（盘中 `.dmb` 位于 `work/market`）与 `history`（正式 `.dsb`）；支持配置盘后 `archive_time`（`15:30–23:59`）并按字节同步 `statemonitor.yaml` `SD0930.proctime`；支持展开字典/列表结构的 `qmt-archive-YYYYMMDD.json` 失败明细并「立即重试待补 / 全量重新核对」 |
+| **证书与客户端接入** | 仅显示 UUID 与指纹，手工拼装 `client.json` | 支持客户端 **别名（`client_aliases`）**、证书级 **只读 / 可交易** 在线切换、一键生成客户端凭据（私钥收口至管理器私有目录）与 **三类真实可读配置片段**（`WT online.local.json`、`观衡 guanheng.local.json`、`只读账户采集器`，后两类严格只选只读证书） |
+
+#### 关键机制说明
+
+1. **离线本机 HTTP 安全边界**：`ManagerHttpServer` 仅监听 `127.0.0.1` 随机端口；通过单次启动票据（`/?ticket=...`）换取 `HttpOnly; SameSite=Strict` 会话 Cookie，或要求 `X-Qmt-Manager-Token` 请求头，并严格校验 `Host` 与 `Origin`，拒绝跨站访问。
+2. **双模式路由物理拦截**：在 `local_paper` 路由下，`TradeServices` 除挂载 `trade_paper.sqlite3` 并启用 `PaperBroker` 外，还会使用 `PaperRouteChannelGuard` 包装底层共享内存通道，物理阻断一切 `TRADE_OPS` 进入 QMT 终端（行情、参考资料与交易日历仍通过共享内存正常保活）。
+3. **Guardian 崩溃拉起**：实例开启「崩溃自动拉起守护」且当前处于非人工停止的期望运行态（`desired_running`）时，后台 Guardian 循环检测到 `faulted` 状态后按指数退避策略自动拉起，并在「运行与拓扑」展示守护恢复事件。
+4. **实例四标签对称结构**：每个实例统一呈现 **「运行与拓扑」**、**「交易路由与账本 / 数据采集与归档」**、**「QMT Agent 与配对」**（含四步核验进度条）与 **「对外接入与证书」**（仅管理网络参数、mTLS 证书别名与配置片段）。
+
+---
+
+### 三、新增与修改文件索引
+
+#### 1. Proxy 运行时核心（`src/QmtAdapters/proxy/`）
+
+| 文件 | 变更类型 | 变更内容 |
+|---|---|---|
+| [trade_route.py](../src/QmtAdapters/proxy/trade_route.py) | 新增 | `.manager/trade_route.json` 读写校验、双账本路径解析（`trade_paper.sqlite3` / `trade_qmt.sqlite3` / 旧版 `trade.sqlite3`）与 `PaperRouteChannelGuard` |
+| [trades.py](../src/QmtAdapters/proxy/trades.py) | 修改 | 根据运行时路由挂载对应账本并启用 `PaperRouteChannelGuard`；路由托管模式下不再受旧版 `trade_mode` 全局锁拦截，同时完整保留对旧版单账本配对的兼容 |
+| [paper_config.py](../src/QmtAdapters/proxy/paper_config.py) | 修改 | 新增 `validate_runtime_paper()`，在不要求 `paper-stock` 虚拟绑定的前提下校验双模式业务实例本地仿真所需行情、参考与日历边界 |
+| [paper_ledger.py](../src/QmtAdapters/proxy/paper_ledger.py) | 修改 | 支持对双模式业务配对的 `trade_paper.sqlite3` 进行只读读取与停机归档重置，同时同步更新 `trade_route.json` 中的仿真参数 |
+| [server.py](../src/QmtAdapters/proxy/server.py) | 修改 | 在 `ProxyOwner.publish('ready', ...)` 上报当前生效的 `trade_route`，便于管理器识别配置待重启状态 |
+| [identity.py](../src/QmtAdapters/proxy/identity.py) | 修改 | 在 `client-registry.sqlite3` 增加 `client_aliases` 表，支持 `issue(..., alias=...)`、`set_alias()` 与 `list_clients()` 返回别名 |
+
+#### 2. Manager 后端、Web UI 与桌面壳（`src/QmtAdapters/manager/`）
+
+| 文件 | 变更类型 | 变更内容 |
+|---|---|---|
+| [service.py](../src/QmtAdapters/manager/service.py) | 新增 | `ManagerController`（多实例 CRUD、两步建配对、双模式路由切换、四步 Agent 核验/安装、一键客户端证书签发、三类接入配置片段生成、QuoteFactory 启停与回补）、`Guardian` 守护循环与 `ManagerHttpServer` |
+| [tray.py](../src/QmtAdapters/manager/tray.py) | 新增 | 基于 Win32 `ctypes`（`Shell_NotifyIconW`）的系统托盘图标与 Edge `--app` 无边框应用窗口拉起（POSIX 下为安全空实现） |
+| [web/index.html](../src/QmtAdapters/manager/web/index.html)<br>[web/styles.css](../src/QmtAdapters/manager/web/styles.css)<br>[web/app.js](../src/QmtAdapters/manager/web/app.js) | 新增 | 100% 离线 Web UI（零外部 CDN、无 `.json` 资源文件），提供多实例侧边栏、对称四标签、双模式路由切换、DSB 归档详情展开/重试、浅色/暗黑/跟随系统皮肤与两步新建向导 |
+| [setup.py](../src/QmtAdapters/manager/setup.py) | 修改 | 新增 `managed_instances`、`collection_configs`、`manager_preferences` 数据表、`migrate_legacy()` 自动迁移与 `create_pair_with_collector()` |
+| [capabilities.py](../src/QmtAdapters/manager/capabilities.py) | 修改 | 新增 `business_profile()` 与 `describe_static_capabilities()`；将 `tkinter` 导入延后至旧组件初始化，支持无 Tcl/Tk 环境运行 |
+| [collection.py](../src/QmtAdapters/manager/collection.py) | 修改 | 支持统一 `storage_root` 与 `archive_time`（联动修改 `statemonitor.yaml` `proctime`），新增 `list_archive_receipts()` 与 `retry_archive()` |
+| [runtime.py](../src/QmtAdapters/manager/runtime.py) | 修改 | 状态输出增加 `active_trade_route` 与 `last_error`；新增 `ProxyRuntime.switch_trade_route()` |
+| [autostart.py](../src/QmtAdapters/manager/autostart.py) | 修改 | 新增 `manager_enabled()` 与 `configure_manager()`，管理管理器自启快捷方式（`--minimized`） |
+| [configuration.py](../src/QmtAdapters/manager/configuration.py) | 修改 | 新增 `qmt.manager-settings.v3` 多实例脱敏配置导出与解析（兼容 `v1`/`v2`） |
+| [desktop.py](../src/QmtAdapters/manager/desktop.py) & [qmt_manager.py](../src/QmtAdapters/qmt_manager.py) | 修改 | 替换为单实例锁 + Web/托盘壳，支持 `--minimized`、`--no-browser`、`--no-tray` 与 `--port` 参数 |
+
+#### 3. 打包清单、测试与文档
+
+| 文件 | 变更类型 | 变更内容 |
+|---|---|---|
+| [qmt_manager_build.py](../scripts/project_support/qmt_manager_build.py) | 修改 | 将 `proxy/trade_route.py`、`manager/service.py`、`manager/tray.py`、`examples/account_monitor.py` 及 `manager/web/{index.html,styles.css,app.js}` 纳入发行源码清单 |
+| [test_multi_instance_manager.py](../tests/integration/qmt_cpp_adapters/test_multi_instance_manager.py) | 新增 | 覆盖 HTTP 安全边界、旧版迁移、两步向导与四步 Agent、真实 mTLS gRPC 双路由切换与 `OUT_OF_RANGE` 熔断、`storage_root`/`archive_time`/待补重试、别名与配置片段及 Guardian 故障拉起 |
+| [overview.md](overview.md)、[extension-modules.md](extension-modules.md)、[qmt-setup.md](qmt-setup.md)、[qmt-market-collection.md](qmt-market-collection.md)、[README.md](README.md) | 修改 | 同步更新架构概览、模块索引、部署指引与版本演进记录 |
+
+---
+
+### 四、验证记录与向后兼容说明
+
+1. **向后兼容性**：
+   - 未生成 `.manager/trade_route.json` 的旧版配对，或 `account_id == "paper-stock"` 的旧版纯仿真配对，均继续沿用原单库 `trade.sqlite3` 与 `trade_mode` 控制逻辑，所有已有测试无需改动即可通过。
+2. **已运行验证**：
+   - 本地集成测试与打包测试（含 [test_multi_instance_manager.py](../tests/integration/qmt_cpp_adapters/test_multi_instance_manager.py)、[test_paper_broker.py](../tests/integration/qmt_cpp_adapters/test_paper_broker.py)、[mock_qmt/test_contract.py](../tests/integration/qmt_cpp_adapters/mock_qmt/test_contract.py)、[mock_qmt/test_collection.py](../tests/integration/qmt_cpp_adapters/mock_qmt/test_collection.py)、[test_trades.py](../tests/integration/qmt_cpp_adapters/test_trades.py)、[test_network_sdk.py](../tests/integration/qmt_cpp_adapters/test_network_sdk.py)、[test_qmt_manager_build.py](../tests/tools/test_qmt_manager_build.py)）全部通过。
+   - Web 前端 `node --check` 语法检查、`launch.py` 同款管理器导入冒烟检查以及 `docs/*.md` 仓库链接校验均全部通过。
+   - Windows 专属 GUI/原生二进制能力（`Shell_NotifyIconW` 系统托盘交互、Edge `--app` 窗口拉起、`QuoteFactory.exe` 原生进程与真实 QMT 终端 Python 3.6.8 采集）待在目标 Windows QMT 环境实机核验。
+
+---
+
+### 五、安全加固与多实例隔离修正（评审闭环）
+
+针对首轮代码评审中发现的实盘写权限边界、无游标切换熔断、多实例资源争用与采集停机问题，完成以下加固：
+
+1. **证书级读写分离（`writes_enabled`）与只读默认**：
+   - [identity.py](../src/QmtAdapters/proxy/identity.py)、[pair.py](../src/QmtAdapters/proxy/pair.py) 与 [service.py](../src/QmtAdapters/manager/service.py)：内置客户端（`client.pem`）固定只读，新签发证书默认 `writes_enabled=False`；新增 `identity.set_writes()` 支持在线切换已签发证书写权限并写入审计日志，且在同一 CSR 重签与 `rotate` 轮换时完整保留原写权限及原 `binding`/`download` 绑定。
+   - [trades.py](../src/QmtAdapters/proxy/trades.py)：`TradeServices.authorize` 与 `PlaceLimitOrder`/`CancelOrder` 入口在路由托管模式下强制校验 `writes_enabled is True`，在查询行情/写库之前拒绝只读证书下单或撤单（返回 `PERMISSION_DENIED`）；同时恢复 `trade_mode.unavailable_reason` 与仿真 `paper_fault` 下单拦截，并确保仅在下单路径校验回报就绪，柜台回报中断期间仍允许撤单（`CancelOrder`）。
+   - 管理器签发私钥统一存放在管理器私有状态目录下并从 `bootstrap` 返回中剥离；三类配置片段（`WT`、`观衡`、`只读账户采集器`）对齐各自宿主实际读取字段，后两类强制只允许选取只读证书，且在实例创建/换绑/启动/导入写路径提前落盘 `observer-account-<id>.json` 与 `public-capabilities-<id>.json`，消除 `GET /snippets` 写盘副作用。
+2. **路由代际（`route_epoch`）全链路持久化隔离、两阶段切换提交与零写入基线缓存**：
+   - [trade_route.py](../src/QmtAdapters/proxy/trade_route.py)、[runtime.py](../src/QmtAdapters/manager/runtime.py)、[server.py](../src/QmtAdapters/proxy/server.py) 与 [trades.py](../src/QmtAdapters/proxy/trades.py)：路由切换绑定唯一 `pending_generation` 与 `committed_generation`，严格先停旧代、`switching` 过渡拉起新代、等待新代 `state=='ready'`（`START_READY_TIMEOUT_SECONDS` 放宽至 `30s` 以适配冷启动）且核对目标路由并将 `commit_switch()` 纳入异常处理提交，失败回滚写停机标记后短暂轮询等待新代释放独占锁；**Proxy 写入准入（下单/撤单）同步锁定磁盘已落盘为 `switch_state=='committed'` 且 `committed_generation` 匹配**后才开放。路由已提交生效后，若派生公开文件（`observer-account-*.json` 等）同步失败，接口保留已生效路由并在响应 `warnings` / `sync_warning` 单独提示告警，前端按告警吐司展示；管理器启动自检自动收敛孤立 `switching` 状态（对应代已就绪且路由一致则补提交，否则停掉并置为 `failed`）并写入守护运维事件留痕（`route_auto_committed` / `route_switch_interrupted`）；前端顶部路由胶囊区分「切换中 / 未确认 / 已生效」，默认首页增加未确认告警卡片与一键跳转恢复入口，`runAction` 收到操作响应后先以返回实例状态即时刷新界面再独立刷新全局 `bootstrap`（防止刷新失败导致界面仍停留在旧路由）；损坏路由文件直接报错，`trade_route.update_paper_broker()` 在实例锁内保路由、保代际只改仿真参数。
+   - 账本库新增 `client_reconciliations` 表与 `events.route_epoch` 列（配合内存缓存实现稳态零写盘，仅对账位或代际变化时写库）。切路由递增 `route_epoch` 后，客户端必须按新代际完整校验并完成 **资金、持仓、委托、成交** 四项基线查询才放行续传与下单，`柜台 → 仿真 → 柜台` 往返切回时旧代际游标续传统一返回 `OUT_OF_RANGE`。
+3. **多实例物理隔离、并发原子创建与移除保护**：
+   - [service.py](../src/QmtAdapters/manager/service.py) 与 [setup.py](../src/QmtAdapters/manager/setup.py)：创建、改绑或保存网络/采集配置时在统一跨实例互斥锁（`_create_lock -> _inst_lock`）下串行校验同机 `(QMT 目录, 模型名)` 唯一性、采集目录互斥、实例端口不重复及真实 `socket.bind` 可用性（含 `0.0.0.0`/`::` 全网卡检测）；`create_instance` 与 `save_collection_settings` 引入 `.creating-*.lock` 与 `.claiming-collection.lock`（`O_EXCL`）原子占位，前置拒绝已存在配对目录与既有 `collection.json`，先安全写盘再提交数据库并支持失败回滚（不覆盖或删除原文件），且禁止在 `QuoteFactory` 运行中切换采集目录；`delete_instance` 禁止移除 `QuoteFactory` 运行中的采集实例；`rebind_managed_pair` 同步维护 `instances` 登记表。
+   - [accounts.proto](../proto/qmt/proxy/v1/accounts.proto)、[service.py](../src/QmtAdapters/manager/service.py)、[account_monitor.py](../src/QmtAdapters/examples/account_monitor.py) 与 [qmt_manager_build.py](../scripts/project_support/qmt_manager_build.py)：将 `account_monitor.py` 纳入发行源码清单并生成绝对路径采集命令；在 `AccountObservation` 携带实际生效 `account_environment` 与 `route_epoch`，持续运行的只读账户采集器自动跟随 Proxy 路由切换刷新快照 `environment` 与 `scope`，并直接丢弃跨越切换/部分失联的混合轮次样本。
+4. **全推采集与归档加固**：
+   - [collection.py](../src/QmtAdapters/manager/collection.py) 与 [collection_archive.py](../src/QmtAdapters/proxy/collection_archive.py)：`archive_time` 严格限定为 `15:30–23:59` 防止盘中误归档；`prepare()` 按字节定位 `SD0930:` 并精确更新其 `proctime`（保持原文件 `\r\n` 换行不变，缺失 `SD0930` 时显式报错）；兼容 `dict`（`<sym>/<period>`）与 `list` 两种归档失败结构；手动补数自动挂载生成协议桩。
+   - 启动 `QuoteFactory` 包装进程先占用工作区独占锁并在 Windows 下设置 `CREATE_NEW_PROCESS_GROUP`；停止时写 `quotefactory.stop`、发送 `CTRL_BREAK_EVENT`，`publish_day` 在标的处理循环内感知停止标记并即时持久化已归档进度后提前退出，外层管理器等待 `35s`（大于内层 `25s` 收尾预算）后再兜底清理进程树，并校验 PID 存活状态。
+5. **守护并发锁、唤醒票据与无 Tk 发行检查**：
+   - [service.py](../src/QmtAdapters/manager/service.py)：引入每实例 `RLock`，Guardian 与手工启停/切路由/参数保存串行并在加锁后重新核对期望运行态；Guardian 对直接启动抛错及「拉起后未稳态运行即再次崩溃」两类失败均累计退避，连续 5 次自动熔断暂停（持续 `ready` 10 分钟或手动启动清零）。
+   - [desktop.py](../src/QmtAdapters/manager/desktop.py)、[qmt_manager.py](../src/QmtAdapters/qmt_manager.py) 与 [service.py](../src/QmtAdapters/manager/service.py)：`.manager-server-<hash>.json`（端口与本机 Token）迁至当前用户私有目录（Windows 为 `%LOCALAPPDATA%\Guanheng\QmtProxyManager`，POSIX `0600`），依赖系统用户目录 ACL 保护；唤醒已运行管理器通过 `POST /api/system/ticket` 签发有效期 60 秒的单次票据；开机/桌面启动失败会写入日志并在 Windows 弹出 `MessageBoxW`。
+   - [launch.py](../src/QmtAdapters/distribution/launch.py) 与 [web/app.js](../src/QmtAdapters/manager/web/app.js)：移除发行自检对 `tkinter.Tcl()` 的依赖；兼容字典形 `qmt_agent_link.state == 'ready'`；3 秒轮询在表单聚焦或存在未保存改动时跳过重绘，实例改名与移除收纳进顶部 `⋯` 菜单；`import_config` 自动认领导出的孤立合法配对并上报缺失目标的模板。

@@ -31,23 +31,22 @@ py -3.12 -B scripts/qmt_build.py adapters --collection
 py -3.12 -B scripts/qmt_build.py qmt-proxy --no-zip --output build/qmt-proxy-collection
 ```
 
-1. 启动新目录中的 `QmtProxyManager-win-x64\Start-QmtManager.cmd`，沿用已有的业务配对。Windows 时区设为北京时间，QuoteFactory 状态机按本机时间安排初始化和归档。
-2. 进入「设置 → 全推采集」。合约资料选当前 WT 格式的沪深股票与 ETF 清单，形如 `{"SSE":{"510300":{"code":"510300","exchg":"SSE","product":"ETF"}},"SZSE":{}}`。清单决定采集和发布范围，首次用少量股票和 ETF 做验收。沪深股票和 ETF 业务资料更新后，使用新配对和新工作区切换范围。采集配对沿用业务配置中核准的休市表，部署前核对日历覆盖。
-3. 插件目录选本次 `build/qmt-adapters/runtime`。`WtDtHelper.dll` 取自原版 Windows x64 wtpy 环境的 `wtpy\wrapper\x64`，用于发布和回读校验。管理器默认在本次运行目录的 `collection` 下使用 `work`、`history` 和 `pair`。配置保存在同一运行目录的 `manager-data/collection.json`，新版就地构建可继续使用这些内容。采集端口默认 `18444`，仅监听本机，须与业务端口不同。
-4. 在 QMT「模型研究」中新建 `WT_QMT_COLLECTION`，或使用管理器填写的其他专用模型名。保存、编译并关闭编辑器。管理器生成采集配对后，点「安装采集 Agent」。启动采集 Proxy，在 QMT 运行专用模型，再确认采集端已握手。
-5. 开盘前点「启动 QuoteFactory」。盘中查看最近 Tick 和 `<工作区>\market\rt`。默认生成分钟线和日线，原始 Tick 文件归档关闭。保留采集控制台到 16:00 之后，等同页显示归档结果。收盘完成后，用采集控制台的关闭按钮退出 QuoteFactory，再停止采集 Proxy。
+1. 启动新目录中的 `QmtProxyManager-win-x64\Start-QmtManager.cmd`。多实例管理器会自动认领已有的业务与采集实例，也可通过左下角/顶部「+ 新建实例」两步向导创建独立的 **全推数据采集网关**（支持与业务通道绑定不同的 QMT 目录与监听端口）。Windows 时区设为北京时间，`QuoteFactory` 状态机按本机时间安排初始化和归档。
+2. 在新建或既有的全推采集实例中，进入 **「数据采集与归档」** 标签页：合约资料选当前 WT 格式的沪深股票与 ETF 清单，形如 `{"SSE":{"510300":{"code":"510300","exchg":"SSE","product":"ETF"}},"SZSE":{}}`；原生插件目录选本次 `build/qmt-adapters/runtime`；`WtDtHelper.dll` 取自原版 Windows x64 `wtpy` 环境的 `wtpy\wrapper\x64`。配置统一的历史行情根目录 `storage_root`（自动派生 `work` 盘中工作区与 `history` 正式归档目录）以及 **盘后 DSB 自动归档时间** `archive_time`（默认 `16:00`，校验禁止设置在 `09:15–15:15` 盘中时段，保存并准备时自动写入 `statemonitor.yaml` 的 `SD0930.proctime`）。采集端口默认 `18444`，仅监听本机，须与业务端口不同。
+3. 在对应 QMT「模型研究」中新建 `WT_QMT_COLLECTION`，或使用管理器填写的其他专用模型名。保存、编译并关闭编辑器后，在管理器 **「QMT Agent 与配对」** 标签页通过四步核验条并点击 **「安装 / 更新 QMT Agent」**，启动采集 Proxy 并在 QMT 运行专用模型，在 **「运行与拓扑」** 确认共享内存已握手连通。
+4. 开盘前在 **「数据采集与归档」** 点击 **「启动 QuoteFactory」**。盘中可查看最近 `capture-status` 与 `<storage_root>\work\market\rt`；默认生成分钟线和日线，原始 Tick 文件归档关闭。保留 `QuoteFactory` 运行至设定的 `archive_time` 之后，系统自动将盘中数据核对并发布至 `<storage_root>\history`；可在同页「盘后 DSB 归档回执与核对」列表展开 `qmt-archive-YYYYMMDD.json` 查看失败标的明细，并点击 **「立即重试待补」** 或 **「全量重新核对」**。
 
 ### 归档结果与补跑
 
-正式目录中的 `his/day`、`his/min1`、`his/min5` 是标准 WT 历史数据。`qmt-archive-YYYYMMDD.json` 记录当日已发布和待补的标的、周期、来源版本。每个标的、每个周期独立替换。进程中断后，待补任务在下一个允许补数的时段恢复。收盘或开盘前也可以从管理器目录手动执行一次：
+正式目录中的 `his/day`、`his/min1`、`his/min5` 是标准 WT 历史数据。`qmt-archive-YYYYMMDD.json` 记录当日已发布和待补的标的、周期、来源版本。每个标的、每个周期独立替换。进程中断后，待补任务在下一个允许补数的时段恢复。除了直接在 Web 界面「数据采集与归档」中执行补归档外，也可以从管理器目录手动执行一次命令行任务：
 
 ```powershell
-<管理器使用的 Python> -B src/QmtAdapters/qmt_proxy.py collection publish --settings manager-data/collection.json --day YYYYMMDD
+<管理器使用的 Python> -B src/QmtAdapters/qmt_proxy.py collection publish --settings <storage_root>\collection.json --day YYYYMMDD
 ```
 
 手工指定某天时使用已存在的采集工作区和 WT 归档标记。需要重新从 QMT 核对该日全量时，加 `--reconcile`。归档正式目录应由本发布器独占写入。Windows 上正在持有目标文件的原生读者可能导致替换延后，待补任务会重试。
 
-在线的八 ETF、CTA/HFT 示例可在本机 QMT 在线配置中填写 `market_data_root`（采集工作区的 `market` 子目录）及 `market_history_root`（正式历史目录）。使用原生 WT 的其他在线程序可以直接设置 `data.store.path` 及 `data.store.his_path`，后者指向正式目录的 `his`。已注册的 Python 历史加载器仍按 WT 的原生优先顺序工作。回测直接读取正式 DSB 时，在原生 wtpy 回测入口设置 `engine.configBTStorage('wtp', path=...)`，传入正式历史根目录。
+在线的八 ETF、CTA/HFT 示例可直接使用「对外接入与证书」中生成的配置片段，或在本机 `online.local.json` 中手动填写 `market_data_root`（即 `<storage_root>\work\market`）及 `market_history_root`（即 `<storage_root>\history`）。使用原生 WT 的其他在线程序可以直接设置 `data.store.path` 及 `data.store.his_path`，后者指向正式目录的 `his`。已注册的 Python 历史加载器仍按 WT 的原生优先顺序工作。回测直接读取正式 DSB 时，在原生 wtpy 回测入口设置 `engine.configBTStorage('wtp', path=...)`，传入正式历史根目录。
 
 ## 验收范围
 

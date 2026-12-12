@@ -50,15 +50,13 @@ def runtime(lock, root):
 
 
 def smoke(root):
-    """由已安装的解释器运行，验证原生依赖、模型生成器及 UI 导入，始终不启动实例。"""
-    import tkinter
-    tkinter.Tcl()
+    """由已安装的解释器运行，验证原生依赖、模型生成器及 Web/托盘管理器导入，始终不启动实例。"""
     adapter = root/'src/QmtAdapters'
     sys.path[:0] = [str(adapter), str(root/'connectors/qmt_shm/agent'), str(root/'connectors/qmt_shm/host')]
     from proxy import pair, server
     from proxy.generate import generate
     from shm import channel
-    from manager import autostart
+    from manager import autostart, desktop, service, tray
     from manager.desktop import Manager
     with TemporaryDirectory(dir=root/'runtimes', prefix='.smoke-') as folder:
         if generate(Path(folder)):
@@ -66,7 +64,7 @@ def smoke(root):
         sys.path.insert(0, folder)
         from proxy import services, trades, market
         from qmt.proxy.v1 import history_pb2_grpc
-    print('PASS: Windows Tk, Proxy/Agent generator, gRPC runtime and SDK')
+    print('PASS: Manager service/tray, Proxy/Agent generator, gRPC runtime and SDK')
 
 
 def main():
@@ -77,7 +75,7 @@ def main():
     if (sys.platform != 'win32' or sys.version_info[:2] != (3, 12)
             or platform.python_implementation() != 'CPython'
             or struct.calcsize('P') != 8 or platform.machine().lower() not in ('amd64', 'x86_64')):
-        parser.error('发行包需要 Windows 上的 CPython 3.12 x64（含 Tk 和 venv），可设置 QMT_MANAGER_PYTHON')
+        parser.error('发行包需要 Windows 上的 CPython 3.12 x64（含 venv 与 pip），可设置 QMT_MANAGER_PYTHON')
     root = Path(__file__).resolve().parent
     if args.smoke_runtime:
         smoke(root)

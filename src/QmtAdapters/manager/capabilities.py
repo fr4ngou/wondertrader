@@ -2,11 +2,10 @@
 from functools import lru_cache
 import copy
 import json
-import tkinter as tk
-from tkinter import ttk
 
 from guanheng_qmt_shm_agent.trading_contract import TradingKernelError, validate_trade_binding
 from proxy import paper_config
+from proxy.collection_profile import collection_symbols
 from proxy.trade_mode import WRITE_OPERATIONS
 from .setup import ADAPTER, BASE_PROFILE
 
@@ -74,8 +73,50 @@ def compose(base, market, periods, account, environment, paper=None):
     return value
 
 
+def business_profile(base, account_id, binding_id='', *, environment='live'):
+    """构建业务主通道的静态全能力配对（不含 paper_broker），使本地仿真/柜台切换无需改 Agent。"""
+    clean_account = (account_id or '').strip()
+    clean_binding = (binding_id or '').strip()
+    if not clean_account:
+        raise ValueError('请填写业务账户资金账号')
+    if environment not in ('live', 'simulation'):
+        raise ValueError('账户环境必须为 live 或 simulation')
+    value = compose(base, set(MARKET.keys()), list(PERIODS.keys()), clean_account, environment, paper=None)
+    value.pop('paper_broker', None)
+    if clean_binding:
+        updated_binding = dict(value['trade_binding'], binding_id=clean_binding, strategy_name=clean_binding)
+        value['trade_binding'] = validate_trade_binding(updated_binding, allow_simulation=True)
+    return value
+
+
+def describe_static_capabilities(profile):
+    """提取配对固化在 strategy.py 中的只读能力描述，用于 UI 展示。"""
+    prof = profile or {}
+    ops = list(prof.get('operations') or ())
+    op_set = set(ops)
+    scope = collection_symbols(prof)
+    binding = prof.get('trade_binding') or {}
+    account = prof.get('account_binding') or {}
+    trade_ops = [op for op in ('PlaceLimitOrder', 'CancelOrder', 'PollTradeReports') if op in op_set]
+    acct_ops = [op for op in ('GetAccount', 'ListPositions', 'ListOrders', 'ListFills') if op in op_set]
+    return {
+        'role': 'collection' if scope is not None else 'business',
+        'binding_id': binding.get('binding_id') or account.get('binding_id') or '',
+        'account_id': binding.get('account_id') or account.get('account_id') or '',
+        'market_operations': [op for op in MARKET if op in op_set],
+        'market_labels': [label for op, label in MARKET.items() if op in op_set],
+        'download_periods': list(prof.get('download_periods') or ()) if 'PrepareHistory' in op_set else [],
+        'trade_operations': trade_ops,
+        'account_operations': acct_ops,
+        'writes_enabled': bool(prof.get('writes_enabled')),
+        'collection_symbol_count': len(scope) if scope is not None else 0,
+    }
+
+
 class CapabilityEditor:
     def __init__(self, page, switch_images):
+        import tkinter as tk
+        from tkinter import ttk
         self.page = page
         self.source = ttk.Label(page, style='Section.TLabel')
         self.source.pack(anchor='w')

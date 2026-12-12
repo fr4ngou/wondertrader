@@ -16,10 +16,19 @@ from google.protobuf.json_format import ParseDict
 from qmt.proxy.v1 import accounts_pb2 as acct
 from qmt.proxy.v1 import orders_pb2 as orders
 from qmt.proxy.v1 import reports_pb2 as reports
-from proxy import trade_mode
+from proxy import trade_mode, trade_route
 from proxy.polling import AdaptivePoll
 from proxy.services import check, rpc
 from shm.channel import SourceError, SourceNotDispatched
+
+
+BASELINE_BITS = {
+    'GetAccount': 1,
+    'ListPositions': 2,
+    'ListOrders': 4,
+    'ListFills': 8,
+}
+FULL_BASELINE_MASK = 0b1111
 
 
 def checked_uuid(value):
@@ -70,8 +79,35 @@ class TradeServices:
         self.trade_observed = None
         self.trade_observed_generation = None  # 对应最近追平的 SHM 握手代，公开观察不复用上代成功。
         self.trade_backlog_at = None  # 最近一次成功推进、且尚未追到尾部的单调时刻。
+        self.pair_dir = Path(pair_dir)
+        self.route_managed = False
+        self.effective_trade_mode = None
+        self.effective_account_environment = 'simulation'
+        self.route_epoch = 1
+        self.booted_switching = False
+        self._route_commit_cache = None
+        self._baseline_cache = {}
         if not self.trade_binding:
             return
+        run_gen = getattr(self, 'run_generation', None)
+        route = trade_route.read_route(pair_dir)
+        if route is not None:
+            sw_state = route.get('switch_state', 'committed')
+            if sw_state == 'failed':
+                raise RuntimeError('QMT trading route switch failed and is unconfirmed; confirm route before starting Proxy')
+            if sw_state == 'switching' and (not run_gen or run_gen != route.get('pending_generation')):
+                raise RuntimeError('QMT trading route switch was interrupted before confirmation; confirm route before starting Proxy')
+            self.booted_switching = (sw_state == 'switching')
+        ledger_path, effective_mode, self.route_managed = trade_route.ledger_db_path(
+            pair_dir, self.trade_profile, route=route, active_generation=run_gen
+        )
+        self.effective_trade_mode = effective_mode
+        if effective_mode == 'local_paper':
+            self.effective_account_environment = 'simulation'
+        else:
+            self.effective_account_environment = self.trade_binding.get('account_environment') or 'live'
+        if self.route_managed and route:
+            self.route_epoch = int(route.get('route_epoch') or 1)
         # 老配对沿用当时的行情间隔；新配对可单独调整交易回报采集。
         self.trade_poll_seconds = self.cfg.get('trade_report_poll_seconds', self.cfg.get('quote_poll_seconds', .25))
         if (type(self.trade_poll_seconds) not in (int, float) or not math.isfinite(self.trade_poll_seconds)
@@ -87,7 +123,7 @@ class TradeServices:
             self.trade_owner.close()
             self.trade_owner = None
             raise RuntimeError('QMT trading pair already has an active Proxy') from None
-        self.trade_db = sqlite3.connect(Path(pair_dir) / 'trade.sqlite3', check_same_thread=False)
+        self.trade_db = sqlite3.connect(ledger_path, check_same_thread=False)
         self.trade_db.row_factory = sqlite3.Row
         self.trade_db.executescript("""
             PRAGMA journal_mode=WAL;
@@ -105,10 +141,18 @@ class TradeServices:
               payload TEXT NOT NULL, fill_id TEXT UNIQUE);
             CREATE TABLE IF NOT EXISTS checkpoints(
               binding TEXT PRIMARY KEY, epoch TEXT NOT NULL, sequence INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS route_meta(
+              key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS client_reconciliations(
+              client_id TEXT PRIMARY KEY, route_epoch INTEGER NOT NULL,
+              baseline_mask INTEGER NOT NULL, stamp INTEGER NOT NULL);
             """)
         # 单个运行中的 Proxy 独占配对的 SHM。上次未完成的派发可能已经到达柜台。
         with self.trade_db:
             trade_mode.initialize(self.trade_db)
+            cols = {row[1] for row in self.trade_db.execute('PRAGMA table_info(events)')}
+            if 'route_epoch' not in cols:
+                self.trade_db.execute('ALTER TABLE events ADD COLUMN route_epoch INTEGER NOT NULL DEFAULT 1')
             # 老配对数据库没有业务号索引；旧记录保留，重开同一业务号不会新派单。
             if self.trade_db.execute('PRAGMA user_version').fetchone()[0] == 0:
                 for row in self.trade_db.execute('SELECT * FROM commands ORDER BY rowid'):
@@ -119,15 +163,38 @@ class TradeServices:
                 self.trade_db.execute('PRAGMA user_version=1')
             self.trade_db.execute("UPDATE commands SET phase=5,reason='proxy_restarted',stamp=? WHERE phase=2",
                                   (now_ms(),))
+            if self.route_managed:
+                binding_id = self.trade_binding['binding_id']
+                prev_row = self.trade_db.execute(
+                    "SELECT value FROM route_meta WHERE key='last_route_epoch'"
+                ).fetchone()
+                prev_epoch = prev_row[0] if prev_row is not None else None
+                max_ev_epoch = self.trade_db.execute(
+                    'SELECT max(route_epoch) FROM events WHERE binding=?', (binding_id,)
+                ).fetchone()[0]
+                if max_ev_epoch is not None and (
+                    (prev_epoch is not None and self.route_epoch > prev_epoch)
+                    or (prev_epoch is None and self.route_epoch > max_ev_epoch)
+                ):
+                    self._append(binding_id, {'gap': True})
+                self.trade_db.execute("INSERT OR REPLACE INTO route_meta VALUES('last_route_epoch', ?)",
+                                      (self.route_epoch,))
         saved = self.trade_db.execute('SELECT epoch,sequence FROM checkpoints WHERE binding=?',
                                       (self.trade_binding['binding_id'],)).fetchone()
         self.trade_checkpoint = tuple(saved) if saved else ('', 0)
-        if 'paper_broker' in self.trade_profile:
+        if effective_mode == 'local_paper':
             from proxy.paper import PaperBroker
-            from proxy.paper_config import market_profile
-            market_profile(self.trade_profile)
+            from proxy.paper_config import market_profile, validate_runtime_paper
+            if self.route_managed:
+                paper_settings = validate_runtime_paper(self.trade_profile, route['paper_broker'])
+                runtime_profile = dict(self.trade_profile, paper_broker=paper_settings)
+                if not isinstance(self.channel, trade_route.PaperRouteChannelGuard):
+                    self.channel = trade_route.PaperRouteChannelGuard(self.channel)
+            else:
+                market_profile(self.trade_profile)
+                runtime_profile = self.trade_profile
             with self.trade_updates, self.trade_db:
-                self.paper = PaperBroker(self.trade_db, self.trade_profile,
+                self.paper = PaperBroker(self.trade_db, runtime_profile,
                                         lambda event: self._append(self.trade_binding['binding_id'], event))
                 self.paper_started_ms = now_ms()
                 self.paper.expire(self.paper_started_ms)
@@ -199,6 +266,9 @@ class TradeServices:
              binding in principal.get('bindings', ()), 'PERMISSION_DENIED')
         if operation:
             check(operation in self.trade_profile['operations'], 'PERMISSION_DENIED')
+            if self.route_managed and operation in trade_mode.WRITE_OPERATIONS:
+                # 多实例双路由模式严格按证书 writes_enabled 控制写权限；无路由文件的旧配对沿用 trade_mode 保持向后兼容。
+                check(principal.get('writes_enabled') is True, 'PERMISSION_DENIED')
 
     def query_account(self, op, req, ctx, principal, result_type=None, field=None):
         self.authorize(principal, req.binding_id, op)
@@ -232,15 +302,98 @@ class TradeServices:
             offset = 0
         observation = dict(binding_id=req.binding_id, trading_day=data['trading_day'],
                            source_id=self.cfg['source_id'], observed_at_ms=data['observed_at_ms'])
+        obs_fields = acct.AccountObservation.DESCRIPTOR.fields_by_name
+        if 'account_environment' in obs_fields:
+            observation['account_environment'] = (
+                getattr(self, 'effective_account_environment', None)
+                or ('simulation' if self.paper is not None else (self.trade_binding.get('account_environment') or 'live'))
+            )
+        if 'route_epoch' in obs_fields:
+            observation['route_epoch'] = int(self.route_epoch)
         rows = data['rows']
         if result_type is None:
             check(len(rows) == 1, 'DATA_LOSS')
-            return ParseDict(dict(rows[0], observation=observation), acct.AccountBalance())
+            parsed = ParseDict(dict(rows[0], observation=observation), acct.AccountBalance())
+            self._record_baseline_step(principal['client_id'], op)
+            return parsed
         stop = min(len(rows), offset + min(req.page_size or self.cfg['page_size'], self.cfg['page_size']))
         result = ParseDict({'info': {'observation': observation}, field: rows[offset:stop]}, result_type())
         if stop < len(rows):
             result.info.next_page_token = self.pages.retain(key, data, stop)
+        else:
+            self._record_baseline_step(principal['client_id'], op)
         return result
+
+    def _route_write_committed(self) -> bool:
+        """切换过渡拉起的新代必须在管理器提交切换并将 switch_state 落盘为 committed 后才允许下单/撤单。"""
+        if not self.route_managed:
+            return True
+        rfile = trade_route.route_file(self.pair_dir)
+        try:
+            st = rfile.stat()
+        except OSError:
+            return False
+        sig = (st.st_mtime_ns, st.st_size)
+        cached = self._route_commit_cache
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        try:
+            cur = trade_route.read_route(self.pair_dir)
+        except Exception:
+            return False
+        run_gen = getattr(self, 'run_generation', None)
+        ok = bool(
+            cur is not None
+            and cur.get('switch_state', 'committed') == 'committed'
+            and cur.get('mode') == self.effective_trade_mode
+            and int(cur.get('route_epoch') or 1) == self.route_epoch
+        )
+        if self.booted_switching:
+            ok = ok and bool(run_gen and cur.get('committed_generation') == run_gen)
+        self._route_commit_cache = (sig, ok)
+        return ok
+
+    def _client_reconciled(self, client_id):
+        # 新建配对初始 route_epoch==1 时账本为空，无跨路由残留游标或仓位，仅在切过路由 (route_epoch>1) 后强制四项基线对账。
+        if not self.route_managed or self.route_epoch <= 1:
+            return True
+        cached = self._baseline_cache.get(client_id)
+        if cached is not None and cached[0] == self.route_epoch:
+            return (cached[1] & FULL_BASELINE_MASK) == FULL_BASELINE_MASK
+        row = self.trade_db.execute(
+            'SELECT route_epoch, baseline_mask FROM client_reconciliations WHERE client_id=?',
+            (client_id,),
+        ).fetchone()
+        if row is not None:
+            self._baseline_cache[client_id] = (row['route_epoch'], row['baseline_mask'])
+        return bool(
+            row is not None
+            and row['route_epoch'] == self.route_epoch
+            and (row['baseline_mask'] & FULL_BASELINE_MASK) == FULL_BASELINE_MASK
+        )
+
+    def _record_baseline_step(self, client_id, op):
+        bit = BASELINE_BITS.get(op, 0)
+        if not bit or not self.route_managed:
+            return
+        with self.trade_lock:
+            cached = self._baseline_cache.get(client_id)
+            if cached is not None and cached[0] == self.route_epoch and (cached[1] & bit) == bit:
+                return
+            row = self.trade_db.execute(
+                'SELECT route_epoch, baseline_mask FROM client_reconciliations WHERE client_id=?',
+                (client_id,),
+            ).fetchone()
+            if row is not None and row['route_epoch'] == self.route_epoch and (row['baseline_mask'] & bit) == bit:
+                self._baseline_cache[client_id] = (row['route_epoch'], row['baseline_mask'])
+                return
+            mask = (row['baseline_mask'] | bit) if (row is not None and row['route_epoch'] == self.route_epoch) else bit
+            with self.trade_db:
+                self.trade_db.execute(
+                    'INSERT OR REPLACE INTO client_reconciliations(client_id,route_epoch,baseline_mask,stamp) VALUES(?,?,?,?)',
+                    (client_id, self.route_epoch, mask, now_ms()),
+                )
+            self._baseline_cache[client_id] = (self.route_epoch, mask)
 
     @rpc
     def GetAccount(self, req, ctx, principal):
@@ -300,7 +453,7 @@ class TradeServices:
 
     @rpc
     def PlaceLimitOrder(self, req, ctx, principal):
-        self.authorize(principal, req.key.binding_id)
+        self.authorize(principal, req.key.binding_id, 'PlaceLimitOrder')
         check(re.fullmatch(r'[0-9]{6}\.(SH|SZ)', req.instrument.stock_code) and
              0 < req.quantity < 2**53 and req.side in (1, 2))
         command = dict(symbol=req.instrument.stock_code, quantity=req.quantity, order_type='limit',
@@ -314,7 +467,7 @@ class TradeServices:
 
     @rpc
     def CancelOrder(self, req, ctx, principal):
-        self.authorize(principal, req.key.binding_id)
+        self.authorize(principal, req.key.binding_id, 'CancelOrder')
         check(req.original_command_id != req.key.command_id and
              re.fullmatch(r'[!-~]{1,128}', req.broker_order_id))
         command = dict(original_command_id=checked_uuid(req.original_command_id), operation='order.cancel',
@@ -333,7 +486,14 @@ class TradeServices:
                 needs_reference = self._record(key) is None
                 if needs_reference:
                     self.authorize(principal, binding, op)
-                    check(trade_mode.enabled(self.trade_db,self.cfg['source_id']), 'PERMISSION_DENIED')
+                    check(not trade_mode.unavailable_reason(self.trade_profile), 'PERMISSION_DENIED')
+                    check(self._route_write_committed(), 'FAILED_PRECONDITION')
+                    if not self.route_managed:
+                        check(trade_mode.enabled(self.trade_db,self.cfg['source_id']), 'PERMISSION_DENIED')
+                    elif not self._client_reconciled(owner):
+                        check(False, 'FAILED_PRECONDITION')
+                    if self.paper is not None or 'PollTradeReports' in self.trade_profile['operations']:
+                        check(self._reports_ready(), 'FAILED_PRECONDITION')
             if needs_reference:
                 # 源查询在事务外执行，下面持锁重新核验命令身份、权限和截止时间。
                 symbol = command['symbol']
@@ -356,8 +516,12 @@ class TradeServices:
                 check(record['owner'] == owner and record['payload'] == encoded, 'ALREADY_EXISTS')
                 return self._receipt(key, record)
             self.authorize(principal, binding, op)
-            check(not trade_mode.unavailable_reason(self.trade_profile) and trade_mode.enabled(self.trade_db, self.cfg['source_id']),
-                 'PERMISSION_DENIED')
+            check(not trade_mode.unavailable_reason(self.trade_profile), 'PERMISSION_DENIED')
+            check(self._route_write_committed(), 'FAILED_PRECONDITION')
+            if not self.route_managed:
+                check(trade_mode.enabled(self.trade_db, self.cfg['source_id']), 'PERMISSION_DENIED')
+            elif not self._client_reconciled(owner):
+                check(False, 'FAILED_PRECONDITION')
             if op == 'CancelOrder':
                 old = self.trade_db.execute('SELECT * FROM commands WHERE binding=? AND id=?',
                                              (binding, req.original_command_id)).fetchone()
@@ -365,7 +529,7 @@ class TradeServices:
                      old['phase'] in (4, 5), 'FAILED_PRECONDITION')
                 payload['original'] = json.loads(old['payload'])['command']
             if op == 'PlaceLimitOrder':
-                if 'PollTradeReports' in self.trade_profile['operations']:
+                if self.paper is not None or 'PollTradeReports' in self.trade_profile['operations']:
                     check(self._reports_ready(), 'FAILED_PRECONDITION')
                 fenced = self.trade_db.execute('SELECT 1 FROM commands WHERE binding=? AND phase IN (2,5) '
                                                'AND reconciled=0 LIMIT 1', (binding,)).fetchone()
@@ -437,8 +601,8 @@ class TradeServices:
                 if json.loads(old[0])['fill'] == fill:
                     return
                 event, fill_key = {'gap': True}, None
-        self.trade_db.execute('INSERT INTO events(binding,cursor,payload,fill_id) VALUES(?,?,?,?)',
-                              (binding,uuid.uuid4().bytes,encode(event),fill_key))
+        self.trade_db.execute('INSERT INTO events(binding,cursor,payload,fill_id,route_epoch) VALUES(?,?,?,?,?)',
+                              (binding,uuid.uuid4().bytes,encode(event),fill_key,self.route_epoch))
 
     def _link_event(self, binding, event):
         event = dict(event)
@@ -535,11 +699,15 @@ class TradeServices:
             with self.trade_lock:
                 if self.trade_stop.is_set():
                     return
+                if self.route_managed and not self._client_reconciled(principal['client_id']):
+                    check(False, 'OUT_OF_RANGE')
                 if req.WhichOneof('start') == 'after_cursor':
-                    item = self.trade_db.execute('SELECT seq FROM events WHERE binding=? AND cursor=?',
+                    item = self.trade_db.execute('SELECT seq, route_epoch FROM events WHERE binding=? AND cursor=?',
                                                  (binding,req.after_cursor)).fetchone()
                     check(item is not None, 'OUT_OF_RANGE')
-                    seq = item[0]
+                    if self.route_managed:
+                        check(item['route_epoch'] == self.route_epoch, 'OUT_OF_RANGE')
+                    seq = item['seq']
                 else:
                     check(req.initial == reports.REPLAY_START_EARLIEST_RETAINED)
                     seq = self.trade_db.execute('SELECT coalesce(max(seq),0) FROM events WHERE binding=? AND payload=?',

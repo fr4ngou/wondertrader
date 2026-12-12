@@ -7,8 +7,11 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
+import uuid
 
-from proxy import trade_mode
+from proxy import trade_mode, trade_route
+from proxy.collection_profile import collection_symbols
 from proxy.manifest import verify_manifest
 
 ADAPTER = Path(__file__).resolve().parents[1]
@@ -34,6 +37,23 @@ class Instances:
                        'sdk TEXT NOT NULL, license TEXT NOT NULL, revision INTEGER NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS paper_defaults(manifest TEXT PRIMARY KEY, settings TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS handshakes(route_id TEXT PRIMARY KEY, first_seen_ms INTEGER NOT NULL)')
+            db.execute(
+                'CREATE TABLE IF NOT EXISTS managed_instances('
+                'instance_id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, '
+                'pair TEXT UNIQUE NOT NULL, qmt TEXT NOT NULL, model TEXT NOT NULL, '
+                'sdk TEXT NOT NULL DEFAULT "", license TEXT NOT NULL DEFAULT "", '
+                'start_with_manager INTEGER NOT NULL DEFAULT 1, '
+                'auto_restart_guard INTEGER NOT NULL DEFAULT 1, '
+                'sort_order INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL)'
+            )
+            db.execute(
+                'CREATE TABLE IF NOT EXISTS collection_configs('
+                'instance_id TEXT PRIMARY KEY, settings_json TEXT NOT NULL)'
+            )
+            db.execute(
+                'CREATE TABLE IF NOT EXISTS manager_preferences('
+                'key TEXT PRIMARY KEY, value_json TEXT NOT NULL)'
+            )
 
     def _connect(self):
         import contextlib
@@ -132,6 +152,247 @@ class Instances:
             valid.append(row)
         return valid
 
+    def list_managed(self):
+        with self._connect() as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                'SELECT * FROM managed_instances ORDER BY sort_order ASC, created_at_ms ASC'
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_managed(self, instance_id):
+        with self._connect() as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute('SELECT * FROM managed_instances WHERE instance_id=?', (instance_id,)).fetchone()
+        return dict(row) if row else None
+
+    def add_managed(self, *, name, role, pair, qmt='', model='', sdk='', license_file='',
+                    start_with_manager=True, auto_restart_guard=True, instance_id=None, sort_order=None):
+        if role not in ('business', 'collection'):
+            raise ValueError('实例类型必须为 business 或 collection')
+        pair_path = Path(pair).resolve(strict=True)
+        verify_manifest(pair_path)
+        key = os.path.normcase(str(pair_path))
+        digest = sha256((pair_path / 'pair.json').read_bytes()).hexdigest()
+        inst_id = (instance_id or '').strip() or uuid.uuid4().hex[:12]
+        now_ms = int(time.time() * 1000)
+        with self._connect() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            if sort_order is None:
+                cur_max = db.execute('SELECT COALESCE(MAX(sort_order), -1) FROM managed_instances').fetchone()[0]
+                sort_order = int(cur_max) + 1
+            db.execute('INSERT OR REPLACE INTO instances VALUES (?,?,?,?)', (key, str(qmt), str(model), digest))
+            db.execute(
+                'INSERT INTO managed_instances('
+                'instance_id, name, role, pair, qmt, model, sdk, license, '
+                'start_with_manager, auto_restart_guard, sort_order, created_at_ms) '
+                'VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    inst_id, str(name).strip() or inst_id, role, str(pair_path),
+                    str(qmt), str(model), str(sdk), str(license_file),
+                    1 if start_with_manager else 0, 1 if auto_restart_guard else 0,
+                    int(sort_order), now_ms,
+                ),
+            )
+            if not db.execute('SELECT 1 FROM default_instance WHERE slot=1').fetchone():
+                db.execute(
+                    'INSERT INTO default_instance VALUES(1,?,?,?,1)',
+                    (key, str(sdk), str(license_file)),
+                )
+        return self.get_managed(inst_id)
+
+    def update_managed(self, instance_id, **fields):
+        allowed = {'name', 'qmt', 'model', 'sdk', 'license', 'start_with_manager', 'auto_restart_guard', 'sort_order'}
+        updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        if not updates:
+            return self.get_managed(instance_id)
+        for bool_key in ('start_with_manager', 'auto_restart_guard'):
+            if bool_key in updates:
+                updates[bool_key] = 1 if updates[bool_key] else 0
+        with self._connect() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            current = db.execute('SELECT * FROM managed_instances WHERE instance_id=?', (instance_id,)).fetchone()
+            if not current:
+                raise KeyError(f'未找到实例: {instance_id}')
+            assignments = ', '.join(f'{col}=?' for col in updates)
+            db.execute(
+                f'UPDATE managed_instances SET {assignments} WHERE instance_id=?',
+                [*updates.values(), instance_id],
+            )
+            if {'qmt', 'model'} & updates.keys():
+                row = db.execute('SELECT pair, qmt, model FROM managed_instances WHERE instance_id=?', (instance_id,)).fetchone()
+                if row:
+                    p = Path(row[0])
+                    if (p / 'pair.json').is_file():
+                        digest = sha256((p / 'pair.json').read_bytes()).hexdigest()
+                        db.execute('INSERT OR REPLACE INTO instances VALUES (?,?,?,?)',
+                                   (os.path.normcase(str(p)), row[1], row[2], digest))
+        return self.get_managed(instance_id)
+
+    def remove_managed(self, instance_id):
+        with self._connect() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            db.row_factory = sqlite3.Row
+            row = db.execute('SELECT pair FROM managed_instances WHERE instance_id=?', (instance_id,)).fetchone()
+            if not row:
+                return False
+            pair_norm = os.path.normcase(str(Path(row['pair']).resolve()))
+            db.execute('DELETE FROM managed_instances WHERE instance_id=?', (instance_id,))
+            db.execute('DELETE FROM collection_configs WHERE instance_id=?', (instance_id,))
+            db.execute('DELETE FROM instances WHERE pair=?', (pair_norm,))
+            default_row = db.execute('SELECT pair FROM default_instance WHERE slot=1').fetchone()
+            if default_row and os.path.normcase(default_row['pair']) == pair_norm:
+                db.execute('DELETE FROM default_instance WHERE slot=1')
+        return True
+
+    def rebind_managed_pair(self, instance_id, new_pair, *, qmt=None, model=None):
+        """在单一事务中把托管实例切换到新的已核验配对目录，并清理旧配对在 instances 表中的残留行。"""
+        pair_path = Path(new_pair).resolve(strict=True)
+        verify_manifest(pair_path)
+        new_norm = os.path.normcase(str(pair_path))
+        digest = sha256((pair_path / 'pair.json').read_bytes()).hexdigest()
+        with self._connect() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            db.row_factory = sqlite3.Row
+            current = db.execute('SELECT * FROM managed_instances WHERE instance_id=?', (instance_id,)).fetchone()
+            if not current:
+                raise KeyError(f'未找到实例: {instance_id}')
+            conflict = db.execute(
+                'SELECT instance_id FROM managed_instances WHERE pair=? AND instance_id!=?',
+                (str(pair_path), instance_id),
+            ).fetchone()
+            if conflict:
+                raise ValueError('该配对目录已被其他托管实例绑定')
+            old_pair_norm = os.path.normcase(str(Path(current['pair']).resolve()))
+            eff_qmt = current['qmt'] if qmt is None else str(qmt)
+            eff_model = current['model'] if model is None else str(model)
+            if old_pair_norm != new_norm:
+                db.execute('DELETE FROM instances WHERE pair=?', (old_pair_norm,))
+                default_row = db.execute('SELECT pair, sdk, license FROM default_instance WHERE slot=1').fetchone()
+                if default_row and os.path.normcase(default_row['pair']) == old_pair_norm:
+                    db.execute('INSERT OR REPLACE INTO default_instance VALUES(1,?,?,?,1)',
+                               (new_norm, default_row['sdk'], default_row['license']))
+            db.execute('INSERT OR REPLACE INTO instances VALUES (?,?,?,?)',
+                       (new_norm, eff_qmt, eff_model, digest))
+            db.execute('UPDATE managed_instances SET pair=?, qmt=?, model=? WHERE instance_id=?',
+                       (str(pair_path), eff_qmt, eff_model, instance_id))
+        return self.get_managed(instance_id)
+
+    def get_collection_config(self, instance_id):
+        with self._connect() as db:
+            row = db.execute('SELECT settings_json FROM collection_configs WHERE instance_id=?', (instance_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def save_collection_config(self, instance_id, data):
+        payload = json.dumps(data, ensure_ascii=False)
+        with self._connect() as db, db:
+            db.execute('INSERT OR REPLACE INTO collection_configs VALUES (?,?)', (instance_id, payload))
+
+    def get_preferences(self):
+        defaults_map = {
+            'theme': 'light',
+            'default_qmt_dir': r'C:\gjzqqt',
+        }
+        with self._connect() as db:
+            for k, v in db.execute('SELECT key, value_json FROM manager_preferences'):
+                if k in defaults_map:
+                    defaults_map[k] = json.loads(v)
+        return defaults_map
+
+    def save_preferences(self, patch):
+        allowed = {'theme', 'default_qmt_dir'}
+        with self._connect() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            for k, v in patch.items():
+                if k not in allowed:
+                    continue
+                if k == 'theme' and v not in ('light', 'dark', 'system'):
+                    raise ValueError('界面皮肤仅支持 light / dark / system')
+                db.execute('INSERT OR REPLACE INTO manager_preferences VALUES (?,?)',
+                           (k, json.dumps(v, ensure_ascii=False)))
+        return self.get_preferences()
+
+    def migrate_legacy(self, state_root):
+        """把单实例 default_instance/instances 与 collection/collection.json 自动迁入多实例清单。"""
+        if self.list_managed():
+            return self.list_managed()
+        seen_pairs = set()
+        default_row = self.default()
+        candidates = []
+        if default_row:
+            candidates.append(default_row)
+        for row in self.migration_rows():
+            candidates.append((row[0], row[1], row[2], '', '', '', 0))
+        for item in candidates:
+            pair_raw, qmt, model = item[0], item[1], item[2]
+            sdk = item[4] if len(item) > 4 else ''
+            license_file = item[5] if len(item) > 5 else ''
+            try:
+                pair_path = Path(pair_raw).resolve(strict=True)
+                verify_manifest(pair_path)
+            except (OSError, ValueError):
+                continue
+            norm = os.path.normcase(str(pair_path))
+            if norm in seen_pairs:
+                continue
+            seen_pairs.add(norm)
+            cfg = json.loads((pair_path / 'proxy.json').read_bytes())
+            profile = (cfg.get('channel') or {}).get('profile') or {}
+            role = 'collection' if collection_symbols(profile) is not None else 'business'
+            if role == 'business' and not trade_route.is_legacy_paper_only(profile) and not trade_route.route_file(pair_path).is_file():
+                initial_mode = 'local_paper'
+                trade_db_path = pair_path / 'trade.sqlite3'
+                if 'paper_broker' not in profile and trade_db_path.is_file():
+                    with __import__('contextlib').closing(sqlite3.connect(trade_db_path)) as tdb:
+                        if trade_mode.enabled(tdb, cfg.get('source_id', '')):
+                            initial_mode = 'qmt_counter'
+                paper_seed = profile.get('paper_broker') if 'paper_broker' in profile else None
+                trade_route.write_route(pair_path, initial_mode, paper_broker=paper_seed)
+            default_name = '全推采集网关' if role == 'collection' else f'业务主通道 {len(seen_pairs)}'
+            self.add_managed(
+                name=default_name,
+                role=role,
+                pair=pair_path,
+                qmt=qmt or '',
+                model=model or ('WT_QMT_COLLECTION' if role == 'collection' else 'WT_QMT_PROXY'),
+                sdk=sdk or '',
+                license_file=license_file or '',
+                start_with_manager=True,
+                auto_restart_guard=True,
+            )
+
+        col_json = Path(state_root) / 'collection' / 'collection.json'
+        if col_json.is_file():
+            try:
+                from manager import collection as col_mod
+                raw_col = json.loads(col_json.read_text(encoding='utf-8-sig'))
+                col_norm = col_mod.normalize_config(raw_col)
+                col_pair = Path(col_norm['pair']).resolve(strict=True)
+                verify_manifest(col_pair)
+                norm = os.path.normcase(str(col_pair))
+                if norm not in seen_pairs:
+                    seen_pairs.add(norm)
+                    created = self.add_managed(
+                        name='全推采集网关',
+                        role='collection',
+                        pair=col_pair,
+                        qmt='',
+                        model=col_norm.get('model') or 'WT_QMT_COLLECTION',
+                        start_with_manager=False,
+                        auto_restart_guard=True,
+                    )
+                    self.save_collection_config(created['instance_id'], col_norm)
+                else:
+                    existing = next(
+                        (r for r in self.list_managed() if os.path.normcase(r['pair']) == norm),
+                        None,
+                    )
+                    if existing and self.get_collection_config(existing['instance_id']) is None:
+                        self.save_collection_config(existing['instance_id'], col_norm)
+            except (OSError, ValueError, KeyError, json.JSONDecodeError):
+                pass
+        return self.list_managed()
+
 
 def account_profile(profile, account_id, environment):
     """以账号和环境生成账户绑定，生成账户范围的 Agent。"""
@@ -183,10 +444,92 @@ def new_pair(pair, sdk_python, license_file, profile, listen, server_name, port,
     verify_manifest(pair)
 
 
+def default_sdk_python(qmt_dir):
+    qmt = Path(qmt_dir)
+    for candidate in (
+        qmt / 'bin.x64' / 'pythonw.exe',
+        qmt / 'bin.x64' / 'python.exe',
+        qmt / 'python.exe',
+    ):
+        if candidate.is_file():
+            return candidate
+    return qmt / 'bin.x64' / 'pythonw.exe'
+
+
+def default_license_file(explicit=None):
+    if explicit and Path(explicit).is_file():
+        return Path(explicit)
+    for candidate in (
+        ADAPTER / 'distribution' / 'CPYTHON-3.6.8-LICENSE.txt',
+        ROOT / 'LICENSE',
+    ):
+        if candidate.is_file():
+            return candidate
+    raise ValueError('未找到 CPYTHON-3.6.8-LICENSE.txt 许可证文件')
+
+
+def create_pair_with_collector(pair, *, qmt_dir, approved_profile_dict, listen='127.0.0.1',
+                               server_name='localhost', port=18443, sdk_python=None,
+                               license_file=None, sdk_collector=None, pair_creator=None):
+    """为新建实例采集 QMT SDK 元数据并生成隔离配对目录（支持测试注入 mock collector）。"""
+    pair = Path(pair)
+    if pair.exists() or not pair.is_absolute():
+        raise ValueError('请选择全新的绝对配对目录路径')
+    pair.parent.mkdir(parents=True, exist_ok=True)
+    lic = default_license_file(license_file)
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    with TemporaryDirectory(dir=pair.parent, prefix='.qmt-sdk-') as tmp:
+        from proxy.identity import new_file
+        profile_path = Path(tmp) / 'profile.json'
+        new_file(profile_path, json.dumps(approved_profile_dict, ensure_ascii=True).encode('utf-8'))
+        sdk_path = Path(tmp) / 'sdk.json'
+        if sdk_collector is not None:
+            sdk_collector(sdk_path, Path(qmt_dir), sdk_python)
+        else:
+            py = Path(sdk_python) if sdk_python else default_sdk_python(qmt_dir)
+            if not py.is_file():
+                raise ValueError(f'未找到 QMT 配套 Python 解释器：{py}')
+            subprocess.run(
+                [str(py), '-I', '-B', str(ROOT / 'scripts/qmt_sdk_manifest.py'), '--output', str(sdk_path)],
+                check=True,
+                creationflags=flags,
+            )
+        if pair_creator is not None:
+            pair_creator(
+                pair=pair,
+                sdk_path=sdk_path,
+                license_file=lic,
+                profile_dict=approved_profile_dict,
+                listen=listen,
+                server_name=server_name,
+                port=port,
+            )
+        else:
+            cmd = [
+                sys.executable, '-B', str(ADAPTER / 'qmt_proxy.py'), 'pair',
+                '--sdk', str(sdk_path), '--license', str(lic), '--profile', str(profile_path),
+                '--out', str(pair), '--listen-host', listen, '--server-name', server_name,
+                '--port', str(port),
+            ]
+            if os.name == 'nt':
+                cmd.append('--interactive-logon')
+            result = subprocess.run(cmd, capture_output=True, creationflags=flags)
+            if result.returncode:
+                diagnostic = result.stderr.decode('utf-8', 'replace').strip().splitlines()
+                raise ValueError('配对失败：' + (diagnostic[-1] if diagnostic else str(result.returncode)))
+    verify_manifest(pair)
+    return pair
+
+
 def summary(pair):
     config = json.loads((pair/'proxy.json').read_bytes())
     channel = config['channel']
-    return {'local_paper': 'paper_broker' in channel['profile'], 'route_id': config['source_id'],
+    route = trade_route.read_route(pair)
+    return {'local_paper': route['mode'] == 'local_paper' if route else ('paper_broker' in channel['profile']),
+            'route_mode': route['mode'] if route else ('local_paper' if 'paper_broker' in channel['profile'] else 'qmt_counter'),
+            'route_managed': route is not None,
+            'legacy_paper_only': trade_route.is_legacy_paper_only(channel['profile']),
+            'route_id': config['source_id'],
             'binding': (channel['profile'].get('trade_binding') or {}).get('binding_id'),
             'environment': (channel['profile'].get('trade_binding') or {}).get('account_environment'),
             'trade_unavailable': trade_mode.unavailable_reason(channel['profile']),

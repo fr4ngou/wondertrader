@@ -31,6 +31,8 @@ message AccountObservation {
   uint32 trading_day = 2; // 本次观测对应的券商交易日 YYYYMMDD。
   string source_id = 3; // 已配对终端的来源标识，不含账户和登录资料。
   int64 observed_at_ms = 4; // Agent 读取终端缓存的时间，UTC Unix 毫秒。
+  string account_environment = 5; // 当前实际生效的账户环境（simulation 或 live），随运行时路由变化。
+  uint64 route_epoch = 6; // 当前生效的交易路由代际，用于过滤跨路由切换的混合采样。
 }
 
 enum AccountCurrencySource {

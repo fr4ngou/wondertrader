@@ -9,9 +9,13 @@ wondertrader/
 ├── .gitignore                         修改 · 排除本地构建产物和开发环境
 ├── docs/
 │   ├── README.md                      修改 · 文档入口
+│   ├── changelog.md                   新增 · 版本演进与修改历史
+│   ├── overview.md                    新增 · 原生框架机制与二次开发全局概览
 │   ├── system-design.md               新增 · 系统架构和数据来源
 │   ├── extension-modules.md           新增 · 本索引
-│   └── qmt-setup.md                   新增 · 配置、构建与验证
+│   ├── qmt-setup.md                   新增 · 配置、构建与验证
+│   └── qmt-market-collection.md       新增 · 全推采集与盘后归档
+├── src/WTSUtils/WTSCfgLoader.cpp      修改 · 规避 Windows GetObject 宏与 RapidJSON 冲突
 ├── src/QmtAdapters/                   新增 · WT 插件、QMT 服务及管理器
 │   ├── parser/、trader/、common/       C++ 行情插件、交易插件及共用类型
 │   ├── sdk/、history/                  C++ 与 Python 客户端、wtpy 历史加载器
@@ -40,10 +44,10 @@ wondertrader/
 | 配置全推采集和收盘归档 | [collection_profile.py](../src/QmtAdapters/proxy/collection_profile.py) 定义采集权限和证券范围，[collection.py](../src/QmtAdapters/manager/collection.py) 准备 QuoteFactory 并调度盘后任务，[collection_archive.py](../src/QmtAdapters/proxy/collection_archive.py) 核对和发布标准 DSB。部署见[全推采集文档](qmt-market-collection.md)。 |
 | 修改 SDK、身份或网络连接 | [Connection.cpp](../src/QmtAdapters/sdk/Connection.cpp) 和 [WtConnection.cpp](../src/QmtAdapters/sdk/WtConnection.cpp) 是原生插件的连接入口。[python_client.py](../src/QmtAdapters/sdk/python_client.py) 提供 Python 客户端和订阅恢复。[identity.py](../src/QmtAdapters/proxy/identity.py) 在 Proxy 端核验客户端。 |
 | 增加对外 RPC 或协议字段 | [proto/qmt/proxy/v1](../proto/qmt/proxy/v1/) 中有六组接口：行情 market、历史 history、基础资料 reference、账户 accounts、委托 orders 和回报 reports。共用字段放在 common.proto。修改后用 [generate.py](../src/QmtAdapters/proxy/generate.py) 生成 Python 存根，C++ 存根由 [SDK 构建](../src/QmtAdapters/sdk/CMakeLists.txt) 生成。 |
-| 修改 Proxy 如何响应历史、账户或交易请求 | [qmt_proxy.py](../src/QmtAdapters/qmt_proxy.py) 是命令入口。[server.py](../src/QmtAdapters/proxy/server.py) 启动服务，[services.py](../src/QmtAdapters/proxy/services.py) 包含历史查询等处理，[trades.py](../src/QmtAdapters/proxy/trades.py) 处理交易请求和回报，[trade_mode.py](../src/QmtAdapters/proxy/trade_mode.py) 管理全局交易写入模式。 |
-| 修改本地仿真券商 | [paper.py](../src/QmtAdapters/proxy/paper.py) 管理盘口撮合、费用和账户账本，[paper_config.py](../src/QmtAdapters/proxy/paper_config.py) 校验仿真配置并生成仅供行情使用的 Agent 能力。[paper_ledger.py](../src/QmtAdapters/proxy/paper_ledger.py) 在 Proxy 停止后归档并重置仿真账本。[仿真券商回归](../tests/integration/qmt_cpp_adapters/test_paper_broker.py) 用 SDK 验证交易和恢复。 |
+| 修改 Proxy 如何响应历史、账户或交易请求 | [qmt_proxy.py](../src/QmtAdapters/qmt_proxy.py) 是命令入口。[server.py](../src/QmtAdapters/proxy/server.py) 启动服务，[services.py](../src/QmtAdapters/proxy/services.py) 包含历史查询等处理，[trades.py](../src/QmtAdapters/proxy/trades.py) 处理交易请求和回报，[trade_route.py](../src/QmtAdapters/proxy/trade_route.py) 管理运行时「本地仿真 / 柜台直连」双账本路由隔离，[trade_mode.py](../src/QmtAdapters/proxy/trade_mode.py) 保留对旧版单账本配对的兼容。 |
+| 修改本地仿真券商 | [paper.py](../src/QmtAdapters/proxy/paper.py) 管理盘口撮合、费用和账户账本，[paper_config.py](../src/QmtAdapters/proxy/paper_config.py) 校验仿真配置与运行时行情/日历边界，[paper_ledger.py](../src/QmtAdapters/proxy/paper_ledger.py) 在 Proxy 停止后归档并重置仿真账本（`trade_paper.sqlite3`）。[仿真券商回归](../tests/integration/qmt_cpp_adapters/test_paper_broker.py) 用 SDK 验证交易和恢复。 |
 | 改 Proxy 到终端的通信，或改实际调用 QMT 的代码 | [shm/channel.py](../src/QmtAdapters/shm/channel.py) 调度共享内存请求，[shm/logon.py](../src/QmtAdapters/shm/logon.py) 核对 Windows 登录会话。底层通信和配对工具在 [connectors/qmt_shm](../connectors/qmt_shm/)。终端脚本从 [agent/entry.py](../src/QmtAdapters/agent/entry.py) 进入，行情转到 [market.py](../src/QmtAdapters/agent/market.py)，交易转到 [trade.py](../src/QmtAdapters/agent/trade.py)。 |
-| 修改初始化向导、账户设置、启停或安装 Agent | [qmt_manager.py](../src/QmtAdapters/qmt_manager.py) 启动桌面程序。[manager](../src/QmtAdapters/manager/) 下 desktop.py 构建界面，onboarding.py 处理初始化，capabilities.py 处理账户能力，runtime.py 管理 Proxy 进程，install.py 安装模型。 |
+| 修改多实例管理器、Web UI、守护或安装 Agent | [qmt_manager.py](../src/QmtAdapters/qmt_manager.py) 启动多实例管理器；[manager](../src/QmtAdapters/manager/) 下 [service.py](../src/QmtAdapters/manager/service.py) 提供本地环回 HTTP API、Guardian 守护拉起与三类接入配置片段生成，[web](../src/QmtAdapters/manager/web/index.html) 提供离线双皮肤界面，[tray.py](../src/QmtAdapters/manager/tray.py) 与 [desktop.py](../src/QmtAdapters/manager/desktop.py) 提供系统托盘与 Edge `--app` 壳，[setup.py](../src/QmtAdapters/manager/setup.py) 管理多实例清单与迁移，[capabilities.py](../src/QmtAdapters/manager/capabilities.py) 组装业务静态能力，[runtime.py](../src/QmtAdapters/manager/runtime.py) 管理 Proxy 启停与路由切换，[install.py](../src/QmtAdapters/manager/install.py) 安装模型。 |
 | 改 Windows 构建和发行包 | [qmt_build.py](../scripts/qmt_build.py) 是命令入口，[qmt_build_deps.py](../scripts/project_support/qmt_build_deps.py) 准备依赖，[compile-windows.ps1](../src/QmtAdapters/compile-windows.ps1) 与 [CMakeLists.txt](../src/QmtAdapters/CMakeLists.txt) 构建插件。[qmt_manager_build.py](../scripts/project_support/qmt_manager_build.py) 使用 [distribution](../src/QmtAdapters/distribution/) 下的启动文件和依赖清单生成管理器包。SDK 材料清单工具在 [qmt_sdk_manifest.py](../scripts/qmt_sdk_manifest.py)。 |
 | 改观衡页面或 Web 接口 | [console/src](../apps/guanheng/console/src/) 是 React 前端，策略工作区在 [NativeStrategyWorkspace.tsx](../apps/guanheng/console/src/workspace/NativeStrategyWorkspace.tsx)。后端从 [app.py](../apps/guanheng/guanheng_app/app.py) 注册路由，[settings.py](../apps/guanheng/guanheng_app/settings.py) 读取部署配置。 |
 | 查页面上某项数据的来源 | WT 运行状态见 [native_wt_monitor.py](../apps/guanheng/guanheng_app/native_wt_monitor.py)，券商行情见 [qmt_market.py](../apps/guanheng/guanheng_app/qmt_market.py)。账户快照由 [account_monitor.py](../src/QmtAdapters/examples/account_monitor.py) 采集，[qmt_account_observation.py](../apps/guanheng/guanheng_app/qmt_account_observation.py) 读取。[integrations](../integrations/guanheng_market_client/) 包含行情与交易日历等数据类型，[observer-read-side](../packages/observer-read-side/) 供观衡解读策略和运行记录。可运行的策略示例在根目录 strategies 下。 |

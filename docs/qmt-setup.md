@@ -19,13 +19,19 @@ py -3.12 -B scripts/qmt_build.py qmt-proxy --no-zip
 
 ## 在 QMT 电脑上部署并确认握手
 
-1. 在安装 QMT 的 Windows x64 电脑上进入生成的运行目录，或把 ZIP 解压到独立目录。管理器需要 CPython 3.12 x64，安装时包含 Tcl/Tk、venv 和 pip。QMT 配套的 3.6.8 解释器用于采集终端 SDK 信息。
-2. 在解压目录运行 `.\Start-QmtManager.cmd --check`。它用包内 wheel 准备本地环境并检查启动依赖。检查通过后，运行 `.\Start-QmtManager.cmd` 打开管理器。
-3. 首次启动可以选择已有配对，也可以按向导填写 QMT 安装路径、模型名、账户能力和监听地址。新配对默认只读。
-4. 在 QMT「模型研究」中新建与向导同名的 Python 模型，保存、编译并关闭编辑器。回到管理器「设置 → QMT Agent」，点击「安装 / 更新 QMT Agent」。更新已有模型前，先停止该模型并关闭编辑器。
-5. 在管理器启动 Proxy，在 QMT 中打开刚安装的同名模型，用终端内置 Python 运行。回到运行状态页，分别确认 **Proxy 已监听**和 **Agent 已握手**。如果一直等待握手，先核对 QMT 实际运行的模型名，以及安装的 Agent 和当前 Proxy 是否来自同一配对。
+1. 在安装 QMT 的 Windows x64 电脑上进入生成的运行目录，或把 ZIP 解压到独立目录。管理器需要 CPython 3.12 x64（安装时包含 venv 和 pip，界面采用本机环回 HTTP 服务 + Edge `--app` / 浏览器与 Win32 系统托盘，无需安装 Tcl/Tk）。QMT 配套的 3.6.8 解释器用于采集终端 SDK 信息。
+2. 在解压目录运行 `.\Start-QmtManager.cmd --check`。它用包内 wheel 准备本地环境并检查启动依赖。检查通过后，运行 `.\Start-QmtManager.cmd` 打开多实例管理器（也支持 `--minimized` 静默驻留托盘并按各实例的「随管理器启动」与「崩溃自动拉起守护」拉起网关）。
+3. 首次启动会自动认领既有单实例 `default_instance` 与 `collection/collection.json`，也可以通过「+ 新建实例」两步向导创建多套独立实例（每套实例独立绑定 QMT 安装目录、模型名与监听端口；如国金实盘、国金仿真、全推采集网关）。业务主通道配对在创建时固化完整行情、历史与账户/下单能力，之后可在「交易路由与账本」中随时切换 **Proxy 本地仿真撮合**（`trade_paper.sqlite3`）或 **直连 QMT 柜台**（`trade_qmt.sqlite3`），无需改动 QMT Agent；全推采集网关则在「数据采集与归档」中配置统一历史行情根目录（`storage_root`）与盘后 DSB 归档时间（默认 `16:00`）。
+4. 在对应 QMT「模型研究」中新建与实例同名的 Python 模型，保存、编译并关闭编辑器。回到管理器对应实例的「QMT Agent 与配对」，点击「安装 / 更新 QMT Agent」，并在四步核验条中确认目录、模型、脚本一致与共享内存握手。
+5. 在管理器顶部启动 Proxy（支持开启「随管理器启动」与「崩溃自动拉起守护」），在 QMT 中打开刚安装的同名模型，用终端内置 Python 运行。回到「运行与拓扑」，分别确认 **Proxy 运行中**和 **QMT Agent 已握手连通**。如果一直等待握手，先核对 QMT 实际运行的模型名，以及安装的 Agent 和当前 Proxy 是否来自同一配对。
 
 异机 WT 客户端还需配置可访问的监听地址并登记客户端证书，见[SDK 使用说明](../src/QmtAdapters/sdk/README.md)。多版本 Python 的选择和升级时如何保留配对，见[随包部署说明](../src/QmtAdapters/distribution/README.txt)。
+
+> **客户端权限与本机管理凭据安全边界**
+>
+> - **证书默认只读**：所有业务主通道内置本机客户端（`client.pem`）固定为只读，且通过管理器一键签发的新客户端证书默认以只读（`writes_enabled=False`）签发，供观衡行情与只读账户采集器安全复用。需要提交委托/撤单的 WT 在线策略，请在管理器对应实例的「对外接入与证书」中单独签发或显式切换为 **可交易** 证书；全推采集实例始终禁止签发可写证书。
+> - **管理器运行时凭据隔离**：已驻留管理器通过单次启动票据（有效期 60 秒）唤醒，本机环回端口与管理 Token（`.manager-server-<hash>.json`）存放在当前登录用户的私有目录（Windows 为 `%LOCALAPPDATA%\Guanheng\QmtProxyManager`，POSIX 为 `0600` 权限目录），依赖操作系统用户目录 ACL 与本机其他账户隔离。
+> - **全推采集归档时间窗**：盘后 DSB 归档触发时间仅允许配置在 `15:30–23:59`（避免盘中误触发归档影响 `Writer` 写盘）。
 
 ## 构建 WT 侧的 C++ 插件
 

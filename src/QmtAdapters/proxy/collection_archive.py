@@ -143,7 +143,8 @@ def take_day(codec, source, staging, published, day, symbol, period, *, reconcil
     return True, version
 
 
-def publish_day(codec, source, staging, published, day, symbols, *, reconcile=False, refresh=False):
+def publish_day(codec, source, staging, published, day, symbols, *,
+                reconcile=False, refresh=False, should_stop=None):
     """收盘标记与原生回读都通过后发布，失败证券下次沿交易日重试。"""
     if (staging == published or staging.is_relative_to(published) or published.is_relative_to(staging)
             or (published.exists() and os.path.samefile(staging, published))):
@@ -171,6 +172,10 @@ def publish_day(codec, source, staging, published, day, symbols, *, reconcile=Fa
                        source_versions=versions)
         _save(receipt_file, dict(receipt, finished=sorted(finished)))
         for pos, symbol in enumerate(ordered, 1):
+            if should_stop is not None and should_stop():
+                receipt.update(state='pending', finished=sorted(finished))
+                _save(receipt_file, receipt)
+                return receipt
             for period in PERIODS:
                 key = f'{symbol}/{period}'
                 market = EXCHANGE[symbol[-2:]]

@@ -157,6 +157,7 @@ def _registry_schema(db):
                'pub BLOB NOT NULL, cert BLOB NOT NULL, rights TEXT NOT NULL)')
     db.execute('CREATE TABLE IF NOT EXISTS client_audit(id INTEGER PRIMARY KEY, at TEXT NOT NULL, '
                'actor TEXT NOT NULL, action TEXT NOT NULL, fp TEXT NOT NULL, rights TEXT NOT NULL)')
+    db.execute('CREATE TABLE IF NOT EXISTS client_aliases(id TEXT PRIMARY KEY, alias TEXT NOT NULL)')
 
 
 def _audit(db, action, fp, rights):
@@ -169,9 +170,10 @@ def _audit(db, action, fp, rights):
                (datetime.now(timezone.utc).isoformat(), actor, action, fp, rights))
 
 
-def issue(pair, request, destination, *, download=False, binding=None, rotate=False,
-          expected_fingerprint=None, expected_csr_sha256=None):
+def issue(pair, request, destination, *, download=None, binding=None, rotate=False,
+          expected_fingerprint=None, expected_csr_sha256=None, alias=None, writes_enabled=None):
     """签发并登记唯一授权；再次导出相同 CSR 使用已有证书，密钥轮换须显式授权。"""
+    from proxy import trade_mode
     pair = pair.resolve()
     config = json.loads((pair/'proxy.json').read_bytes())
     profile = config['channel']['profile']
@@ -182,14 +184,9 @@ def issue(pair, request, destination, *, download=False, binding=None, rotate=Fa
     identity = csr_id(csr)
     if any(v['client_id'] == identity for v in config['clients'].values()):
         raise ValueError('identity already bound by the paired local client')
-    if (binding and binding != (profile.get('trade_binding') or {}).get('binding_id')
-            or download and 'PrepareHistory' not in profile['operations']):
-        raise ValueError('requested authority exceeds the paired capabilities')
     ca = x509.load_pem_x509_certificate((pair/'ca.pem').read_bytes())
     signer = serialization.load_pem_private_key((pair/'ca.key').read_bytes(),password=None)
     public = csr.public_key()
-    claim = json.dumps(dict(client_id=identity,bindings=[binding] if binding else [],
-                            download=download,writes_enabled=False), sort_keys=True)
     public_digest = hashlib.sha256(public.public_bytes(serialization.Encoding.DER,
                 serialization.PublicFormat.SubjectPublicKeyInfo)).digest()
     with closing(sqlite3.connect(pair/'client-registry.sqlite3')) as db, db:
@@ -202,9 +199,26 @@ def issue(pair, request, destination, *, download=False, binding=None, rotate=Fa
                 raise ValueError('selected certificate changed or CSR belongs to another client; refresh before rotating')
             if json.loads(old[2]).get('revoked'):
                 raise ValueError('selected certificate was revoked; explicit re-enrollment required')
+        old_rights = json.loads(old[2]) if old is not None else None
+        if rotate and old_rights is not None:
+            eff_binding = ((old_rights.get('bindings') or [None])[0] if binding is None else (binding or None))
+            eff_download = bool(old_rights.get('download', False)) if download is None else bool(download)
+            eff_writes = bool(old_rights.get('writes_enabled', False)) if writes_enabled is None else bool(writes_enabled)
+        else:
+            eff_binding = binding or None
+            eff_download = bool(download) if download is not None else False
+            eff_writes = (bool(old_rights.get('writes_enabled', False))
+                          if (writes_enabled is None and old_rights is not None)
+                          else (bool(writes_enabled) if writes_enabled is not None else False))
+        if (eff_binding and eff_binding != (profile.get('trade_binding') or {}).get('binding_id')
+                or eff_download and 'PrepareHistory' not in profile['operations']):
+            raise ValueError('requested authority exceeds the paired capabilities')
+        if eff_writes and (not eff_binding or trade_mode.unavailable_reason(profile)):
+            raise ValueError('requested authority exceeds the paired capabilities')
+        claim = json.dumps(dict(client_id=identity,bindings=[eff_binding] if eff_binding else [],
+                                download=eff_download,writes_enabled=eff_writes), sort_keys=True)
         if old and not rotate:
             previous_rights = json.loads(old[2])
-            previous_rights['writes_enabled'] = False  # 旧证书中的写入位已由实例模式接管。
             if old[0] != public_digest or previous_rights != json.loads(claim):
                 raise ValueError('already registered; explicit rotation needed')
             raw = old[1]
@@ -214,6 +228,13 @@ def issue(pair, request, destination, *, download=False, binding=None, rotate=Fa
             fp = hashlib.sha256(raw.strip()).hexdigest()
             db.execute('INSERT OR REPLACE INTO clients VALUES(?,?,?,?,?)', (identity,fp,public_digest,raw,claim))
             _audit(db, 'rotate' if old else 'issue', fp, claim)
+        if alias is not None:
+            clean_alias = str(alias).strip()
+            if clean_alias:
+                db.execute('INSERT OR REPLACE INTO client_aliases(id,alias) VALUES(?,?)',
+                           (identity, clean_alias))
+            else:
+                db.execute('DELETE FROM client_aliases WHERE id=?', (identity,))
         # 仅在证书已导出时提交登记或轮换；目标冲突时保留旧凭据。
         if destination.exists():
             if destination.read_bytes() != raw:
@@ -244,11 +265,59 @@ def registered(pair, fingerprint, paired=None):
     return None if rights.get('revoked') else rights
 
 
+def set_alias(pair, client_id, alias):
+    pair = Path(pair)
+    clean_id = str(client_id).strip()
+    if not clean_id:
+        raise ValueError('客户端 ID 不能为空')
+    clean_alias = str(alias or '').strip()
+    with closing(sqlite3.connect(pair / 'client-registry.sqlite3')) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        _registry_schema(db)
+        if clean_alias:
+            db.execute('INSERT OR REPLACE INTO client_aliases(id,alias) VALUES(?,?)', (clean_id, clean_alias))
+        else:
+            db.execute('DELETE FROM client_aliases WHERE id=?', (clean_id,))
+    return clean_alias
+
+
+def set_writes(pair, client_id, enabled):
+    """在线调整已签发客户端证书的下单/撤单写入权限并写入审计日志（本机内置证书固定只读）。"""
+    from proxy import trade_mode
+    pair = Path(pair).resolve()
+    clean_id = str(client_id).strip()
+    if not clean_id:
+        raise ValueError('客户端 ID 不能为空')
+    config = json.loads((pair / 'proxy.json').read_bytes())
+    profile = config['channel']['profile']
+    if any(v['client_id'] == clean_id for v in config['clients'].values()):
+        raise ValueError('本机内置客户端固定为只读，请为需要下单的策略单独签发可写客户端证书')
+    if enabled and trade_mode.unavailable_reason(profile):
+        raise ValueError('当前配对不支持开启下单写入权限')
+    with closing(sqlite3.connect(pair / 'client-registry.sqlite3')) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        _registry_schema(db)
+        row = db.execute('SELECT fp,rights FROM clients WHERE id=?', (clean_id,)).fetchone()
+        if not row:
+            raise ValueError('未找到该已签发客户端证书')
+        fp, rights = row[0], json.loads(row[1])
+        if rights.get('revoked'):
+            raise ValueError('已撤销的证书不能修改权限')
+        if enabled and not rights.get('bindings'):
+            raise ValueError('未绑定资金账户的证书不能开启下单写入权限')
+        rights['writes_enabled'] = bool(enabled)
+        claim = json.dumps(rights, sort_keys=True)
+        db.execute('UPDATE clients SET rights=? WHERE id=? AND fp=?', (claim, clean_id, fp))
+        _audit(db, 'grant_writes' if enabled else 'revoke_writes', fp, claim)
+    return rights
+
+
 def list_clients(pair):
     """列出当前配对证书和授权，证书有效期为 UTC，撤销记录保留可见。"""
     pair = Path(pair)
     cfg = json.loads((pair/'proxy.json').read_bytes())
     rows = {}
+    aliases = {}
     for fp, rights in cfg['clients'].items():
         rows[rights['client_id']] = (fp, (pair/'client.pem').read_bytes(), rights)
     path = pair/'client-registry.sqlite3'
@@ -257,8 +326,12 @@ def list_clients(pair):
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='clients'").fetchone():
                 for ident, fp, raw, rights in db.execute('SELECT id,fp,cert,rights FROM clients'):
                     rows[ident] = (fp, raw, json.loads(rights))
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='client_aliases'").fetchone():
+                for ident, label in db.execute('SELECT id,alias FROM client_aliases'):
+                    aliases[ident] = label
     ca_expiry = x509.load_pem_x509_certificate((pair/'ca.pem').read_bytes()).not_valid_after_utc
     return [dict(rights, fingerprint=fp, local=fp in cfg['clients'], revoked=bool(rights.get('revoked')),
+                 alias=aliases.get(rights['client_id']) or ('本机内置客户端' if fp in cfg['clients'] else ''),
                  expires_at=min(ca_expiry, x509.load_pem_x509_certificate(raw).not_valid_after_utc).isoformat())
             for fp, raw, rights in (rows[k] for k in sorted(rows))]
 

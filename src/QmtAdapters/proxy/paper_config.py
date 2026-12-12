@@ -83,3 +83,26 @@ def market_profile(profile):
     return dict(
         market, writes_enabled=False, operations=[op for op in market["operations"] if op not in TRADE_OPS]
     )
+
+
+def validate_runtime_paper(profile, paper_settings):
+    """校验双模式业务实例在运行期切换到本地仿真路由时的市场与日历边界。"""
+    normalized = settings(paper_settings)
+    binding = (profile or {}).get("trade_binding") or {}
+    if not binding.get("binding_id"):
+        raise ValueError("本地仿真路由需要已配置交易绑定")
+    if not {"GetSnapshot", "SetSymbols", "PollQuotes", "GetInstrument", "GetTradingDays"} <= set(
+        profile.get("operations") or ()
+    ):
+        raise ValueError("本地仿真路由需要完整的行情订阅、参考数据与交易日历能力")
+    for ex in ("SH", "SZ"):
+        bounds = (profile.get("calendar_coverage") or {}).get(ex)
+        if (
+            not isinstance(bounds, list)
+            or len(bounds) != 2
+            or not all(type(n) is int for n in bounds)
+            or bounds[0] > bounds[1]
+            or not isinstance((profile.get("calendar_weekday_closures") or {}).get(ex), list)
+        ):
+            raise ValueError("本地仿真路由需要提供沪深交易日历覆盖范围和休市日")
+    return normalized

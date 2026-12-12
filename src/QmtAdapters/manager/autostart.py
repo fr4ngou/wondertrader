@@ -109,3 +109,38 @@ def configure(pair, public_dir, enable):
             link.unlink(missing_ok=True)
             _regular(receipt)
             receipt.unlink(missing_ok=True)
+
+
+def _manager_spec(folder=None):
+    base = _startup_folder() if folder is None else Path(folder)
+    manager_entry = ENTRY.with_name('qmt_manager.py')
+    link = base / 'QmtProxyManager.lnk'
+    target = str(Path(sys.executable).with_name('pythonw.exe'))
+    args = subprocess.list2cmdline(['-I', '-B', str(manager_entry), '--minimized'])
+    return link, 'QMT Proxy Manager', target, args
+
+
+def manager_enabled(folder=None):
+    if os.name != 'nt':
+        return False
+    link, owner, target, args = _manager_spec(folder)
+    if not link.exists():
+        return False
+    _regular(link)
+    digest = hashlib.sha256(link.read_bytes()).hexdigest()
+    return _matches(link, owner, target, args, digest)
+
+
+def configure_manager(enable, folder=None):
+    if os.name != 'nt':
+        raise OSError('登录自启需要 Windows 用户会话')
+    link, owner, target, args = _manager_spec(folder)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    _regular(link)
+    if enable:
+        with TemporaryDirectory(dir=link.parent) as tmp:
+            stage = Path(tmp) / link.name
+            _shell_link(stage, owner, target, args, 'create')
+            os.replace(stage, link)
+    else:
+        link.unlink(missing_ok=True)

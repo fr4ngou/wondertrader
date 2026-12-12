@@ -1,6 +1,8 @@
 # 观衡与 WonderTrader 文档
 
+- [全局概览](overview.md) · WonderTrader 原生框架机制与二次开发五大模块总览
 - [系统设计](system-design.md) · 策略、QMT、历史查询和观衡之间的数据流
+- [版本演进与修改历史](changelog.md) · 记录各阶段架构重构、模块变更与兼容性说明
 - [二次开发模块与文件](extension-modules.md) · 相对 WonderTrader 基线新增和修改了哪些文件
 - [部署与验证](qmt-setup.md) · 构建插件、安装 Agent、配置观衡和运行回归
 - [全推采集与盘后归档](qmt-market-collection.md) · 配置独立采集通道、QuoteFactory 和 DSB 发布

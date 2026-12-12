@@ -88,6 +88,7 @@ def serve_pair(directory, public_dir, owner):
             pass
         service = Proxy(channel,cfg)
         service.pair_directory = directory
+        service.run_generation = getattr(owner, 'generation', None)
         if collection is None:
             accounts_pb2_grpc.add_AccountQueryServiceServicer_to_server(service,server)
             orders_pb2_grpc.add_OrderServiceServicer_to_server(service,server)
@@ -115,7 +116,10 @@ def serve_pair(directory, public_dir, owner):
                 public.observe(ProxyStatus(channel, service))
                 public.update('ready', components)
                 logging.info('QMT Proxy listening at %s', cfg['endpoint'])
-                owner.publish('ready', trade_mode_scope='instance', endpoint=cfg['endpoint'], public_control=public.control if public.installed else None,
+                owner.publish('ready', trade_mode_scope='instance',
+                              trade_route=getattr(service, 'effective_trade_mode', None),
+                              endpoint=cfg['endpoint'],
+                              public_control=public.control if public.installed else None,
                               digest=configuration_digest(configuration))
 
                 def shutdown():

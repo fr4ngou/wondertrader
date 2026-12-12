@@ -23,6 +23,7 @@ class ManagerBuildTests(unittest.TestCase):
     def test_source_allowlist_covers_offline_setup_and_never_packs_instances(self):
         files = builder.release_sources(ROOT)
         expected = {'launch.py', 'Start-QmtManager.cmd', 'src/QmtAdapters/manager/desktop.py',
+                    'src/QmtAdapters/examples/account_monitor.py',
                     'src/QmtAdapters/manager/appearance.py', 'src/QmtAdapters/manager/capabilities.py',
                     'src/QmtAdapters/manager/configuration.py', 'src/QmtAdapters/manager/onboarding.py',
                     'src/QmtAdapters/proxy/paper.py', 'src/QmtAdapters/proxy/paper_config.py',

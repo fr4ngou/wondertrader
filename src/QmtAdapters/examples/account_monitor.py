@@ -78,9 +78,12 @@ def project_row(kind, row):
     return {'identity': identity, 'fields': fields}
 
 
-def collect(stub, messages, binding, source, timeout, rpc_error):
-    """每个组独立验证，跨页身份或游标异常丢弃整组。"""
+def _collect_round(stub, messages, binding, source, timeout, rpc_error):
+    """每个组独立验证；同时收集本轮成功观测到的路由环境与代际，用于剔除跨切换混合采样。"""
     groups = {}
+    observed_routes = set()
+    ok_count = 0
+    transient_errors = 0
     deadline = monotonic() + ROUND_SECONDS
     for kind, method, field in QUERIES:
         try:
@@ -96,6 +99,12 @@ def collect(stub, messages, binding, source, timeout, rpc_error):
                         or not 0 < observed.observed_at_ms <= time_ns()//1_000_000
                         or (observation is not None and observation != observed)):
                     raise ValueError('account observation mismatch')
+                obs_env = getattr(observation, 'account_environment', '') if observation is not None else ''
+                if not obs_env:
+                    obs_env = getattr(observed, 'account_environment', '')
+                if obs_env and obs_env not in ('simulation', 'live'):
+                    raise ValueError('invalid account environment')
+                obs_epoch = int(getattr(observed, 'route_epoch', 0) or 0)
                 trading_day = str(observed.trading_day)
                 if len(trading_day) != 8:
                     raise ValueError('invalid trading day')
@@ -113,11 +122,21 @@ def collect(stub, messages, binding, source, timeout, rpc_error):
                 tokens.add(token)
                 request.page_token = token
             groups[kind] = dict(received_ms=observation.observed_at_ms, trading_day=day, rows=rows)
+            observed_routes.add((obs_env, obs_epoch))
+            ok_count += 1
         except rpc_error as exc:
-            groups[kind] = dict(error=exc.code().name)
+            code_name = exc.code().name
+            groups[kind] = dict(error=code_name)
+            if code_name in ('UNAVAILABLE', 'CANCELLED', 'ABORTED'):
+                transient_errors += 1
         except (ValueError, TimeoutError, OverflowError, OSError):
             groups[kind] = dict(error='INVALID_OBSERVATION')
-    return groups
+    return groups, observed_routes, ok_count, transient_errors
+
+
+def collect(stub, messages, binding, source, timeout, rpc_error):
+    """兼容仅需要分组结果的调用方。"""
+    return _collect_round(stub, messages, binding, source, timeout, rpc_error)[0]
 
 
 def publish(path, data):
@@ -133,6 +152,37 @@ def publish(path, data):
             pending.unlink(missing_ok=True)
 
 
+def _load_metadata(args):
+    if args.pair:
+        pair = args.pair.resolve(strict=True)
+        proxy = json.loads((pair/'proxy.json').read_bytes())
+        profile = proxy['channel']['profile']
+        binding = profile['trade_binding']
+        account = profile['account_binding']
+        if any(binding[key] != account[key] for key in ('account_id', 'account_environment')):
+            raise ValueError('QMT 账户观察与交易配对的账户身份不一致')
+        route_path = pair / '.manager' / 'trade_route.json'
+        eff_env = binding['account_environment']
+        transitioning = False
+        if route_path.is_file():
+            route_cfg = json.loads(route_path.read_bytes())
+            transitioning = route_cfg.get('switch_state', 'committed') != 'committed'
+            if route_cfg.get('mode') == 'local_paper':
+                eff_env = 'simulation'
+        elif 'paper_broker' in profile:
+            eff_env = 'simulation'
+        metadata = dict(binding_id=binding['binding_id'], source_id=proxy['source_id'],
+                        account_environment=eff_env)
+    else:
+        metadata = json.loads(args.account_profile.read_bytes())
+        transitioning = False
+    if (set(metadata) != {'binding_id', 'source_id', 'account_environment'}
+            or not all(isinstance(value, str) and value for value in metadata.values())
+            or metadata['account_environment'] not in ('simulation', 'live')):
+        raise ValueError('QMT account observer profile is invalid')
+    return metadata, transitioning
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('client', 'output'):
@@ -141,6 +191,7 @@ def main():
     parser.add_argument('--stubs', type=Path, help='generated public protocol modules')
     parser.add_argument('--account-profile', type=Path, help='read-only binding and source metadata')
     parser.add_argument('--standalone', action='store_true', help='run until stopped by the service manager')
+    parser.add_argument('--interval', type=float, default=INTERVAL_SECONDS, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     import grpc
@@ -148,25 +199,13 @@ def main():
     if args.pair:
         if args.stubs or args.account_profile:
             parser.error('--pair and remote observer settings are mutually exclusive')
-        pair = args.pair.resolve(strict=True)
-        proxy = json.loads((pair/'proxy.json').read_bytes())
-        profile = proxy['channel']['profile']
-        binding = profile['trade_binding']
-        account = profile['account_binding']
-        if any(binding[key] != account[key] for key in ('account_id', 'account_environment')):
-            raise ValueError('QMT 账户观察与交易配对的账户身份不一致')
-        metadata = dict(binding_id=binding['binding_id'], source_id=proxy['source_id'],
-                        account_environment=binding['account_environment'])
-        stubs = pair/'sdk'
+        stubs = args.pair.resolve(strict=True)/'sdk'
     else:
         if not args.stubs or not args.account_profile:
             parser.error('--stubs and --account-profile are required for a remote observer')
         stubs = args.stubs.resolve(strict=True)
-        metadata = json.loads(args.account_profile.read_bytes())
-    if (set(metadata) != {'binding_id', 'source_id', 'account_environment'}
-            or not all(isinstance(value, str) and value for value in metadata.values())
-            or metadata['account_environment'] not in ('simulation', 'live')):
-        raise ValueError('QMT account observer profile is invalid')
+    metadata, _ = _load_metadata(args)
+    interval_seconds = max(0.05, float(args.interval))
     sys.path.insert(0, str(stubs))
     from qmt.proxy.v1 import accounts_pb2, accounts_pb2_grpc
 
@@ -185,16 +224,46 @@ def main():
 
     if not args.standalone:
         Thread(target=wait_for_owner, daemon=True).start()
-    scope, revision = uuid4().hex, 0
+    scope, revision, last_route_key = uuid4().hex, 0, None
     with grpc.secure_channel(client['endpoint'], credentials) as channel:
         stub = accounts_pb2_grpc.AccountQueryServiceStub(channel)
         while not stop.is_set():
             started = monotonic()
-            groups = collect(stub, accounts_pb2, metadata['binding_id'], metadata['source_id'], timeout, grpc.RpcError)
+            try:
+                meta_before, trans_before = _load_metadata(args)
+            except (OSError, json.JSONDecodeError):
+                stop.wait(min(0.1, interval_seconds))
+                continue
+            if (meta_before['binding_id'] != metadata['binding_id']
+                    or meta_before['source_id'] != metadata['source_id']):
+                raise ValueError('QMT account observer identity changed')
+            groups, observed_routes, ok_count, transient_errors = _collect_round(
+                stub, accounts_pb2, meta_before['binding_id'], meta_before['source_id'], timeout, grpc.RpcError
+            )
+            try:
+                meta_after, trans_after = _load_metadata(args)
+            except (OSError, json.JSONDecodeError):
+                stop.wait(min(0.1, interval_seconds))
+                continue
+            # 若采集期间正在切路由、观测来自不同代际/环境，或因重启引发部分成功部分失联，直接丢弃该轮混合样本。
+            if (trans_before or trans_after or meta_before != meta_after
+                    or len(observed_routes) > 1 or (ok_count > 0 and transient_errors > 0)):
+                stop.wait(min(0.25, interval_seconds))
+                continue
+            if len(observed_routes) == 1:
+                obs_env, obs_epoch = next(iter(observed_routes))
+                effective_env = obs_env or meta_after['account_environment']
+                route_key = (effective_env, obs_epoch)
+            else:
+                effective_env = meta_after['account_environment']
+                route_key = (effective_env, last_route_key[1] if last_route_key else 0)
+            if last_route_key is not None and route_key != last_route_key:
+                scope = uuid4().hex
+            last_route_key = route_key
             revision += 1
-            publish(args.output, dict(schema='guanheng.qmt-proxy-account.v1', scope=scope, environment=metadata['account_environment'],
+            publish(args.output, dict(schema='guanheng.qmt-proxy-account.v1', scope=scope, environment=effective_env,
                                       revision=revision, published_ms=time_ns()//1_000_000, groups=groups))
-            stop.wait(max(0, INTERVAL_SECONDS-(monotonic()-started)))
+            stop.wait(max(0, interval_seconds-(monotonic()-started)))
 
 
 if __name__ == '__main__':

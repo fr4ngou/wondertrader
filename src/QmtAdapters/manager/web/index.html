@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QMT Proxy 多实例管理器</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Window Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-mark">Q</div>
+        <div>
+          <div class="brand-title">QMT Proxy 多实例管理器</div>
+          <div class="brand-sub" id="state-root-label">正在连接本地管理服务…</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="guardian-pill" class="pill pill-neutral">守护检查中</span>
+        <div class="theme-segmented" role="group" aria-label="界面皮肤">
+          <button type="button" class="seg-btn" data-theme-choice="light">浅色</button>
+          <button type="button" class="seg-btn" data-theme-choice="dark">暗黑</button>
+          <button type="button" class="seg-btn" data-theme-choice="system">跟随系统</button>
+        </div>
+        <button type="button" id="btn-refresh" class="btn btn-ghost">刷新状态</button>
+        <button type="button" id="btn-global-settings" class="btn btn-ghost">全局设置</button>
+        <button type="button" id="btn-shutdown" class="btn btn-danger-outline">退出管理器</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <!-- Left Sidebar: Instance List -->
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <span class="sidebar-title">托管实例</span>
+          <button type="button" id="btn-new-instance" class="btn btn-primary btn-sm">+ 新建实例</button>
+        </div>
+        <div id="instance-list" class="instance-list"></div>
+        <div class="sidebar-footer">
+          <div class="guardian-mini" id="guardian-summary">Guardian：就绪</div>
+          <button type="button" id="btn-open-wizard-empty" class="btn btn-ghost btn-block hidden">向导创建首个实例</button>
+        </div>
+      </aside>
+
+      <!-- Main Detail Area -->
+      <main class="main-panel">
+        <div id="empty-state" class="empty-state hidden">
+          <div class="empty-card">
+            <h2>尚未纳管任何 QMT Proxy 实例</h2>
+            <p>支持在同一管理器下按角色独立纳管多套实例（例如：国金实盘主通道、国金仿真通道、全推行情采集网关），每个实例拥有独立的 QMT 安装目录、配对凭据与监听端口。</p>
+            <button type="button" id="btn-empty-create" class="btn btn-primary">+ 新建首个托管实例</button>
+          </div>
+        </div>
+
+        <div id="instance-detail" class="hidden">
+          <!-- Instance Hero -->
+          <section class="hero-card">
+            <div class="hero-main">
+              <div class="hero-title-row">
+                <h1 id="inst-name" class="hero-title">—</h1>
+                <span id="inst-role-pill" class="pill pill-info">—</span>
+                <span id="inst-state-pill" class="pill pill-neutral">—</span>
+                <span id="inst-route-pill" class="pill hidden">—</span>
+              </div>
+              <div class="hero-meta" id="inst-meta-line">—</div>
+            </div>
+            <div class="hero-controls">
+              <button type="button" id="btn-proxy-start" class="btn btn-primary">启动 Proxy</button>
+              <button type="button" id="btn-proxy-restart" class="btn btn-secondary">重启</button>
+              <button type="button" id="btn-proxy-stop" class="btn btn-danger-outline">停止</button>
+              <div class="hero-menu-wrap">
+                <button type="button" id="btn-hero-menu" class="btn btn-ghost" aria-haspopup="true" aria-expanded="false" title="实例管理操作">&ctdot;</button>
+                <div id="hero-menu-dropdown" class="dropdown-menu hidden" role="menu">
+                  <button type="button" id="btn-menu-rename-inst" class="dropdown-item" role="menuitem">修改实例名称…</button>
+                  <div class="dropdown-divider"></div>
+                  <button type="button" id="btn-menu-remove-inst" class="dropdown-item danger" role="menuitem">移除托管实例…</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Symmetric 4 Tabs -->
+          <nav class="tabs-bar" id="tabs-bar">
+            <button type="button" class="tab-btn active" data-tab="runtime">运行与拓扑</button>
+            <button type="button" class="tab-btn" data-tab="domain" id="tab-domain-label">交易路由与账本</button>
+            <button type="button" class="tab-btn" data-tab="agent">QMT Agent 与配对</button>
+            <button type="button" class="tab-btn" data-tab="network">对外接入与证书</button>
+          </nav>
+
+          <!-- Tab Panels Container -->
+          <div id="tab-content" class="tab-content"></div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Toast Banner -->
+  <div id="toast-box" class="toast-box"></div>
+
+  <!-- Reusable Modal -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-dialog" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h3 id="modal-title">对话框</h3>
+        <button type="button" id="modal-close" class="btn btn-icon">&times;</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

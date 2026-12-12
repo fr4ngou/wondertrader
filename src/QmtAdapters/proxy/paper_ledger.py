@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 import uuid
 
-from proxy import paper_config
+from proxy import paper_config, trade_route
 
 
 def ledger_state(db, initial):
@@ -20,8 +20,12 @@ def ledger_state(db, initial):
     return '', paper_config.settings(initial)
 
 
-def read_state(pair, initial):
-    file = Path(pair) / 'trade.sqlite3'
+def read_state(pair, initial, profile=None):
+    pair_path = Path(pair)
+    route = None if trade_route.is_legacy_paper_only(profile) else trade_route.read_route(pair_path)
+    if route is not None:
+        initial = route['paper_broker']
+    file = trade_route.paper_ledger_path(pair_path, profile)
     if not file.exists():
         return '', paper_config.settings(initial)
     with closing(sqlite3.connect(file.resolve().as_uri() + '?mode=ro', uri=True)) as db:
@@ -48,14 +52,22 @@ def _archive(file, archive, generation, parameters):
 
 def reset_offline(pair, profile, requested, expected_generation, archive_dir):
     """调用方持有管理器启停锁和 Proxy 进程所有权锁。本函数再锁交易所有者和账本。"""
-    if 'paper_broker' not in profile:
+    pair_path = Path(pair)
+    legacy_paper = 'paper_broker' in (profile or {})
+    route = None if trade_route.is_legacy_paper_only(profile) else trade_route.read_route(pair_path)
+    if route is not None:
+        requested = paper_config.validate_runtime_paper(profile, requested)
+        initial_settings = route['paper_broker']
+    elif legacy_paper:
+        paper_config.market_profile(profile)
+        requested = paper_config.settings(requested)
+        initial_settings = profile['paper_broker']
+    else:
         raise ValueError('只能重置本地仿真账户')
-    paper_config.market_profile(profile)
-    requested = paper_config.settings(requested)
     generation = str(uuid.uuid4())
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-    file = pair / 'trade.sqlite3'
-    with closing(sqlite3.connect(pair/'trade.owner.sqlite3', timeout=0)) as owner:
+    file = trade_route.paper_ledger_path(pair_path, profile)
+    with closing(sqlite3.connect(pair_path / 'trade.owner.sqlite3', timeout=0)) as owner:
         try:
             owner.execute('BEGIN EXCLUSIVE')
         except sqlite3.OperationalError as exc:
@@ -63,13 +75,13 @@ def reset_offline(pair, profile, requested, expected_generation, archive_dir):
         with closing(sqlite3.connect(file)) as db, db:
             db.execute('PRAGMA synchronous=FULL')
             db.execute('BEGIN IMMEDIATE')
-            prior, parameters = ledger_state(db, profile['paper_broker'])
+            prior, parameters = ledger_state(db, initial_settings)
             if prior != expected_generation:
                 raise ValueError('仿真账本已被重置，请刷新后核对')
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             archive = None
             if 'paper_cash' in tables or prior:
-                archive = archive_dir / f'paper-{stamp}-{generation}.sqlite3'
+                archive = Path(archive_dir) / f'paper-{stamp}-{generation}.sqlite3'
                 archive.touch(mode=0o600, exist_ok=False)
                 try:
                     _archive(file, archive, prior, parameters)
@@ -87,4 +99,6 @@ def reset_offline(pair, profile, requested, expected_generation, archive_dir):
                     db.execute('DELETE FROM ' + table + ' WHERE binding=?', (binding,))
             # 命令收据和业务号去重索引继续用于核对旧重试。新账本没有旧委托可供撤单。
             _set_state(db, generation, requested)
+    if route is not None:
+        trade_route.write_route(pair_path, route['mode'], paper_broker=requested)
     return archive

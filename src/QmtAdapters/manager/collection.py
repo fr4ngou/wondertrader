@@ -6,7 +6,9 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -19,15 +21,51 @@ from proxy.manifest import verify_manifest
 
 EXCHANGE = {'SH': 'SSE', 'SZ': 'SZSE'}
 FIELDS = {'pair', 'model', 'work', 'archive', 'adapters', 'data_helper', 'contracts'}
+OPTIONAL_FIELDS = {'storage_root', 'archive_time'}
+DEFAULT_ARCHIVE_TIME = '16:00'
+
+
+def parse_archive_time(value=DEFAULT_ARCHIVE_TIME):
+    text = (value or DEFAULT_ARCHIVE_TIME).strip()
+    match = re.fullmatch(r'([01][0-9]|2[0-3]):([0-5][0-9])', text)
+    if not match:
+        raise ValueError('盘后归档时间格式必须为 HH:MM（例如 16:00）')
+    hour, minute = int(match.group(1)), int(match.group(2))
+    hhmm = hour * 100 + minute
+    if not (1530 <= hhmm <= 2359):
+        raise ValueError('盘后归档时间必须设在 15:30–23:59 之间（避开交易时段及收盘刷盘窗口）')
+    return f'{hour:02d}:{minute:02d}', hour, minute, hhmm
+
+
+def normalize_config(raw):
+    if not isinstance(raw, dict):
+        raise ValueError('采集配置格式无效')
+    data = dict(raw)
+    storage_root = str(data.get('storage_root') or '').strip()
+    if storage_root:
+        root_path = Path(storage_root)
+        if not root_path.is_absolute():
+            raise ValueError('历史行情根目录必须使用绝对路径')
+        resolved_root = root_path.resolve()
+        data['storage_root'] = str(resolved_root)
+        data['work'] = str(resolved_root / 'work')
+        data['archive'] = str(resolved_root / 'history')
+    elif data.get('work') and data.get('archive'):
+        work_p, arch_p = Path(data['work']), Path(data['archive'])
+        if work_p.parent == arch_p.parent and work_p.name == 'work' and arch_p.name == 'history':
+            data['storage_root'] = str(work_p.parent)
+    archive_hhmm, _, _, _ = parse_archive_time(str(data.get('archive_time') or DEFAULT_ARCHIVE_TIME))
+    data['archive_time'] = archive_hhmm
+    return data
 
 
 def defaults(root, state_root):
     collection = state_root / 'collection'
     # 安装目录可以在 build 的任意子目录里。
     project = next((path for path in (root, *root.parents) if (path / 'scripts/qmt_build.py').is_file()), root)
-    return dict(pair=collection / 'pair', model='WT_QMT_COLLECTION', work=collection / 'work',
-                archive=collection / 'history', adapters=project / 'build/qmt-adapters/runtime',
-                data_helper='', contracts='')
+    return dict(pair=collection / 'pair', model='WT_QMT_COLLECTION', storage_root=collection,
+                work=collection / 'work', archive=collection / 'history', archive_time=DEFAULT_ARCHIVE_TIME,
+                adapters=project / 'build/qmt-adapters/runtime', data_helper='', contracts='')
 
 
 def read_contracts(path):
@@ -44,15 +82,25 @@ def stock_scope(contracts):
                   if row.get('product') in {'STK', 'ETF'} and STOCK_OR_ETF.fullmatch(f'{code}.{suffix}'))
 
 
-def settings(path):
-    cfg = _load(path)
-    if set(cfg) != FIELDS or any(not isinstance(value, str) or not value for value in cfg.values()):
+def settings_from_dict(raw):
+    cfg = normalize_config(raw)
+    unknown = set(cfg) - FIELDS - OPTIONAL_FIELDS
+    if unknown or not FIELDS <= set(cfg) or any(not isinstance(cfg[k], str) or not cfg[k] for k in FIELDS):
         raise ValueError('采集配置需要配对、模型、工作目录、正式归档及三个来源路径')
+    archive_time, archive_hour, archive_minute, archive_proctime = parse_archive_time(
+        cfg.get('archive_time', DEFAULT_ARCHIVE_TIME)
+    )
     for key in FIELDS - {'model'}:
         item = Path(cfg[key])
         if not item.is_absolute():
             raise ValueError('采集配置使用绝对路径')
         cfg[key] = item.resolve()
+    if cfg.get('storage_root'):
+        cfg['storage_root'] = Path(cfg['storage_root']).resolve()
+    cfg['archive_time'] = archive_time
+    cfg['archive_hour'] = archive_hour
+    cfg['archive_minute'] = archive_minute
+    cfg['archive_proctime'] = archive_proctime
     verify_manifest(cfg['pair'])
     profile = _load(cfg['pair'] / 'proxy.json')['channel']['profile']
     scope = collection_symbols(profile)
@@ -67,6 +115,10 @@ def settings(path):
         raise ValueError('沪深采集需使用同一份休市日历')
     cfg['holidays'] = calendars['SH']
     return cfg
+
+
+def settings(path):
+    return settings_from_dict(_load(path))
 
 
 def prepare(cfg):
@@ -107,6 +159,16 @@ def prepare(cfg):
             products[market]['ETF'] = dict(products[market]['STK'], precision=3, pricetick=0.001)
     for name in ('logcfgdt.yaml', 'statemonitor.yaml'):
         shutil.copy2(native / name, job / name)
+    proctime = cfg.get('archive_proctime', 1600)
+    monitor_file = job / 'statemonitor.yaml'
+    monitor_bytes = monitor_file.read_bytes()
+    pattern = rb'(^SD0930:[ \t]*\r?\n(?:[ \t]+[^\r\n]*\r?\n)*?[ \t]+proctime:[ \t]*)\d+'
+    updated_bytes, count = re.subn(
+        pattern, rb'\g<1>' + str(proctime).encode('ascii'), monitor_bytes, count=1, flags=re.MULTILINE
+    )
+    if count != 1:
+        raise ValueError('statemonitor.yaml 缺少 SD0930 proctime 配置段')
+    monitor_file.write_bytes(updated_bytes)
     for name in binaries:
         shutil.copy2(runtime / name, job / name)
     for dll in runtime.glob('*.dll'):
@@ -139,7 +201,14 @@ def prepare(cfg):
     return job
 
 
-def _publish(cfg, day, reconcile=False, *, refresh=False):
+def _ensure_sdk_on_path(pair):
+    sdk_dir = str(Path(pair) / 'sdk')
+    if sdk_dir not in sys.path:
+        sys.path.insert(0, sdk_dir)
+
+
+def _publish(cfg, day, reconcile=False, *, refresh=False, should_stop=None):
+    _ensure_sdk_on_path(cfg['pair'])
     from history.bars import HistorySource
     from proxy.collection_archive import Dsb, publish_day
     from sdk.python_client import Client
@@ -153,7 +222,8 @@ def _publish(cfg, day, reconcile=False, *, refresh=False):
     _save(client_file, proxy)
     with closing(Client(client_file)) as sdk:
         return publish_day(Dsb(cfg['data_helper']), HistorySource(sdk), cfg['work'] / 'market',
-                           cfg['archive'], day, cfg['symbols'], reconcile=reconcile, refresh=refresh)
+                           cfg['archive'], day, cfg['symbols'],
+                           reconcile=reconcile, refresh=refresh, should_stop=should_stop)
 
 
 def pending_days(cfg, job, through):
@@ -170,6 +240,129 @@ def pending_days(cfg, job, through):
             _load(cfg['archive'] / f'qmt-archive-{day}.json').get('state') != 'published']
 
 
+def _normalize_failures(raw_failures):
+    if isinstance(raw_failures, dict):
+        items = []
+        for target, reason in sorted(raw_failures.items()):
+            sym, _, period = str(target).partition('/')
+            items.append({'symbol': sym, 'period': period, 'target': str(target), 'reason': str(reason)})
+        return items
+    if isinstance(raw_failures, list):
+        items = []
+        for item in raw_failures:
+            if isinstance(item, dict):
+                items.append(item)
+            else:
+                items.append({'symbol': str(item), 'reason': str(item)})
+        return items
+    return []
+
+
+def list_archive_receipts(work_dir, archive_dir):
+    work_path = Path(work_dir)
+    archive_path = Path(archive_dir)
+    capture_dir = work_path / 'quote-factory' / 'capture-status'
+    receipts = []
+    if archive_path.is_dir():
+        files = sorted(archive_path.glob('qmt-archive-*.json'), reverse=True)
+        for file in files:
+            raw_day = file.stem.removeprefix('qmt-archive-')
+            if not raw_day.isdecimal():
+                continue
+            data = _load(file)
+            if not data:
+                continue
+            failures = _normalize_failures(data.get('failures'))
+            symbols_count = data.get('symbol_count') or data.get('total_symbols')
+            if symbols_count is None and isinstance(data.get('symbols'), list):
+                symbols_count = len(data['symbols'])
+            raw_state = data.get('state')
+            receipts.append({
+                'day': int(raw_day),
+                'state': 'published' if raw_state == 'published' else 'pending',
+                'symbol_count': symbols_count,
+                'failure_count': len(failures),
+                'failures': failures,
+                'updated_at': data.get('updated_at') or data.get('published_at'),
+                'path': str(file),
+            })
+    latest_capture = None
+    if capture_dir.is_dir():
+        logs = sorted((f for f in capture_dir.glob('*.log') if f.stem.isdecimal()), reverse=True)
+        if logs:
+            lines = logs[0].read_text(encoding='ascii', errors='replace').splitlines()
+            latest_capture = {'day': int(logs[0].stem), 'entries': lines[-10:]}
+    return {'receipts': receipts, 'latest_capture': latest_capture}
+
+
+def retry_archive(cfg, *, day=None, reconcile=False, publisher=None):
+    _ensure_sdk_on_path(cfg['pair'])
+    job = cfg['work'] / 'quote-factory'
+    pub = publisher or _publish
+    if day is not None:
+        days = [int(day)]
+    else:
+        from proxy.collection_archive import archived_through
+        through = archived_through(cfg['work'] / 'market') if (cfg['work'] / 'market').exists() else 0
+        if not through:
+            receipt_days = [
+                int(p.stem.removeprefix('qmt-archive-'))
+                for p in cfg['archive'].glob('qmt-archive-*.json')
+                if p.stem.removeprefix('qmt-archive-').isdecimal()
+            ]
+            through = max(receipt_days, default=0)
+        days = pending_days(cfg, job, through) if through else []
+    results = []
+    for item_day in days:
+        receipt = pub(cfg, item_day, reconcile=reconcile) if publisher else pub(cfg, item_day, reconcile, refresh=reconcile)
+        results.append(receipt)
+    return {'days': days, 'results': results}
+
+
+def pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == 'nt':
+        import ctypes
+        from ctypes import wintypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _stop_quotefactory_child(child):
+    if child.poll() is not None:
+        return
+    if os.name == 'nt':
+        try:
+            child.send_signal(signal.CTRL_BREAK_EVENT)
+            child.wait(timeout=10)
+            return
+        except Exception:
+            pass
+    child.terminate()
+    try:
+        child.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=5)
+
+
 def run(cfg):
     """独立控制台中运行 QuoteFactory，按 Writer 收盘标记触发归档。"""
     if os.name != 'nt':
@@ -181,28 +374,47 @@ def run(cfg):
         job = prepare(cfg)
         from history.bars import SHANGHAI
         from proxy.collection_archive import archived_through
-        child = subprocess.Popen([str(job / 'QuoteFactory.exe'), '-c', 'dtcfg.json'], cwd=job)
+        stop_marker = job / 'quotefactory.stop'
+        status_file = job / 'quotefactory.status.json'
+        stop_marker.unlink(missing_ok=True)
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
+        child = subprocess.Popen(
+            [str(job / 'QuoteFactory.exe'), '-c', 'dtcfg.json'], cwd=job, creationflags=flags
+        )
+        _save(status_file, {
+            'pid': child.pid,
+            'runner_pid': os.getpid(),
+            'state': 'running',
+            'archive_time': cfg.get('archive_time', DEFAULT_ARCHIVE_TIME),
+        })
+        archive_hour = cfg.get('archive_hour', 16)
+        archive_minute = cfg.get('archive_minute', 0)
         next_check = 0.0
         try:
             while child.poll() is None:
+                if stop_marker.is_file():
+                    _stop_quotefactory_child(child)
+                    break
                 now = datetime.now(SHANGHAI)
-                if (now.hour >= 16 or now.hour < 9 or now.weekday() >= 5) and time.monotonic() >= next_check:
+                after_close = (now.hour, now.minute) >= (archive_hour, archive_minute)
+                if (after_close or now.hour < 9 or now.weekday() >= 5) and time.monotonic() >= next_check:
                     next_check = time.monotonic() + 30
                     try:
                         through = archived_through(cfg['work'] / 'market')
                         for day in pending_days(cfg, job, through):
-                            receipt = _publish(cfg, day)
+                            if stop_marker.is_file():
+                                break
+                            receipt = _publish(cfg, day, should_stop=stop_marker.is_file)
                             print(f'{day} 收盘归档 {receipt["state"]}，待补 {len(receipt["failures"])} 项', flush=True)
                             next_check = time.monotonic() + 300
                     except (OSError, ValueError, RuntimeError, MarkerError) as error:
                         print(f'收盘任务等待重试：{type(error).__name__}', flush=True)
-                time.sleep(5)
-            return child.returncode
+                time.sleep(0.5)
+            return child.returncode if child.returncode is not None else 0
         finally:
-            # Windows 控制台关闭会通知原生程序刷盘。异常退出路径也必须回收子进程。
-            if child.poll() is None:
-                child.terminate()
-                child.wait(timeout=10)
+            _save(status_file, {'pid': None, 'runner_pid': None, 'state': 'stopped'})
+            stop_marker.unlink(missing_ok=True)
+            _stop_quotefactory_child(child)
 
 
 def main():
