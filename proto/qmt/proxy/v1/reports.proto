@@ -9,6 +9,7 @@ service TradeReportService {
 }
 
 message WatchTradeReportsRequest {
+  TradeIdentity expected = 4;
   string binding_id = 1; // 认证主体获授权的账户绑定。
   oneof start {
     bytes after_cursor = 2; // 非空，定位在已持久处理的事件之后，绑定来源与账户。

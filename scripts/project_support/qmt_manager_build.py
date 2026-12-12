@@ -16,7 +16,7 @@ ADAPTER = Path('src/QmtAdapters')
 DIST = ADAPTER / 'distribution'
 DIRECTORY = 'QmtProxyManager-win-x64'
 ARCHIVE = DIRECTORY + '.zip'
-MANAGER_MODULES = ('appearance.py', 'autostart.py', 'capabilities.py', 'collection.py', 'configuration.py', 'onboarding.py', 'desktop.py', 'install.py', 'network.py', 'runtime.py', 'service.py', 'setup.py', 'tray.py')
+MANAGER_MODULES = ('appearance.py', 'autostart.py', 'capabilities.py', 'configuration.py', 'onboarding.py', 'desktop.py', 'install.py', 'network.py', 'runtime.py', 'service.py', 'setup.py', 'tray.py')
 CONNECTORS = ('connectors/qmt_shm/host/guanheng_qmt_shm',
               'connectors/qmt_shm/agent/guanheng_qmt_shm_agent')
 
@@ -42,14 +42,11 @@ def release_sources(root):
     paths.extend((ADAPTER/'proxy/activity.py', ADAPTER/'proxy/trade_mode.py', ADAPTER/'proxy/trade_route.py',
                   ADAPTER/'proxy/paper.py', ADAPTER/'proxy/paper_config.py', ADAPTER/'proxy/paper_ledger.py',
                   ADAPTER/'shm/logon.py', ADAPTER/'proxy/collection_profile.py',
-                  ADAPTER/'proxy/collection_archive.py', ADAPTER/'history/bars.py'))
-    paths.extend(Path('dist/QuoteFactory')/name for name in
-                 ('logcfgdt.yaml', 'statemonitor.yaml'))
-    paths.extend(Path('dist/common')/name for name in ('stk_comms.json', 'sessions.json', 'holidays.json'))
+                  ADAPTER/'proxy/exchange_calendar.py', ADAPTER/'history/bars.py'))
     names = subprocess.check_output(['git', 'ls-files', '-z', '--', 'proto/qmt/proxy/v1',
                                      *(ADAPTER / area for area in ('proxy', 'agent', 'shm'))], cwd=root)
     paths.extend(Path(name) for name in os.fsdecode(names).split('\0')
-                 if name.endswith(('.py', '.proto')) and Path(name).name != 'strategy.py')
+                 if name.endswith(('.py', '.proto')) and Path(name).name not in ('strategy.py', 'collection_archive.py'))
     sources = {path.as_posix(): root/path for path in paths}
     for name in ('launch.py', 'Start-QmtManager.cmd', 'README.txt'):
         sources[name] = root / DIST / name

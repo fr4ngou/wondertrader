@@ -8,7 +8,6 @@
     snippetTarget: 'wt_online',
     snippetClientId: '',
     snippetsCache: null,
-    expandedDays: {},
     tabDirty: false,
     pollTimer: null,
   };
@@ -98,7 +97,7 @@
       btn.type = 'button';
       btn.className = 'inst-item' + (inst.instance_id === state.selectedId ? ' active' : '');
       const [stText, stCls] = statePillInfo(inst);
-      const roleLabel = inst.role === 'collection' ? '全推采集' : '业务主通道';
+      const roleLabel = inst.role === 'collection' ? '全推行情' : '业务主通道';
       const routeText = inst.role === 'business' && inst.trade_route
         ? (inst.trade_route.mode === 'qmt_counter' ? '柜台实盘' : '本地仿真')
         : '只读全推';
@@ -132,7 +131,7 @@
     const [stText, stCls] = statePillInfo(inst);
     el('inst-name').textContent = inst.name;
     const rolePill = el('inst-role-pill');
-    rolePill.textContent = inst.role === 'collection' ? '角色：全推数据采集网关' : '角色：业务交易主通道';
+    rolePill.textContent = inst.role === 'collection' ? '角色：全推行情网关' : '角色：业务交易主通道';
     rolePill.className = 'pill ' + (inst.role === 'collection' ? 'pill-info' : 'pill-ok');
 
     const sp = el('inst-state-pill');
@@ -164,7 +163,7 @@
     }
 
     el('inst-meta-line').textContent = `QMT: ${inst.qmt || '未设置'}  |  模型: ${inst.model || '—'}  |  配对: ${inst.pair}`;
-    el('tab-domain-label').textContent = inst.role === 'collection' ? '数据采集与归档' : '交易路由与账本';
+    el('tab-domain-label').textContent = inst.role === 'collection' ? '全推行情范围' : '交易路由与账本';
 
     const startBtn = el('btn-proxy-start');
     const restartBtn = el('btn-proxy-restart');
@@ -430,114 +429,14 @@
   }
 
   function renderCollectionDomainTab(inst) {
-    const col = inst.collection || {};
-    const cfg = col.config || {};
-    const qf = col.quotefactory || {};
-    const receipts = col.archive_receipts || [];
-    const cap = col.latest_capture;
-    const qfRunning = qf.state === 'running';
-
-    const receiptRows = receipts.length
-      ? receipts.map((r) => {
-          const isOk = r.state === 'published';
-          const expanded = Boolean(state.expandedDays[r.day]);
-          const failures = Array.isArray(r.failures) ? r.failures : [];
-          const failRows = failures.map((f) => {
-            if (typeof f === 'string') return `<div class="mono">${esc(f)}</div>`;
-            const target = f.target || [f.symbol || f.code || '', f.period || ''].filter(Boolean).join('/');
-            return `<div class="mono">${esc(target)} — ${esc(f.reason || f.error || JSON.stringify(f))}</div>`;
-          }).join('');
-          return `
-            <tr>
-              <td class="mono">${esc(r.day)}</td>
-              <td><span class="pill ${isOk ? 'pill-ok' : 'pill-warn'}">${esc(isOk ? '已归档' : '待补数')}</span></td>
-              <td>${esc(r.symbol_count != null ? r.symbol_count : '—')}</td>
-              <td>${esc(r.failure_count || 0)}</td>
-              <td>
-                ${failures.length ? `<button type="button" class="btn btn-sm btn-ghost" data-toggle-day="${esc(r.day)}">${expanded ? '收起' : '详情'}</button>` : ''}
-                <button type="button" class="btn btn-sm btn-ghost" data-retry-day="${esc(r.day)}">补归档</button>
-              </td>
-            </tr>
-            ${expanded && failures.length ? `<tr><td colspan="5" class="row-detail">${failRows}</td></tr>` : ''}
-          `;
-        }).join('')
-      : '<tr><td colspan="5" style="color:var(--text-faint)">尚无历史归档回执（qmt-archive-YYYYMMDD.json）</td></tr>';
-
-    return `
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h3 class="card-title">QuoteFactory 全推落盘进程</h3>
-            <div class="card-subtitle">Proxy 启停请在「运行与拓扑」或顶部操作；此处仅管理 QuoteFactory 采集落盘与收盘后 DSB 转档。</div>
-          </div>
-          <div style="display:flex;align-items:center;gap:8px">
-            <span class="pill ${qfRunning ? 'pill-ok' : 'pill-neutral'}">${qfRunning ? 'QuoteFactory 运行中' : '未运行'}</span>
-            <button type="button" id="btn-qf-start" class="btn btn-primary" ${qfRunning ? 'disabled' : ''}>启动 QuoteFactory</button>
-            <button type="button" id="btn-qf-stop" class="btn btn-danger-outline" ${qfRunning ? '' : 'disabled'}>停止 QuoteFactory</button>
-          </div>
-        </div>
-        ${cap ? `<div class="mono" style="color:var(--text-muted)">最近采集状态 (${esc(cap.day)}): ${esc(cap.entries.join(' | ') || '空')}</div>` : '<div style="color:var(--text-faint)">尚无当日 capture-status 日志</div>'}
-      </div>
-
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h3 class="card-title">盘后 DSB 归档回执与核对</h3>
-            <div class="card-subtitle">收盘自动将 <span class="mono">work/market</span> 转档合并至 <span class="mono">history</span>，支持逐日查看失败标的并手动补数。</div>
-          </div>
-          <div style="display:flex;gap:8px">
-            <button type="button" id="btn-retry-pending" class="btn btn-primary btn-sm">立即重试待补</button>
-            <button type="button" id="btn-reconcile-all" class="btn btn-secondary btn-sm">全量重新核对</button>
-          </div>
-        </div>
-        <table class="data-table">
-          <thead><tr><th>交易日</th><th>归档状态</th><th>覆盖标的数</th><th>失败项</th><th>操作</th></tr></thead>
-          <tbody>${receiptRows}</tbody>
-        </table>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h3 class="card-title">统一历史行情目录与原生依赖</h3>
-            <div class="card-subtitle">设置统一的 <span class="mono">storage_root</span>，自动派生 <span class="mono">work</span>（盘中工作区）与 <span class="mono">history</span>（正式历史 DSB，供 WT 内核直接读取）。</div>
-          </div>
-        </div>
-        <div class="form-grid">
-          <div class="form-row span-2">
-            <label class="form-label">统一行情根目录 (storage_root)</label>
-            <input class="input mono" id="col-storage-root" value="${esc(cfg.storage_root || '')}">
-          </div>
-          <div class="form-row">
-            <label class="form-label">派生工作区 (work，只读)</label>
-            <input class="input mono" value="${esc(cfg.work || '')}" disabled>
-          </div>
-          <div class="form-row">
-            <label class="form-label">派生正式历史目录 (history，只读)</label>
-            <input class="input mono" value="${esc(cfg.archive || '')}" disabled>
-          </div>
-          <div class="form-row">
-            <label class="form-label">盘后 DSB 自动归档触发时间 (HH:MM，避开 09:15–15:15)</label>
-            <input class="input mono" id="col-archive-time" value="${esc(cfg.archive_time || '16:00')}">
-          </div>
-          <div class="form-row">
-            <label class="form-label">股票与 ETF 合约资料 JSON</label>
-            <input class="input mono" id="col-contracts" value="${esc(cfg.contracts || '')}">
-          </div>
-          <div class="form-row">
-            <label class="form-label">原生 Adapters 运行目录</label>
-            <input class="input mono" id="col-adapters" value="${esc(cfg.adapters || '')}">
-          </div>
-          <div class="form-row">
-            <label class="form-label">WtDtHelper.dll 路径</label>
-            <input class="input mono" id="col-data-helper" value="${esc(cfg.data_helper || '')}">
-          </div>
-        </div>
-        <div style="margin-top:12px">
-          <button type="button" id="btn-save-collection" class="btn btn-primary">保存采集与归档配置</button>
-        </div>
-      </div>
-    `;
+    const count = inst.static_capabilities?.collection_symbol_count;
+    const scope = !inst.manifest_ok ? '无法核验配对' : count
+      ? `旧版配对固定了 ${esc(count)} 个标的。请新建全推配对并重新安装模型，以支持动态订阅。`
+      : '沪深股票和 ETF 按订阅分发。证券清单、行情存储和盘后任务由观衡管理器维护。';
+    return `<div class="card"><h3 class="card-title">只读全推行情</h3>
+      <p>${scope}</p>
+      <p>在「QMT Agent 与配对」中安装并核验模型，在「对外接入与证书」中签发全推只读证书。</p>
+    </div>`;
   }
 
   function renderAgentTab(inst) {
@@ -559,7 +458,8 @@
     (caps.trade_operations || []).forEach((op) => capTags.push(`<span class="pill pill-ok">交易 ${esc(op)}</span>`));
     (caps.account_operations || []).forEach((op) => capTags.push(`<span class="pill pill-ok">账户 ${esc(op)}</span>`));
     if (inst.role === 'collection') {
-      capTags.push(`<span class="pill pill-neutral">只读全推标的数：${esc(caps.collection_symbol_count || 0)}</span>`);
+      if (caps.collection_symbol_count) capTags.push(`<span class="pill pill-neutral">旧版固定范围 · ${esc(caps.collection_symbol_count)} 个标的</span>`);
+      else if (inst.manifest_ok) capTags.push('<span class="pill pill-info">沪深股票与 ETF · 动态订阅</span>');
     }
 
     return `
@@ -637,7 +537,7 @@
             ${(!c.local && !c.revoked && inst.role === 'business' && (c.bindings || []).length)
               ? `<button type="button" class="btn btn-sm btn-ghost" data-toggle-writes="${esc(c.client_id)}" data-cur-writes="${c.writes_enabled ? '1' : '0'}">${c.writes_enabled ? '设为只读' : '开启下单'}</button>`
               : ''}
-            <button type="button" class="btn btn-sm btn-ghost" data-use-snippet="${esc(c.client_id)}">生成配置</button>
+            ${inst.role === 'business' && !c.revoked ? `<button type="button" class="btn btn-sm btn-ghost" data-use-snippet="${esc(c.client_id)}">生成配置</button>` : ''}
             ${(!c.local && !c.revoked) ? `<button type="button" class="btn btn-sm btn-danger-outline" data-revoke-client="${esc(c.client_id)}" data-fp="${esc(c.fingerprint)}">撤销</button>` : ''}
           </div>
         </td>
@@ -689,16 +589,16 @@
         </table>
       </div>
 
-      <div class="card">
+      ${inst.role === 'business' ? `<div class="card">
         <div class="card-header">
           <div>
             <h3 class="card-title">三类接入端配置片段生成</h3>
-            <div class="card-subtitle">自动关联客户端证书与全推 <span class="mono">storage_root</span>，可直接粘贴到目标系统配置文件中。</div>
+            <div class="card-subtitle">同机诊断用配置片段。异机部署请使用 CSR 签发，在观衡管理器激活。</div>
           </div>
           <div style="display:flex;gap:6px">
             <button type="button" class="btn btn-sm ${state.snippetTarget === 'wt_online' ? 'btn-primary' : 'btn-ghost'}" data-snippet-target="wt_online">WT online.local.json</button>
             <button type="button" class="btn btn-sm ${state.snippetTarget === 'guanheng' ? 'btn-primary' : 'btn-ghost'}" data-snippet-target="guanheng">观衡 guanheng.local.json</button>
-            <button type="button" class="btn btn-sm ${state.snippetTarget === 'readonly_observer' ? 'btn-primary' : 'btn-ghost'}" data-snippet-target="readonly_observer">只读账户采集器</button>
+            <button type="button" class="btn btn-sm ${state.snippetTarget === 'readonly_observer' ? 'btn-primary' : 'btn-ghost'}" data-snippet-target="readonly_observer">只读账户诊断</button>
           </div>
         </div>
         <div id="snippet-note" style="font-size:12px;color:var(--text-muted);margin-bottom:8px"></div>
@@ -707,7 +607,7 @@
         <div style="margin-top:8px">
           <button type="button" id="btn-copy-snippet" class="btn btn-secondary btn-sm">复制配置片段</button>
         </div>
-      </div>
+      </div>` : ''}
     `;
   }
 
@@ -725,15 +625,14 @@
       bindRuntimeTabEvents(inst);
     } else if (state.activeTab === 'domain') {
       container.innerHTML = inst.role === 'collection' ? renderCollectionDomainTab(inst) : renderBusinessDomainTab(inst);
-      if (inst.role === 'collection') bindCollectionTabEvents(inst);
-      else bindBusinessTabEvents(inst);
+      if (inst.role === 'business') bindBusinessTabEvents(inst);
     } else if (state.activeTab === 'agent') {
       container.innerHTML = renderAgentTab(inst);
       bindAgentTabEvents(inst);
     } else if (state.activeTab === 'network') {
       container.innerHTML = renderNetworkTab(inst);
       bindNetworkTabEvents(inst);
-      loadSnippets(inst);
+      if (inst.role === 'business') loadSnippets(inst);
     }
   }
 
@@ -910,55 +809,6 @@
     });
   }
 
-  function bindCollectionTabEvents(inst) {
-    el('btn-qf-start').addEventListener('click', () => {
-      runAction(api(`/api/instances/${encodeURIComponent(inst.instance_id)}/collection/quotefactory/start`, {
-        method: 'POST', body: {},
-      }), 'QuoteFactory 已启动');
-    });
-    el('btn-qf-stop').addEventListener('click', () => {
-      runAction(api(`/api/instances/${encodeURIComponent(inst.instance_id)}/collection/quotefactory/stop`, {
-        method: 'POST', body: {},
-      }), 'QuoteFactory 已停止');
-    });
-    el('btn-retry-pending').addEventListener('click', () => {
-      runAction(api(`/api/instances/${encodeURIComponent(inst.instance_id)}/collection/archive/retry`, {
-        method: 'POST', body: {},
-      }), '已触发待补交易日归档重试');
-    });
-    el('btn-reconcile-all').addEventListener('click', () => {
-      runAction(api(`/api/instances/${encodeURIComponent(inst.instance_id)}/collection/archive/retry`, {
-        method: 'POST', body: { reconcile: true },
-      }), '已完成全量行情核对');
-    });
-    document.querySelectorAll('[data-toggle-day]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const d = btn.dataset.toggleDay;
-        state.expandedDays[d] = !state.expandedDays[d];
-        render();
-      });
-    });
-    document.querySelectorAll('[data-retry-day]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        runAction(api(`/api/instances/${encodeURIComponent(inst.instance_id)}/collection/archive/retry`, {
-          method: 'POST', body: { day: Number(btn.dataset.retryDay) },
-        }), `已执行 ${btn.dataset.retryDay} 补归档`);
-      });
-    });
-    el('btn-save-collection').addEventListener('click', () => {
-      runAction(api(`/api/instances/${encodeURIComponent(inst.instance_id)}/collection/settings`, {
-        method: 'POST',
-        body: {
-          storage_root: el('col-storage-root').value.trim(),
-          archive_time: el('col-archive-time').value.trim(),
-          contracts: el('col-contracts').value.trim(),
-          adapters: el('col-adapters').value.trim(),
-          data_helper: el('col-data-helper').value.trim(),
-        },
-      }), '采集存储与归档时间配置已保存');
-    });
-  }
-
   function bindAgentTabEvents(inst) {
     el('btn-save-agent-meta').addEventListener('click', () => {
       runAction(api(`/api/instances/${encodeURIComponent(inst.instance_id)}/update`, {
@@ -1039,8 +889,10 @@
             <input class="input" id="iss-alias" placeholder="例如：WT 策略进程 A">
           </div>
           <div class="form-row span-2">
-            <label class="form-label">外部 CSR 文件路径（留空则直接在本配对下生成全套凭据与 client.json）</label>
-            <input class="input mono" id="iss-csr" placeholder="留空表示一键生成客户端目录">
+            <label class="form-label" for="iss-csr">粘贴观衡管理器生成的 CSR（仅公钥请求）</label>
+            <textarea class="input mono" id="iss-csr" rows="5" placeholder="-----BEGIN CERTIFICATE REQUEST-----"></textarea>
+            <label class="toggle-line"><span>同机快捷接入，在本机生成独立凭据</span>
+              <input type="checkbox" id="iss-local"></label>
           </div>
           <div class="form-row span-2">
             <label class="toggle-line">
@@ -1053,7 +905,7 @@
             <label class="toggle-line">
               <div>
                 <div style="font-weight:600">允许下单与撤单（可交易证书，默认关闭）</div>
-                <div style="font-size:11px;color:var(--text-muted)">仅 WT 实盘/仿真策略需要勾选；观衡与只读账户采集器应保持关闭</div>
+                <div style="font-size:11px;color:var(--text-muted)">仅 WT 实盘/仿真策略需要勾选；观衡与只读账户诊断应保持关闭</div>
               </div>
               <input type="checkbox" id="iss-writes">
             </label>
@@ -1065,15 +917,28 @@
           label: '立即签发', className: 'btn btn-primary',
           onClick: async () => {
             const alias = el('iss-alias').value.trim();
-            const csrPath = el('iss-csr').value.trim();
+            const csr = el('iss-csr').value.trim();
+            const local = el('iss-local').checked;
+            if (local === Boolean(csr)) {
+              toast('请粘贴 CSR，或单独勾选同机快捷接入', true);
+              return;
+            }
             const download = el('iss-download').checked;
             const writesEnabled = el('iss-writes') ? el('iss-writes').checked : false;
             closeModal();
             const res = await runAction(api(`/api/instances/${encodeURIComponent(inst.instance_id)}/clients/issue`, {
               method: 'POST',
-              body: { alias, csr_path: csrPath, download, writes_enabled: writesEnabled },
+              body: { alias, csr, download, writes_enabled: writesEnabled },
             }), '客户端证书已签发');
-            if (res && res.client_id) state.snippetClientId = res.client_id;
+            if (!res?.client_id) return;
+            state.snippetClientId = res.client_id;
+            const materials = local
+              ? `<p>仅限同机导入，请在观衡管理器中填写凭据目录。</p><div class="code-block">${esc(res.bundle_dir)}</div>`
+              : `<label class="form-label">客户端证书</label><textarea class="input mono" rows="5" readonly>${esc(res.certificate)}</textarea>
+                 <label class="form-label">CA 公钥证书</label><textarea class="input mono" rows="5" readonly>${esc(res.ca)}</textarea>`;
+            openModal('签发完成', `<p>客户端访问地址为 ${esc(res.server)}，端口为 ${esc(res.port)}。请通过独立渠道核对 CA 的 SHA-256 指纹。</p>
+              <div class="code-block">${esc(res.ca_sha256)}</div>${materials}`,
+              [{label: '关闭', className: 'btn btn-primary', onClick: closeModal}]);
           },
         },
       ]);
@@ -1160,7 +1025,7 @@
       });
     });
 
-    el('btn-copy-snippet').addEventListener('click', async () => {
+    el('btn-copy-snippet')?.addEventListener('click', async () => {
       const txt = el('snippet-box').textContent;
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(txt);
@@ -1173,7 +1038,6 @@
 
   function openNewInstanceWizard() {
     const prefs = (state.bootstrap && state.bootstrap.preferences) || {};
-    const sources = (state.bootstrap && state.bootstrap.collection_defaults) || {};
     const existing = (state.bootstrap && state.bootstrap.instances) || [];
     const usedPorts = new Set(existing.map((i) => Number(i.network && i.network.port)).filter((n) => n > 0));
     let nextPort = 18443;
@@ -1198,10 +1062,6 @@
       binding_id: 'gjzq-live',
       environment: 'live',
       initial_route: 'local_paper',
-      contracts: sources.contracts || '',
-      storage_root: '',
-      archive_time: '16:00',
-      data_helper: sources.data_helper || '',
     };
 
     function renderWizard() {
@@ -1212,7 +1072,7 @@
               <label class="form-label">实例角色（决定 Agent 静态能力与标签页形态）</label>
               <select class="select" id="wiz-role">
                 <option value="business" ${draft.role === 'business' ? 'selected' : ''}>业务交易主通道（行情+历史+账户+下单，支持本地仿真/柜台路由切换）</option>
-                <option value="collection" ${draft.role === 'collection' ? 'selected' : ''}>全推数据采集网关（纯只读全市场推流 + QuoteFactory + 盘后 DSB 归档）</option>
+                <option value="collection" ${draft.role === 'collection' ? 'selected' : ''}>全推行情网关（只读沪深股票与 ETF 行情）</option>
               </select>
             </div>
             <div class="form-row">
@@ -1233,14 +1093,18 @@
               <input class="input mono" id="wiz-model" value="${esc(draft.model)}">
             </div>
             <div class="form-row">
-              <label class="form-label">监听 IP / 访问主机名</label>
+              <label class="form-label">监听 IP</label>
               <input class="input mono" id="wiz-listen" value="${esc(draft.listen)}">
+            </div>
+            <div class="form-row span-2">
+              <label class="form-label" for="wiz-server">客户端实际访问的 DNS 名称或 IP</label>
+              <input class="input mono" id="wiz-server" value="${esc(draft.server)}">
             </div>
           </div>
         `, [
           { label: '取消', className: 'btn btn-ghost', onClick: closeModal },
           {
-            label: '下一步：业务/采集参数', className: 'btn btn-primary',
+            label: '下一步：确认网关参数', className: 'btn btn-primary',
             onClick: () => {
               draft.role = el('wiz-role').value;
               draft.name = el('wiz-name').value.trim();
@@ -1252,12 +1116,27 @@
               }
               draft.model = el('wiz-model').value.trim();
               draft.listen = el('wiz-listen').value.trim();
-              if (draft.role === 'collection' && draft.model === 'WT_QMT_PROXY') draft.model = 'WT_QMT_COLLECTION';
+              draft.server = el('wiz-server').value.trim();
               step = 2;
               renderWizard();
             },
           },
         ]);
+        el('wiz-role').addEventListener('change', () => {
+          const full = el('wiz-role').value === 'collection';
+          const name = el('wiz-name');
+          if (['国金实盘主通道', '全推行情网关'].includes(name.value)) name.value = full ? '全推行情网关' : '国金实盘主通道';
+          const model = el('wiz-model');
+          if (model.value === defaultModel || /^WT_QMT_COLLECTION(_[0-9]+)?$/.test(model.value)) {
+            let next = 'WT_QMT_COLLECTION';
+            for (let idx = 2; usedModels.has(next.toLowerCase()); idx += 1) next = 'WT_QMT_COLLECTION_' + idx;
+            model.value = full ? next : defaultModel;
+          }
+          let port = 18444;
+          while (usedPorts.has(port)) port += 1;
+          const input = el('wiz-port');
+          if ([port, nextPort].includes(Number(input.value))) input.value = String(full ? port : nextPort);
+        });
       } else if (draft.role === 'business') {
         openModal('新建托管实例 — 第 2 / 2 步：业务账户与初始路由', `
           <div class="form-grid">
@@ -1299,36 +1178,16 @@
           },
         ]);
       } else {
-        openModal('新建托管实例 — 第 2 / 2 步：全推采集参数', `
-          <div class="form-grid">
-            <div class="form-row span-2">
-              <label class="form-label">股票与 ETF 合约资料 JSON 路径</label>
-              <input class="input mono" id="wiz-contracts" value="${esc(draft.contracts)}">
-            </div>
-            <div class="form-row span-2">
-              <label class="form-label">统一行情根目录 storage_root（自动派生 work 与 history）</label>
-              <input class="input mono" id="wiz-storage" value="${esc(draft.storage_root)}" placeholder="留空则使用本实例目录下的 storage">
-            </div>
-            <div class="form-row">
-              <label class="form-label">盘后 DSB 归档时间 (HH:MM)</label>
-              <input class="input mono" id="wiz-archtime" value="${esc(draft.archive_time)}">
-            </div>
-            <div class="form-row">
-              <label class="form-label">WtDtHelper.dll 路径</label>
-              <input class="input mono" id="wiz-helper" value="${esc(draft.data_helper)}">
-            </div>
-          </div>
+        openModal('新建托管实例 — 第 2 / 2 步：确认全推网关', `
+          <p>${esc(draft.name)} · ${esc(draft.model)} · 端口 ${esc(draft.port)}</p>
+          <p>此网关只提供沪深股票与 ETF 的动态行情订阅和历史查询，无账户及交易权限。请在观衡管理器维护证券清单。</p>
         `, [
           { label: '上一步', className: 'btn btn-ghost', onClick: () => { step = 1; renderWizard(); } },
           {
             label: '生成全推配对并纳管', className: 'btn btn-primary',
             onClick: async () => {
-              draft.contracts = el('wiz-contracts').value.trim();
-              draft.storage_root = el('wiz-storage').value.trim();
-              draft.archive_time = el('wiz-archtime').value.trim();
-              draft.data_helper = el('wiz-helper').value.trim();
               closeModal();
-              const created = await runAction(api('/api/instances', { method: 'POST', body: draft }), '已创建并纳管全推采集实例');
+              const created = await runAction(api('/api/instances', { method: 'POST', body: draft }), '已创建并纳管全推行情实例');
               if (created && created.instance_id) state.selectedId = created.instance_id;
               render();
             },

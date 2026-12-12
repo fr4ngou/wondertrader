@@ -24,6 +24,40 @@ def working_root(root):
     return root if (root / 'SHA256.json').is_file() else root / 'build/qmt-proxy-local'
 
 
+def _legacy_work_dir(settings):
+    if settings.get('storage_root'):
+        work = Path(settings['storage_root']) / 'work'
+    else:
+        work = Path(settings.get('work') or '')
+    if not work.is_absolute():
+        raise ValueError('无法核实旧采集工作区，请检查旧版采集配置')
+    return work.resolve()
+
+
+def _legacy_writer_exited(pid):
+    # 旧版状态没有进程创建时间。仅当 PID 已不存在时才允许交接。
+    if type(pid) is not int or pid <= 0:
+        return False
+    if os.name == 'nt':
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER
+        kernel.CloseHandle(handle)
+    else:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+    return False
+
+
 class Instances:
     """每份程序独立登记已核验的配对及其安装信息。"""
     def __init__(self, directory):
@@ -45,10 +79,6 @@ class Instances:
                 'start_with_manager INTEGER NOT NULL DEFAULT 1, '
                 'auto_restart_guard INTEGER NOT NULL DEFAULT 1, '
                 'sort_order INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL)'
-            )
-            db.execute(
-                'CREATE TABLE IF NOT EXISTS collection_configs('
-                'instance_id TEXT PRIMARY KEY, settings_json TEXT NOT NULL)'
             )
             db.execute(
                 'CREATE TABLE IF NOT EXISTS manager_preferences('
@@ -238,7 +268,6 @@ class Instances:
                 return False
             pair_norm = os.path.normcase(str(Path(row['pair']).resolve()))
             db.execute('DELETE FROM managed_instances WHERE instance_id=?', (instance_id,))
-            db.execute('DELETE FROM collection_configs WHERE instance_id=?', (instance_id,))
             db.execute('DELETE FROM instances WHERE pair=?', (pair_norm,))
             default_row = db.execute('SELECT pair FROM default_instance WHERE slot=1').fetchone()
             if default_row and os.path.normcase(default_row['pair']) == pair_norm:
@@ -278,16 +307,6 @@ class Instances:
                        (str(pair_path), eff_qmt, eff_model, instance_id))
         return self.get_managed(instance_id)
 
-    def get_collection_config(self, instance_id):
-        with self._connect() as db:
-            row = db.execute('SELECT settings_json FROM collection_configs WHERE instance_id=?', (instance_id,)).fetchone()
-        return json.loads(row[0]) if row else None
-
-    def save_collection_config(self, instance_id, data):
-        payload = json.dumps(data, ensure_ascii=False)
-        with self._connect() as db, db:
-            db.execute('INSERT OR REPLACE INTO collection_configs VALUES (?,?)', (instance_id, payload))
-
     def get_preferences(self):
         defaults_map = {
             'theme': 'light',
@@ -313,9 +332,36 @@ class Instances:
         return self.get_preferences()
 
     def migrate_legacy(self, state_root):
-        """把单实例 default_instance/instances 与 collection/collection.json 自动迁入多实例清单。"""
-        if self.list_managed():
-            return self.list_managed()
+        """仅迁入旧版配对。封存旧采集登记，不启用旧 Writer 或改动历史数据。"""
+        from contextlib import ExitStack
+        from .runtime import _lease, _load
+
+        col_json = Path(state_root) / 'collection' / 'collection.json'
+        managed = self.list_managed()
+        with ExitStack() as locks, self._connect() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            retired = db.execute("SELECT 1 FROM manager_preferences WHERE key='legacy_collection_retired'").fetchone()
+            legacy = _load(col_json) if not retired and col_json.is_file() else {}
+            old_table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collection_configs'").fetchone()
+            settings = []
+            if old_table:
+                settings.extend(json.loads(row[0]) for row in db.execute('SELECT settings_json FROM collection_configs'))
+            if legacy:
+                settings.append(legacy)
+            for work in {_legacy_work_dir(item) for item in settings}:
+                if work.is_dir():
+                    if not locks.enter_context(_lease(work / 'collection.lock')):
+                        raise RuntimeError('旧采集工作区仍被占用，请先停止旧采集和自启任务后再升级')
+                    status = _load(work / 'quote-factory' / 'quotefactory.status.json')
+                    if (status and (status.get('pid') or status.get('state') != 'stopped')
+                            and not _legacy_writer_exited(status.get('pid'))):
+                        raise RuntimeError('尚未核实旧 QuoteFactory 进程已退出，请先停止旧采集后再升级')
+            if old_table:
+                db.execute('ALTER TABLE collection_configs RENAME TO legacy_collection_configs')
+            if managed and legacy:
+                db.execute("INSERT OR IGNORE INTO manager_preferences VALUES ('legacy_collection_retired', 'true')")
+        if managed:
+            return managed
         seen_pairs = set()
         default_row = self.default()
         candidates = []
@@ -348,7 +394,7 @@ class Instances:
                             initial_mode = 'qmt_counter'
                 paper_seed = profile.get('paper_broker') if 'paper_broker' in profile else None
                 trade_route.write_route(pair_path, initial_mode, paper_broker=paper_seed)
-            default_name = '全推采集网关' if role == 'collection' else f'业务主通道 {len(seen_pairs)}'
+            default_name = '全推行情网关' if role == 'collection' else f'业务主通道 {len(seen_pairs)}'
             self.add_managed(
                 name=default_name,
                 role=role,
@@ -361,35 +407,20 @@ class Instances:
                 auto_restart_guard=True,
             )
 
-        col_json = Path(state_root) / 'collection' / 'collection.json'
-        if col_json.is_file():
+        if legacy:
             try:
-                from manager import collection as col_mod
-                raw_col = json.loads(col_json.read_text(encoding='utf-8-sig'))
-                col_norm = col_mod.normalize_config(raw_col)
-                col_pair = Path(col_norm['pair']).resolve(strict=True)
+                col_pair = Path(legacy['pair']).resolve(strict=True)
                 verify_manifest(col_pair)
-                norm = os.path.normcase(str(col_pair))
-                if norm not in seen_pairs:
-                    seen_pairs.add(norm)
-                    created = self.add_managed(
-                        name='全推采集网关',
-                        role='collection',
-                        pair=col_pair,
-                        qmt='',
-                        model=col_norm.get('model') or 'WT_QMT_COLLECTION',
-                        start_with_manager=False,
-                        auto_restart_guard=True,
+                profile = _load(col_pair / 'proxy.json')['channel']['profile']
+                if os.path.normcase(str(col_pair)) not in seen_pairs and collection_symbols(profile) is not None:
+                    self.add_managed(
+                        name='全推行情网关', role='collection', pair=col_pair, qmt='',
+                        model=legacy.get('model') or 'WT_QMT_COLLECTION',
+                        start_with_manager=False, auto_restart_guard=True,
                     )
-                    self.save_collection_config(created['instance_id'], col_norm)
-                else:
-                    existing = next(
-                        (r for r in self.list_managed() if os.path.normcase(r['pair']) == norm),
-                        None,
-                    )
-                    if existing and self.get_collection_config(existing['instance_id']) is None:
-                        self.save_collection_config(existing['instance_id'], col_norm)
-            except (OSError, ValueError, KeyError, json.JSONDecodeError):
+                with self._connect() as db:
+                    db.execute("INSERT OR IGNORE INTO manager_preferences VALUES ('legacy_collection_retired', 'true')")
+            except (OSError, ValueError, KeyError):
                 pass
         return self.list_managed()
 

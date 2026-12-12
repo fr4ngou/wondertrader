@@ -6,9 +6,11 @@
 #include "../../Includes/WTSError.hpp"
 #include "../../Includes/WTSVariant.hpp"
 #include "qmt/proxy/v1/accounts.grpc.pb.h"
+#include "qmt/proxy/v1/reference.grpc.pb.h"
 #include "qmt/proxy/v1/orders.grpc.pb.h"
 #include "qmt/proxy/v1/reports.grpc.pb.h"
 #include <grpcpp/grpcpp.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <set>
@@ -67,8 +69,23 @@ public:
             auto flag = settings->getString("writes_enabled");
             requireSource(!opt || flag == "true" || flag == "false", "writes_enabled must be a boolean");
             writesEnabled_ = opt && flag == "true";
-            db_ = std::make_unique<TradeState>(std::filesystem::u8path(settings->getString("state_db")),client,config_.endpoint,binding_);
             channel_ = openChannel(config_);
+            runtime_ = wire::ReferenceDataService::NewStub(channel_);
+            runId_ = settings->getString("run_id");
+            auto confirmed = settings->get("expected");
+            requireSource(!writesEnabled_ || (confirmed && !runId_.empty()), "missing confirmed trading target");
+            if (confirmed)
+            {
+                expected_.set_source_id(confirmed->getString("source_id"));
+                expected_.set_binding_id(confirmed->getString("binding_id"));
+                expected_.set_route_epoch(confirmed->getUInt64("route_epoch"));
+                expected_.set_active_trade_route(confirmed->getString("active_trade_route"));
+                expected_.set_paper_ledger_generation(confirmed->getString("paper_ledger_generation"));
+                requireSource(!expected_.source_id().empty(), "empty confirmed trading source");
+            }
+            verifyRuntime();
+            db_ = std::make_unique<TradeState>(std::filesystem::u8path(settings->getString("state_db")),
+                                               client,config_.endpoint,serialize(expected_));
             accounts_ = wire::AccountQueryService::NewStub(channel_);
             orders_ = wire::OrderService::NewStub(channel_);
             reports_ = wire::TradeReportService::NewStub(channel_);
@@ -145,6 +162,7 @@ public:
             reports_.reset();
             orders_.reset();
             accounts_.reset();
+            runtime_.reset();
             channel_.reset();
             db_.reset();
             spi_ = nullptr;
@@ -288,9 +306,44 @@ private:
 
     std::chrono::system_clock::time_point deadline() const { return std::chrono::system_clock::now() + config_.timeout; }
 
+    void verifyRuntime()
+    {
+        grpc::ClientContext ctx;
+        ctx.set_deadline(deadline());
+        wire::RuntimeInfo info;
+        checkRpc(runtime_->GetRuntimeInfo(&ctx,wire::RuntimeInfoRequest{},&info));
+        const auto& account = info.account();
+        requireSource(info.api_version() == 2 && info.role() == "business" && info.has_account() &&
+                      info.agent_ready() &&
+                      std::find(info.capabilities().begin(), info.capabilities().end(), "bound_commands") != info.capabilities().end() &&
+                      account.route_committed() && (!writesEnabled_ || account.writes_enabled()) &&
+                      !info.source_id().empty() && !info.process_generation().empty() &&
+                      account.binding_id() == binding_ && account.route_epoch() > 0 &&
+                      ((account.active_trade_route() == "qmt_counter" && account.paper_ledger_generation().empty()) ||
+                       (account.active_trade_route() == "local_paper" && !account.paper_ledger_generation().empty())),
+                      "QMT trading route unavailable");
+        wire::TradeIdentity actual;
+        actual.set_source_id(info.source_id());
+        actual.set_binding_id(binding_);
+        actual.set_active_trade_route(account.active_trade_route());
+        actual.set_route_epoch(account.route_epoch());
+        actual.set_paper_ledger_generation(account.paper_ledger_generation());
+        if (expected_.source_id().empty() && !writesEnabled_) expected_ = actual;
+        requireSource(serialize(expected_) == serialize(actual), "QMT trading identity changed; confirm a new session");
+        if (!process_.empty() && process_ != info.process_generation() && baselinePublished_)
+        {
+            requireFreshHost("QMT Proxy restarted; reopen WT to reconcile all four account snapshots");
+            throw std::runtime_error("QMT Proxy generation changed");
+        }
+        process_ = info.process_generation();
+    }
+
     void checkObservation(const wire::AccountObservation& observation, bool discoverDay = false)
     {
-        requireSource(observation.binding_id() == binding_ && !observation.source_id().empty() &&
+        requireSource(observation.binding_id() == binding_ && observation.source_id() == expected_.source_id() &&
+            observation.route_epoch() == expected_.route_epoch() && observation.process_generation() == process_ &&
+            observation.active_trade_route() == expected_.active_trade_route() &&
+            observation.paper_ledger_generation() == expected_.paper_ledger_generation() &&
             observation.trading_day() >= 19900101 && (!logged_ || discoverDay || day_ == observation.trading_day()) &&
             observation.observed_at_ms() > 0, "invalid account observation");
     }
@@ -386,6 +439,8 @@ private:
     void writable()
     {
         requireSource(baselinePublished_ && reportsHealthy_, "trade report stream has not caught up");
+        // 流断开通知可能晚于下一笔命令。按原确认身份与进程代次复核授权。
+        verifyRuntime();
         // 自上次券商观测跨过上海自然日时，第一笔新指令也须核验交易日，
         // 防止日切后的首条业务回报或心跳还未到达就按昨日基线派单。
         if (shanghaiTime(utcMs(std::chrono::system_clock::now())).date > day_ &&
@@ -419,6 +474,7 @@ private:
             wire::CommandKey key;
             key.set_binding_id(binding_);
             key.set_command_id(id);
+            *key.mutable_expected() = expected_;
             grpc::ClientContext ctx;
             ctx.set_deadline(deadline());
             wire::CommandReceipt receipt;
@@ -440,6 +496,7 @@ private:
     {
         auto existing = db_->select("SELECT body FROM commands WHERE kind=? AND business_id=?", {kind,businessId});
         request.mutable_key()->set_binding_id(binding_);
+        *request.mutable_key()->mutable_expected() = expected_;
         wire::CommandReceipt receipt;
         grpc::ClientContext ctx;
         ctx.set_deadline(deadline());
@@ -447,6 +504,7 @@ private:
         {
             Request saved;
             requireSource(saved.ParseFromString(*existing), "invalid saved command");
+            requireSource(serialize(saved.key().expected()) == serialize(expected_), "saved command target changed");
             *request.mutable_key() = saved.key();
             request.set_expires_at_ms(saved.expires_at_ms());
             requireSource(serialize(request) == *existing, "same business id used with different arguments");
@@ -464,7 +522,7 @@ private:
             ctx.set_deadline(deadline());
             request.mutable_key()->set_command_id(newUuid());
             request.set_expires_at_ms(utcMs(ctx.deadline()));
-            db_->exec("INSERT INTO commands VALUES(?,?,?,?,1)",{request.key().command_id(),kind,businessId,serialize(request)});
+            db_->recordCommand(request.key().command_id(),kind,businessId,serialize(request),runId_);
             auto status = (orders_.get()->*method)(&ctx,request,&receipt);
             if (!status.ok())
             {
@@ -644,6 +702,8 @@ private:
                 request.set_binding_id(binding_);
                 auto cursor = owner_.call([&]() -> std::optional<std::string> {
                     if (session != generation_ || stopping_) return {};
+                    verifyRuntime();
+                    *request.mutable_expected() = expected_;
                     if (!logged_) publishInitialBaseline();
                     return db_->select("SELECT cursor FROM progress WHERE id=1");
                 });
@@ -713,6 +773,9 @@ private:
     TradeOwner owner_;                                   // WT 及回报消费的串行属主。
     wtp::ITraderSpi* spi_ = nullptr;                      // WT 在 release 前提供的回调对象。
     ConnectionConfig config_{};                           // mTLS 与绝对 RPC 预算。
+    wire::TradeIdentity expected_;
+    std::unique_ptr<wire::ReferenceDataService::Stub> runtime_;
+    std::string process_, runId_;
     std::string binding_;                                // 部署授权的账户绑定标识。
     std::unique_ptr<TradeState> db_;                      // 受管本地委托身份、回报游标。
     std::shared_ptr<grpc::Channel> channel_;              // 同一账户实例的认证通道。

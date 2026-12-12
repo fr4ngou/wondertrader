@@ -1,6 +1,6 @@
 {
   "schema": "qmt.proxy-agent.v1",
-  "operations": ["GetSnapshot", "QueryBars", "QueryTicks", "QueryAdjustmentFactors", "GetInstrument", "GetTradingDays", "SetSymbols", "PollQuotes"],
+  "operations": ["GetSnapshot", "QueryBars", "QueryTicks", "QueryAdjustmentFactors", "GetInstrument", "ListInstruments", "GetTradingDays", "SetSymbols", "PollQuotes"],
   "calendar_coverage": {"SH": [20240101, 20261231], "SZ": [20240101, 20261231]},
   "calendar_weekday_closures": {
     "SH": [

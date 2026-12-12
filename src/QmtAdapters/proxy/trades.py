@@ -18,7 +18,7 @@ from qmt.proxy.v1 import orders_pb2 as orders
 from qmt.proxy.v1 import reports_pb2 as reports
 from proxy import trade_mode, trade_route
 from proxy.polling import AdaptivePoll
-from proxy.services import check, rpc
+from proxy.services import business_day, check, rpc
 from shm.channel import SourceError, SourceNotDispatched
 
 
@@ -261,6 +261,22 @@ class TradeServices:
                 self.trade_owner.close()
                 self.trade_owner = None
 
+    @property
+    def ledger_generation(self):
+        if self.paper is None:
+            return ''
+        # 未重置的初始账本沿用本配对的稳定身份；重置时产生全新 UUID。
+        return self.paper.generation or 'initial'
+
+    def _check_target(self, request):
+        target = request.expected
+        check(target.source_id == self.cfg['source_id']
+              and target.binding_id == self.trade_binding['binding_id']
+              and target.active_trade_route == self.effective_trade_mode
+              and target.route_epoch == self.route_epoch
+              and target.paper_ledger_generation == self.ledger_generation
+              and self._route_write_committed(), 'FAILED_PRECONDITION')
+
     def authorize(self, principal, binding, operation=None):
         check(binding and binding == self.trade_binding.get('binding_id') and
              binding in principal.get('bindings', ()), 'PERMISSION_DENIED')
@@ -305,6 +321,11 @@ class TradeServices:
             offset = 0
         observation = dict(binding_id=req.binding_id, trading_day=data['trading_day'],
                            source_id=self.cfg['source_id'], observed_at_ms=data['observed_at_ms'])
+        observation.update(active_trade_route=self.effective_trade_mode,
+                           process_generation=self.runtime_generation,
+                           paper_ledger_generation=self.ledger_generation)
+        if not offset:
+            self.observed_day = (business_day(now_ms()), data['trading_day'])
         obs_fields = acct.AccountObservation.DESCRIPTOR.fields_by_name
         if 'account_environment' in obs_fields:
             observation['account_environment'] = (
@@ -336,7 +357,7 @@ class TradeServices:
             st = rfile.stat()
         except OSError:
             return False
-        sig = (st.st_mtime_ns, st.st_size)
+        sig = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
         cached = self._route_commit_cache
         if cached is not None and cached[0] == sig:
             return cached[1]
@@ -357,46 +378,12 @@ class TradeServices:
         return ok
 
     def _client_reconciled(self, client_id):
-        # 新建配对初始 route_epoch==1 时账本为空，无跨路由残留游标或仓位，仅在切过路由 (route_epoch>1) 后强制四项基线对账。
-        if not self.route_managed or self.route_epoch <= 1:
-            return True
-        cached = self._baseline_cache.get(client_id)
-        if cached is not None and cached[0] == self.route_epoch:
-            return (cached[1] & FULL_BASELINE_MASK) == FULL_BASELINE_MASK
-        row = self.trade_db.execute(
-            'SELECT route_epoch, baseline_mask FROM client_reconciliations WHERE client_id=?',
-            (client_id,),
-        ).fetchone()
-        if row is not None:
-            self._baseline_cache[client_id] = (row['route_epoch'], row['baseline_mask'])
-        return bool(
-            row is not None
-            and row['route_epoch'] == self.route_epoch
-            and (row['baseline_mask'] & FULL_BASELINE_MASK) == FULL_BASELINE_MASK
-        )
+        # 每次进程启动、切换和重置均须重新完成基线，旧进程的持久化掩码不能授权。
+        return self._baseline_cache.get(client_id, 0) == FULL_BASELINE_MASK
 
     def _record_baseline_step(self, client_id, op):
-        bit = BASELINE_BITS.get(op, 0)
-        if not bit or not self.route_managed:
-            return
         with self.trade_lock:
-            cached = self._baseline_cache.get(client_id)
-            if cached is not None and cached[0] == self.route_epoch and (cached[1] & bit) == bit:
-                return
-            row = self.trade_db.execute(
-                'SELECT route_epoch, baseline_mask FROM client_reconciliations WHERE client_id=?',
-                (client_id,),
-            ).fetchone()
-            if row is not None and row['route_epoch'] == self.route_epoch and (row['baseline_mask'] & bit) == bit:
-                self._baseline_cache[client_id] = (row['route_epoch'], row['baseline_mask'])
-                return
-            mask = (row['baseline_mask'] | bit) if (row is not None and row['route_epoch'] == self.route_epoch) else bit
-            with self.trade_db:
-                self.trade_db.execute(
-                    'INSERT OR REPLACE INTO client_reconciliations(client_id,route_epoch,baseline_mask,stamp) VALUES(?,?,?,?)',
-                    (client_id, self.route_epoch, mask, now_ms()),
-                )
-            self._baseline_cache[client_id] = (self.route_epoch, mask)
+            self._baseline_cache[client_id] = self._baseline_cache.get(client_id, 0) | BASELINE_BITS[op]
 
     @rpc
     def GetAccount(self, req, ctx, principal):
@@ -429,8 +416,19 @@ class TradeServices:
         return pending
 
     def _record(self, key):
-        return self.trade_db.execute('SELECT * FROM commands WHERE binding=? AND id=?',
+        row = self.trade_db.execute('SELECT * FROM commands WHERE binding=? AND id=?',
                                      (key.binding_id, key.command_id)).fetchone()
+        if row:
+            self._check_record_scope(row)
+        return row
+
+    def _check_record_scope(self, row):
+        stored = json.loads(row['payload']).get('target')
+        check(stored == self._record_scope(), 'FAILED_PRECONDITION')
+
+    def _record_scope(self):
+        return [self.cfg['source_id'], self.trade_binding['binding_id'], self.effective_trade_mode,
+                self.route_epoch, self.ledger_generation]
 
     @staticmethod
     def _receipt(key, record):
@@ -448,6 +446,7 @@ class TradeServices:
     @rpc
     def GetCommand(self, req, ctx, principal):
         self.authorize(principal, req.binding_id)
+        self._check_target(req)
         checked_uuid(req.command_id)
         with self.trade_lock:
             record = self._record(req)
@@ -479,10 +478,11 @@ class TradeServices:
 
     def _dispatch(self, op, req, ctx, principal, command, tag):
         key = req.key
+        self._check_target(key)
         binding = key.binding_id
         command.update(command_id=checked_uuid(key.command_id), binding_id=binding, schema_version='qmt.trade-command.v1')
         payload = dict(command=command, expires_ms=req.expires_at_ms, binding_id=binding, client_tag=tag)
-        encoded = encode(payload)
+        encoded = encode(dict(payload, target=self._record_scope()))
         owner = principal['client_id']
         if self.paper and op == 'PlaceLimitOrder' and now_ms() < req.expires_at_ms:
             with self.trade_lock:
@@ -510,7 +510,7 @@ class TradeServices:
                 check(step.is_finite() and step >= Decimal('0.001') and price % step == 0)
                 day, local = self.paper.day(now_ms())
                 check(day == int(local.strftime('%Y%m%d')), 'FAILED_PRECONDITION')
-                days = self.channel.call('GetTradingDays',dict(exchange=symbol[-2:],first_day=day,last_day=day),deadline)
+                days = self.trading_days(dict(exchange=symbol[-2:],first_day=day,last_day=day),deadline)
                 check(days.get('days') == [day], 'FAILED_PRECONDITION')
         with self.trade_lock, self.trade_db:
             self.trade_db.execute('BEGIN IMMEDIATE')
@@ -530,6 +530,7 @@ class TradeServices:
                                              (binding, req.original_command_id)).fetchone()
                 check(old and old['owner'] == owner and old['operation'] == 'PlaceLimitOrder' and
                      old['phase'] in (4, 5), 'FAILED_PRECONDITION')
+                self._check_record_scope(old)
                 payload['original'] = json.loads(old['payload'])['command']
             if op == 'PlaceLimitOrder':
                 if self.paper is not None or 'PollTradeReports' in self.trade_profile['operations']:
@@ -694,6 +695,7 @@ class TradeServices:
         try:
             principal = self.principal(ctx)
             self.authorize(principal, req.binding_id, 'PollTradeReports')
+            self._check_target(req)
             binding = req.binding_id
             # gRPC 取消的流立即释放 worker，兼容只提供 is_active 的同步测试上下文。
             add_callback = getattr(ctx, 'add_callback', None)

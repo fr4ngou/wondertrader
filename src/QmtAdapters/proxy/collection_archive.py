@@ -51,6 +51,25 @@ class Dsb:
             raise ValueError(f'原生 Reader 未读回完整 DSB：{path}')
         return list((Bar * count).from_buffer_copy(payload))
 
+    def publish_ticks(self, source, target):
+        import shutil
+        if not source.is_file() or source.stat().st_size == 0:
+            raise ValueError('缺少 Tick 源文件')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tick_callback = C.CFUNCTYPE(None, C.c_void_p, C.c_uint32, C.c_bool)
+        reader = self.lib.read_dsb_ticks
+        reader.argtypes = [C.c_char_p, tick_callback, self.count_callback, C.c_void_p]
+        reader.restype = C.c_uint32
+        with TemporaryDirectory(prefix='.pending-', dir=target.parent) as directory:
+            staged = Path(directory) / target.name
+            shutil.copyfile(source, staged)
+            counts, batches = [], []
+            received = tick_callback(lambda ptr, size, last: batches.append(size if ptr else 0))
+            count = reader(str(staged).encode(), received, self.count_callback(counts.append), None)
+            if not count or counts != [count] or sum(batches) != count:
+                raise ValueError('原生 Reader 未读回完整 Tick 文件')
+            os.replace(staged, target)
+
     def publish(self, path, rows, wt_period):
         path.parent.mkdir(parents=True, exist_ok=True)
         content = (Bar * len(rows))(*rows)
@@ -144,7 +163,7 @@ def take_day(codec, source, staging, published, day, symbol, period, *, reconcil
 
 
 def publish_day(codec, source, staging, published, day, symbols, *,
-                reconcile=False, refresh=False, should_stop=None):
+                reconcile=False, refresh=False, should_stop=None, manifest_version=None, archive_tick=False):
     """收盘标记与原生回读都通过后发布，失败证券下次沿交易日重试。"""
     if (staging == published or staging.is_relative_to(published) or published.is_relative_to(staging)
             or (published.exists() and os.path.samefile(staging, published))):
@@ -163,6 +182,7 @@ def publish_day(codec, source, staging, published, day, symbols, *,
             raise RuntimeError('已经有一个收盘任务在写入正式历史目录')
         old = _load(receipt_file)
         if (old.get('symbols') == ordered and old.get('reconcile') == reconcile and old.get('staging') == str(staging)
+                and old.get('manifest_version') == manifest_version and old.get('archive_tick', False) == archive_tick
                 and not (refresh and old.get('state') == 'published')):
             finished.update(old.get('finished', ()))
             versions.update(old.get('source_versions', {}))
@@ -170,6 +190,10 @@ def publish_day(codec, source, staging, published, day, symbols, *,
         receipt = dict(schema='qmt.collection-publication.v1', day=day, symbols=ordered,
                        staging=str(staging), reconcile=reconcile, state='pending', failures=failures,
                        source_versions=versions)
+        if archive_tick:
+            receipt['archive_tick'] = True
+        if manifest_version is not None:
+            receipt['manifest_version'] = manifest_version
         _save(receipt_file, dict(receipt, finished=sorted(finished)))
         for pos, symbol in enumerate(ordered, 1):
             if should_stop is not None and should_stop():
@@ -194,6 +218,16 @@ def publish_day(codec, source, staging, published, day, symbols, *,
                             versions[key] = version
                 except (OSError, ValueError, grpc.RpcError) as error:
                     failures[key] = type(error).__name__
+            if archive_tick:
+                tick_key = f'{symbol}/tick'
+                tick_path = Path('his/ticks') / EXCHANGE[symbol[-2:]] / str(day) / (symbol[:6]+'.dsb')
+                if tick_key not in finished or not (published/tick_path).is_file():
+                    finished.discard(tick_key)
+                    try:
+                        codec.publish_ticks(staging/tick_path, published/tick_path)
+                        finished.add(tick_key)
+                    except (OSError, ValueError, AttributeError) as error:
+                        failures[tick_key] = type(error).__name__
             if pos % 32 == 0 and pos != len(ordered):
                 _save(receipt_file, dict(receipt, finished=sorted(finished)))
         receipt.update(state='pending' if failures else 'published', finished=sorted(finished))

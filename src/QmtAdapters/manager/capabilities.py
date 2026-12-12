@@ -11,7 +11,7 @@ from .setup import ADAPTER, BASE_PROFILE
 
 MARKET = {'GetSnapshot': '行情快照', 'SetSymbols': '订阅证券', 'PollQuotes': '读取推送',
           'QueryBars': '历史 K 线', 'QueryTicks': '历史 Tick', 'QueryAdjustmentFactors': '复权因子',
-          'GetInstrument': '证券资料', 'GetTradingDays': '交易日历'}
+          'GetInstrument': '证券资料', 'ListInstruments': '证券目录', 'GetTradingDays': '交易日历'}
 PERIODS = {'1m': '1 分钟', '5m': '5 分钟', '1d': '日线'}
 
 

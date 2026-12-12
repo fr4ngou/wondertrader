@@ -13,6 +13,7 @@ service OrderService {
 }
 
 message CommandKey {
+  TradeIdentity expected = 3;
   string binding_id = 1; // 部署分配的账户绑定；服务端核对当前认证主体的权限。
   string command_id = 2; // 调用方在首次提交前保存的小写规范 UUID，下单与撤单共享去重域。
 }

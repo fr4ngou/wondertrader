@@ -6,16 +6,17 @@ import re
 import secrets
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
 import grpc
 from cryptography import x509
-from google.protobuf.json_format import ParseDict
+from google.protobuf.json_format import ParseDict, ParseError
 from qmt.proxy.v1 import history_pb2 as hist
 from qmt.proxy.v1 import reference_pb2 as ref
 from proxy.activity import Activity
-from proxy.collection_profile import collection_symbols
+from proxy.collection_profile import STOCK_OR_ETF, collection_symbols
 from proxy.identity import registered
 from shm.channel import SourceError, SourceQueueFull
 
@@ -99,8 +100,12 @@ class Pages:
 class Services:
     def __init__(self, channel, cfg):
         self.channel, self.cfg = channel, cfg
+        self.process_generation = str(uuid.uuid4())
+        self.observed_day = None
         profile = cfg.get('channel', {}).get('profile', {})
         self.collection_symbols = collection_symbols(profile)
+        self.catalog_lock = threading.Lock()
+        self.catalog = None  # (SHM 代次与上海日期，目录版本，已核验的证券集合)
         self.collection_history = threading.Lock()  # 采集来源每次只推进一个历史查询。
         self.minute_labels_are_closing = profile.get('minute_label') == 'close'
         self.download_periods = (
@@ -111,6 +116,7 @@ class Services:
         self.credential_expiry = {}  # 每个已登记 UUID 的当前证书截止；授权及撤销每次另查。
         self.ca_expiry = None        # 本实例握手使用的配对 CA，运行代内固定。
         self.pages = Pages(cfg['max_page_tokens'], cfg['page_ttl_seconds'])
+        self.catalog_pages = Pages(min(16, cfg['max_page_tokens']), cfg['page_ttl_seconds'])
         self.prepare_locks = [threading.Lock() for _ in range(cfg['workers'])]
 
     def principal(self, ctx):
@@ -139,14 +145,146 @@ class Services:
                                       budget if budget is not None else self.cfg['rpc_timeout_seconds'])
 
     @rpc
+    def GetRuntimeInfo(self, req, ctx, principal):
+        from proxy.paper_config import TRADE_OPS
+
+        profile = self.cfg['channel']['profile']
+        binding = getattr(self, 'trade_binding', {}).get('binding_id')
+        allowed = bool(binding and binding in principal.get('bindings', ()))
+        operations = set(profile.get('operations', ()))
+        if not allowed:
+            operations -= TRADE_OPS
+        writable = allowed and principal.get('writes_enabled') is True and self.route_managed
+        if not writable:
+            operations -= {'PlaceLimitOrder', 'CancelOrder'}
+        periods = sorted(self.download_periods) if principal.get('download') is True else []
+        if not periods:
+            operations.discard('PrepareHistory')
+        now = time.time_ns() // 1_000_000
+        event = getattr(self.channel, 'ready', None)
+        info = ref.RuntimeInfo(
+            api_version=2, proxy_build='qmt-proxy/2', capabilities=['runtime_info', 'bound_commands'],
+            role='business' if self.collection_symbols is None else 'collection',
+            source_id=self.cfg['source_id'], process_generation=self.runtime_generation,
+            server_time_ms=now, agent_ready=bool(event and event.is_set()),
+            operations=sorted(operations), download_enabled=bool(periods), download_periods=periods)
+        if 'ListInstruments' in operations:
+            info.capabilities.append('list_instruments')
+            catalog = self.catalog
+            if catalog and catalog[0] == self._catalog_epoch():
+                info.instrument_version = catalog[1]
+        info.calendar_version = self.cfg.get('runtime_calendar', {}).get('version', self.cfg.get('calendar_version', ''))
+        for exchange, (first, last) in profile.get('calendar_coverage', {}).items():
+            info.calendar_coverage[exchange].first_day = first
+            info.calendar_coverage[exchange].last_day = last
+        if allowed:
+            view = info.account
+            view.binding_id = binding
+            view.active_trade_route = self.effective_trade_mode
+            view.account_environment = self.effective_account_environment
+            view.route_epoch = self.route_epoch
+            view.paper_ledger_generation = self.ledger_generation
+            view.route_committed = self._route_write_committed()
+            view.writes_enabled = writable
+            day = self.observed_day
+            if day and day[0] == business_day(now):
+                view.trading_day = day[1]
+        return info
+
+    @property
+    def runtime_generation(self):
+        return getattr(self, 'run_generation', None) or self.process_generation
+
+    @rpc
     def GetInstrument(self, req, ctx, principal):
         result = self.channel.call('GetInstrument', {'stock_code': req.stock_code}, self.deadline(ctx))
         return ParseDict(result, ref.InstrumentDetails())
 
+    def _catalog_epoch(self):
+        return self.channel.generation, business_day(time.time_ns() // 1_000_000)
+
+    def _read_catalog(self, deadline):
+        """在同一 Agent 代次、上海日期和调用截止内读完，再一次性发布版本与授权集合。"""
+        epoch = self._catalog_epoch()
+        self.catalog = None
+        rows, codes, total = [], [], None
+        while total is None or len(rows) < total:
+            chunk = self.channel.call('ListInstruments', {'offset': len(rows)}, deadline)
+            check(epoch == self._catalog_epoch(), 'ABORTED')
+            check(isinstance(chunk, dict) and type(chunk.get('total')) is int, 'DATA_LOSS')
+            if total is None:
+                total = chunk['total']
+            items = chunk.get('instruments')
+            check(total == chunk['total'] and 0 < total <= 20000 and isinstance(items, list)
+                  and 0 < len(items) <= min(256, total - len(rows)), 'DATA_LOSS')
+            for item in items:
+                check(isinstance(item, dict), 'DATA_LOSS')
+                try:
+                    row = ParseDict(item, ref.InstrumentDetails())
+                except (TypeError, ValueError, ParseError, OverflowError):
+                    raise SourceError('DATA_LOSS') from None
+                code = row.instrument.stock_code
+                match = STOCK_OR_ETF.fullmatch(code)
+                check(match and match.lastgroup == row.product_type and (not codes or code > codes[-1]),
+                      'DATA_LOSS')
+                codes.append(code)
+                rows.append(row)
+        snapshot = ref.InstrumentPage(instruments=rows)
+        version = hashlib.sha256(snapshot.SerializeToString(deterministic=True)).hexdigest()
+        check(epoch == self._catalog_epoch(), 'ABORTED')
+        self.catalog = epoch, version, frozenset(codes)
+        return version, rows
+
+    def authorize_collection(self, selected, deadline):
+        if self.collection_symbols is None:
+            return
+        if self.collection_symbols:
+            check(selected <= self.collection_symbols, 'PERMISSION_DENIED')
+            return
+        check(all(STOCK_OR_ETF.fullmatch(code) for code in selected), 'PERMISSION_DENIED')
+        check(self.catalog_lock.acquire(timeout=max(0., deadline-time.monotonic())), 'DEADLINE_EXCEEDED')
+        try:
+            if not self.catalog or self.catalog[0] != self._catalog_epoch() or not selected <= self.catalog[2]:
+                self._read_catalog(deadline)
+            check(selected <= self.catalog[2], 'PERMISSION_DENIED')
+        finally:
+            self.catalog_lock.release()
+
+    @rpc
+    def ListInstruments(self, req, ctx, principal):
+        check('ListInstruments' in self.cfg['channel']['profile']['operations'], 'PERMISSION_DENIED')
+        key = (principal['client_id'], req.page_size)
+        if req.page_token:
+            data, offset = self.catalog_pages.read(req.page_token, key)
+        else:
+            deadline = self.deadline(ctx)
+            check(self.catalog_lock.acquire(timeout=max(0., deadline-time.monotonic())), 'DEADLINE_EXCEEDED')
+            try:
+                data, offset = self._read_catalog(deadline), 0
+            finally:
+                self.catalog_lock.release()
+        version, rows = data
+        stop = offset + min(req.page_size or self.cfg['page_size'], self.cfg['page_size'])
+        page = ref.InstrumentPage(instruments=rows[offset:stop], instrument_version=version)
+        if stop < len(rows):
+            page.next_page_token = self.catalog_pages.retain(key, data, stop)
+        return page
+
+    def trading_days(self, args, deadline):
+        calendar = self.cfg.get('runtime_calendar')
+        if calendar:
+            market = args['exchange']
+            check(market in ('SH', 'SZ'))
+            start, end = calendar['calendar_coverage'][market]
+            check(start <= args['first_day'] <= args['last_day'] <= end, 'FAILED_PRECONDITION')
+            args = dict(args, calendar=dict(version=calendar['version'], bounds=[start, end],
+                        holidays=calendar['calendar_weekday_closures'][market]))
+        return self.channel.call('GetTradingDays', args, deadline)
+
     @rpc
     def GetTradingDays(self, req, ctx, principal):
         args = dict(exchange=req.exchange, first_day=req.first_day, last_day=req.last_day)
-        return ParseDict(self.channel.call('GetTradingDays', args, self.deadline(ctx)), ref.TradingDays())
+        return ParseDict(self.trading_days(args, self.deadline(ctx)), ref.TradingDays())
 
     def history(self, op, req, ctx, principal, page_type, field):
         query = req if op == 'QueryAdjustmentFactors' else req.query
@@ -175,7 +313,7 @@ class Services:
                 lock = self.prepare_locks[hash((code,req.period)) % len(self.prepare_locks)]
                 check(lock.acquire(timeout=max(0., deadline-time.monotonic())), 'DEADLINE_EXCEEDED')
                 try:
-                    days = self.channel.call('GetTradingDays', dict(exchange=code[-2:], first_day=business_day(start),
+                    days = self.trading_days(dict(exchange=code[-2:], first_day=business_day(start),
                         last_day=business_day(end-1)), deadline)['days']
                     # 首次读取和补数回读使用相同的闭合时点，避免盘中把正在形成的 K 线当作缺口。
                     as_of = int(time.time() * 1000)
@@ -236,12 +374,14 @@ class Services:
 
     @rpc
     def QueryBars(self, req, ctx, principal):
-        if self.collection_symbols:
-            check(req.query.instrument.stock_code in self.collection_symbols, 'PERMISSION_DENIED')
+        if self.collection_symbols is not None:
+            code = req.query.instrument.stock_code
+            check(re.fullmatch(r'[0-9]{6}\.(SH|SZ)', code), 'PERMISSION_DENIED')
             now = datetime.now(SH)
             check(now.weekday() >= 5 or now.hour >= 15 or now.hour < 9, 'FAILED_PRECONDITION')
             check(self.collection_history.acquire(blocking=False), 'RESOURCE_EXHAUSTED')
             try:
+                self.authorize_collection({code}, self.deadline(ctx))
                 return self.history('QueryBars', req, ctx, principal, hist.BarPage, 'bars')
             finally:
                 self.collection_history.release()

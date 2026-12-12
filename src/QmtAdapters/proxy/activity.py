@@ -8,7 +8,7 @@ from time import time_ns
 
 # 操作名来自服务实现。公开汇总只包含读操作；心跳只推进客户端活动时刻。
 READS = frozenset(('GetSnapshot', 'WatchTicks', 'QueryBars', 'QueryTicks', 'QueryAdjustmentFactors',
-                   'GetInstrument', 'GetTradingDays', 'GetAccount', 'ListPositions', 'ListOrders',
+                   'GetInstrument', 'ListInstruments', 'GetTradingDays', 'GetAccount', 'ListPositions', 'ListOrders',
                    'ListFills', 'WatchTradeReports'))
 
 

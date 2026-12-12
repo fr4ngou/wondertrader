@@ -13,8 +13,8 @@ import secrets
 import shutil
 import socket
 import sqlite3
-import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import threading
 import time
 import urllib.parse
@@ -24,10 +24,10 @@ from proxy.activity import read_activity
 from proxy.collection_profile import collection_profile, collection_symbols
 from proxy.manifest import verify_manifest
 
-from . import autostart, collection, configuration, install, network
-from .capabilities import MARKET, PERIODS, business_profile, describe_static_capabilities
-from .runtime import ENTRY, ProxyRuntime, _lease, _load, _save
-from .setup import ADAPTER, BASE_PROFILE, ROOT, Instances, create_pair_with_collector
+from . import autostart, configuration, install, network
+from .capabilities import MARKET, business_profile, describe_static_capabilities
+from .runtime import ProxyRuntime, _load, _save
+from .setup import BASE_PROFILE, ROOT, Instances, create_pair_with_collector
 
 
 def _slugify(value: str, fallback: str = 'instance') -> str:
@@ -45,18 +45,6 @@ def _component_ready(val) -> bool:
     return val == 'ready'
 
 
-def _kill_process_tree(pid: int):
-    if not pid:
-        return
-    if os.name == 'nt':
-        subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)], capture_output=True, check=False)
-        return
-    try:
-        os.kill(pid, 9)
-    except OSError:
-        pass
-
-
 class ApiError(Exception):
     def __init__(self, message: str, status: int = 400):
         super().__init__(message)
@@ -69,10 +57,9 @@ class ManagerController:
 
     MAX_GUARDIAN_FAILURES = 5
     GUARDIAN_RESET_READY_SECONDS = 600.0
-    STOP_QF_TIMEOUT_SECONDS = 35.0
 
     def __init__(self, state_root: str | Path, *, sdk_collector=None,
-                 pair_creator=None, quotefactory_runner=None, archive_publisher=None,
+                 pair_creator=None,
                  autostart_folder=None, guardian_interval_sec: float = 2.0):
         self.state_root = Path(state_root).resolve()
         self.state_root.mkdir(parents=True, exist_ok=True)
@@ -80,8 +67,6 @@ class ManagerController:
         self.instances.migrate_legacy(self.state_root)
         self.sdk_collector = sdk_collector
         self.pair_creator = pair_creator
-        self.quotefactory_runner = quotefactory_runner
-        self.archive_publisher = archive_publisher
         self.autostart_folder = autostart_folder
         self.guardian_interval_sec = max(0.2, float(guardian_interval_sec))
 
@@ -96,8 +81,6 @@ class ManagerController:
         self._guardian_events: list[dict] = []
         self._known_handshakes: set[str] = set()
         self._manifest_cache: dict[str, tuple[tuple[int, int, int, int], bool, dict, str]] = {}
-        self._qf_procs: dict[str, subprocess.Popen] = {}
-        self._qf_handles: dict[str, dict] = {}
         self._guardian_stop = threading.Event()
         self._guardian_thread: threading.Thread | None = None
         self._shutdown_callback = None
@@ -193,40 +176,8 @@ class ManagerController:
         if self._shutdown_callback is not None:
             threading.Thread(target=self._shutdown_callback, name='qmt-manager-shutdown', daemon=True).start()
 
-    def _stop_qf_proc(self, proc: subprocess.Popen, work_dir: Path | None):
-        if work_dir:
-            stop_marker = work_dir / 'quote-factory' / 'quotefactory.stop'
-            if stop_marker.parent.is_dir():
-                stop_marker.touch(exist_ok=True)
-        if proc.poll() is None:
-            try:
-                proc.wait(timeout=self.STOP_QF_TIMEOUT_SECONDS)
-                return
-            except subprocess.TimeoutExpired:
-                pass
-            _kill_process_tree(proc.pid)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-
     def close(self):
         self.stop_guardian()
-        with self._lock:
-            for inst_id, proc in list(self._qf_procs.items()):
-                row = self.instances.get_managed(inst_id)
-                col_cfg = self.instances.get_collection_config(inst_id) if row else None
-                work_dir = Path(col_cfg['work']) if col_cfg and col_cfg.get('work') else None
-                self._stop_qf_proc(proc, work_dir)
-            self._qf_procs.clear()
-            for inst_id, handle in list(self._qf_handles.items()):
-                stopper = handle.get('stop')
-                if callable(stopper):
-                    try:
-                        stopper()
-                    except Exception:
-                        pass
-            self._qf_handles.clear()
 
     def _runtime_for_row(self, row: dict) -> ProxyRuntime:
         pair = row['pair']
@@ -532,23 +483,6 @@ class ManagerController:
             enriched.append(entry)
         return enriched
 
-    def _quotefactory_status(self, inst_id: str, col_cfg: dict | None) -> dict:
-        proc = self._qf_procs.get(inst_id)
-        if proc is not None and proc.poll() is None:
-            return {'state': 'running', 'pid': proc.pid}
-        handle = self._qf_handles.get(inst_id)
-        if handle is not None:
-            is_running = handle.get('is_running')
-            if callable(is_running) and is_running():
-                return {'state': 'running', 'pid': handle.get('pid')}
-        if col_cfg and col_cfg.get('work'):
-            status_file = Path(col_cfg['work']) / 'quote-factory' / 'quotefactory.status.json'
-            data = _load(status_file)
-            pid = data.get('pid')
-            if data.get('state') == 'running' and collection.pid_alive(pid):
-                return {'state': 'running', 'pid': pid}
-        return {'state': 'stopped', 'pid': None}
-
     def _cached_pair_status(self, pair_path: Path) -> tuple[bool, dict, str]:
         """仅用于界面轮询展示的轻量清单缓存；所有启停与写操作路径必须直接调用无缓存 verify_manifest。"""
         pjson = pair_path / 'pair.json'
@@ -665,35 +599,11 @@ class ManagerController:
                 'ledger_db': str(ledger_file),
                 'paper_ledger': {'generation': gen, 'settings': params, 'db': str(trade_route.paper_ledger_path(pair_path, profile))},
             }
-        elif row['role'] == 'collection':
-            saved_col = self.instances.get_collection_config(inst_id) or {}
-            if not saved_col:
-                fallback_defs = collection.defaults(ROOT, self.state_root)
-                saved_col = {
-                    'pair': str(pair_path),
-                    'model': row['model'] or 'WT_QMT_COLLECTION',
-                    'storage_root': str(fallback_defs['storage_root']),
-                    'work': str(fallback_defs['work']),
-                    'archive': str(fallback_defs['archive']),
-                    'archive_time': collection.DEFAULT_ARCHIVE_TIME,
-                    'adapters': str(fallback_defs['adapters']),
-                    'data_helper': '',
-                    'contracts': '',
-                }
-            saved_col = collection.normalize_config(saved_col)
-            receipts_info = collection.list_archive_receipts(saved_col.get('work', ''), saved_col.get('archive', ''))
-            item['collection'] = {
-                'config': saved_col,
-                'quotefactory': self._quotefactory_status(inst_id, saved_col),
-                'archive_receipts': receipts_info['receipts'],
-                'latest_capture': receipts_info['latest_capture'],
-            }
 
         return item
 
     def bootstrap(self) -> dict:
         rows = self.instances.list_managed()
-        sources = collection.defaults(ROOT, self.state_root)
         prefs = self.instances.get_preferences()
         prefs['manager_autostart'] = autostart.manager_enabled(self.autostart_folder)
         instances_payload = [self._build_instance_payload(r) for r in rows]
@@ -703,7 +613,6 @@ class ManagerController:
             'schema': 'qmt.manager-ui.v1',
             'state_root': str(self.state_root),
             'preferences': prefs,
-            'collection_defaults': {key: sources[key] for key in ('contracts', 'data_helper')},
             'guardian': {
                 'running': bool(self._guardian_thread and self._guardian_thread.is_alive()),
                 'events': events,
@@ -772,24 +681,6 @@ class ManagerController:
                     f'QMT 目录 {qmt_clean} 下的模型 {model_clean} 已被实例「{other["name"]}」占用，请更换模型名防止互相覆盖'
                 )
 
-    def _check_collection_dirs_unique(self, work_dir: Path, archive_dir: Path, pair_dir: Path,
-                                      *, exclude_instance_id: str | None = None):
-        targets = (work_dir.resolve(), archive_dir.resolve(), pair_dir.resolve())
-        for other in self.instances.list_managed():
-            if other['instance_id'] == exclude_instance_id or other['role'] != 'collection':
-                continue
-            cfg = self.instances.get_collection_config(other['instance_id']) or {}
-            other_dirs = [Path(other['pair']).resolve()]
-            for key in ('work', 'archive'):
-                if cfg.get(key):
-                    other_dirs.append(Path(cfg[key]).resolve())
-            for a in targets:
-                for b in other_dirs:
-                    if a == b or a.is_relative_to(b) or b.is_relative_to(a):
-                        raise ApiError(
-                            f'采集工作区/归档目录 {a} 与实例「{other["name"]}」的目录 {b} 重叠，请为各采集实例设置独立路径'
-                        )
-
     # ---- Instance CRUD & Wizard ----
 
     def create_instance(self, payload: dict) -> dict:
@@ -797,7 +688,7 @@ class ManagerController:
             role = _safe_str(payload.get('role'))
             if role not in ('business', 'collection'):
                 raise ApiError('请选择实例角色（business 或 collection）')
-            name = _safe_str(payload.get('name')) or ('全推采集网关' if role == 'collection' else '业务主通道')
+            name = _safe_str(payload.get('name')) or ('全推行情网关' if role == 'collection' else '业务主通道')
             qmt_dir = _safe_str(payload.get('qmt')) or self.instances.get_preferences().get('default_qmt_dir', '')
             model = _safe_str(payload.get('model')) or ('WT_QMT_COLLECTION' if role == 'collection' else 'WT_QMT_PROXY')
             listen = _safe_str(payload.get('listen')) or '127.0.0.1'
@@ -831,11 +722,14 @@ class ManagerController:
                 if pair_path.exists():
                     raise ApiError(f'配对目录已存在，请选择全新的空路径（或通过换绑关联已有配对）: {pair_path}')
 
+            try:
+                network._validate_hosts(listen, server, port)
+            except ValueError as exc:
+                raise ApiError(str(exc)) from exc
             self._check_port_available(listen, port)
             self._check_agent_target_unique(qmt_dir, model)
 
             base = json.loads(BASE_PROFILE.read_bytes())
-            col_norm = None
             if role == 'business':
                 account_id = _safe_str(payload.get('account_id'))
                 binding_id = _safe_str(payload.get('binding_id'))
@@ -851,34 +745,9 @@ class ManagerController:
                     raise ApiError('初始交易路由必须为 local_paper 或 qmt_counter')
                 paper_broker = payload.get('paper_broker')
             else:
-                contracts_path = _safe_str(payload.get('contracts'))
-                if not contracts_path or not Path(contracts_path).is_file():
-                    raise ApiError('全推采集实例需要选择有效的股票与 ETF 合约资料 JSON 文件')
-                contracts = collection.read_contracts(Path(contracts_path))
-                symbols = collection.stock_scope(contracts)
-                if not symbols:
-                    raise ApiError('合约资料中未解析到沪深股票或 ETF 标的')
-                profile = collection_profile(base, symbols)
-                storage_root = _safe_str(payload.get('storage_root')) or str(pair_path.parent / 'storage')
-                archive_time = _safe_str(payload.get('archive_time')) or collection.DEFAULT_ARCHIVE_TIME
-                adapters = _safe_str(payload.get('adapters')) or str(collection.defaults(ROOT, self.state_root)['adapters'])
-                data_helper = _safe_str(payload.get('data_helper'))
-                try:
-                    col_norm = collection.normalize_config({
-                        'pair': str(pair_path),
-                        'model': model,
-                        'storage_root': storage_root,
-                        'archive_time': archive_time,
-                        'adapters': adapters,
-                        'data_helper': data_helper,
-                        'contracts': str(Path(contracts_path).resolve()),
-                    })
-                except Exception as exc:
-                    raise ApiError(str(exc)) from exc
-                self._check_collection_dirs_unique(Path(col_norm['work']), Path(col_norm['archive']), pair_path)
-                existing_col_file = Path(col_norm['storage_root']) / 'collection.json'
-                if existing_col_file.exists():
-                    raise ApiError(f'所选存储根目录已存在采集配置文件 {existing_col_file}，请选择全新的空存储目录防止覆盖既有配置')
+                if {'contracts', 'storage_root', 'work', 'archive', 'archive_time', 'adapters', 'data_helper'} & payload.keys():
+                    raise ApiError('全推网关只负责只读推流，请在观衡管理器配置行情采集')
+                profile = collection_profile(base)
 
             owns_parent = False
             if created_parent_to_clean is not None and not created_parent_to_clean.exists():
@@ -899,12 +768,6 @@ class ManagerController:
                 raise ApiError(f'另一创建请求正在使用配对目录 {pair_path}，请勿重复提交') from exc
 
             created_instance_id: str | None = None
-            created_cfg_file: Path | None = None
-            cfg_claim_file: Path | None = None
-            owns_cfg_claim = False
-            cfg_root_existed = True
-            cfg_existed_before = False
-            prior_cfg_bytes: bytes | None = None
             try:
                 if pair_path.exists():
                     raise ApiError(f'配对目录已存在，请选择全新的空路径（或通过换绑关联已有配对）: {pair_path}')
@@ -936,25 +799,6 @@ class ManagerController:
                     auto_restart_guard=bool(payload.get('auto_restart_guard', True)),
                 )
                 created_instance_id = created['instance_id']
-                if col_norm is not None:
-                    col_norm['pair'] = str(pair_path)
-                    cfg_file = Path(col_norm['storage_root']) / 'collection.json'
-                    cfg_root_existed = cfg_file.parent.exists()
-                    cfg_file.parent.mkdir(parents=True, exist_ok=True)
-                    cfg_claim_file = cfg_file.parent / '.claiming-collection.lock'
-                    try:
-                        fd_cfg = os.open(str(cfg_claim_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                        os.close(fd_cfg)
-                        owns_cfg_claim = True
-                    except FileExistsError as exc:
-                        raise ApiError(f'另一请求正在写入采集存储目录 {cfg_file.parent}，请勿并发提交') from exc
-                    if cfg_file.exists():
-                        raise ApiError(f'所选存储根目录已存在采集配置文件 {cfg_file}，请选择全新的空存储目录防止覆盖既有配置')
-                    cfg_existed_before = False
-                    prior_cfg_bytes = None
-                    created_cfg_file = cfg_file
-                    _save(cfg_file, col_norm)
-                    self.instances.save_collection_config(created_instance_id, col_norm)
                 self._sync_instance_public_files(created)
                 return self._build_instance_payload(created)
             except Exception as exc:
@@ -965,22 +809,6 @@ class ManagerController:
                         self.instances.remove_managed(created_instance_id)
                     except Exception:
                         pass
-                if created_cfg_file is not None:
-                    if prior_cfg_bytes is not None:
-                        try:
-                            created_cfg_file.write_bytes(prior_cfg_bytes)
-                        except Exception:
-                            pass
-                    elif not cfg_existed_before:
-                        created_cfg_file.unlink(missing_ok=True)
-                if not cfg_root_existed and cfg_claim_file is not None and cfg_claim_file.parent.is_dir():
-                    if owns_cfg_claim:
-                        cfg_claim_file.unlink(missing_ok=True)
-                        owns_cfg_claim = False
-                    try:
-                        cfg_claim_file.parent.rmdir()
-                    except OSError:
-                        pass
                 if owns_pair_dir and pair_path.exists():
                     shutil.rmtree(pair_path, ignore_errors=True)
                 if owns_parent and created_parent_to_clean is not None and created_parent_to_clean.exists():
@@ -989,8 +817,6 @@ class ManagerController:
                     raise
                 raise ApiError(str(exc)) from exc
             finally:
-                if owns_cfg_claim and cfg_claim_file is not None:
-                    cfg_claim_file.unlink(missing_ok=True)
                 if owns_claim:
                     claim_lock.unlink(missing_ok=True)
 
@@ -1069,12 +895,6 @@ class ManagerController:
                 raise
             except Exception:
                 pass
-            if row['role'] == 'collection':
-                col_cfg = self.instances.get_collection_config(instance_id)
-                if self._quotefactory_status(instance_id, col_cfg).get('state') == 'running':
-                    raise ApiError('请先停止运行中的 QuoteFactory 再移除实例')
-                self._qf_procs.pop(instance_id, None)
-                self._qf_handles.pop(instance_id, None)
             self._desired_running.pop(instance_id, None)
             self._guardian_backoff.pop(instance_id, None)
             self._guardian_ready_since.pop(instance_id, None)
@@ -1258,196 +1078,6 @@ class ManagerController:
                 raise ApiError(str(exc)) from exc
             return {'archive': str(archive) if archive else None, 'instance': self._build_instance_payload(row)}
 
-    # ---- Collection Actions ----
-
-    def save_collection_settings(self, instance_id: str, payload: dict) -> dict:
-        with self._create_lock, self._inst_lock(instance_id):
-            row = self._require_instance(instance_id)
-            if row['role'] != 'collection':
-                raise ApiError('仅采集通道支持全推与归档设置')
-            current = self.instances.get_collection_config(instance_id) or {}
-            merged = dict(current, **payload)
-            merged['pair'] = str(Path(row['pair']).resolve())
-            if not _safe_str(merged.get('model')):
-                merged['model'] = row['model'] or 'WT_QMT_COLLECTION'
-            try:
-                normalized = collection.normalize_config(merged)
-                # Validate paths/archive_time strictly if contracts & data_helper are provided
-                if normalized.get('contracts') and normalized.get('data_helper') and normalized.get('adapters'):
-                    collection.settings_from_dict(normalized)
-            except Exception as exc:
-                raise ApiError(str(exc)) from exc
-            self._check_collection_dirs_unique(
-                Path(normalized['work']), Path(normalized['archive']), Path(row['pair']),
-                exclude_instance_id=instance_id,
-            )
-            if self._quotefactory_status(instance_id, current).get('state') == 'running' and current:
-                old_paths = (
-                    str(Path(current['work']).resolve()) if current.get('work') else '',
-                    str(Path(current['archive']).resolve()) if current.get('archive') else '',
-                )
-                new_paths = (
-                    str(Path(normalized['work']).resolve()),
-                    str(Path(normalized['archive']).resolve()),
-                )
-                if old_paths != new_paths:
-                    raise ApiError('请先停止运行中的 QuoteFactory 再修改采集存储目录')
-
-            target_root = Path(normalized.get('storage_root') or Path(normalized['work']).parent).resolve()
-            target_cfg = target_root / 'collection.json'
-            current_root = (
-                Path(current.get('storage_root') or Path(current['work']).parent).resolve()
-                if (current.get('storage_root') or current.get('work'))
-                else None
-            )
-            same_root = (
-                current_root is not None
-                and os.path.normcase(str(current_root)) == os.path.normcase(str(target_root))
-            )
-
-            def _ensure_target_cfg_safe():
-                if target_cfg.exists() and not same_root:
-                    owned_by_pair = False
-                    if current_root is None and target_cfg.is_file():
-                        try:
-                            existing_pair = _safe_str(_load(target_cfg).get('pair'))
-                            if existing_pair and (
-                                os.path.normcase(str(Path(existing_pair).resolve()))
-                                == os.path.normcase(str(Path(row['pair']).resolve()))
-                            ):
-                                owned_by_pair = True
-                        except Exception:
-                            owned_by_pair = False
-                    if not owned_by_pair:
-                        raise ApiError(
-                            f'所选存储根目录已存在采集配置文件 {target_cfg}，请选择全新的空存储目录防止覆盖既有配置'
-                        )
-
-            _ensure_target_cfg_safe()
-
-            target_root_existed = target_root.exists()
-            target_root.mkdir(parents=True, exist_ok=True)
-            claim_file = target_root / '.claiming-collection.lock'
-            owns_claim = False
-            try:
-                fd = os.open(str(claim_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                os.close(fd)
-                owns_claim = True
-            except FileExistsError as exc:
-                raise ApiError(f'另一请求正在写入采集存储目录 {target_root}，请勿并发提交') from exc
-
-            saved_ok = False
-            try:
-                _ensure_target_cfg_safe()
-                had_cfg_before = target_cfg.exists()
-                prior_cfg_bytes = target_cfg.read_bytes() if target_cfg.is_file() else None
-                try:
-                    _save(target_cfg, normalized)
-                    self.instances.save_collection_config(instance_id, normalized)
-                    saved_ok = True
-                except Exception as exc:
-                    if prior_cfg_bytes is not None:
-                        try:
-                            target_cfg.write_bytes(prior_cfg_bytes)
-                        except Exception:
-                            pass
-                    elif not had_cfg_before:
-                        target_cfg.unlink(missing_ok=True)
-                    raise ApiError(f'保存采集设置失败: {exc}') from exc
-                return {'collection': normalized, 'instance': self._build_instance_payload(row)}
-            finally:
-                if owns_claim:
-                    claim_file.unlink(missing_ok=True)
-                if not saved_ok and not target_root_existed and target_root.is_dir():
-                    try:
-                        target_root.rmdir()
-                    except OSError:
-                        pass
-
-    def start_quotefactory(self, instance_id: str) -> dict:
-        with self._inst_lock(instance_id):
-            row = self._require_instance(instance_id)
-            if row['role'] != 'collection':
-                raise ApiError('仅全推采集实例可以启动 QuoteFactory')
-            saved = self.instances.get_collection_config(instance_id)
-            if not saved:
-                raise ApiError('请先保存采集存储目录、合约资料与原生依赖路径')
-            if self._quotefactory_status(instance_id, saved)['state'] == 'running':
-                raise ApiError('QuoteFactory 已在运行中，请勿重复启动')
-            try:
-                cfg = collection.settings_from_dict(saved)
-            except Exception as exc:
-                raise ApiError(str(exc)) from exc
-            self._check_collection_dirs_unique(
-                cfg['work'], cfg['archive'], cfg['pair'], exclude_instance_id=instance_id
-            )
-            cfg['work'].mkdir(parents=True, exist_ok=True)
-            # 先确认独占工作区锁空闲再写配置和准备原生目录，避免覆盖正在采集中实例的文件。
-            with _lease(cfg['work'] / 'collection.lock') as acquired:
-                if not acquired:
-                    raise ApiError('该采集工作目录已被另一采集进程锁定')
-                try:
-                    job = collection.prepare(cfg)
-                except Exception as exc:
-                    raise ApiError(str(exc)) from exc
-
-            if self.quotefactory_runner is not None:
-                handle = self.quotefactory_runner(cfg, job)
-                self._qf_handles[instance_id] = handle if isinstance(handle, dict) else {'is_running': lambda: True, 'pid': None}
-            else:
-                settings_file = Path(saved.get('storage_root') or Path(saved['work']).parent) / 'collection.json'
-                _save(settings_file, saved)
-                flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-                log_path = cfg['work'] / 'quotefactory-runner.log'
-                with open(log_path, 'ab') as log:
-                    proc = subprocess.Popen(
-                        [sys.executable, '-B', str(ENTRY), 'collection', 'run', '--settings', str(settings_file)],
-                        cwd=job, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                        close_fds=True, creationflags=flags, start_new_session=os.name != 'nt',
-                    )
-                self._qf_procs[instance_id] = proc
-            return {'quotefactory': self._quotefactory_status(instance_id, saved), 'instance': self._build_instance_payload(row)}
-
-    def stop_quotefactory(self, instance_id: str) -> dict:
-        with self._inst_lock(instance_id):
-            row = self._require_instance(instance_id)
-            if row['role'] != 'collection':
-                raise ApiError('仅全推采集实例拥有 QuoteFactory')
-            saved = self.instances.get_collection_config(instance_id) or {}
-            work_dir = Path(saved['work']) if saved.get('work') else None
-            proc = self._qf_procs.pop(instance_id, None)
-            if proc is not None:
-                self._stop_qf_proc(proc, work_dir)
-            elif work_dir:
-                stop_marker = work_dir / 'quote-factory' / 'quotefactory.stop'
-                if stop_marker.parent.is_dir():
-                    stop_marker.touch(exist_ok=True)
-            handle = self._qf_handles.pop(instance_id, None)
-            if handle and callable(handle.get('stop')):
-                handle['stop']()
-            return {'quotefactory': self._quotefactory_status(instance_id, saved), 'instance': self._build_instance_payload(row)}
-
-    def retry_archive(self, instance_id: str, payload: dict) -> dict:
-        row = self._require_instance(instance_id)
-        if row['role'] != 'collection':
-            raise ApiError('仅全推采集实例拥有 DSB 归档任务')
-        saved = self.instances.get_collection_config(instance_id)
-        if not saved:
-            raise ApiError('请先配置采集目录与归档参数')
-        try:
-            cfg = collection.settings_from_dict(saved)
-            day = payload.get('day')
-            reconcile = bool(payload.get('reconcile', False))
-            res = collection.retry_archive(
-                cfg,
-                day=int(day) if day is not None else None,
-                reconcile=reconcile,
-                publisher=self.archive_publisher,
-            )
-        except Exception as exc:
-            raise ApiError(str(exc)) from exc
-        return {'retry': res, 'instance': self._build_instance_payload(row)}
-
     # ---- Agent Install / Verify ----
 
     def install_agent(self, instance_id: str) -> dict:
@@ -1498,14 +1128,39 @@ class ManagerController:
                 raise ApiError(str(exc)) from exc
             return {'instance': self._build_instance_payload(row)}
 
+    def _issue_external(self, row, request, destination, download, binding, alias, writes_enabled):
+        try:
+            pair = Path(row['pair'])
+            client_id = identity.issue(pair, request, destination, download=download, binding=binding or None,
+                                       alias=alias or None, writes_enabled=writes_enabled)
+            return self._certificate_result(row, client_id, destination) | {'writes_enabled': writes_enabled}
+        except Exception as exc:
+            raise ApiError(str(exc)) from exc
+
+    def _certificate_result(self, row, client_id, destination):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes
+
+        pair = Path(row['pair'])
+        ca = (pair / 'ca.pem').read_bytes()
+        fingerprint = x509.load_pem_x509_certificate(ca).fingerprint(hashes.SHA256()).hex()
+        net = network.settings(pair)
+        return {
+            'client_id': client_id, 'certificate': destination.read_text(encoding='ascii'),
+            'ca': ca.decode('ascii'), 'ca_sha256': fingerprint,
+            'server': net['server'], 'port': net['port'], 'instance': self._build_instance_payload(row),
+        }
+
     def issue_client(self, instance_id: str, payload: dict) -> dict:
         row = self._require_instance(instance_id)
         pair_path = Path(row['pair'])
         alias = _safe_str(payload.get('alias'))
-        download = bool(payload.get('download', True))
-        writes_enabled = bool(payload.get('writes_enabled', False))
+        download = payload.get('download', True)
+        writes_enabled = payload.get('writes_enabled', False)
+        if any(type(flag) is not bool for flag in (download, writes_enabled, payload.get('allow_trade', True))):
+            raise ApiError('证书权限字段必须为布尔值')
         if writes_enabled and row['role'] != 'business':
-            raise ApiError('全推采集实例固定为纯只读，不允许签发可写证书')
+            raise ApiError('全推行情实例固定为纯只读，不允许签发可写证书')
         proxy_cfg = json.loads((pair_path / 'proxy.json').read_bytes())
         profile = (proxy_cfg.get('channel') or {}).get('profile') or {}
         binding_id = _safe_str(payload.get('binding_id'))
@@ -1515,28 +1170,24 @@ class ManagerController:
         if row['role'] == 'collection':
             binding_id = ''
 
+        csr_pem = _safe_str(payload.get('csr'))
         csr_path_raw = _safe_str(payload.get('csr_path'))
+        if csr_pem:
+            if csr_path_raw or payload.get('destination'):
+                raise ApiError('请只提交 CSR 文本或文件路径中的一种')
+            with TemporaryDirectory(dir=self.state_root) as folder:
+                request = Path(folder) / 'client.csr'
+                try:
+                    request.write_text(csr_pem + '\n', encoding='ascii')
+                except UnicodeError as exc:
+                    raise ApiError('请提供 PEM 格式的 CSR') from exc
+                return self._issue_external(row, request, request.with_suffix('.pem'),
+                                            download, binding_id, alias, writes_enabled)
         if csr_path_raw:
             csr_file = Path(csr_path_raw)
             dest = Path(_safe_str(payload.get('destination')) or str(csr_file.with_name('client.pem')))
-            try:
-                client_id = identity.issue(
-                    pair_path,
-                    csr_file,
-                    dest,
-                    download=download,
-                    binding=binding_id or None,
-                    alias=alias or None,
-                    writes_enabled=writes_enabled,
-                )
-            except Exception as exc:
-                raise ApiError(str(exc)) from exc
-            return {
-                'client_id': client_id,
-                'cert_file': str(dest),
-                'writes_enabled': writes_enabled,
-                'instance': self._build_instance_payload(row),
-            }
+            result = self._issue_external(row, csr_file, dest, download, binding_id, alias, writes_enabled)
+            return {**result, 'cert_file': str(dest)}
 
         # 一键签发客户端目录独立存于 state_root/issued-clients/<instance_id>/，与 pair 目录隔离。
         client_label = alias or _safe_str(payload.get('client_name')) or f'client-{secrets.token_hex(3)}'
@@ -1566,11 +1217,10 @@ class ManagerController:
             shutil.rmtree(target_dir, ignore_errors=True)
             raise ApiError(str(exc)) from exc
         return {
-            'client_id': client_id,
+            **self._certificate_result(row, client_id, cert_file),
             'bundle_dir': str(target_dir),
             'client_json': str(target_dir / 'client.json'),
             'writes_enabled': writes_enabled,
-            'instance': self._build_instance_payload(row),
         }
 
     def set_client_writes(self, instance_id: str, payload: dict) -> dict:
@@ -1578,10 +1228,10 @@ class ManagerController:
         if row['role'] != 'business':
             raise ApiError('仅业务通道支持调整客户端下单写权限')
         client_id = _safe_str(payload.get('client_id'))
-        if 'writes_enabled' not in payload:
-            raise ApiError('请指定 writes_enabled 状态')
+        if type(payload.get('writes_enabled')) is not bool:
+            raise ApiError('请指定布尔值 writes_enabled')
         try:
-            rights = identity.set_writes(Path(row['pair']), client_id, bool(payload['writes_enabled']))
+            rights = identity.set_writes(Path(row['pair']), client_id, payload['writes_enabled'])
         except Exception as exc:
             raise ApiError(str(exc)) from exc
         return {'rights': rights, 'instance': self._build_instance_payload(row)}
@@ -1615,7 +1265,7 @@ class ManagerController:
             )
         except Exception as exc:
             raise ApiError(str(exc)) from exc
-        return {'client_id': client_id, 'instance': self._build_instance_payload(row)}
+        return self._certificate_result(row, client_id, dest)
 
     def revoke_client(self, instance_id: str, payload: dict) -> dict:
         row = self._require_instance(instance_id)
@@ -1708,7 +1358,8 @@ class ManagerController:
         pair_path = Path(row['pair'])
         proxy_cfg = json.loads((pair_path / 'proxy.json').read_bytes()) if (pair_path / 'proxy.json').is_file() else {}
         profile = (proxy_cfg.get('channel') or {}).get('profile') or {}
-        net_cfg = enriched['network']
+        if row['role'] != 'business':
+            raise ApiError('全推网关仅提供行情，请使用观衡管理器的全推只读连接')
         binding_id = enriched['static_capabilities'].get('binding_id') or ''
         clients = enriched['clients']
 
@@ -1726,46 +1377,14 @@ class ManagerController:
         chosen_ro = self._pick_readonly_client(clients, client_id)
         ro_bundle = self._client_bundle_or_placeholder(instance_id, pair_path, chosen_ro)
 
-        adapters_runtime = str(collection.defaults(ROOT, self.state_root)['adapters'])
-        collection_root = ''
-        for other in self.instances.list_managed():
-            if other['role'] == 'collection':
-                cc = self.instances.get_collection_config(other['instance_id']) or {}
-                if cc.get('adapters'):
-                    adapters_runtime = cc['adapters']
-                if cc.get('storage_root'):
-                    collection_root = cc['storage_root']
-                    break
-                if cc.get('work'):
-                    collection_root = str(Path(cc['work']).parent)
-                    break
-
-        dll_suffix = '.dll' if os.name == 'nt' else '.so'
-        rt_dir = Path(adapters_runtime)
         wt_online = {
             'client': wt_bundle['client_json'],
             'binding_id': binding_id,
             'enable_execution': False,
-            'sdk_library': str(rt_dir / ('QmtProxySdk.dll' if os.name == 'nt' else 'libQmtProxySdk.so')),
-            'parser_library': str(rt_dir / ('ParserQmtProxy' + dll_suffix)),
-            'trader_library': str(rt_dir / ('TraderQmtProxy' + dll_suffix)),
-            'dependency_dir': adapters_runtime,
-            'holidays': str(ROOT / 'dist/common/holidays.json'),
         }
-        if collection_root:
-            wt_online['market_data_root'] = str(Path(collection_root) / 'work' / 'market')
-            wt_online['market_history_root'] = str(Path(collection_root) / 'history')
-
-        # 引用实例初始化/变更时已落盘的脱敏行情能力与只读账户剖面文件，保持 GET /snippets 纯只读无副作用。
-        cap_file = self.state_root / f'public-capabilities-{instance_id}.json'
-
         guanheng = {
-            'qmt_client_stubs': str(pair_path / 'sdk'),
             'qmt_market_client_config': ro_bundle['client_json'],
-            'qmt_market_capabilities_file': str(cap_file),
-            'wt_current_file': str(Path(enriched['runtime'].get('public_dir', '')) / 'CURRENT.json'),
             'account_source': 'qmt_proxy',
-            'qmt_account_pair_dir': str(pair_path),
         }
 
         trade_env = self._effective_account_environment(pair_path, profile)
@@ -1835,8 +1454,6 @@ class ManagerController:
                             start_with_manager=item.get('start_with_manager'),
                             auto_restart_guard=item.get('auto_restart_guard'),
                         )
-                        if item.get('role') == 'collection' and item.get('collection'):
-                            self.instances.save_collection_config(match['instance_id'], item['collection'])
                         self._sync_instance_public_files(self._require_instance(match['instance_id']))
                         updated.append(match['instance_id'])
                     else:
@@ -1846,7 +1463,10 @@ class ManagerController:
                             p = Path(pair_raw)
                             try:
                                 verify_manifest(p)
-                                pair_ok = True
+                                cfg = json.loads((p / 'proxy.json').read_bytes())
+                                scope = collection_symbols(cfg['channel']['profile'])
+                                role = 'collection' if scope is not None else 'business'
+                                pair_ok = role == (item.get('role') or 'business')
                             except Exception:
                                 pair_ok = False
                         if pair_ok:
@@ -1855,14 +1475,12 @@ class ManagerController:
                                 role=item.get('role') or 'business',
                                 pair=p,
                                 qmt=item.get('qmt') or '',
-                                model=item.get('model') or 'WT_QMT_PROXY',
+                                model=item.get('model') or ('WT_QMT_COLLECTION' if role == 'collection' else 'WT_QMT_PROXY'),
                                 sdk=item.get('sdk') or '',
                                 license_file=item.get('license') or '',
                                 start_with_manager=bool(item.get('start_with_manager', True)),
                                 auto_restart_guard=bool(item.get('auto_restart_guard', True)),
                             )
-                            if item.get('role') == 'collection' and item.get('collection'):
-                                self.instances.save_collection_config(created['instance_id'], item['collection'])
                             self._sync_instance_public_files(created)
                             registered.append(created['instance_id'])
                         else:
@@ -2098,10 +1716,6 @@ class ManagerHttpServer:
                     'trade-route': lambda: ctrl.switch_trade_route(inst_id, body),
                     'paper-broker': lambda: ctrl.update_paper_broker(inst_id, body),
                     'paper-ledger/reset': lambda: ctrl.reset_paper_ledger(inst_id, body),
-                    'collection/settings': lambda: ctrl.save_collection_settings(inst_id, body),
-                    'collection/quotefactory/start': lambda: ctrl.start_quotefactory(inst_id),
-                    'collection/quotefactory/stop': lambda: ctrl.stop_quotefactory(inst_id),
-                    'collection/archive/retry': lambda: ctrl.retry_archive(inst_id, body),
                     'agent/install': lambda: ctrl.install_agent(inst_id),
                     'network': lambda: ctrl.save_network(inst_id, body),
                     'clients/issue': lambda: ctrl.issue_client(inst_id, body),

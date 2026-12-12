@@ -136,10 +136,6 @@ def export_bundle(instances_store, state_root):
             'binding_id': binding.get('binding_id') or '',
             'account_environment': binding.get('account_environment') or 'live',
         }
-        if row['role'] == 'collection':
-            col_cfg = instances_store.get_collection_config(row['instance_id'])
-            if col_cfg:
-                entry['collection'] = col_cfg
         exported_instances.append(entry)
     return {
         'schema': SCHEMA_V3,

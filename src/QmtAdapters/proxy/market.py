@@ -150,7 +150,7 @@ class MarketServices:
 
     @rpc
     def GetSnapshot(self, req, ctx, principal):
-        check(not getattr(self, 'collection_symbols', None), 'PERMISSION_DENIED')
+        check(getattr(self, 'collection_symbols', None) is None, 'PERMISSION_DENIED')
         selected = codes(req.instruments)
         ans = self.channel.call('GetSnapshot', {'codes':sorted(selected)}, self.deadline(ctx))
         return _source_quotes(ans, market.SnapshotResult)
@@ -160,8 +160,10 @@ class MarketServices:
         sub = req.subscription
         key = subscription_key(sub,principal)
         selected = codes(req.instruments)
-        check(not getattr(self, 'collection_symbols', None) or selected == self.collection_symbols,
-              'PERMISSION_DENIED')
+        if getattr(self, 'collection_symbols', None) is not None:
+            if self.collection_symbols:
+                check(selected == self.collection_symbols, 'PERMISSION_DENIED')
+            self.authorize_collection(selected, self.deadline(ctx))
         with self.source_lock:
             with self.lock:
                 check(not self.stop_market.is_set(), 'UNAVAILABLE')
@@ -307,7 +309,7 @@ class MarketServices:
                         check(len(req.after_cursor) == 24 and req.after_cursor[:16] == generation,'OUT_OF_RANGE')
                         seq = int.from_bytes(req.after_cursor[16:],'big')
                         check(seq <= state.sequence,'OUT_OF_RANGE')
-                    collection = getattr(self, 'collection_symbols', None)
+                    collection = getattr(self, 'collection_symbols', None) is not None
                     if collection and not req.after_cursor and not state.started and state.log:
                         seq = state.log[0][0] - 1
                         if seq:

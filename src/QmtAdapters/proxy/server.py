@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 import sys
 import threading
+import tempfile
 
 import grpc
 
@@ -16,11 +17,22 @@ class StreamAdmission(grpc.ServerInterceptor):
     def __init__(self, workers):
         if type(workers) is not int or workers < 1:
             raise ValueError('workers must be a positive integer')
-        self.slots = threading.BoundedSemaphore(workers-1)
+        self.slots = threading.BoundedSemaphore(max(1, workers - (2 if workers >= 6 else 1)))
 
     def intercept_service(self, continuation, details):
         handler = continuation(details)
-        if handler is None or not handler.unary_stream:
+        if handler is None or details.method.rsplit('/', 1)[-1] in ('GetRuntimeInfo', 'CancelOrder', 'GetCommand'):
+            return handler
+        if handler.unary_unary:
+            def unary(request, context):
+                if not self.slots.acquire(blocking=False):
+                    context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, 'QMT workers in use')
+                try:
+                    return handler.unary_unary(request, context)
+                finally:
+                    self.slots.release()
+            return handler._replace(unary_unary=unary)
+        if not handler.unary_stream:
             return handler
 
         def admitted(request, context):
@@ -59,7 +71,19 @@ def main():
 def serve_pair(directory, public_dir, owner):
     from proxy.manifest import verify_manifest
     verify_manifest(directory)
-    sys.path.insert(0,str(directory/'sdk'))
+    # 从随服务分发的协议生成，已有配对的签名材料保持不变。
+    from proxy.generate import generate
+    with tempfile.TemporaryDirectory(dir=directory / '.manager', prefix='public-proto-') as output:
+        if generate(Path(output)):
+            raise RuntimeError('生成 QMT 公共协议失败')
+        sys.path.insert(0, output)
+        try:
+            _serve_current(directory, public_dir, owner)
+        finally:
+            sys.path.remove(output)
+
+
+def _serve_current(directory, public_dir, owner):
     from qmt.proxy.v1 import history_pb2_grpc, reference_pb2_grpc, market_pb2_grpc
     from qmt.proxy.v1 import accounts_pb2_grpc, orders_pb2_grpc, reports_pb2_grpc
     from proxy.trades import TradeServices
@@ -81,6 +105,10 @@ def serve_pair(directory, public_dir, owner):
     with interactive_route_owner(cfg['channel']), public_status as public:
         from proxy.paper_config import market_profile
         channel = Channel(dict(cfg['channel'], profile=market_profile(cfg['channel']['profile'])))
+        # Keep the paired SHM handshake immutable. The versioned calendar is carried
+        # only by calendar queries, never by the transport identity.
+        from proxy.exchange_calendar import configure_calendar
+        configure_calendar(cfg, directory)
         # 持有实际 RPC 执行池。gRPC 网络截止后，Python 业务可能仍在归档一次在途派发。
         workers = futures.ThreadPoolExecutor(max_workers=cfg['workers'])
         server = create_server(cfg, workers)

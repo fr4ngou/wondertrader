@@ -27,6 +27,9 @@ message AccountListRequest {
 }
 
 message AccountObservation {
+  string active_trade_route = 7;
+  string process_generation = 8;
+  string paper_ledger_generation = 9;
   string binding_id = 1; // 已核实的账户绑定。
   uint32 trading_day = 2; // 本次观测对应的券商交易日 YYYYMMDD。
   string source_id = 3; // 已配对终端的来源标识，不含账户和登录资料。

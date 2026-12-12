@@ -50,10 +50,13 @@ def open_app_window(url: str) -> bool:
 class SystemTray:
     """Native Win32 Shell_NotifyIconW tray on Windows; no-op stub on POSIX hosts."""
 
-    def __init__(self, *, tooltip: str = 'QMT Proxy Manager', on_open=None, on_quit=None):
+    def __init__(self, *, tooltip: str = 'QMT Proxy Manager', on_open=None, on_quit=None,
+                 open_label: str = '打开 QMT Proxy 控制台', window_class: str = 'QmtProxyManagerTrayWindow'):
         self.tooltip = tooltip
         self.on_open = on_open
         self.on_quit = on_quit
+        self.open_label = open_label
+        self.window_class = window_class
         self._thread: threading.Thread | None = None
         self._hwnd = None
         self._stop_event = threading.Event()
@@ -150,7 +153,7 @@ class SystemTray:
                     tray_ref.on_open()
                 elif lparam == WM_RBUTTONUP:
                     menu = user32.CreatePopupMenu()
-                    user32.AppendMenuW(menu, 0x0000, ID_OPEN, '打开 QMT Proxy 控制台')
+                    user32.AppendMenuW(menu, 0x0000, ID_OPEN, tray_ref.open_label)
                     user32.AppendMenuW(menu, 0x0000, ID_QUIT, '完全退出管理器')
                     pt = POINT()
                     user32.GetCursorPos(ctypes.byref(pt))
@@ -170,14 +173,14 @@ class SystemTray:
                 return 0
             return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
-        class_name = 'QmtProxyManagerTrayWindow'
+        class_name = self.window_class
         wc = WNDCLASSW()
         wc.lpfnWndProc = wndproc
         wc.hInstance = hinstance
         wc.lpszClassName = class_name
         user32.RegisterClassW(ctypes.byref(wc))
 
-        hwnd = user32.CreateWindowExW(0, class_name, 'QmtProxyManagerTray', 0, 0, 0, 0, 0, 0, 0, hinstance, 0)
+        hwnd = user32.CreateWindowExW(0, class_name, self.tooltip, 0, 0, 0, 0, 0, 0, 0, hinstance, 0)
         self._hwnd = hwnd
         custom_hicon = None
         if ICON_PATH.is_file():

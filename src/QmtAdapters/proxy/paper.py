@@ -51,7 +51,7 @@ def available_depth(levels, previous):
 class PaperBroker:
     def __init__(self, db, profile, append):
         self.db = db
-        _, self.config = ledger_state(db, profile["paper_broker"])
+        self.generation, self.config = ledger_state(db, profile["paper_broker"])
         self.append = append  # 写入同一 SQLite 事务内的可重放事件。
         self.coverage = profile["calendar_coverage"]
         self.last_tick = {}  # 仅保存当前订阅的时序水位。

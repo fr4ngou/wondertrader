@@ -85,7 +85,11 @@ class Source:
         self.owner = threading.get_ident()
         self.handles = {}  # 终端线程独占的原生句柄，退订失败时保留以便重试。
         self.quote_tokens = {}  # 锁内按证券发布的本次注册身份，拒收已退出注册的延迟回调。
-        self.collection_symbols = frozenset(profile.get('collection', {}).get('symbols', ()))
+        self.collection = profile.get('collection')
+        self.collection_symbols = frozenset()  # 锁内发布当前全推回调实际允许入队的证券。
+        self.catalog_scan = None
+        self.catalog_day = None
+        self.catalog_codes = frozenset()
         self.collection_token = None  # 全推回调身份；锁内读写。
         self.collection_handle = None  # 原 QMT owner 线程独占。
         self.events = deque()
@@ -100,11 +104,14 @@ class Source:
         if operation == 'Ping':
             return {}
         require(operation in self.cfg['operations'], 'PERMISSION_DENIED')
+        if self.collection is not None and operation in ('QueryBars', 'PrepareHistory'):
+            self._authorize_collection({symbol(args['code'])})
         return self.handlers()[operation](args)
 
     def handlers(self):
         return {'QueryBars': self.bars, 'QueryTicks': self.ticks, 'QueryAdjustmentFactors': self.factors,
-                'GetInstrument': self.instrument, 'GetTradingDays': self.calendar, 'GetSnapshot': self.snapshot,
+                'GetInstrument': self.instrument, 'ListInstruments': self.list_instruments,
+                'GetTradingDays': self.calendar, 'GetSnapshot': self.snapshot,
                 'PrepareHistory': self.prepare, 'SetSymbols': self.subscribe, 'PollQuotes': self.poll}
 
     def calendar_log(self, method, market, rows, bounds):
@@ -139,6 +146,19 @@ class Source:
     def calendar(self, args):
         market, first, last = args['exchange'], args['first_day'], args['last_day']
         require(market in ('SH', 'SZ') and source_day(first) <= source_day(last))
+        packet = args.get('calendar')
+        if packet is not None:
+            require(re.fullmatch('[0-9a-f]{64}', packet['version']), 'FAILED_PRECONDITION')
+            bounds = packet['bounds']
+            require(bounds[0] <= first <= last <= bounds[1], 'FAILED_PRECONDITION')
+            closures = set(packet['holidays'])
+            current, end = source_day(first), source_day(last)
+            expected = []
+            while current <= end:
+                if current.weekday() < 5 and day_number(current) not in closures:
+                    expected.append(day_number(current))
+                current += timedelta(days=1)
+            return {'days': expected}
         bounds = self.cfg['calendar_coverage'][market]
         require(bounds[0] <= first <= last <= bounds[1], 'FAILED_PRECONDITION')
         getter = self.api.get('get_trading_calendar') or getattr(self.context, 'get_trading_calendar', None)
@@ -178,13 +198,85 @@ class Source:
             item['name'] = src['InstrumentName']
         if src.get('PriceTick') and num(src['PriceTick']) > 0:
             item['price_tick'] = str(src['PriceTick'])
-        if src.get('OpenDate') and str(src['OpenDate']) not in ('0', '19700101', '99999999'):
+        if (src.get('OpenDate') and str(src['OpenDate']) not in ('0', '99999999')
+                and not re.fullmatch('1970010[1-6]', str(src['OpenDate']))):
             item['listing_day'] = day_number(source_day(src['OpenDate']))
+        if src.get('ExpireDate') and str(src['ExpireDate']) not in ('0', '99999999'):
+            item['delisting_day'] = day_number(source_day(src['ExpireDate']))
         if src.get('IsTrading') in (0, 1):
             item['is_trading'] = bool(src['IsTrading'])
-        if src.get('ProductType', -1) != -1:
+        if src.get('IsSuspended') in (0, 1):
+            item['is_suspended'] = bool(src['IsSuspended'])
+        if src.get('ProductType') not in (None, -1):
             item['source_product_type'] = int(src['ProductType'])
         return item
+
+    def _members(self):
+        # 境内股票的 ProductType 可能缺失或为 -1。只采信终端的专属品种板块，
+        # 再逐只核对 InstrumentID 和 ExchangeID，禁止把“沪深基金”整体当成 ETF。
+        getter = getattr(self.context, 'get_stock_list_in_sector', None)
+        require(callable(getter), 'FAILED_PRECONDITION')
+        members = {}
+        for product, sector in (('STOCK', '沪深A股'), ('ETF', '沪深ETF')):
+            rows = getter(sector)
+            require(isinstance(rows, (list, tuple)) and rows, 'FAILED_PRECONDITION')
+            for code in rows:
+                require(isinstance(code, str), 'DATA_LOSS')
+                if code.endswith('.BJ'):
+                    continue
+                require(members.setdefault(symbol(code), product) == product, 'DATA_LOSS')
+        require(len(members) <= 20000, 'RESOURCE_EXHAUSTED')
+        return members
+
+    def _listed(self, code, product):
+        row = self.instrument({'stock_code': code})
+        # 内置接口的非缺省 ProductType 用于期权、期货等合约，不能按外盘枚举推断沪深品种。
+        require('source_product_type' not in row, 'DATA_LOSS')
+        row['product_type'] = product
+        suspension = getattr(self.context, 'is_suspended_stock', None)
+        if callable(suspension) and 'is_suspended' not in row:
+            try:
+                # 模式 1 查询当前交易日，默认模式读取当前 bar，盘前可能仍是昨日。
+                status = suspension(code, 1)
+            except (AttributeError, NotImplementedError, RuntimeError, TypeError):
+                status = None
+            if type(status) is bool:
+                row['is_suspended'] = status
+        return row
+
+    def list_instruments(self, args):
+        """一个 SHM 回包只读取有限份详情，留出行情轮询和其他请求的调度机会。"""
+        offset = args['offset']
+        require(type(offset) is int and offset >= 0)
+        today = day_number(datetime.now(_SH))
+        if not offset:
+            self.catalog_day = None
+            self.catalog_scan = None
+            self.catalog_scan = (today, sorted(self._members().items()), 0)
+        require(self.catalog_scan is not None, 'OUT_OF_RANGE')
+        day, members, expected = self.catalog_scan
+        require(day == today and offset == expected, 'OUT_OF_RANGE')
+        rows = [self._listed(code, product) for code, product in members[offset:offset + 256]]
+        end = offset + len(rows)
+        if end == len(members):
+            self.catalog_day = day
+            self.catalog_codes = frozenset(code for code, _ in members)
+            self.catalog_scan = None
+        else:
+            self.catalog_scan = (day, members, end)
+        return {'instruments': rows, 'total': len(members)}
+
+    def _authorize_collection(self, wanted):
+        if 'symbols' in self.collection:
+            require(wanted.issubset(self.collection['symbols']), 'PERMISSION_DENIED')
+            return
+        today = day_number(datetime.now(_SH))
+        if self.catalog_day == today and wanted <= self.catalog_codes:
+            return
+        members = self._members()
+        require(wanted <= members.keys(), 'PERMISSION_DENIED')
+        for code in wanted:
+            self._listed(code, members[code])
 
     def market_rows(self, code, period, adjustment, fields, start, end):
         require(end > start >= 0)
@@ -300,10 +392,21 @@ class Source:
             self.events.append(self.tick(code, row, self.cfg['tick_volume_scale']))
 
     def _collection_subscription(self, wanted):
-        require(not wanted or wanted == self.collection_symbols, 'PERMISSION_DENIED')
+        if wanted:
+            if 'symbols' in self.collection:
+                require(wanted == set(self.collection['symbols']), 'PERMISSION_DENIED')
+            self._authorize_collection(wanted)
         if self.collection_handle is not None and self.collection_token is None:
             self.context.unsubscribe_quote(self.collection_handle)
             self.collection_handle = None
+        with self.lock:
+            if not self.collection_symbols <= wanted:
+                self.events = deque(t for t in self.events if t['instrument']['stock_code'] in wanted)
+            self.collection_symbols = frozenset(wanted)
+            if not wanted:
+                self.collection_token = None
+                self.events.clear()
+                self.lost = False
         if wanted and self.collection_handle is None:
             token = object()
             with self.lock:
@@ -326,15 +429,12 @@ class Source:
             except Exception:
                 with self.lock:
                     self.collection_token = None
+                    self.collection_symbols = frozenset()
                     self.events.clear()
                     self.lost = False
                 raise
             self.collection_handle = handle
         if not wanted and self.collection_handle is not None:
-            with self.lock:
-                self.collection_token = None
-                self.events.clear()
-                self.lost = False
             self.context.unsubscribe_quote(self.collection_handle)
             self.collection_handle = None
         return {}
@@ -385,7 +485,7 @@ class Source:
 
     def subscribe(self, args):
         wanted = set(symbol(c) for c in args['codes'])
-        if self.collection_symbols:
+        if self.collection is not None:
             return self._collection_subscription(wanted)
         # 同证券重新加入前先回收上次退订失败的句柄。普通替换仍先添加，再退掉旧证券。
         self._unsubscribe((wanted & self.handles.keys()) - self.quote_tokens.keys())

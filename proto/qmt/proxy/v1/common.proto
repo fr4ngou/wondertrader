@@ -49,3 +49,12 @@ enum Side {
   SIDE_BUY = 1;
   SIDE_SELL = 2;
 }
+
+// 操作员预览确认的身份。进程重启不改变身份，但必须重新对账。
+message TradeIdentity {
+  string source_id = 1;
+  string binding_id = 2;
+  string active_trade_route = 3;
+  uint64 route_epoch = 4;
+  string paper_ledger_generation = 5;
+}

@@ -4,8 +4,11 @@ package qmt.proxy.v1;
 import "qmt/proxy/v1/common.proto";
 
 service ReferenceDataService {
+  rpc GetRuntimeInfo(RuntimeInfoRequest) returns (RuntimeInfo);
   // 读取配对终端的证券详情；无法确认证券存在时不合成记录。
   rpc GetInstrument(Instrument) returns (InstrumentDetails);
+  // 沪深 A 股及 ETF，按完整代码升序。后续页使用同一客户端和 page_size。
+  rpc ListInstruments(ListInstrumentsRequest) returns (InstrumentPage);
   // 返回完整覆盖所选日期区间的交易日；未能核实覆盖时返回错误。
   rpc GetTradingDays(TradingDaysRequest) returns (TradingDays);
 }
@@ -17,6 +20,20 @@ message InstrumentDetails {
   optional uint32 listing_day = 4; // OpenDate 真实上市日 YYYYMMDD；源特殊标记或未知值不填。
   optional bool is_trading = 5; // 来源 IsTrading 口径；缺省表示源未提供。
   optional int32 source_product_type = 6; // 合约详情中的 ProductType 原码，默认未知标记 -1 或源缺失时省略。
+  string product_type = 7; // STOCK 或 ETF。仅通过板块成员及合约身份核验的目录行填写。
+  optional uint32 delisting_day = 8; // ExpireDate YYYYMMDD，特殊值或未知时省略。
+  optional bool is_suspended = 9; // 仅源明确的停牌状态，不能由 is_trading 或缺行情推定。
+}
+
+message ListInstrumentsRequest {
+  uint32 page_size = 1; // 0 使用服务默认值，超上限时截断至服务上限。
+  bytes page_token = 2; // 首次留空。令牌过期时返回 OUT_OF_RANGE，须重新首读。
+}
+
+message InstrumentPage {
+  repeated InstrumentDetails instruments = 1;
+  string instrument_version = 2; // 整份冻结目录的 SHA-256，跨页不变。
+  bytes next_page_token = 3; // 空表示已读取全部。
 }
 
 message TradingDaysRequest {
@@ -27,4 +44,38 @@ message TradingDaysRequest {
 
 message TradingDays {
   repeated uint32 days = 1; // 区间内升序、去重的交易日 YYYYMMDD；全为休市日时为空。
+}
+
+message RuntimeInfoRequest {}
+message CalendarCoverage {
+  uint32 first_day = 1;
+  uint32 last_day = 2;
+}
+message RuntimeAccount {
+  string binding_id = 1;
+  string active_trade_route = 2;
+  uint64 route_epoch = 3;
+  string paper_ledger_generation = 4;
+  string account_environment = 5;
+  bool route_committed = 6;
+  bool writes_enabled = 7;
+  // 仅当前上海自然日内实际读到的账户交易日。零表示尚未观测。
+  uint32 trading_day = 8;
+}
+message RuntimeInfo {
+  uint32 api_version = 1;
+  string proxy_build = 2;
+  repeated string capabilities = 3;
+  string role = 4;
+  string source_id = 5;
+  string process_generation = 6;
+  int64 server_time_ms = 7;
+  bool agent_ready = 8;
+  repeated string operations = 9;
+  bool download_enabled = 10;
+  repeated string download_periods = 11;
+  map<string, CalendarCoverage> calendar_coverage = 12;
+  string instrument_version = 13;
+  string calendar_version = 15;
+  RuntimeAccount account = 14; // 未获得账户授权时不返回。
 }
