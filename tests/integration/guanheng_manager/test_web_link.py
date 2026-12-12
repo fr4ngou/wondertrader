@@ -11,12 +11,14 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/guanheng_manager'))
 
+from guanheng_manager.connections import adapter_imports
 from guanheng_manager.guardian import loopback_http, RequestError
 from guanheng_manager.service import Manager
 from guanheng_manager.state import Store, private_root, read, write
 
 
 def test_web_service_drain_roundtrip(tmp_path):
+    adapter_imports()
     store = Store(tmp_path / 'deploy')
     version, config = store.current()
     with socket.socket() as probe:

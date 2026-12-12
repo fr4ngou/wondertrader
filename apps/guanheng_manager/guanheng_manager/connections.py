@@ -13,7 +13,9 @@ from .state import ROOT, ROLES, _write, private_dir, read, write
 
 
 def adapter_imports(stubs=None):
-    for path in (ROOT / 'src/QmtAdapters', ROOT / 'connectors/qmt_shm/host', stubs):
+    # Windows 上 host 的私有文件工具依赖 agent 中的 windows_security。
+    for path in (ROOT / 'src/QmtAdapters', ROOT / 'connectors/qmt_shm/host',
+                 ROOT / 'connectors/qmt_shm/agent', stubs):
         if path and str(path) not in sys.path:
             sys.path.append(str(path))
 
