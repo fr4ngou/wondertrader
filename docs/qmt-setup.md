@@ -2,6 +2,34 @@
 
 组件关系见[系统设计](system-design.md)，源码入口见[二次开发模块与文件](extension-modules.md)。
 
+## Windows 快速部署
+
+准备 Git、CPython 3.12 x64（含 pip 和 venv）。编译原生插件还要装 Visual Studio 2022 或更新的 Build Tools，勾选「使用 C++ 的桌面开发」。从工程根目录执行：
+
+```powershell
+.\scripts\setup.cmd
+.\scripts\build.cmd
+.\scripts\build.cmd check
+```
+
+- `setup.cmd` 自动找 Python 3.12，安装工程专用 uv、wtpy、观衡与前端依赖，生成协议桩和首次运行配置。没有 Node.js 22.19 或更新版本时，会从官网获取已固定校验值的 Windows x64 版。工具放在 `build/deploy-tools`，不用切换系统默认 Python，也不用提前安装 py 或 uv。
+- `build.cmd` 生成 QMT Proxy 运行目录并自检、发布观衡前端、编译行情与交易插件、SDK、QuoteFactory 和 Writer。单独更新可用 `build.cmd qmt-proxy`、`build.cmd guanheng`、`build.cmd adapters`。更新前先关闭相应程序。拉取代码后如果依赖或协议有变动，先重跑 setup。
+- `build.cmd check` 可选。检查管理器、观衡配置、两个样本回测和原生插件 mock。无需登录 QMT，不连接柜台，不启动在线策略。样本结果用临时目录。
+
+日常使用只需启动所需的程序。观衡和 WT 监控各占一个终端，按 Ctrl+C 退出。
+
+```powershell
+.\scripts\start-qmt-proxy.cmd
+.\scripts\start-guanheng.cmd
+.\scripts\start-wt-monitor.cmd
+```
+
+第一个命令打开管理器，实例是否自启取决于已有设置。加 `--check` 只检查发行包。观衡默认访问 <http://127.0.0.1:18120/>。原版 WtMonSvr 默认监听 `127.0.0.1:8080`，数据保存在 `build/wt-monitor`。两个 Web 服务均可加 `--port`。查看本地回测无需启动监控。新环境仍需单独配置行情、账户和监控连接，脚本不会生成交易授权或启用在线策略。
+
+观衡的 `build/guanheng/.venv` 与策略、监控共用的 `build/wtpy` 都由同一个 3.12 创建，依赖各自隔离。wtpy 0.9.9.3 声明的 pandas 1.3.5 没有 3.12 对应的 wheel，安装脚本用 uv 的依赖覆盖功能选用 pandas 2.2.3 和 NumPy 1.26.4，沿用官方 wtpy 的 DLL。直接 pip 安装或 pip check 仍会按上游声明处理。QMT 内置 Agent 沿用券商终端自带的 Python。
+
+如已存在旧版 Python 的 `build/wtpy`，先停止相关进程并将此子目录改名保留。已有 `guanheng.local.json` 会原样保留，检查其中的 `backtest_python` 和 `online_python` 是否指向本工程 `build/wtpy/Scripts/python.exe`。非标准安装位置可将 `QMT_MANAGER_PYTHON` 设为 3.12 的 python.exe 绝对路径。
+
 ## 打包 QMT Proxy 和管理器
 
 Proxy 和 Windows 管理器使用 Python，可直接生成 Windows 运行目录，也可生成 ZIP。准备 Git、Python 3.12 和 pip，在包含扩展源码的工程根目录运行下面的命令。打包脚本通过 Git 索引收集共享内存模块、协议和 Agent 源码，因此这些发行文件必须已纳入版本管理。仅在工作目录里看得到、仍显示为未跟踪的文件不会被收齐。
@@ -11,7 +39,7 @@ py -3.12 -B scripts/qmt_build.py qmt-proxy
 py -3.12 -B scripts/qmt_build.py qmt-proxy --no-zip
 ```
 
-已安装 Python 3.12 但没有 Windows 的 `py` 启动器时，可用该解释器的完整路径代替 `py -3.12`。先运行 `python --version` 确认当前终端使用的版本；策略的 Python 3.10 环境单独保留。
+已安装 Python 3.12 但没有 Windows 的 `py` 启动器时，可用该解释器的完整路径代替 `py -3.12`。先运行 `python --version` 确认当前终端使用的版本。
 
 ```powershell
 $python312 = 'C:\path\to\python312\python.exe'
@@ -91,9 +119,7 @@ if result.complete:
 
 ## 观衡监控及回测归档
 
-观衡使用 Python 3.12 和锁定的 Python、Node 依赖。应用根目录是 `apps/guanheng`。Windows 需要 uv、Node.js 22.19 或更新的受支持 LTS 版本，以及 npm，先用 `uv --version`、`node --version`、`npm.cmd --version` 检查。Windows PowerShell 限制脚本执行时，npm 命令可使用 `npm.cmd`。在此运行 `uv sync --locked --extra qmt-market`，在其 `console` 目录运行 `npm ci`、`npm run build`。用 `uv run --locked --extra qmt-market guanheng-console --static-directory console/dist` 启动。默认页面地址为 `http://127.0.0.1:18120/`，沿用已有书签时可通过 `--port` 指定部署端口。
-
-将环境变量 `GUANHENG_NATIVE_WT_MONITOR_CONFIG` 指向工作树之外的私有 JSON，字段为 `endpoint`、`group_id`、`loginid`、`password`。在 wtpy 环境安装监控使用的依赖（`python -m pip install itsdangerous python-multipart`），再用 `python -c "from wtpy.monitor import WtMonSvr"` 检查。启动原版 WtMonSvr 时显式传入 `run(host='127.0.0.1', port=8080)`。独立启动并交给观衡观察的旧策略组沿用 WtMonSvr 原登记。通过观衡首次启动 CTA 或 HFT 示例时，按下文「从观衡运行策略」开启控制，页面会自动登记绑定组。`endpoint` 使用本机地址，例如 `http://127.0.0.1:8080`。观衡系统状态页展示该组的进程、策略和已登记通道。已登记通道代表配置范围，通道连通性仍由 WT 的回调确认。
+按上方快速部署启动观衡。要在页面读取 WT 监控，将 `guanheng.local.json` 的 `native_wt_monitor_config` 指向私有 JSON，字段为 `endpoint`、`group_id`、`loginid`、`password`。也可用环境变量 `GUANHENG_NATIVE_WT_MONITOR_CONFIG` 指定路径。独立启动并交给观衡观察的旧策略组沿用 WtMonSvr 原登记。通过观衡首次启动 CTA 或 HFT 示例时，按下文「从观衡运行策略」开启控制，页面会自动登记绑定组。`endpoint` 使用本机地址，例如 `http://127.0.0.1:8080`。观衡系统状态页展示该组的进程、策略和已登记通道。已登记通道代表配置范围，通道连通性仍由 WT 的回调确认。
 
 观衡的券商行情和账户各自使用有对应权限的 QMT Proxy 客户端证书。异机部署时，用上面的生成命令准备协议模块，两台机器无需共享服务端配对文件。配置以下变量，文件路径使用绝对路径。
 
@@ -119,17 +145,7 @@ python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <协�
 
 用 `--config` 指定观衡读取的私有 `guanheng.local.json`，后续配置都写入同一文件。省略 `--config` 时，观衡读取进程工作目录下的 `guanheng.local.json`。配置中的数据路径填写绝对路径。升级已有部署时继续使用原数据和配置路径。
 
-从工程根目录部署时，可用 `build/guanheng` 存放运行环境和配置，前端仍在 `apps/guanheng/console` 构建。先在 `build/guanheng/guanheng.local.json` 写入本机配置，再启动观衡。
-
-```powershell
-$env:UV_PROJECT_ENVIRONMENT = Join-Path (Get-Location).Path 'build\guanheng\.venv'
-uv sync --project apps/guanheng --locked --no-dev --extra qmt-market
-npm.cmd --prefix apps/guanheng/console ci
-npm.cmd --prefix apps/guanheng/console run build
-& .\build\guanheng\.venv\Scripts\guanheng-console.exe `
-    --config build/guanheng/guanheng.local.json `
-    --static-directory apps/guanheng/console/dist
-```
+快速部署在首次运行时生成 `build/guanheng/guanheng.local.json`，已填好策略入口、回测目录、协议桩和自选目录。前端发布在 `build/guanheng/dist`。配置更改后重启观衡。下文手动执行 uv 时，未全局安装可在 PowerShell 先执行 `$env:Path = "$PWD\build\deploy-tools\uv\Scripts;$env:Path"`。
 
 | 配置字段 | 用途 |
 | --- | --- |
@@ -179,7 +195,7 @@ python -B -m unittest discover -s tests/tools -p test_qmt_manager_build.py
 python -B tests/integration/qmt_cpp_adapters/wtpy_native_history.py --output <新目录>
 ```
 
-历史探针需要在 Windows 或 Linux x64 安装官方 `wtpy==0.9.9.3` 和 Proxy 的 Python 依赖。它校验 WtPorter、WtBtPorter 与 pip wheel 的摘要，并以本机 mock 核对空缓存、磁盘短缓存、内存短缓存及显式补齐。wtpy 使用独立的 Python 环境。Python 3.10 安装时使用 `python -m pip install "numpy<2" wtpy==0.9.9.3`。该 wheel 声明的 pandas 1.3.5 需要 NumPy 1.x 的二进制接口，观衡和管理器分别使用 Python 3.12。独立插件回归可使用 `adapters --regression-probes` 后运行 `tests/integration/qmt_cpp_adapters/plugin_rpc.py`。
+历史探针需要在 Windows 或 Linux x64 安装官方 `wtpy==0.9.9.3` 和 Proxy 的 Python 依赖。它校验 WtPorter、WtBtPorter 与 pip wheel 的摘要，并以本机 mock 核对空缓存、磁盘短缓存、内存短缓存及显式补齐。Windows 运行以下探针时使用 `build/wtpy/Scripts/python.exe`。Linux x64 可用 Python 3.12 创建虚拟环境，在工程根目录执行 `uv pip install --overrides scripts/project_support/wtpy-overrides.txt -r scripts/project_support/wtpy-requirements.txt`。独立插件回归可使用 `adapters --regression-probes` 后运行 `tests/integration/qmt_cpp_adapters/plugin_rpc.py`。
 
 Linux x64 用下面的命令在同一个原版 CTA 进程核对 Parser、Trader 和 Python 历史加载器。替身模拟首次持仓查询失败，验收重试就绪、混合合约表下的 ETF 订阅和日线读取。
 
@@ -201,13 +217,13 @@ python -B tests/integration/qmt_cpp_adapters/wtpy_cta_trader.py --library "$runt
 
 ### 从观衡运行策略
 
-从页面启动 CTA、HFT 或八 ETF 回测时，默认使用启动观衡的 Python。如果该环境已经安装可用的 wtpy，直接启动观衡就能共用这个解释器，策略脚本无需配置路径。
+快速部署已指定 wtpy 解释器。若手动部署且未指定，页面回测默认使用启动观衡的 Python。如果该环境已经安装可用的 wtpy，直接启动观衡就能共用这个解释器，策略脚本无需配置路径。
 
 如果观衡和 wtpy 使用不同的 Python，在 `--config` 指定的同一文件中填入装有 wtpy 的解释器绝对路径。按工程根目录的示例启动时，修改 `build/guanheng/guanheng.local.json`。所有页面回测共用这一项。
 
 ```json
 {
-  "backtest_python": "D:/venvs/wtpy/Scripts/python.exe"
+  "backtest_python": "D:/wondertrader/build/wtpy/Scripts/python.exe"
 }
 ```
 

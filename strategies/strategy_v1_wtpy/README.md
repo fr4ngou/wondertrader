@@ -4,7 +4,7 @@
 
 ## 按日期运行
 
-使用安装了官方 `wtpy==0.9.9.3` 的 Windows 或 Linux x64 环境。在 Python 3.10 环境中使用 `numpy<2`，Windows 还需要 `tzdata`。先按[部署手册](../../docs/qmt-setup.md)安装 Proxy 的 Python 依赖并生成协议桩。客户端配置使用当前配对已签发的 SDK 配置，证书文件的相对路径按配置文件所在目录解析。需要沪深两市的交易日历和八只 ETF 的日线读取权限。
+使用安装了官方 `wtpy==0.9.9.3` 的 Windows 或 Linux x64 环境。使用 Python 3.12。Windows 执行 `scripts/setup.cmd` 后可直接使用 `build/wtpy/Scripts/python.exe` 和 `build/qmt-stubs`。Linux 请按[部署手册](../../docs/qmt-setup.md)安装 Proxy 的 Python 依赖并生成协议桩。客户端配置使用当前配对已签发的 SDK 配置，证书文件的相对路径按配置文件所在目录解析。需要沪深两市的交易日历和八只 ETF 的日线读取权限。
 
 在仓库根目录运行，例如在 Windows PowerShell 中：
 

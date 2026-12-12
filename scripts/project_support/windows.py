@@ -1,0 +1,190 @@
+"""Windows 工程入口。所有路径都相对工程定位，服务各自使用独立的 3.12 环境。"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory, mkdtemp
+from urllib.request import urlopen
+import venv
+from zipfile import ZipFile
+
+
+SUPPORT = Path(__file__).resolve().parent
+ROOT = SUPPORT.parents[1]
+BUILD = ROOT / 'build'
+TOOLS = BUILD / 'deploy-tools'
+APP = ROOT / 'apps/guanheng'
+WEB = BUILD / 'guanheng'
+CONFIG = WEB / 'guanheng.local.json'
+MONITOR = BUILD / 'wt-monitor'
+MANAGER = BUILD / 'qmt-proxy-manager/QmtProxyManager-win-x64/launch.py'
+WT = BUILD / 'wtpy/Scripts/python.exe'
+GH = WEB / '.venv/Scripts/python.exe'
+NODE = 'node-v22.19.0-win-x64'
+NODE_SHA256 = 'ea3fad0e67a991d8477d8c01344b56e69c676ccb733f065b22436994b1253f86'
+
+
+def run(*args, cwd=ROOT, **kwargs):
+    subprocess.run(args, cwd=cwd, check=True, **kwargs)
+
+
+def npm(*args):
+    """没有合适的 Node 时只在 build 里安装，避免修改机器的 PATH。"""
+    directory = TOOLS / NODE
+    node = shutil.which('node.exe')
+    if not directory.exists() and node and Path(node).with_name('npm.cmd').is_file():
+        version = subprocess.check_output([node, '-v'], text=True).strip().lstrip('v')
+        if tuple(map(int, version.split('.')[:2])) >= (22, 19):
+            directory = Path(node).parent
+    if not directory.exists():
+        print('Downloading Node.js ...', flush=True)
+        with TemporaryDirectory(dir=TOOLS) as tmp:
+            archive = Path(tmp) / 'node.zip'
+            with urlopen(f'https://nodejs.org/dist/v22.19.0/{NODE}.zip', timeout=90) as src:
+                with archive.open('wb') as out:
+                    shutil.copyfileobj(src, out)
+            with archive.open('rb') as stream:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() != NODE_SHA256:
+                    raise ValueError('Node.js 下载文件校验失败')
+            with ZipFile(archive) as package:
+                package.extractall(tmp)
+            (Path(tmp) / NODE).rename(directory)
+    env = dict(os.environ, PATH=str(directory) + os.pathsep + os.environ['PATH'])
+    run(directory / 'npm.cmd', *args, cwd=APP / 'console', env=env)
+
+
+def configure():
+    for directory in (WEB / 'watchlist', MONITOR, BUILD / 'backtests'):
+        directory.mkdir(parents=True, exist_ok=True)
+    if CONFIG.exists():
+        print('Keeping', CONFIG, flush=True)
+        return
+    settings = dict(backtest_python=str(WT), online_python=str(WT),
+                    strategy_root=str(ROOT / 'strategies'), backtest_archive_root=str(BUILD / 'backtests'),
+                    qmt_client_stubs=str(BUILD / 'qmt-stubs'), watchlist_root=str(WEB / 'watchlist'))
+    with CONFIG.open('x', encoding='utf-8') as stream:
+        json.dump(settings, stream, ensure_ascii=False, indent=2)
+
+
+def setup():
+    TOOLS.mkdir(parents=True, exist_ok=True)
+    uv = TOOLS / 'uv/Scripts/uv.exe'
+    if not uv.is_file():
+        venv.EnvBuilder(with_pip=True).create(TOOLS / 'uv')
+        run(uv.with_name('python.exe'), '-I', '-m', 'pip', 'install', '--only-binary=:all:', 'uv==0.11.8')
+    if not WT.exists():
+        run(uv, 'venv', '--python', sys.executable, WT.parents[1])
+    run(WT, '-I', '-c', 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) and '
+        'sys.maxsize > 2**32 else "Expected Python 3.12 x64. Rename build/wtpy and run setup.cmd again.")')
+    run(uv, 'pip', 'install', '--python', WT, '--only-binary', ':all:',
+        '--overrides', SUPPORT / 'wtpy-overrides.txt', '-r', SUPPORT / 'wtpy-requirements.txt')
+    run(WT, '-I', '-B', '-c', 'from wtpy import WtEngine, WtBtEngine; from wtpy.monitor import WtMonSvr; '
+        'import pandas, numpy; print("wtpy OK, pandas", pandas.__version__, "numpy", numpy.__version__)')
+    run(WT, '-I', '-B', ROOT / 'src/QmtAdapters/proxy/generate.py', '--output', BUILD / 'qmt-stubs')
+    run(uv, 'sync', '--project', APP, '--python', sys.executable, '--locked', '--no-dev',
+        '--extra', 'qmt-market', '--extra', 'observation-collection',
+        env=dict(os.environ, UV_PROJECT_ENVIRONMENT=str(WEB / '.venv')))
+    npm('ci', '--no-audit', '--no-fund')
+    configure()
+    print('Setup complete. Next: scripts\\build.cmd')
+
+
+def publish_console():
+    # 只替换构建好的静态资源。Windows 如有文件被占用，保留旧版供恢复。
+    tmp = Path(mkdtemp(dir=WEB, prefix='.web-'))
+    stage, previous, dist = tmp / 'dist', tmp / 'previous', WEB / 'dist'
+    published = False
+    try:
+        shutil.copytree(APP / 'console/dist', stage)
+        if not (stage / 'index.html').is_file():
+            raise ValueError('前端构建缺少 index.html')
+        if dist.exists():
+            dist.rename(previous)
+        try:
+            stage.rename(dist)
+            published = True
+        except OSError:
+            if previous.exists():
+                previous.rename(dist)
+            raise
+    finally:
+        if published or not previous.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def build(target):
+    script = ROOT / 'scripts/qmt_build.py'
+    if target in ('all', 'qmt-proxy'):
+        run(sys.executable, '-B', script, 'qmt-proxy', '--no-zip')
+        run(sys.executable, '-I', '-B', MANAGER, '--check')
+    if target in ('all', 'guanheng'):
+        if not GH.is_file():
+            raise ValueError('请先运行 scripts/setup.cmd')
+        npm('run', 'build')
+        publish_console()
+    if target in ('all', 'adapters'):
+        run(sys.executable, '-B', script, 'adapters', '--collection')
+    print('Build complete:', target)
+
+
+def check():
+    """只运行离线样本和本机 mock，不读取在线策略部署文件。"""
+    run(sys.executable, '-I', '-B', MANAGER, '--check')
+    run(GH, '-I', '-B', '-c', 'from guanheng_app.settings import ConsoleSettings; '
+        'import sys; ConsoleSettings.load(sys.argv[1])', CONFIG)
+    with TemporaryDirectory(dir=BUILD) as tmp:
+        env = dict(os.environ, GUANHENG_BACKTEST_ARCHIVE_ROOT=tmp)
+        env.pop('GUANHENG_BACKTEST_JOB_RECEIPT', None)
+        for demo in ('cta', 'hft'):
+            run(WT, '-B', ROOT / f'strategies/wtpy_demos/{demo}/runBT.py', env=env)
+    libs = BUILD / 'qmt-adapters/runtime'
+    run(WT, '-B', ROOT / 'tests/integration/qmt_cpp_adapters/wtpy_cta_trader.py',
+        '--library', libs / 'TraderQmtProxy.dll', '--parser-library', libs / 'ParserQmtProxy.dll',
+        '--sdk-library', libs / 'QmtProxySdk.dll')
+    print('PASS: Manager, Guanheng config, CTA/HFT backtests, mock Parser/Trader/history')
+
+
+def main():
+    if (sys.platform != 'win32' or sys.implementation.name != 'cpython'
+            or sys.version_info[:2] != (3, 12) or sys.maxsize <= 2**32
+            or platform.machine().lower() not in ('amd64', 'x86_64')):
+        sys.exit('Windows CPython 3.12 x64 required. Set QMT_MANAGER_PYTHON to its python.exe.')
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('setup')
+    commands.add_parser('build').add_argument('target', nargs='?', default='all',
+        choices=['all', 'guanheng', 'qmt-proxy', 'adapters', 'check'])
+    commands.add_parser('start-qmt-proxy').add_argument('--check', action='store_true')
+    commands.add_parser('start-guanheng').add_argument('--port', type=int, default=18120)
+    commands.add_parser('start-wt-monitor').add_argument('--port', type=int, default=8080)
+    args = parser.parse_args()
+    print('Python', platform.python_version(), sys.executable, flush=True)
+    if args.command == 'setup':
+        setup()
+    elif args.command == 'build':
+        check() if args.target == 'check' else build(args.target)
+    elif args.command == 'start-qmt-proxy':
+        run(sys.executable, '-I', '-B', MANAGER, *(['--check'] if args.check else []))
+    elif args.command == 'start-guanheng':
+        run(GH, '-I', '-B', '-m', 'guanheng_app', '--config', CONFIG, '--static-directory', WEB / 'dist',
+            '--port', str(args.port), cwd=WEB)
+    else:
+        run(WT, '-I', '-B', '-c', 'import sys; from wtpy.monitor import WtMonSvr; '
+            'WtMonSvr(deploy_dir=sys.argv[1]).run(host="127.0.0.1", port=int(sys.argv[2]))',
+            str(ROOT / 'strategies'), str(args.port), cwd=MONITOR)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))
+    except KeyboardInterrupt:
+        sys.exit(130)

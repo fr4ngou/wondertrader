@@ -2,7 +2,7 @@
 
 每个目录里，`run.py` 用原版 `WtEngine` 启动在线引擎，`runBT.py` 用原版 `WtBtEngine` 回放历史。两个入口调用同一个 `strategy.py:create_strategy()`，HFT 的在线标的和离线回放标的分别在清单中指定。
 
-在支持官方 wheel 的 Windows x64 或 Linux x64 环境安装 wtpy。新环境可使用独立的 Python 3.10 环境运行 `python -m pip install "numpy<2" wtpy==0.9.9.3`。该版本的 pandas 1.3.5 与 NumPy 1.x 的二进制接口配套。以下命令从工程根目录执行，每个入口单独运行。
+从工程根目录执行 `scripts/setup.cmd`，下表中的 `python` 使用 `build/wtpy/Scripts/python.exe`。Windows 和 Linux x64 均使用 Python 3.12，依赖见[部署手册](../../docs/qmt-setup.md)。以下命令从工程根目录执行，每个入口单独运行。
 
 | 示例 | 在线引擎（QMT Proxy） | 离线回测 |
 | --- | --- | --- |
