@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, mkdtemp
+from urllib.parse import urlsplit
 from urllib.request import urlopen
 import venv
 from zipfile import ZipFile
@@ -71,24 +72,49 @@ def configure():
         json.dump(settings, stream, ensure_ascii=False, indent=2)
 
 
+def pip_environment():
+    """uv 不读 pip.ini。保留显式 uv 配置，否则沿用 pip 的 HTTPS 源。"""
+    env = os.environ.copy()
+    if env.get('UV_DEFAULT_INDEX') or env.get('UV_INDEX_URL'):
+        return env
+    index = env.get('PIP_INDEX_URL') or subprocess.run(
+        [sys.executable, '-I', '-m', 'pip', 'config', 'get', 'global.index-url'],
+        capture_output=True, text=True).stdout.strip()
+    parsed = urlsplit(index)
+    if parsed.scheme == 'https' and parsed.hostname and not (parsed.username or parsed.password or parsed.query):
+        env['UV_DEFAULT_INDEX'] = index
+        print('Python package index:', parsed.hostname, flush=True)
+    return env
+
+
+def prepare_python(uv, python):
+    if not python.exists():
+        run(uv, 'venv', '--python', sys.executable, python.parents[1])
+    run(python, '-I', '-c', 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) and '
+        'sys.maxsize > 2**32 else "Expected Python 3.12 x64. Rename the old environment: " + sys.prefix)')
+
+
 def setup():
     TOOLS.mkdir(parents=True, exist_ok=True)
     uv = TOOLS / 'uv/Scripts/uv.exe'
     if not uv.is_file():
         venv.EnvBuilder(with_pip=True).create(TOOLS / 'uv')
         run(uv.with_name('python.exe'), '-I', '-m', 'pip', 'install', '--only-binary=:all:', 'uv==0.11.8')
-    if not WT.exists():
-        run(uv, 'venv', '--python', sys.executable, WT.parents[1])
-    run(WT, '-I', '-c', 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) and '
-        'sys.maxsize > 2**32 else "Expected Python 3.12 x64. Rename build/wtpy and run setup.cmd again.")')
+    env = pip_environment()
+    prepare_python(uv, WT)
     run(uv, 'pip', 'install', '--python', WT, '--only-binary', ':all:',
-        '--overrides', SUPPORT / 'wtpy-overrides.txt', '-r', SUPPORT / 'wtpy-requirements.txt')
+        '--overrides', SUPPORT / 'wtpy-overrides.txt', '-r', SUPPORT / 'wtpy-requirements.txt', env=env)
     run(WT, '-I', '-B', '-c', 'from wtpy import WtEngine, WtBtEngine; from wtpy.monitor import WtMonSvr; '
         'import pandas, numpy; print("wtpy OK, pandas", pandas.__version__, "numpy", numpy.__version__)')
     run(WT, '-I', '-B', ROOT / 'src/QmtAdapters/proxy/generate.py', '--output', BUILD / 'qmt-stubs')
-    run(uv, 'sync', '--project', APP, '--python', sys.executable, '--locked', '--no-dev',
-        '--extra', 'qmt-market', '--extra', 'observation-collection',
-        env=dict(os.environ, UV_PROJECT_ENVIRONMENT=str(WEB / '.venv')))
+    prepare_python(uv, GH)
+    # uv sync 会直接使用锁中的下载地址。导出固定版本和哈希后可从镜像获取相同制品。
+    with TemporaryDirectory(dir=TOOLS) as tmp:
+        requirements = Path(tmp) / 'requirements.txt'
+        lock_env = {k: v for k, v in env.items() if k not in ('UV_DEFAULT_INDEX', 'UV_INDEX_URL')}
+        run(uv, 'export', '--locked', '--python', sys.executable, '--no-dev', '--extra', 'qmt-market',
+            '--extra', 'observation-collection', '--quiet', '--output-file', requirements, cwd=APP, env=lock_env)
+        run(uv, 'pip', 'sync', '--python', GH, requirements, cwd=APP, env=env)
     npm('ci', '--no-audit', '--no-fund')
     configure()
     print('Setup complete. Next: scripts\\build.cmd')

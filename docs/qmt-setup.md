@@ -12,7 +12,7 @@
 .\scripts\build.cmd check
 ```
 
-- `setup.cmd` 自动找 Python 3.12，安装工程专用 uv、wtpy、观衡与前端依赖，生成协议桩和首次运行配置。没有 Node.js 22.19 或更新版本时，会从官网获取已固定校验值的 Windows x64 版。工具放在 `build/deploy-tools`，不用切换系统默认 Python，也不用提前安装 py 或 uv。
+- `setup.cmd` 自动找 Python 3.12，安装工程专用 uv、wtpy、观衡与前端依赖，生成协议桩和首次运行配置。没有 Node.js 22.19 或更新版本时，会从官网获取已固定校验值的 Windows x64 版。工具放在 `build/deploy-tools`，不用切换系统默认 Python，也不用提前安装 py 或 uv。wtpy 和观衡安装时优先使用显式设置的 uv 源，其次沿用 pip 的公开 HTTPS 源（如阿里云）。观衡仍核对锁文件中的版本和哈希。QMT Proxy 发行包继续独立校验并使用锁定的 wheel。
 - `build.cmd` 生成 QMT Proxy 运行目录并自检、发布观衡前端、编译行情与交易插件、SDK、QuoteFactory 和 Writer。单独更新可用 `build.cmd qmt-proxy`、`build.cmd guanheng`、`build.cmd adapters`。更新前先关闭相应程序。拉取代码后如果依赖或协议有变动，先重跑 setup。
 - `build.cmd check` 可选。检查管理器、观衡配置、两个样本回测和原生插件 mock。无需登录 QMT，不连接柜台，不启动在线策略。样本结果用临时目录。
 

@@ -1,6 +1,7 @@
 """在临时工程内验证安装和更新，不连接 QMT。"""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -30,6 +31,15 @@ class WindowsCommandsTest(unittest.TestCase):
         win.CONFIG.write_bytes(b'{"qmt_market_pair_dir":"D:/private"}')
         win.configure()
         self.assertEqual(win.CONFIG.read_bytes(), b'{"qmt_market_pair_dir":"D:/private"}')
+
+    def test_installer_reads_pip_mirror_without_changing_explicit_uv_index(self):
+        index = 'https://mirrors.aliyun.com/pypi/simple/'
+        with patch.dict(os.environ, {}, clear=True), patch.object(self.commands.subprocess, 'run') as pip:
+            pip.return_value.stdout = index + '\n'
+            self.assertEqual(self.commands.pip_environment()['UV_DEFAULT_INDEX'], index)
+            self.assertNotIn('UV_DEFAULT_INDEX', os.environ)
+            os.environ['UV_DEFAULT_INDEX'] = 'https://pypi.org/simple/'
+            self.assertEqual(self.commands.pip_environment(), dict(os.environ))
 
     def test_full_build_includes_collection_and_preserves_last_good_web_on_failure(self):
         win = self.commands
