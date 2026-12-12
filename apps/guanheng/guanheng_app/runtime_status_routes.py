@@ -74,6 +74,11 @@ def router(settings, client_factory=None, native_monitor=None):
         if native_monitor:
             sources['native_wt_monitor'] = source(
                 lambda _: native_monitor.read(deadline), dict(state='unavailable'))
+        control = getattr(request.app.state, 'strategy_control', None)
+        if control is not None:
+            sources['current_run'] = source(
+                lambda _: control.current_run(deadline),
+                dict(state='unknown', group_id=None, run_id=None, observed_at=None))
 
         def market_status(remaining):
             if not settings.uses_qmt_market:

@@ -12,10 +12,20 @@
   "backtest": {
     "entry": "runBT.py",
     "start": "2019-01-02",
-    "end": "2019-01-08"
+    "end": "2019-01-08",
+    "market_data": {
+      "mode": "sample_csv",
+      "allow_sample_data": true
+    }
   },
   "online": {
-    "entry": "run.py"
+    "entry": "run.py",
+    "market_data": {
+      "mode": "qmt_proxy",
+      "adjustment": "none",
+      "allow_sample_data": false,
+      "require_complete": true
+    }
   },
   "parameters": {
     "period": {

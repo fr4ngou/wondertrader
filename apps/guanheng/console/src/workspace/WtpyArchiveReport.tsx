@@ -7,6 +7,7 @@ import type { Visuals } from './backtestVisualApi'
 import BacktestVisualChart from './BacktestVisualChart'
 import { WtpyDatasets, WtpyRunContext } from './WtpyRunDetails'
 import { fetchWtpyArchive, TRADE_PAGE_SIZE, originLabels, type NativeReport } from './wtpyArchiveApi'
+import type { ResearchParameters } from './workspaceAccess'
 
 function chartData(report?: NativeReport) {
   if (!report) return undefined
@@ -26,10 +27,13 @@ function chartData(report?: NativeReport) {
 }
 
 /** 原生交易行保持 CSV 顺序和十进制原文；资金图与明细共享同一份收据。 */
-export default function WtpyArchiveReport({ entry, mainSelector, comparison }: {
+export default function WtpyArchiveReport({ entry, mainSelector, comparison, researchStrategy, onReplay, onOnline }: {
   /** 完成归档条目。 */ entry: ArchiveEntry
   /** 同策略、同版本用户选择的对比报告。 */ comparison?: ArchiveEntry
   /** 归档页的主报告选择器。 */ mainSelector: ReactNode
+  researchStrategy?: string
+  onReplay?: (input: ResearchParameters) => void
+  onOnline?: (input: ResearchParameters) => void
 }) {
   const [offset, setOffset] = useState(0)
   const [date, setDate] = useState<number>()
@@ -49,12 +53,22 @@ export default function WtpyArchiveReport({ entry, mainSelector, comparison }: {
   const dayIndex = report?.funds.findIndex(row => Number(row.date) === date) ?? -1
   const selectedIndex = dayIndex >= 0 ? dayIndex : (report?.funds.length ?? 0) - 1
   const day = report?.funds[selectedIndex]
+  const research = report && researchStrategy ? {
+    strategy: researchStrategy, report: entry.run_id,
+    start: reportDate(Math.floor(entry.configuration.start / 10000)),
+    end: reportDate(Math.floor(entry.configuration.end / 10000)),
+    values: report.schema === 'guanheng.wtpy-backtest-view.v2' ? report.provenance.parameters : {},
+  } : undefined
   return <section className="bt-analysis" aria-label="wtpy 研究回测">
     <header className="bt-report-toolbar"><h1>wtpy 回测分析</h1>{mainSelector}</header>
     {first.isPending ? <p role="status">正在读取原生回测结果…</p> : null}
     {first.isError ? <p role="alert">原生资金与成交读取失败。<button onClick={() => void first.refetch()}>重新读取报告</button></p> : null}
     {report && chart && day ? <>
       <div className="bt-report-meta">{report.schema === 'guanheng.wtpy-backtest-view.v2' ? report.display_name : report.strategy.id} · {report.strategy.version} · 行情来源：{report.schema === 'guanheng.wtpy-backtest-view.v2' ? originLabels[report.provenance.kind] : '未记录'}</div>
+      {research && (onReplay || onOnline) ? <div className="run-actions">
+        {onReplay ? <button type="button" onClick={() => onReplay(research)}>按本次参数再跑</button> : null}
+        {onOnline ? <button type="button" onClick={() => onOnline(research)}>带入在线预览</button> : null}
+      </div> : null}
       {report.strategy.id === 'dual_thrust_etf' && <p className="bt-muted">随附的 Dual Thrust 样本使用演示价格和 10,000 倍合约乘数。下方盈亏按 WT 原始结果显示，与仿真账户资金无关。</p>}
       {comparison && right.isPending && <p role="status">正在读取对比报告…</p>}
       {comparison && right.isError && <p role="alert">对比报告读取失败。<button onClick={() => void right.refetch()}>重新读取对比报告</button></p>}

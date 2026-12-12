@@ -8,6 +8,7 @@ import re
 from guanheng_market_client.runtime_status import _open_status_file
 from . import wtpy_archive as archive
 from .backtest_performance import _fraction, _money, preview_navs
+from .job_publication import visible
 
 
 # 早期运行编号只记录到秒，新运行还包含六位微秒。
@@ -47,7 +48,7 @@ def locations(root, check):
         if output.is_dir() and output.resolve() == output:
             yield from _directories(output)
 
-    if (root/'.wtpy-running').exists():
+    if not visible(root, root):
         return
     if RUN_NAME.fullmatch(root.name) and (root/'funds.csv').is_file():
         yield root
@@ -55,7 +56,7 @@ def locations(root, check):
     yield from native_dirs(root)
     for path in _directories(root):
         check()
-        if path.name == 'outputs_bt' or (path/'.wtpy-running').exists() or (path/archive.MARKER).exists() or (path/'completed-archive.json').exists():
+        if path.name == 'outputs_bt' or not visible(root, path) or (path/archive.MARKER).exists() or (path/'completed-archive.json').exists():
             continue
         # 平铺的 UUID 子目录属于原有收据归档，缺收据时保留未发布语义。
         if root.name != 'outputs_bt' and re.fullmatch(r'[a-f0-9]{32}', path.name):
@@ -72,7 +73,7 @@ def locations(root, check):
         if not (path/'outputs_bt').is_dir():
             for run in _directories(path):
                 check()
-                if (run/'.wtpy-running').exists():
+                if not visible(root, run):
                     continue
                 if RUN_NAME.fullmatch(run.name) and (run/'funds.csv').is_file():
                     yield run

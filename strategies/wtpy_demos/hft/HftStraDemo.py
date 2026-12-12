@@ -19,6 +19,7 @@ class HftStraDemo(BaseHftStrategy):
         BaseHftStrategy.__init__(self, name)
 
         '''交易参数'''
+        self.heartbeat = None
         self.__code__ = code            #交易合约
         self.__expsecs__ = expsecs      #订单超时秒数
         self.__offset__ = offset        #指令价格偏移
@@ -45,6 +46,8 @@ class HftStraDemo(BaseHftStrategy):
         context.stra_sub_ticks(self.__code__)
 
         self.__ctx__ = context
+        if self.heartbeat:
+            self.heartbeat.update(initialization='ready')
 
     def check_orders(self):
         #如果未完成订单不为空
@@ -62,6 +65,8 @@ class HftStraDemo(BaseHftStrategy):
         if self.__code__ != stdCode:
             return
 
+        if self.heartbeat:
+            self.heartbeat.market()
         #如果有未完成订单，则进入订单管理逻辑
         if len(self.__orders__.keys()) != 0:
             self.check_orders()
@@ -98,6 +103,8 @@ class HftStraDemo(BaseHftStrategy):
             signal = -1
             context.stra_log_text("出现反向信号")
 
+        if self.heartbeat:
+            self.heartbeat.decision()
         if self.__stock_lot__ and context.stra_get_undone(self.__code__) != 0:
             return
         if signal != 0:
@@ -155,9 +162,13 @@ class HftStraDemo(BaseHftStrategy):
             self.__cancel_cnt__ += len(ids)
             context.stra_log_text("cancelcnt -> %d" % (self.__cancel_cnt__))
         self.__channel_ready__ = True
+        if self.heartbeat:
+            self.heartbeat.update(trade_channel='ready')
 
     def on_channel_lost(self, context:HftContext):
         context.stra_log_text("交易通道连接丢失")
+        if self.heartbeat:
+            self.heartbeat.update(trade_channel='lost')
         self.__channel_ready__ = False
 
     def on_entrust(self, context:HftContext, localid:int, stdCode:str, bSucc:bool, msg:str, userTag:str):

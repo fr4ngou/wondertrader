@@ -132,6 +132,11 @@ class ProxyAccountSource(AccountModel):
 
 
 class AccountGroupV3(AccountGroup):
+    scope_id: str | None = None
+    trading_day: str | None = None
+    observed_at: str | None = None
+    valid_for_ms: int | None = None
+    freshness: Literal['fresh', 'stale', 'unavailable'] | None = None
     # 已核实的批次来源，未配置时可为空。
     source: NativeAccountSource | ProxyAccountSource | None = None
     received_at: str | None = None

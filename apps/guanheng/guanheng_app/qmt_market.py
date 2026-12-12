@@ -59,6 +59,8 @@ def protocol_directory(pair, stubs):
 
 
 def market_metadata(directory, stubs, capabilities):
+    if stubs and not capabilities:
+        return Path(stubs).resolve(strict=True), None
     if capabilities:
         if not stubs:
             raise ValueError('QMT market requires both client stubs and capabilities')
@@ -88,13 +90,11 @@ class QmtMarket:
         from qmt.proxy.v1 import history_pb2, history_pb2_grpc, market_pb2, market_pb2_grpc
         from qmt.proxy.v1 import reference_pb2, reference_pb2_grpc
 
-        operations = profile['operations']
-        self.history_supported = 'QueryBars' in operations and 'GetTradingDays' in operations
-        self.snapshot_supported = 'GetSnapshot' in operations
-        self.coverage = {market: tuple(map(date_number, profile['calendar_coverage'][market]))
-                         for market in ('SH', 'SZ')}
-        if any(first > last for first, last in self.coverage.values()):
-            raise ValueError('invalid QMT calendar window')
+        self.dynamic = profile is None
+        self.history_supported = self.snapshot_supported = False
+        self.coverage = {}
+        if profile is not None:
+            self._set_profile(profile['operations'], profile['calendar_coverage'])
         config_path = Path(client_config).resolve(strict=True)
         config = json.loads(config_path.read_bytes())
         timeout_ms = config['timeout_ms']
@@ -110,6 +110,30 @@ class QmtMarket:
         self.history = history_pb2_grpc.HistoryServiceStub(self.channel)
         self.market = market_pb2_grpc.MarketDataServiceStub(self.channel)
         self.reference = reference_pb2_grpc.ReferenceDataServiceStub(self.channel)
+
+    def _set_profile(self, operations, bounds):
+        coverage = {k: tuple(map(date_number, v)) for k, v in bounds.items() if k in ('SH', 'SZ')}
+        if any(first > last for first, last in coverage.values()):
+            raise ValueError('invalid QMT calendar window')
+        self.coverage = coverage
+        self.history_supported = 'QueryBars' in operations and 'GetTradingDays' in operations
+        self.snapshot_supported = 'GetSnapshot' in operations
+
+    def runtime(self, deadline):
+        from time import time_ns
+        before_ms = time_ns() // 1_000_000
+        info = self.reference.GetRuntimeInfo(self.reference_pb.RuntimeInfoRequest(),
+                                             timeout=min(1.5, self.remaining(deadline)))
+        if info.api_version != 2 or info.role != 'business' or not info.process_generation:
+            raise ValueError('需要业务 QMT Proxy v2')
+        if not before_ms - 2000 <= info.server_time_ms <= time_ns() // 1_000_000 + 2000:
+            raise ValueError('Proxy 时钟偏差超过 2 秒，请先同步时间')
+        if info.HasField('account') and info.account.writes_enabled:
+            raise ValueError('观衡 Web 只接受只读连接')
+        if self.dynamic:
+            self._set_profile(info.operations, {k: (v.first_day, v.last_day)
+                                               for k, v in info.calendar_coverage.items()})
+        return info
 
     def close(self):
         self.channel.close()
@@ -132,8 +156,10 @@ class QmtMarket:
         probe = self.grpc.channel_ready_future(self.channel)
         try:
             probe.result(timeout=self.remaining(deadline))
+            if self.dynamic:
+                self.runtime(deadline)
             reachable = True
-        except (self.grpc.FutureTimeoutError, TimeoutError):
+        except (self.grpc.FutureTimeoutError, self.grpc.RpcError, ValueError, TimeoutError):
             pass
         finally:
             probe.cancel()
@@ -148,6 +174,11 @@ class QmtMarket:
                       data_available=False, missing_reason='QMT 暂无此证券的行情快照')
         if symbol.endswith('.BJ'):
             return dict(result, missing_reason='当前 QMT Proxy 行情支持沪深证券')
+        if getattr(self, 'dynamic', False):
+            try:
+                self.runtime(deadline)
+            except (self.grpc.RpcError, ValueError, TimeoutError) as error:
+                return dict(result, missing_reason=self.error(error))
         if not self.snapshot_supported:
             return dict(result, missing_reason='当前 QMT 配对未启用报价快照')
         try:
@@ -208,7 +239,12 @@ class QmtMarket:
               trading_days=None):
         if symbol.endswith('.BJ'):
             return empty_chart(symbol, period, '当前 QMT Proxy 历史支持沪深证券')
-        if not self.history_supported:
+        if getattr(self, 'dynamic', False):
+            try:
+                self.runtime(deadline)
+            except (self.grpc.RpcError, ValueError, TimeoutError) as error:
+                return empty_chart(symbol, period, self.error(error))
+        if not self.history_supported or symbol[-2:] not in self.coverage:
             return empty_chart(symbol, period, '当前 QMT 配对未启用历史 K 线读取')
         daily = period in DAILY
         source_period = '1d' if daily else period

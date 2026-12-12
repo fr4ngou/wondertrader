@@ -1,5 +1,6 @@
 """从原版 WtMonSvr 读取指定策略组，只公开运行状态和名称。"""
 from hashlib import sha256
+from http.client import HTTPException
 from http.cookiejar import CookieJar
 from tempfile import NamedTemporaryFile
 import json
@@ -17,8 +18,17 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-class SessionExpired(Exception):
+class SessionExpired(RuntimeError):
     pass
+
+
+class StartNotSent(RuntimeError):
+    pass
+
+
+def registration_snapshot(group_id, values):
+    payload = json.dumps(values, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+    return payload, sha256(group_id.encode() + b'/' + payload).hexdigest()
 
 
 class NativeWtMonitor:
@@ -33,8 +43,11 @@ class NativeWtMonitor:
             raise TimeoutError('WtMonSvr read deadline')
         req = Request(self.config['endpoint'].rstrip('/') + '/mgr/' + route,
                       data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
-        with self.opener.open(req, timeout=remaining) as response:
-            value = json.load(response)
+        try:
+            with self.opener.open(req, timeout=remaining) as response:
+                value = json.load(response)
+        except HTTPException as exc:
+            raise RuntimeError('WtMonSvr reply unavailable') from exc
         if value['result'] == -999:
             raise SessionExpired()
         if value['result'] != 0:
@@ -95,8 +108,8 @@ class NativeWtMonitor:
         return result
 
     @staticmethod
-    def _registered_settings(group, watch):
-        """只展示当前组登记的、内容摘要吻合的本次启动快照。"""
+    def _registered_snapshot(group, watch):
+        """Read the exact immutable snapshot named by the WatchDog registration."""
         match = re.fullmatch(r'(.+) --settings (\.guanheng-runs/([0-9a-f]{64})\.json)', watch.get('param', ''))
         if match is None or group.get('path') != watch.get('folder'):
             return None
@@ -110,9 +123,18 @@ class NativeWtMonitor:
             values = json.loads(payload)
             if values.get('entry') != match[1]:
                 return None
-            return {key: values[key] for key in ('strategy','entry','instruments','benchmarks','parameters')}
-        except (OSError, ValueError, KeyError):
+            settings = {key: values[key] for key in ('strategy', 'entry', 'instruments', 'benchmarks', 'parameters')}
+            return dict(settings=settings, digest=match[3], **{
+                key: values[key] for key in ('run_id', 'strategy_version', 'config_version', 'parameters_digest')
+                if key in values
+            })
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
+
+    @classmethod
+    def _registered_settings(cls, group, watch):
+        snapshot = cls._registered_snapshot(group, watch)
+        return snapshot['settings'] if snapshot else None
 
     @staticmethod
     def _trade(row):
@@ -156,10 +178,42 @@ class NativeWtMonitor:
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
+    def _registration(self, deadline):
+        group = self._group(deadline)
+        group_id = self.config['group_id']
+        if group is None:
+            # 原版 qrymon 对未登记组合返回 -1。还须排除同名独立调度。
+            schedules = self._post('qrymons', self.auth, deadline)['schedules']
+            if not isinstance(schedules, dict):
+                raise ValueError('Invalid WatchDog schedule list')
+            occupied = group_id in schedules
+            return dict(group_id=group_id, registered=occupied, running=None if occupied else False)
+        selectors = dict(self.auth, groupid=group_id)
+        watch = self._post('qrymon', selectors, deadline).get('config') or {}
+        snapshot = self._registered_snapshot(group, watch) if group.get('info') == 'guanheng.manifest.v1' else None
+        running = group.get('running')
+        return dict(group_id=group_id, registered=True,
+                    running=running if type(running) is bool and (running or watch) else None,
+                    snapshot=snapshot, pid=group.get('pid') or watch.get('pid'))
+
+    def registration(self, deadline):
+        if not self.lock.acquire(timeout=max(0, deadline-monotonic())):
+            raise TimeoutError('WtMonSvr registration deadline')
+        try:
+            self._connect(deadline)
+            try:
+                return self._registration(deadline)
+            except SessionExpired:
+                self._login(deadline)
+                return self._registration(deadline)
+        finally:
+            self.lock.release()
+
     def start_selected(self, deadline, expected_group, manifest, values, python):
         """在启停锁内完成绑定检查、快照持久化、登记与启动。"""
         if not self.lock.acquire(timeout=max(0, deadline - monotonic())):
-            raise TimeoutError()
+            raise StartNotSent('等待 WatchDog 启停锁超时')
+        dispatching = False
         try:
             self._connect(deadline)
             if self.config.get('allow_group_control') is not True or expected_group != self.config['group_id']:
@@ -167,11 +221,10 @@ class NativeWtMonitor:
             folder = str(manifest.folder.resolve())
             entry = manifest.entry.as_posix()
             # WatchDog 使用空格切分 param；目录和解释器由独立字段传送。
-            if any(ch.isspace() for ch in entry):
+            if any(ch.isspace() for ch in entry) or "'" in entry:
                 raise ValueError('在线入口的相对文件名不能包含空格')
             owner = 'guanheng.manifest.v1'
-            payload = json.dumps(values, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
-            digest = sha256(expected_group.encode() + b'/' + payload).hexdigest()
+            payload, digest = registration_snapshot(expected_group, values)
             relative = '.guanheng-runs/' + digest + '.json'
             argument = entry + ' --settings ' + relative
             name = manifest.data['name']
@@ -185,7 +238,11 @@ class NativeWtMonitor:
                 raise LookupError('组名已用于其他 WatchDog 登记')
             same = bool(watch and group and group['path'] == folder and watch.get('folder') == folder
                         and watch.get('path') == python and watch.get('param') == argument)
+            if group and type(group.get('running')) is not bool:
+                raise LookupError('WatchDog 当前进程状态无法核实')
             if group and group['running']:
+                if values.get('run_id'):
+                    raise LookupError('WatchDog 策略组已有运行，请核对当前运行')
                 if not same:
                     raise LookupError('请先停止当前策略组再更改策略或参数')
                 return dict(group_id=expected_group, requested_running=True)
@@ -206,11 +263,16 @@ class NativeWtMonitor:
             registered = self._post('qrymon', dict(self.auth, groupid=expected_group), deadline).get('config') or {}
             if (registered.get('path'), registered.get('folder'), registered.get('param')) != (python, folder, argument):
                 raise LookupError('WatchDog 登记与本次请求不一致')
+            dispatching = True
             self._post('startgrp', dict(self.auth, groupid=expected_group), deadline)
             return dict(group_id=expected_group, requested_running=True)
         except SessionExpired as exc:
             self.auth = None
-            raise RuntimeError('session expired') from exc
+            raise StartNotSent('WatchDog 登录已过期') from exc
+        except (OSError, ValueError, RuntimeError, LookupError, TypeError, AttributeError) as exc:
+            if dispatching:
+                raise
+            raise StartNotSent('WatchDog 登记未完成，未发出启动请求') from exc
         finally:
             self.lock.release()
 
@@ -220,7 +282,7 @@ class NativeWtMonitor:
         except (OSError, ValueError, AttributeError):
             return False
 
-    def control(self, deadline, expected_group, action):
+    def control(self, deadline, expected_group, action, *, expected_run=None):
         """串行校验当前绑定。只有读状态时可重试，启停请求只发送一次。"""
         if not self.lock.acquire(timeout=max(0, deadline-monotonic())):
             raise TimeoutError()
@@ -228,11 +290,19 @@ class NativeWtMonitor:
             self._connect(deadline)
             if self.config.get('allow_group_control') is not True or expected_group != self.config['group_id']:
                 raise PermissionError()
+            def current():
+                if expected_run is None:
+                    return self._running(self._group(deadline), deadline)
+                registration = self._registration(deadline)
+                if (registration.get('snapshot') or {}).get('run_id') != expected_run:
+                    raise LookupError('WatchDog 当前登记已切换到其他运行')
+                return registration.get('running')
+
             try:
-                before = self._running(self._group(deadline), deadline)
+                before = current()
             except SessionExpired:
                 self._login(deadline)
-                before = self._running(self._group(deadline), deadline)
+                before = current()
             if before is None:
                 raise LookupError()
             want = action == 'start'

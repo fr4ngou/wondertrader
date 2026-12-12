@@ -196,9 +196,9 @@ export default function MinuteWorkspace({ capability, capabilityPending = false,
       </div><button className="market-star" type="button" disabled={!symbol || !watchlist.canEdit || !present && watchlist.full}
         aria-pressed={present} onClick={() => void watchlist.toggle(symbol)}>
         <Star size={18} fill={present || isHeld ? 'currentColor' : 'none'} />{present ? '已加入自选' : isHeld ? watchlist.canEdit ? '收藏持仓标的' : '持仓已加入自选' : '加入自选'}</button></header>
-      <div className="market-price-strip"><div className={change === undefined ? '' : change >= 0 ? 'market-up' : 'market-down'}>
+      <div className="market-price-strip" aria-label={quote ? '行情快照' : '历史柱报价'}><div className={change === undefined ? '' : change >= 0 ? 'market-up' : 'market-down'}>
         <strong>{price(quote?.last_price ?? last?.close)}</strong><small>{quote
-          ? `${quote.stale || snapshot.isError ? '最近快照' : '最新价'} · ${absoluteChinaTime(quote.captured_at)}`
+          ? `${quote.stale || snapshot.isError ? '上次快照' : '行情快照'} · ${absoluteChinaTime(quote.captured_at)}`
           : change === undefined ? '收盘价' : `${change >= 0 ? '+' : ''}${change.toFixed(2)}% · ${period === '1d' ? '较上一交易日' : period === '1w' ? '较上周' : period === '1mo' ? '较上月' : '较上一分钟'}`}</small></div>
         <dl><div><dt>开盘</dt><dd>{price(quote ? quote.open : last?.open)}</dd></div><div><dt>最高</dt><dd>{price(quote ? quote.high : last?.high)}</dd></div>
           <div><dt>最低</dt><dd>{price(quote ? quote.low : last?.low)}</dd></div><div><dt>成交量</dt><dd>{(quote ? quote.volume : last?.volume)?.toLocaleString('zh-CN', { maximumFractionDigits: 0 }) ?? '—'}
@@ -245,7 +245,8 @@ export default function MinuteWorkspace({ capability, capabilityPending = false,
         {minuteWindow ? <span>所选交易日 {minuteWindow.first_day}{minuteWindow.last_day !== minuteWindow.first_day ? ` 至 ${minuteWindow.last_day}` : ''}</span> : null}
         {proxy && symbol && snapshot.data?.missing_reason ? <span>{snapshot.data.missing_reason}</span> : null}
         {proxy && symbol && snapshot.isError ? <span>QMT 报价暂时无法更新</span> : null}
-        {bundle?.native_source?.transport === 'qmt_proxy' ? <span>QMT Proxy · {bundle.native_source.coverage === 'Partial' ? '历史有缺口' : '不复权'}</span> : null}
+        {bundle?.native_source ? <span>{bundle.native_source.transport === 'qmt_proxy' ? 'QMT Proxy · ' : ''}不复权
+          {bundle.native_source.coverage === 'Partial' ? ' · 历史有缺口' : ''}</span> : null}
         {dealGroup && last ? <span>买卖点来自账户已发布成交</span> : null}
         {last && sourceCurrentDayNotice(bundle?.native_source) ? <span>{sourceCurrentDayNotice(bundle?.native_source)}</span> : null}</footer>
       {bundle ? <SourceHistoryStatus bundle={bundle} /> : null}

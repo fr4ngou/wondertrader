@@ -13,6 +13,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE.parent))
 from backtest_paths import backtest_run
+from market_data import market_config
 
 sys.path.insert(0, str(ROOT / 'src' / 'QmtAdapters'))
 
@@ -45,6 +46,7 @@ def replay_calendar(calendar, start, end):
 
 
 def run(start, end, source, calendar, *, capital='1000000', reserve='5', budget=.8, settings=None):
+    market_config(json.loads((HERE/'strategy.json').read_bytes()), 'backtest', settings)
     from wtpy import EngineType, WtBtEngine
     from history.bars import SHANGHAI, day_number
     from history.wtpy_loader import QmtHistoryLoader
@@ -77,7 +79,7 @@ def run(start, end, source, calendar, *, capital='1000000', reserve='5', budget=
             def load_final_his_bars(self, stdCode, period, feeder):
                 if stdCode.endswith('-'):
                     return self._load_series(stdCode, stdCode[:-1], period, feeder, adjustment='front_ratio')
-                return super().load_final_his_bars(stdCode, period, feeder)
+                return self._load_series(stdCode, stdCode, period, feeder, adjustment='none')
 
         until = datetime.combine(end+timedelta(days=1), time.min, SHANGHAI)
         loader = EtfLoader(source, datetime.combine(warmup, time.min, SHANGHAI), until,
@@ -110,7 +112,7 @@ def run(start, end, source, calendar, *, capital='1000000', reserve='5', budget=
         summary = strategy.summary()
         (output/'decisions.json').write_text(json.dumps(strategy.records, ensure_ascii=False, allow_nan=False), encoding='utf8')
         summary.update(start=config['replayer']['stime'], end=config['replayer']['etime'], source='qmt_proxy',
-                       porter_sha256=porter_hash, adjustment='front_ratio', history_start=day_number(warmup),
+                       porter_sha256=porter_hash, raw_adjustment='none', adjustment='front_ratio', history_start=day_number(warmup),
                        history_end=day_number(end), fees_sha256=sha256(fees_path.read_bytes()).hexdigest(),
                        parameters=dict(budget_fraction=budget, fee_reserve_cny=reserve))
         (output/'result.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf8')

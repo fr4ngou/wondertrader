@@ -199,7 +199,7 @@ def router(settings, securities=None, market_client_factory=None):
                 raise ValueError('invalid WT reading configuration')
             if strategy:operation=lambda config,cutoff:observe_strategy(config,cutoff,selected)
             elif settings.account_source == 'qmt_proxy':
-                if settings.qmt_account_pair_dir:
+                if not settings.qmt_account_snapshot_file:
                     if direct is None:
                         operation = lambda _config, _cutoff: project_account_view(
                             reason="QMT Proxy 账户连接不可用，请核对只读配对", runtime_state="unconfigured")

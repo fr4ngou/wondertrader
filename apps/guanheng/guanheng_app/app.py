@@ -1,6 +1,8 @@
 """观衡只读HTTP入口；WT运行生命周期独立，个人观察偏好由本应用拥有。"""
 import asyncio
 import mimetypes
+import os
+from . import manager_bridge, workspace_routes
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -121,12 +123,12 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
                 except (OSError, ImportError, KeyError, TypeError, ValueError, RuntimeError):
                     # 行情连接初始化失败时，策略状态和回测继续可用。
                     pass
-            if (configured.account_source == "qmt_proxy" and configured.qmt_account_pair_dir
+            if (configured.account_source == "qmt_proxy" and not configured.qmt_account_snapshot_file
                     and application.state.qmt_market is not None):
                 from .qmt_account_observation import QmtAccount
 
                 try:
-                    application.state.qmt_account = QmtAccount(application.state.qmt_market, configured.qmt_account_pair_dir)
+                    application.state.qmt_account = QmtAccount(application.state.qmt_market)
                 except (OSError, ImportError, KeyError, TypeError, ValueError):
                     # 账户配置错误时保留行情服务，账户接口单独报告不可用。
                     pass
@@ -176,7 +178,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
                  application.state.position_quotes, application.state.watchlist_owner)]
             # 原读池退出后才关闭观察租约，保留任何未回收worker的责任。
             if results[0]:
-                for owner in (application.state.qmt_market, application.state.live_strategy_performance):
+                for owner in (application.state.qmt_account, application.state.qmt_market, application.state.live_strategy_performance):
                     if owner is not None:
                         try:
                             owner.close()
@@ -195,7 +197,10 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
     application = FastAPI(title="观衡量化交易系统", lifespan=lifespan)
     application.add_exception_handler(WatchlistError,watchlist_error)
     application.include_router(watchlist_router())
-    application.include_router(run_control_router(configured, native_monitor))
+    application.include_router(workspace_routes.router(configured))
+    application.include_router(run_control_router(configured, native_monitor,
+        preflight=manager_bridge.preflight if os.environ.get("GUANHENG_MANAGER_URL") else None,
+        internal_authorize=manager_bridge.authorize_internal, runs_root=configured.runs_root))
     application.include_router(backtest_router(configured.backtest_archive_root))
     application.include_router(status_router(configured,market_client_factory,native_monitor))
     application.include_router(wt_runtime_router(configured))
@@ -220,6 +225,8 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
             raise HTTPException(422,"策略目录不接受额外参数")
         from .wt_runtime_observation import RuntimeObservationConfig
         from .wt_business_observation import observe_strategy
+        from .backtest_jobs import local_registrations
+        registered = local_registrations(configured)
         deadline=monotonic()+2
         future=None
         try:
@@ -233,7 +240,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
                 running = None if published['running'] is None else []
                 if published['running']:
                     running = [dict(row, status_label='策略组运行中') for row in rows]
-                catalog = strategy_catalog(rows, registered=configured.strategy_registrations, running=running)
+                catalog = strategy_catalog(rows, registered=registered, running=running)
             else:
                 configuration=RuntimeObservationConfig.from_settings(configured)
                 future=request.app.state.reader.submit(lambda _remaining:observe_strategy(configuration,deadline,include_activity=True),deadline)
@@ -241,12 +248,12 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
                 wrapped.add_done_callback(lambda done:None if done.cancelled()else done.exception())
                 published=await asyncio.wait_for(asyncio.shield(wrapped),max(0,deadline-monotonic()))
                 rows = published['strategies'] if 'strategies' in published else [published['strategy']]
-                catalog = strategy_catalog(rows, registered=configured.strategy_registrations, running=published.get('running'))
+                catalog = strategy_catalog(rows, registered=registered, running=published.get('running'))
         except Exception:
-            if not configured.strategy_registrations:
+            if not registered:
                 raise HTTPException(503, '策略目录本次读取失败，请重新读取') from None
             # WT读取失败时仍提供独立登记；运行状态由原接口核验。
-            catalog = strategy_catalog(registered=configured.strategy_registrations)
+            catalog = strategy_catalog(registered=registered)
         finally:
             if future is not None:
                 future.cancel()
@@ -278,9 +285,17 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
                    ["1m","1d","1w","1mo"] if configured.wondertrader_history_semantics == "source" else ["1m","5m"])
         business=bool(configured.wt_current_file) or all((configured.wt_status_file,configured.wt_control_id,configured.wt_instance_id))
         execution = business or native_monitor is not None
-        account = (bool(configured.qmt_account_pair_dir or configured.qmt_account_snapshot_file)
+        account = (bool(application.state.qmt_account or configured.qmt_account_snapshot_file)
                    if configured.account_source == "qmt_proxy" else business)
-        return {"read_only":True,"features":{
+        def ability(enabled, reason):
+            return dict(enabled=bool(enabled), reason=None if enabled else reason)
+        access = dict(
+            account=dict(ability(account, "尚未接入账户"), direct=application.state.qmt_account is not None),
+            watchlist=ability(application.state.watchlist_owner and application.state.watchlist_owner.capability().get('editable'), "自选不可编辑"),
+            backtest=ability(configured.backtest_archive_root and configured.strategy_root, "尚未配置回测"),
+            strategy=ability(native_monitor and native_monitor.control_enabled() and os.environ.get('GUANHENG_MANAGER_URL'),
+                             "需要观衡管理器与已授权的 WT 监控服务"))
+        return {"read_only":True,"permissions":access,"features":{
             "minute_chart":{"available":available,"periods":periods,"timeout_seconds":configured.wondertrader_market_timeout_seconds,
                             "reason":None if available else "QMT Proxy 行情配置不可用" if proxy else "尚未配置WT行情读取连接",
                             **source_settings},

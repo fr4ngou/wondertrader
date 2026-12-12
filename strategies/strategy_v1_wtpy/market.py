@@ -41,6 +41,8 @@ def build_daily_market(days, clock, read_pair, source_kind):
     versions = {}
     for symbol in SYMBOLS:
         raw_version, raw, front_version, front = read_pair(symbol, days, labels)
+        if (tuple(r.trading_day for r in raw) != labels or tuple(r.trading_day for r in front) != labels):
+            raise ValueError(f'{symbol} 原价或前复权日线缺少共同交易日')
         versions[symbol] = (raw_version, front_version)
         raw_sha = sha256(raw_version.encode()).hexdigest()
         front_sha = sha256(front_version.encode()).hexdigest()
@@ -51,7 +53,7 @@ def build_daily_market(days, clock, read_pair, source_kind):
         for day, original, adjusted in zip(days, raw, front):
             prices, adjusted_prices = _prices(original), _prices(adjusted)
             ratio = adjusted.close / original.close
-            if (not isfinite(ratio) or ratio <= 0 or not isfinite(original.amount) or original.amount < 0 or original.volume < 0
+            if (not isfinite(ratio) or ratio <= 0 or not isfinite(original.amount) or original.amount < 0 or not isfinite(original.volume) or original.volume < 0
                     or original.volume != adjusted.volume or original.amount != adjusted.amount
                     or not all(isclose(a, p * ratio, rel_tol=1e-10, abs_tol=1e-10)
                                for p, a in zip(prices, adjusted_prices))):

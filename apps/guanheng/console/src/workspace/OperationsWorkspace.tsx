@@ -1,7 +1,10 @@
 import { WorkspaceDock } from './WorkspaceDock'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { absoluteChinaTime } from '../components/RelativeTime'
-import { fetchOperations } from './operationsApi'
+import { useOperationsStatus } from './useOperationsStatus'
+import { runLabel } from './currentRun'
+import { isTradingDay, useWorkspaceAccess } from './workspaceAccess'
+import { fetchReadJson } from '../api'
 import { type ExecutionControl, type RuntimeIssue } from './wtRuntimeApi'
 import { fetchWtInstances, type WtInstance, type WtInstances } from './wtInstancesApi'
 import './operations.css'
@@ -12,6 +15,20 @@ const support = (value: boolean | null) => value === null ? '未知' : value ? '
 const queryLabels = { unconfigured: '未配置', responding: '本次可响应', unavailable: '不可用' }
 const healthLabels = { ready: '已就绪', degraded: '诊断降级', faulted: '不可用', unavailable: '读取失败' }
 const issueLabels = {first_reported: '首先报告的问题', also_reported: '同时报告的问题', unattributed: '问题说明'}
+type ArchiveStatus = {
+  enabled: boolean; status: 'disabled' | 'unknown' | 'complete' | 'partial'
+  trading_day: string | null; missing_count: number | null
+}
+
+async function readArchiveStatus(signal: AbortSignal) {
+  const result = await fetchReadJson<ArchiveStatus>('/v1/ui/archive/status', '归档覆盖', signal, 'status')
+  if (!result || typeof result.enabled !== 'boolean' || !['disabled', 'unknown', 'complete', 'partial'].includes(result.status)
+    || (result.trading_day !== null && !isTradingDay(result.trading_day))
+    || (result.missing_count !== null && (!Number.isSafeInteger(result.missing_count) || result.missing_count < 0))) {
+    throw new Error('归档覆盖暂无法核验')
+  }
+  return result
+}
 
 type InstancesReadView = {
   /** 当前轮只读DTO；失败行保持unavailable，不由缓存恢复为就绪。 */
@@ -49,23 +66,26 @@ export default function OperationsWorkspace() {
     return {current,successful}
   },
     retry:false,refetchInterval:15_000,refetchOnWindowFocus:false,refetchOnReconnect:false})
-  const operations = useQuery({queryKey:['independent-operations'],queryFn:({signal})=>fetchOperations(signal),
-    retry:false,refetchInterval:q => (q.state.data?.service_group || q.state.data?.native_wt_monitor) ? 15_000 : false,
-    refetchOnWindowFocus:false,refetchOnReconnect:false})
+  const operations = useOperationsStatus()
+  const { permissions } = useWorkspaceAccess()
+  const archive = useQuery({ queryKey: ['archive-status'], queryFn: ({ signal }) => readArchiveStatus(signal),
+    enabled: Boolean(permissions), retry: false, refetchInterval: 30_000 })
+  const archiveState = archive.isError ? 'unknown' : archive.data?.status
+  const currentRun = operations.isError ? undefined : operations.data?.current_run
   const data = runtime.data?.current; const query = operations.data?.query
   const native = operations.data?.native_wt_monitor
   const group = operations.data?.service_group
-  const fetching = runtime.isFetching || operations.isFetching
+  const fetching = runtime.isFetching || operations.isFetching || archive.isFetching
   return <section className="workspace-page operations-workspace">
     <header className="page-heading"><h1>系统状态</h1><button disabled={fetching}
-      onClick={() => void Promise.all([runtime.refetch(), operations.refetch()])}>{fetching ? '正在读取…' : '重新读取状态'}</button></header>
+      onClick={() => void Promise.all([runtime.refetch(), operations.refetch(), ...(permissions ? [archive.refetch()] : [])])}>{fetching ? '正在读取…' : '重新读取状态'}</button></header>
     {!native && runtime.isError ? <p role="alert">WT运行状态读取失败。{data ? '当前保留上次成功结果和时间。' : '请稍后重新读取。'}</p> : null}
     {!native && data?.catalog_reason ? <p role="alert">{data.catalog_reason}</p> : null}
     <WorkspaceDock layoutId="operations" primaryTitle="WT 运行实例" secondaryTitle="行情查询服务"
       primary={native ? <section className="surface-card runtime-instance" aria-label="原版 WT 策略组">
         <header><div><h2>原版 WT 策略组</h2>
-          <StatusBadge state={!operations.isError && native.state === 'available' && native.running ? 'ready' : 'unavailable'}
-            label={operations.isError || native.state === 'unavailable' ? '读取失败' : native.running === null ? '未监测' : native.running ? '运行中' : '已停止'} />
+          <StatusBadge state={currentRun?.state ?? (!operations.isError && native.state === 'available' && native.running ? 'ready' : 'unavailable')}
+            label={currentRun ? runLabel(currentRun) : operations.isError || native.state === 'unavailable' ? '读取失败' : native.running === null ? '未监测' : native.running ? '运行中' : '已停止'} />
         </div><time>{time(operations.data!.observed_at)}</time></header>
         {!operations.isError && native.state === 'available' ? <ul className="runtime-component-list">
           <li><span>策略组</span><strong>{native.group_id}</strong></li>
@@ -114,6 +134,13 @@ export default function OperationsWorkspace() {
       <ul className="runtime-component-list"><li><span>历史查询</span><StatusBadge state={query.history_supported ? 'responding' : 'unknown'} label={support(query.history_supported)} /></li>
         <li><span>快照查询</span><StatusBadge state={query.snapshot_supported ? 'responding' : 'unknown'} label={support(query.snapshot_supported)} /></li></ul>
       <details className="compact-details"><summary>连接说明</summary><p>{query.reason}</p></details>
+    </section> : null}
+    {archive.data?.enabled || archive.isError ? <section className="surface-card runtime-instance" aria-label="本地行情归档">
+      <header><div><h2>本地行情归档</h2><StatusBadge state={archiveState ?? 'unknown'}
+        label={archiveState === 'complete' ? '归档完整' : archiveState === 'partial' ? '归档有缺口' : '覆盖待核实'} /></div>
+        {archive.data?.trading_day ? <time dateTime={archive.data.trading_day}>{archive.data.trading_day}</time> : null}</header>
+      {archiveState === 'partial' && archive.data?.missing_count != null ? <p>归档回执记录 {archive.data.missing_count} 项缺口。</p> : null}
+      {archiveState === 'unknown' ? <p>等待可核验的归档回执。</p> : null}
     </section> : null}</>} />
   </section>
 }

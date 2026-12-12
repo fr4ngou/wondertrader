@@ -1,10 +1,13 @@
 import { useQuery } from '@tanstack/react-query'
+import { useEffect } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { fetchStrategyCatalog, type StrategyDefinition } from './strategyCatalogApi'
 import { WTPY_ARCHIVE_SCOPE, type ArchiveEntry } from './backtestApi'
 import './strategy-catalog.css'
+import { useWorkspaceAccess } from './workspaceAccess'
 
 export const strategyKey = (strategy: Pick<StrategyDefinition, 'strategy_id' | 'strategy_version'>) => `${strategy.strategy_id}@${strategy.strategy_version ?? 'unknown'}`
+const versionLabel = (version: string | null) => !version || version === '未记录' ? '版本未提供' : /^\d/.test(version) ? `v${version}` : version
 
 const versionOrder = new Intl.Collator('en', { numeric: true })
 const releaseVersion = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:(a|b|rc)(\d+))?$/
@@ -31,6 +34,7 @@ type StrategyGroup = {
 /** 目录拥有可选身份；URL保留用户选择，未知深链接等待用户重新选择。 */
 export function useStrategySelection(entries: readonly ArchiveEntry[] = [], preferArchive = false) {
   const [params, setParams] = useSearchParams()
+  const { preferredStrategy, setPreferredStrategy } = useWorkspaceAccess()
   const published = useQuery({ queryKey: ['strategy-catalog'], queryFn: ({ signal }) => fetchStrategyCatalog(signal),
     retry: false, refetchInterval: 15_000, refetchOnWindowFocus: false, refetchOnReconnect: false })
   // 活动目录与已准入的历史报告各保留自身版本；衍生合并复用原查询缓存。
@@ -65,12 +69,15 @@ export function useStrategySelection(entries: readonly ArchiveEntry[] = [], pref
   const archivedStrategy = entries.find(entry => entry.run_id === archivedRun)?.summary?.strategy
   const firstGroup = (preferArchive ? [...groups.values()].find(group => group.versions.some(item => archived.has(strategyKey(item)))) : undefined)
     ?? groups.values().next().value
-  const selected = requested ? definitions.get(requested) : archivedStrategy ? definitions.get(`${archivedStrategy.id}@${archivedStrategy.version}`)
-    : firstGroup && defaultVersion(firstGroup)
+  const selected = requested ? definitions.get(requested)
+    : archivedStrategy ? definitions.get(`${archivedStrategy.id}@${archivedStrategy.version}`)
+      : (preferredStrategy ? definitions.get(preferredStrategy) : undefined) ?? (firstGroup && defaultVersion(firstGroup))
+  const selectedKey = selected && strategyKey(selected)
+  useEffect(() => { if (selectedKey) setPreferredStrategy?.(selectedKey) }, [selectedKey, setPreferredStrategy])
   function selectVersion(value: string) {
     const next = new URLSearchParams(params)
     next.set('strategy', value)
-    next.delete('run'); next.delete('compare')
+    next.delete('run'); next.delete('compare'); next.delete('job')
     setParams(next)
   }
   function selectStrategy(id: string) {
@@ -94,7 +101,7 @@ export function StrategyPicker({ selection, archivePending = false }: {
     </select></label>
     <label>选择版本<select value={selected ? strategyKey(selected) : ''} disabled={!group} onChange={event => selectVersion(event.target.value)}>
       {!group ? <option value="">请先选择策略</option> : null}
-      {group?.versions.map(item => <option key={strategyKey(item)} value={strategyKey(item)}>{(item.strategy_version === null || item.strategy_version === '未记录') ? '版本未提供' : `v${item.strategy_version}`}{item.catalog_status === 'registered' ? ' · 已登记' : item.historyOnly ? ' · 历史' : ''}</option>)}
+      {group?.versions.map(item => <option key={strategyKey(item)} value={strategyKey(item)}>{versionLabel(item.strategy_version)}{item.catalog_status === 'registered' ? ' · 已登记' : item.historyOnly ? ' · 历史' : ''}</option>)}
     </select></label>
     {query.isError ? <div role="alert">策略目录读取失败。<button onClick={() => void query.refetch()}>重新读取策略</button></div> : null}
     {query.isSuccess && !groups.size && !archivePending ? <p role="status">当前没有登记策略。</p>

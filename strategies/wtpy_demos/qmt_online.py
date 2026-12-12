@@ -3,7 +3,6 @@ from argparse import ArgumentParser
 from contextlib import ExitStack, closing
 import ctypes
 from datetime import datetime, timedelta
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,38 +10,31 @@ import shutil
 import signal
 import sqlite3
 import sys
-from threading import Event
 
 import yaml
 
 DEMOS = Path(__file__).resolve().parent
 COMMON = DEMOS / 'common'
+sys.path.insert(0, str(DEMOS.parent))
+from market_data import market_config, online_bars
+from online_runtime import Heartbeat, Launch
 
 
 def run(folder):
     parser = ArgumentParser()
-    parser.add_argument('--settings', type=Path)
+    parser.add_argument('--settings', type=Path, required=True)
     parser.add_argument('--deployment', type=Path, default=folder/'online.local.json')
     args = parser.parse_args()
     deployment = args.deployment.resolve(strict=True)
-    cfg = json.loads(deployment.read_bytes())
-    manifest = json.loads((folder/'strategy.json').read_bytes())
-    values = json.loads(args.settings.read_bytes()) if args.settings else {
-        'instruments': manifest['online'].get('instruments', manifest['instruments']),
-        'parameters': {k: v['default'] for k, v in manifest['parameters'].items()},
-    }
+    values = json.loads(args.settings.read_bytes())
+    launch = Launch(folder, deployment, values, Path(sys.argv[0]).resolve())
+    cfg, manifest = launch.cfg, launch.manifest
+    market = market_config(manifest, 'online', cfg, launch.shared)
+    writable = launch.enabled
 
     def locate(key):
         return (deployment.parent/cfg[key]).resolve(strict=True)
 
-    client_file = locate('client')
-    proxy = json.loads(client_file.read_bytes())
-    for key in ('ca_file', 'cert_file', 'key_file', 'client_id_file'):
-        proxy[key] = str((client_file.parent/proxy[key]).resolve(strict=True))
-    binding = cfg['binding_id']
-    writable = cfg.get('enable_execution', False)
-    if not isinstance(binding, str) or not binding.strip() or type(writable) is not bool:
-        raise ValueError('请核对 binding_id 和 enable_execution')
     contracts = locate('contracts') if 'contracts' in cfg else COMMON/'qmt_contracts.json'
     commodities = locate('commodities') if 'commodities' in cfg else COMMON/'qmt_commodities.json'
     code, = values['instruments']
@@ -58,25 +50,11 @@ def run(folder):
         raise ValueError('品种资料的 minlots 需要为正整数')
 
     # 同一部署下 CTA 和 HFT 的命令、WT 持仓及存储分开，换账户也使用独立目录。
-    ca = Path(proxy['ca_file']).read_bytes()
-    identity = hashlib.sha256(ca + b'\0' + binding.encode() + b'\0' +
-                              Path(proxy['client_id_file']).read_bytes()).hexdigest()
-    private = folder/'.online'/identity
+    private = folder/'.online'/launch.recovery_id
     private.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
         owner = stack.enter_context(closing(sqlite3.connect(private.parent/'owner.sqlite', timeout=0)))
         owner.execute('BEGIN IMMEDIATE')
-        # WtMonSvr 从策略目录的 generated 读取结果，WT 也从这里恢复目标仓位。
-        generated = folder/'generated'
-        generated.mkdir(exist_ok=True)
-        marker = generated/'qmt-identity'
-        if marker.exists():
-            if marker.read_text(encoding='ascii') != identity:
-                raise ValueError('generated 属于其他账户，请先归档该目录')
-        elif any(generated.iterdir()):
-            raise ValueError('请先归档原交易通道的 generated 目录，再启动 QMT 示例')
-        else:
-            marker.write_text(identity, encoding='ascii')
         sdk_lib = locate('sdk_library')
         if os.name == 'nt':
             stack.enter_context(os.add_dll_directory(str(sdk_lib.parent)))
@@ -86,6 +64,15 @@ def run(folder):
         from wtpy import EngineType, WtEngine
         from strategy import create_strategy
 
+        sys.path[:0] = [str(DEMOS.parents[1]/'src/QmtAdapters'), str(locate('stubs'))]
+        from sdk.python_client import Client
+
+        normalized = private/'client.json'
+        normalized.write_text(json.dumps(launch.proxy), encoding='utf-8')
+        client = stack.enter_context(closing(Client(normalized)))
+        launch.check(client)
+        generated = launch.bind_generated(folder)
+        heartbeat = stack.enter_context(Heartbeat(launch, private/'commands.sqlite'))
         os.chdir(private)
         # 原版 Porter 会在日志配置前拼接工作目录。
         shutil.copy2(COMMON/'logcfg.yaml', 'logcfg.yaml')
@@ -98,13 +85,13 @@ def run(folder):
                                    session=str(COMMON/'sessions.json'), holiday=str(locate('holidays')))
         config['bspolicy'] = str(folder/'actpolicy.yaml')
         store = config['data']['store']
-        if cfg.get('market_data_root'):
-            store['path'] = str(locate('market_data_root'))
-        if cfg.get('market_history_root'):
-            store['his_path'] = str(locate('market_history_root') / 'his')
-        config['parsers'][0]['proxy'] = proxy
-        config['traders'][0].update(proxy=proxy, binding_id=binding, state_db=str(private/'commands.sqlite'),
-                                    writes_enabled=writable)
+        if market['mode'] == 'qmt_proxy':
+            store['path'] = str(private/'realtime'/launch.run_id)
+        else:
+            store.update(path=str(market['storage_root']/'work/market'),
+                         his_path=str(market['storage_root']/'history/his'))
+        config['parsers'][0]['proxy'] = launch.proxy
+        config['traders'][0].update(launch.trader(private))
         cta = manifest['engine'] == 'cta'
         if cta:
             if values['parameters'].get('isForStk') is not True:
@@ -118,28 +105,34 @@ def run(folder):
                           logCfg='logcfg.yaml', genDir=str(generated))
         engine.init(str(COMMON), str(native))
         if cta:
-            sys.path[:0] = [str(DEMOS.parents[1]/'src/QmtAdapters'), str(locate('stubs'))]
             from history.bars import HistorySource, SHANGHAI
             from history.wtpy_loader import QmtHistoryLoader
-            from sdk.python_client import Client
 
-            normalized = private/'client.json'
-            normalized.write_text(json.dumps(proxy), encoding='utf-8')
-            client = stack.enter_context(closing(Client(normalized)))
+            source = HistorySource(client)
             clock = lambda: datetime.now(SHANGHAI)
-            # 每次 WT 请求时移动窗口，长期运行跨周、跨交易日仍可预热。
+            history_days = cfg.get('history_days', 30)
+            if type(history_days) is not int or not 1 <= history_days <= 3660:
+                raise ValueError('须指定有效的预热天数')
+
             class OnlineLoader(QmtHistoryLoader):
                 def _load_series(self, *args, **kwargs):
                     self.end = clock()
-                    self.start = self.end - timedelta(days=cfg.get('history_days', 30))
+                    self.start = self.end - timedelta(days=history_days)
                     return super()._load_series(*args, **kwargs)
 
-            loader = OnlineLoader(HistorySource(client), clock(), clock(), as_of=clock)
-            engine.set_extended_data_loader(loader)
-            engine.add_cta_strategy(create_strategy(values, lot=lot))
+            if market['mode'] != 'wt_local':
+                loader = OnlineLoader(source, clock(), clock(), as_of=clock)
+                engine.set_extended_data_loader(loader)
+            strategy = create_strategy(values, lot=lot)
+            strategy.history = lambda ctx, code, period, count: online_bars(
+                market, source, ctx, code, period, count, history_days)
+            strategy.heartbeat = heartbeat
+            strategy.observe_only = not writable
+            engine.add_cta_strategy(strategy)
         else:
-            engine.add_hft_strategy(create_strategy(values, stock_lot=lot, observe_only=not writable), trader='qmt')
+            strategy = create_strategy(values, stock_lot=lot, observe_only=not writable)
+            strategy.heartbeat = heartbeat
+            engine.add_hft_strategy(strategy, trader='qmt')
         engine.commitConfig()
         signal.signal(signal.SIGINT, signal.SIG_DFL)
-        engine.run(True)
-        Event().wait()
+        heartbeat.run(client, engine)

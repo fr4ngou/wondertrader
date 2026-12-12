@@ -1,5 +1,5 @@
 """从 WT 回测上下文读取八 ETF 日线和模拟账户，按收盘时刻推进策略。"""
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 from datetime import date, datetime, timedelta, timezone
 from dataclasses import replace
 from hashlib import sha256
@@ -99,9 +99,8 @@ class DateReplayStrategy(CheckedStrategy):
             labels = raw_dates
             pairs[symbol] = (_digest(raw), raw, _digest(front), front)
             closes[code] = raw[-1].close
-        first = bisect_left(self.sessions, labels[0])
         last = bisect_right(self.sessions, day)
-        if labels != self.sessions[first:last]:
+        if labels != self.sessions[:last]:
             raise ValueError('WT 日线缺少交易日或含非交易日，请核对历史数据')
         if self.prefix and labels[:-1] != self.prefix:
             raise ValueError('WT 回测日线前缀中断或调度漏日')

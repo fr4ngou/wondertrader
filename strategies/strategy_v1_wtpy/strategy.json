@@ -19,9 +19,24 @@
   ],
   "backtest": {
     "start": "2024-09-09",
-    "end": "2024-09-13"
+    "end": "2024-09-13",
+    "market_data": {
+      "mode": "qmt_proxy",
+      "adjustment": "none",
+      "allow_sample_data": false,
+      "require_complete": true,
+      "analysis_adjustment": "front_ratio"
+    }
   },
-  "online": {},
+  "online": {
+    "market_data": {
+      "mode": "qmt_proxy",
+      "adjustment": "none",
+      "allow_sample_data": false,
+      "require_complete": true,
+      "analysis_adjustment": "front_ratio"
+    }
+  },
   "parameters": {
     "capital": {
       "label": "策略资金上限（元）",

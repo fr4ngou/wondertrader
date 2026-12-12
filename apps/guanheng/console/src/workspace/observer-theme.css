@@ -258,3 +258,16 @@ html:has(.observer-design, .guanheng) { scrollbar-width: none; }
   .observer-design .overview-amounts > article + article { border-inline-start: 0; border-top: 1px solid var(--line); }
   .observer-design .overview-counts > article { padding-inline: 9px; }
 }
+
+.observer-context-label { color: var(--ink); text-decoration: none; max-width: 235px; overflow: hidden; text-overflow: ellipsis; }
+.observer-context-label:hover { text-decoration: underline; }
+.observer-access { position: relative; }
+.observer-access summary { cursor: pointer; }
+.observer-access-panel { position: absolute; z-index: 8; top: calc(100% + 12px); right: 0; width: min(230px, 80vw); padding: 10px; background: var(--panel-solid); border: 1px solid var(--line); border-radius: 6px; }
+.observer-access-panel ul { padding: 0; margin: 0; list-style: none; white-space: normal; }
+.observer-access-panel ul li + li { padding: 6px 0; border-top: 1px solid var(--line); }
+.observer-access-panel small { display: block; }
+@media (max-width: 850px) {
+  .observer-header-meta:has(.observer-access) .observer-service-state { display: none; }
+  .observer-header-meta .observer-context-label { display: inline-block; max-width: min(19vw, 145px); }
+}

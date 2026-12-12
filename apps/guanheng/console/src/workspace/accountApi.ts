@@ -1,4 +1,5 @@
 import { fetchReadJson, ReadHttpError } from '../api'
+import { isTradingDay } from './workspaceAccess'
 
 export class AccountReadBusyError extends Error {
   constructor() {
@@ -18,11 +19,15 @@ export type AccountTransport = {
   host_instance_id: string; transport_generation: string
   route: { route_id: string; executor_id: string; route_epoch: number }; capability_sha256: string
 }
+type Observation = {
+  scope_id?: string | null; trading_day?: string | null; observed_at?: string | null; received_at?: string | null
+  valid_for_ms?: number | null; freshness?: 'fresh' | 'stale' | 'unavailable' | null
+}
 export type ShmAccountSource = {
   kind: 'qmt_shm_bound'; account_label: string; environment: 'simulation' | 'live'; transport: AccountTransport
   broker_session: { availability: 'unknown'; value: null; reason: '未取得券商登录会话证据' }
 }
-type Group<Source> = {
+type Group<Source> = Observation & {
   datatype: AccountKind; status: 'complete' | 'unavailable'; rows: AccountRow[]; source: Source | null
   execution_started_at: string | null; execution_finished_at: string | null
   request_id: string | null; result_sha256: string | null; reason: string | null
@@ -158,12 +163,19 @@ export function validateAccountOverview(value: unknown): AccountOverview {
   const proxyScopes = new Set<string>()
   for (const kind of accountKinds) {
     const group = value.groups[kind]
-    if (!keys(group, ['datatype', 'status', 'rows', 'source', 'execution_started_at', 'execution_finished_at', 'request_id', 'result_sha256', 'reason', ...(native ? ['received_at','published_at','revision'] : [])])
+    const extensions = ['scope_id', 'trading_day', 'observed_at', 'valid_for_ms', 'freshness', ...(!native ? ['received_at'] : [])]
+    if (!record(group) || !keys(group, ['datatype', 'status', 'rows', 'source', 'execution_started_at', 'execution_finished_at', 'request_id', 'result_sha256', 'reason',
+      ...(native ? ['received_at','published_at','revision'] : []), ...extensions.filter(key => Object.hasOwn(group, key))])
       || group.datatype !== kind || !oneOf(group.status, ['complete', 'unavailable'])
       || !Array.isArray(group.rows) || group.rows.length > 4096
       || group.status === 'unavailable' && group.rows.length !== 0
       || ['execution_started_at', 'execution_finished_at', 'request_id', 'result_sha256', 'reason']
-        .some(key => !nullableText(group[key]))) return invalid()
+        .some(key => !nullableText(group[key]))
+      || (group.scope_id != null && (typeof group.scope_id !== 'string' || !group.scope_id))
+      || (group.trading_day != null && !isTradingDay(group.trading_day))
+      || [group.observed_at, group.received_at].some(time => time != null && !stamp(time))
+      || (group.valid_for_ms != null && (!Number.isSafeInteger(group.valid_for_ms) || Number(group.valid_for_ms) < 0))
+      || (group.freshness != null && !oneOf(group.freshness, ['fresh', 'stale', 'unavailable']))) return invalid()
     if (group.status === 'complete') completeGroups += 1
     const source = group.source
     if (native) {

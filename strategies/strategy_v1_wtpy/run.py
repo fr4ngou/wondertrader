@@ -3,7 +3,6 @@ from argparse import ArgumentParser
 from contextlib import ExitStack, closing
 import ctypes
 from datetime import datetime, time, timedelta
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -11,9 +10,12 @@ import shutil
 import signal
 import sqlite3
 import sys
-from threading import Event
 
 from launch_settings import HERE, effective_settings
+
+sys.path.insert(0, str(HERE.parent))
+from online_runtime import Heartbeat, Launch
+from market_data import market_config
 
 
 class Journal:
@@ -31,7 +33,9 @@ class Journal:
 
 
 def run(deployment, settings):
-    cfg = json.loads(deployment.read_bytes())
+    launch = Launch(HERE, deployment, settings, Path(__file__).resolve())
+    cfg = launch.cfg
+    market_config(launch.manifest, 'online', cfg, launch.shared)
     home = deployment.resolve().parent
 
     def locate(key):
@@ -45,10 +49,11 @@ def run(deployment, settings):
             if cfg.get('dependency_dir'):
                 libraries.enter_context(os.add_dll_directory(str(locate('dependency_dir'))))
         sdk_handle = ctypes.CDLL(str(sdk_library))
-        return run_engine(cfg, home, locate, settings)
+        return run_engine(launch, home, locate, settings)
 
 
-def run_engine(cfg, home, locate, settings):
+def run_engine(launch, home, locate, settings):
+    cfg = launch.cfg
     from wtpy import EngineType, WtEngine
     from online import Online, SHANGHAI, check_recovery
     from online_account import Account
@@ -59,27 +64,27 @@ def run_engine(cfg, home, locate, settings):
     private = home/'.online'
     private.mkdir(exist_ok=True)
     demo = HERE.parent/'wtpy_demos'
-    proxy_file = locate('client')
-    proxy = json.loads(proxy_file.read_bytes())
-    for key in ('ca_file','cert_file','key_file','client_id_file'):
-        proxy[key] = str((proxy_file.parent/proxy[key]).resolve(strict=True))
+    proxy = launch.proxy
     if not cfg.get('binding_id') or not cfg.get('source_id'):
         raise ValueError('需要本机配对的账户绑定与来源标识')
     with ExitStack() as stack:
         lock = stack.enter_context(closing(sqlite3.connect(private/'owner.sqlite', timeout=0)))
         lock.execute('BEGIN IMMEDIATE')
-        db = stack.enter_context(closing(sqlite3.connect(private/'state.sqlite', check_same_thread=False)))
-        journal = Journal(db)
-        identity = dict(binding=cfg['binding_id'], source=cfg['source_id'],
-                        ca=sha256(Path(proxy['ca_file']).read_bytes()).hexdigest())
-        if journal.read('identity') not in ({}, identity):
-            raise ValueError('已有 WT 状态属于其他配对或账户，请使用独立运行目录')
-        journal.save(identity, 'identity')
         client = private/'client.json'
         client.write_text(json.dumps(proxy), encoding='utf8')
         sdk = stack.enter_context(closing(Client(client)))
+        launch.check(sdk)
+        heartbeat = stack.enter_context(Heartbeat(launch, private/'commands.sqlite'))
+        db = stack.enter_context(closing(sqlite3.connect(private/'state.sqlite', check_same_thread=False)))
+        journal = Journal(db)
+        identity = dict(**launch.expected, recovery_id=launch.recovery_id)
+        saved = journal.read('identity')
+        if saved != identity and (saved or journal.read() or (private/'commands.sqlite').exists()):
+            raise ValueError('已有 WT 状态属于其他配对、路由或账本，请使用独立运行目录')
+        generated = launch.bind_generated(home)
+        journal.save(identity, 'identity')
         source = HistorySource(sdk)
-        account = Account(sdk, cfg['binding_id'], cfg['source_id'], 30)
+        account = Account(sdk, launch, 30)
         clock = lambda: datetime.now(SHANGHAI)
         check_recovery(home, journal.read(), account.snapshot(int(clock().strftime('%Y%m%d'))))
         os.chdir(private)
@@ -93,25 +98,18 @@ def run_engine(cfg, home, locate, settings):
         executor = dict(id='exec', active=True, local=True, scale=1, trader='qmt',
                         policy=dict(default=dict(name='WtExeFact.WtMinImpactExeUnit', offset=0, expire=5,
                                          pricemode=1, span=500, byrate=False, lots=100, rate=0)))
-        writable = cfg.get('enable_execution', False)
-        if type(writable) is not bool:
-            raise ValueError('enable_execution 必须为布尔值')
-        store = dict(module='WtDataStorage', path=str(private/'storage'))
-        if cfg.get('market_data_root'):
-            store['path'] = str(locate('market_data_root'))
-        if cfg.get('market_history_root'):
-            store['his_path'] = str(locate('market_history_root') / 'his')
+        writable = launch.enabled
+        store = dict(module='WtDataStorage', path=str(private/'storage'/launch.run_id))
         native = dict(basefiles=files, env=dict(name='cta',mode='product',product=dict(session='SD0930')),
                       data=dict(store=store),
                       bspolicy=str(demo/'cta/actpolicy.yaml'),
                       parsers=[dict(active=True,id='qmt',module='ParserQmtProxy',proxy=proxy)],
-                      traders=[dict(active=True,id='qmt',module='TraderQmtProxy',proxy=proxy,
-                               binding_id=cfg['binding_id'],state_db=str(private/'commands.sqlite'),writes_enabled=writable)],
+                      traders=[dict(active=True,id='qmt',module='TraderQmtProxy', **launch.trader(private))],
                       executers=[executor] if writable else [])
         config = private/'wt.json'
         config.write_text(json.dumps(native), encoding='ascii')
         shutil.copy2(HERE.parents[1]/'dist/WtRunnerCta/logcfg.yaml', private/'logcfg.yaml')
-        engine = WtEngine(EngineType.ET_CTA, logCfg='logcfg.yaml', genDir=str(home/'generated'))
+        engine = WtEngine(EngineType.ET_CTA, logCfg='logcfg.yaml', genDir=str(generated))
         engine.init(str(base), str(config))
 
         class EtfLoader(QmtHistoryLoader):
@@ -126,19 +124,19 @@ def run_engine(cfg, home, locate, settings):
         loader = EtfLoader(source, clock(), clock(), as_of=clock)
         strategy = Online(settings['parameters'], account, source, journal, clock)
         strategy.execution_enabled = writable
+        strategy.heartbeat = heartbeat
         engine.set_extended_data_loader(loader)
         engine.add_cta_strategy(strategy)
         engine.commitConfig()
         # WT 在 run 时恢复旧目标。提交配置后再用最新券商快照核验一次。
         check_recovery(home, journal.read(), account.snapshot(int(clock().strftime('%Y%m%d'))))
-        engine.run(True)
         signal.signal(signal.SIGINT, signal.SIG_DFL)
-        Event().wait()
+        heartbeat.run(sdk, engine)
 
 
 if __name__ == '__main__':
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument('--settings', type=Path)
+    parser.add_argument('--settings', type=Path, required=True)
     parser.add_argument('--deployment', type=Path, default=HERE/'online.local.json')
     args = parser.parse_args()
     run(args.deployment.resolve(strict=True), effective_settings(args.settings))

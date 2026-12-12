@@ -7,6 +7,8 @@ class StraDualThrust(BaseCtaStrategy):
     def __init__(self, name:str, code:str, barCnt:int, period:str, days:int, k1:float, k2:float, isForStk:bool = False, lot:int = 100):
         BaseCtaStrategy.__init__(self, name)
 
+        self.heartbeat = self.history = None
+        self.observe_only = False
         self.__days__ = days
         self.__k1__ = k1
         self.__k2__ = k2
@@ -31,10 +33,12 @@ class StraDualThrust(BaseCtaStrategy):
 
         #读取存储的数据
         self.xxx = context.user_load_data('xxx',1)
+        if self.heartbeat:
+            self.heartbeat.update(initialization='ready')
 
     def on_tick(self, context: CtaContext, stdCode: str, newTick: dict):
-        # print(newTick)
-        pass
+        if self.heartbeat:
+            self.heartbeat.market()
     
     def on_calculate(self, context:CtaContext):
         code = self.__code__    #品种代码
@@ -44,7 +48,15 @@ class StraDualThrust(BaseCtaStrategy):
             trdUnit = self.__lot__
 
         #读取最近50条1分钟线(dataframe对象)
-        np_bars = context.stra_get_bars(code, self.__period__, self.__bar_cnt__, isMain = True)
+        if self.history:
+            try:
+                np_bars = self.history(context, code, self.__period__, self.__bar_cnt__)
+            except Exception as exc:
+                self.heartbeat.decision('skipped')
+                context.stra_log_text(f'暂停本轮计算，历史数据不完整 {type(exc).__name__}')
+                return
+        else:
+            np_bars = context.stra_get_bars(code, self.__period__, self.__bar_cnt__, isMain=True)
 
         #把策略参数读进来，作为临时变量，方便引用
         days = self.__days__
@@ -81,6 +93,10 @@ class StraDualThrust(BaseCtaStrategy):
         upper_bound = openpx + k1* max(hh-lc,hc-ll)
         lower_bound = openpx - k2* max(hh-lc,hc-ll)
 
+        if self.heartbeat:
+            self.heartbeat.decision()
+        if self.observe_only:
+            return
         #读取当前仓位
         curPos = context.stra_get_position(code)/trdUnit
 

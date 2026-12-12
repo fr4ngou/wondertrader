@@ -1,0 +1,226 @@
+"""绑定经管理器确认的策略版本、参数摘要与交易代际。"""
+
+from collections import OrderedDict
+from hashlib import sha256
+import re
+from pathlib import Path
+from threading import RLock
+from time import monotonic, time
+from uuid import uuid4
+
+from .connections import runtime, verify_runtime_role
+from .state import _write, encode, identifier, read
+
+
+IDENTITY_FIELDS = ('source_id', 'binding_id', 'active_trade_route', 'route_epoch', 'paper_ledger_generation')
+BASE_FIELDS = {'group_id', 'strategy_id', 'strategy_version', 'config_version', 'parameters_digest'}
+CONFIRM_FIELDS = {'preflight_id', 'operation_id', 'run_id'}
+
+
+class Conflict(ValueError):
+    pass
+
+
+def identity_from(info):
+    account = info['account']
+    identity = {
+        'source_id': info['source_id'],
+        'binding_id': account['binding_id'],
+        'active_trade_route': account['active_trade_route'],
+        'route_epoch': int(account['route_epoch']),
+        'paper_ledger_generation': account.get('paper_ledger_generation', ''),
+    }
+    route = identity['active_trade_route']
+    if (not identity['source_id'] or not identity['binding_id'] or identity['route_epoch'] < 1
+            or route not in {'local_paper', 'qmt_counter'}
+            or bool(identity['paper_ledger_generation']) != (route == 'local_paper')):
+        raise ValueError('上游返回的交易身份不完整')
+    return identity
+
+
+def identity_digest(identity):
+    return sha256(encode([1, *(identity[key] for key in IDENTITY_FIELDS)])).hexdigest()
+
+
+def _masked(value):
+    return f'{value[:2]}…{value[-2:]}' if len(value) > 4 else '••••' if value else ''
+
+
+class Preflight:
+    def __init__(self, store, runtime_info=runtime):
+        self.store = store
+        self.runtime_info = runtime_info
+        self.pending = OrderedDict()
+        self.lock = RLock()
+        with store.connect() as db:
+            db.execute('CREATE TABLE IF NOT EXISTS confirmed_runs '
+                       '(operation_id TEXT PRIMARY KEY, run_id TEXT NOT NULL UNIQUE, preflight_id TEXT NOT NULL UNIQUE, claim BLOB NOT NULL, '
+                       'descriptor BLOB NOT NULL)')
+
+    def inspect(self, claim):
+        version, config = self.store.current()
+        if version != claim['config_version']:
+            raise Conflict('受管配置已变化，请重新预览')
+        row = config['strategies'].get(claim['group_id'])
+        if row is None or any(row[key] != claim[key] for key in ('strategy_id', 'strategy_version')):
+            raise Conflict('策略组与策略版本未登记')
+        root = Path(config['strategy_root']).resolve()
+        folder = (root / row['directory']).resolve()
+        if not folder.is_relative_to(root):
+            raise Conflict('策略目录超出受管部署范围')
+        path = folder / 'strategy.json'
+        if not path.resolve().is_relative_to(folder):
+            raise Conflict('策略清单超出受管部署范围')
+        manifest = read(path)
+        section = manifest.get('online')
+        default_version = 'resonance-regime-v1' if row['strategy_id'] == 'resonance_v1' else 'v1'
+        if (manifest.get('schema_version') != 1 or manifest.get('id') != row['strategy_id']
+                or str(manifest.get('version', default_version)) != row['strategy_version']
+                or not isinstance(section, dict)):
+            raise Conflict('受管策略清单身份或在线版本已变化')
+        entry = (folder / section.get('entry', 'run.py')).resolve(strict=True)
+        if not entry.is_file() or not entry.is_relative_to(folder) or entry.suffix != '.py':
+            raise Conflict('在线入口超出受管部署范围')
+        deployment = folder / 'online.local.json'
+        if not deployment.resolve().is_relative_to(folder):
+            raise Conflict('在线部署超出受管部署范围')
+        if deployment.is_file():
+            deploy_raw = deployment.read_bytes()
+            deploy = read(deployment)
+        else:
+            deploy_raw, deploy = b'', {}
+        if not isinstance(deploy, dict):
+            raise Conflict('在线部署格式无效')
+        enabled = deploy.get('enable_execution', section.get('enable_execution', False))
+        if type(enabled) is not bool:
+            raise Conflict('策略执行开关必须为布尔值')
+        target = dict(role='', source_id='', binding_id='', active_trade_route='', account_environment='')
+        blocks, identity = [], {}
+        if not config['wt_credentials_file']:
+            blocks.append('尚未配置 WtMonSvr 策略组登录材料')
+        else:
+            monitor = read(self.store.config / str(version) / 'native_wt_monitor_config.json')
+            if monitor.get('group_id') != claim['group_id'] or monitor.get('allow_group_control') is not True:
+                blocks.append('WtMonSvr 未授权此策略组启停')
+        # 三个在线入口即使只读也会创建 Trader，启动前必须绑定同一策略账户。
+        client = self.store.connection(config, 'strategy')
+        if client is None:
+            blocks.append('策略账户连接未激活')
+        else:
+            try:
+                before = time()
+                info = self.runtime_info(client, config['client_stubs'])
+                server = int(info.get('server_time_ms', 0))
+                if server and not before * 1000 - 2000 <= server <= time() * 1000 + 2000:
+                    blocks.append('策略端与 Proxy 时钟偏差超过 2 秒，请先同步系统时间')
+                verify_runtime_role(info, 'strategy')
+                if (info.get('api_version') != 2 or not info.get('process_generation')
+                        or 'bound_commands' not in info.get('capabilities', ())):
+                    blocks.append('策略连接无法核验 Proxy 协议版本或绑定命令能力')
+                identity = identity_from(info)
+                account = info['account']
+                target.update(role=info['role'], source_id=_masked(identity['source_id']),
+                              binding_id=_masked(identity['binding_id']),
+                              active_trade_route=identity['active_trade_route'],
+                              account_environment=account.get('account_environment', ''))
+                if info.get('agent_ready') is not True or account.get('route_committed') is not True:
+                    blocks.append('Agent 或交易路由未确认就绪')
+                if enabled and account.get('writes_enabled') is not True:
+                    blocks.append('策略证书未获交易写权限')
+                if (deploy.get('source_id', identity['source_id']) != identity['source_id']
+                        or row['strategy_id'] == 'resonance_v1' and not deploy.get('source_id')
+                        or deploy.get('binding_id') != identity['binding_id']):
+                    blocks.append('策略部署与登记账户不一致')
+                if (not isinstance(deploy.get('client'), str)
+                        or (deployment.parent / deploy['client']).resolve() != client.resolve()):
+                    blocks.append('策略部署未使用登记的策略账户连接')
+            except (KeyError, TypeError, ValueError, OSError, RuntimeError, ImportError):
+                blocks.append('无法核实策略连接与交易身份')
+        # A separate read-only certificate can point at a different Proxy. Compare
+        # the full identity here so no account identifiers reach the browser.
+        target['view_relation'] = 'unknown'
+        view_client = self.store.connection(config, 'business')
+        if identity and view_client:
+            try:
+                viewed = self.runtime_info(view_client, config['client_stubs'])
+                verify_runtime_role(viewed, 'business')
+                if viewed['account']['route_committed']:
+                    target['view_relation'] = 'same' if identity_from(viewed) == identity else 'different'
+            except (KeyError, TypeError, ValueError, OSError, RuntimeError, ImportError):
+                pass
+        if enabled and 'enable_execution' not in deploy:
+            blocks.append('受管策略的执行开关必须来自实际在线部署')
+        evidence = (sha256(path.read_bytes()).hexdigest(), sha256(deploy_raw).hexdigest(),
+                    sha256(entry.read_bytes()).hexdigest(), str(client or ''), enabled, identity,
+                    target['account_environment'], target['view_relation'])
+        return target, blocks, evidence
+
+    def submit(self, claim):
+        if not isinstance(claim, dict) or set(claim) not in (BASE_FIELDS, BASE_FIELDS | CONFIRM_FIELDS):
+            raise ValueError('策略预检字段不完整')
+        for field in set(claim) - {'parameters_digest', 'config_version'}:
+            identifier(claim[field])
+        if (type(claim['config_version']) is not int or not isinstance(claim['parameters_digest'], str)
+                or not re.fullmatch(r'[a-f0-9]{64}', claim['parameters_digest'])):
+            raise ValueError('配置版本或参数摘要无效')
+        with self.lock:
+            if CONFIRM_FIELDS <= claim.keys():
+                return self.confirm(claim)
+            target, blocks, evidence = self.inspect(claim)
+            while self.pending and next(iter(self.pending.values()))[0] < monotonic():
+                self.pending.popitem(last=False)
+            if len(self.pending) >= 512:
+                self.pending.popitem(last=False)
+            preflight = uuid4().hex
+            lifetime = 60
+            self.pending[preflight] = (monotonic() + lifetime, claim, evidence, blocks)
+            return {'preflight_id': preflight, 'expires_at': int(time()) + lifetime,
+                    'target': target, 'execution_mode': target['active_trade_route'] if evidence[4] else 'read_only',
+                    'blocking_reasons': blocks}
+
+    def confirm(self, claim):
+        operation, run = claim['operation_id'], claim['run_id']
+        with self.store.connect() as db:
+            existing = db.execute('SELECT claim,descriptor FROM confirmed_runs WHERE operation_id=?', (operation,)).fetchone()
+            if existing:
+                if existing[0] != encode(claim):
+                    raise Conflict('操作编号已经绑定其他运行')
+                payload = existing[1]
+            else:
+                pending = self.pending.get(claim['preflight_id'])
+                base = {key: claim[key] for key in BASE_FIELDS}
+                if pending is None or pending[0] < monotonic() or pending[1] != base:
+                    raise Conflict('预检已失效，请重新预览')
+                if pending[3]:
+                    raise Conflict('预检包含阻断项')
+                _target, blocks, current = self.inspect(base)
+                if blocks or pending[2] != current:
+                    raise Conflict('交易身份或策略部署已变化，请重新预览')
+                recorded = db.execute('SELECT 1 FROM confirmed_runs WHERE run_id=? OR preflight_id=?',
+                                      (run, claim['preflight_id'])).fetchone()
+                if recorded:
+                    raise Conflict('运行编号已经使用')
+                identity = current[5]
+                descriptor = {
+                    **base, 'run_id': run, 'operation_id': operation, **identity,
+                    'enable_execution': current[4], 'client_config': current[3],
+                    'deployment_digest': current[1], 'manifest_digest': current[0], 'entry_digest': current[2],
+                    'identity_digest': identity_digest(identity) if identity else '',
+                    'market_data_config': str(self.store.config / str(base['config_version']) / 'market_data.json'),
+                }
+                payload = encode(descriptor)
+                db.execute('INSERT INTO confirmed_runs VALUES (?, ?, ?, ?, ?)',
+                           (operation, run, claim['preflight_id'], encode(claim), payload))
+        # The durable claim remains replayable if the manager crashes before this publication.
+        runs = self.store.root / 'runs'
+        folder = runs / run
+        folder.mkdir(mode=0o700, exist_ok=True)
+        if folder.is_symlink() or folder.resolve().parent != runs.resolve():
+            raise Conflict('运行描述目录不安全')
+        path = folder / 'expected.json'
+        if path.is_symlink() or (path.exists() and path.read_bytes() != payload):
+            raise Conflict('运行编号已有不同的启动描述')
+        if not path.exists():
+            _write(path, payload, private=True)
+        self.pending.pop(claim['preflight_id'], None)
+        return {'run_id': run, 'descriptor_ref': f'{run}/expected.json', 'descriptor_digest': sha256(payload).hexdigest()}

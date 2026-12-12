@@ -72,7 +72,10 @@ class ConsoleSettings(BaseModel):
     wt_configuration_sha256: str = ""
     # 账户页的只读来源，默认沿 WT 策略发布。
     account_source: Literal['wt_strategy','wt_account_publication','qmt_proxy'] = 'wt_strategy'
-    # 同机账户直查的配对目录，连接复用 qmt_market_client_config。
+    archive_receipts_dir: str = ''
+    collection_enabled: bool = False
+    runs_root: str = ''
+    # 兼容旧配置。账户直查只需要行情连接和公开协议桩。
     qmt_account_pair_dir: str = ''
     # 显式配置的旧版外部账户快照。
     qmt_account_snapshot_file: str = ''
@@ -146,6 +149,8 @@ class ConsoleSettings(BaseModel):
             wt_control_id=os.environ.get("GUANHENG_WT_CONTROL_ID", ""),
             wt_instance_id=os.environ.get("GUANHENG_WT_INSTANCE_ID", ""),
             wt_configuration_sha256=os.environ.get("GUANHENG_WT_CONFIGURATION_SHA256", ""),
+            runs_root=os.environ.get('GUANHENG_RUNS_ROOT', ''),
+            archive_receipts_dir=os.environ.get('GUANHENG_ARCHIVE_RECEIPTS_DIR', ''),
             account_source=os.environ.get('GUANHENG_ACCOUNT_SOURCE','wt_strategy'),
             qmt_account_pair_dir=os.environ.get('GUANHENG_QMT_ACCOUNT_PAIR_DIR', ''),
             qmt_account_snapshot_file=os.environ.get('GUANHENG_QMT_ACCOUNT_SNAPSHOT_FILE', ''),

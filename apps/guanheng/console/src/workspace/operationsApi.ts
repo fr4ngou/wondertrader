@@ -1,4 +1,5 @@
 import { fetchReadJson } from '../api'
+import { runStateNames, type CurrentRun } from './currentRun'
 
 export type ProcessStatus = {
   state: string; label: string; reason: string; pid: number | null
@@ -26,6 +27,7 @@ type NativeWtMonitor =
 
 export type OperationsStatus = {
   schema_version: 'guanheng.operations.v2'; read_only: true; observed_at: string
+  current_run?: CurrentRun | null
   collection: ProcessStatus; host: ProcessStatus
   native_wt_monitor?: NativeWtMonitor // 仅在配置原版 WtMonSvr 时提供。
   service_group?: ServiceGroup // 部署启用 WT 只读实例清单时提供。
@@ -78,6 +80,9 @@ export async function fetchOperations(signal: AbortSignal): Promise<OperationsSt
   if (!object(data) || data.schema_version !== 'guanheng.operations.v2' || data.read_only !== true
     || typeof data.observed_at !== 'string' || !Number.isFinite(Date.parse(data.observed_at))
     || !isProcessStatus(data.collection) || !isProcessStatus(data.host) || !object(data.query) || !object(data.telemetry)
+    || (data.current_run != null && (!object(data.current_run) || (data.current_run.group_id !== null && typeof data.current_run.group_id !== 'string')
+      || !Object.hasOwn(runStateNames, String(data.current_run.state))
+      || !nullableTime(data.current_run.observed_at)))
     || (data.native_wt_monitor !== undefined && !isNativeWtMonitor(data.native_wt_monitor))
     || (data.service_group !== undefined && !isServiceGroup(data.service_group))) {
     throw new Error('系统状态格式无效，请重新读取')

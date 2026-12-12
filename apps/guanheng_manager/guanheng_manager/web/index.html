@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>观衡服务管理器</title>
+<link rel="stylesheet" href="/manager.css">
+<script src="/manager.js" defer></script>
+</head>
+<body>
+<div class="shell">
+<aside>
+<div class="product"><div class="mark" aria-hidden="true">衡</div><div>观衡<small>服务管理器</small></div></div>
+<nav aria-label="管理分组">
+<button data-page="overview" aria-current="page">运行总览</button>
+<button data-page="gateways">上游网关连接</button>
+<button data-page="web">观衡服务</button>
+<button data-page="collection">行情采集</button>
+<button data-page="strategy">WT 策略服务</button>
+<button data-page="logs">日志与诊断</button>
+<button data-page="settings">系统设置</button>
+</nav>
+</aside>
+<main>
+<header><h1 id="heading">运行总览</h1><a id="business" target="_blank" rel="noopener" hidden>打开观衡 Web ↗</a></header>
+<p id="feedback" role="status" hidden></p>
+<section id="overview" class="page">
+<div class="bar"><button class="primary" data-call="/api/services/all/start">启动基础服务</button><button data-exit="stop">停止基础服务</button></div>
+<div class="panel"><h2>基础服务</h2><table><thead><tr><th>服务</th><th>状态</th><th>进程</th><th>说明</th></tr></thead><tbody id="units"></tbody></table></div>
+<div class="panel"><h2>上游状态</h2><table><thead><tr><th>连接</th><th>状态</th><th>交易路由</th><th>探测时延</th></tr></thead><tbody id="upstreams"></tbody></table></div>
+</section>
+<section id="gateways" class="page" hidden>
+<div class="bar"><button data-call="/api/upstreams/probe">探测运行状态</button></div>
+<div class="panel form">
+<label>连接用途 <select id="connection-role"><option value="business">业务只读</option><option value="fullpush">全推只读</option><option value="strategy">策略交易</option></select></label>
+<div class="bar"><button id="csr">生成或查看 CSR</button><button id="rotate">创建轮换 CSR</button></div>
+<label id="csr-label" hidden>客户端签名请求<textarea id="csr-value" rows="7" readonly></textarea></label>
+<label>Proxy 实际访问名称 <input id="proxy-host" placeholder="localhost"></label>
+<label>Proxy 端口 <input id="proxy-port" type="number" min="1" max="65535"></label>
+<label>已独立核验的 CA SHA-256 <input id="fingerprint" inputmode="text" minlength="64" maxlength="64"></label>
+<label>签发的客户端证书 <textarea id="client-certificate" rows="4"></textarea></label>
+<label>CA 公钥证书 <textarea id="ca-certificate" rows="4"></textarea></label>
+<div class="bar"><button class="primary" id="activate">核验并激活</button></div>
+<hr>
+<label>同机四文件凭据目录 <input id="local-directory"></label>
+<div class="bar"><button id="local-import">接入本机凭据</button></div>
+</div>
+</section>
+<section id="web" class="page" hidden>
+<div class="bar"><button class="primary" data-call="/api/services/web/start">启动观衡 Web</button><button data-call="/api/services/observation/start">启动市场观察</button><button data-call="/api/services/observation/stop">停止市场观察</button><button data-call="/api/observations/catalog">刷新证券目录</button></div>
+<div class="panel form">
+<label>观衡 Web 端口 <input data-config="web_port" type="number"></label>
+<label>观衡 Python <input data-config="web_python"></label>
+<label>市场观察配置 <input data-config="observation_config"></label>
+<label>Web 静态资源目录 <input data-config="static_directory"></label>
+<div class="bar"><button class="primary" data-save>发布配置</button></div>
+</div>
+</section>
+<section id="collection" class="page" hidden>
+<div class="bar"><button class="primary" data-call="/api/services/collection/start">启动采集</button><button data-call="/api/services/collection/stop">停止采集</button></div>
+<div class="panel form">
+<label class="check"><input type="checkbox" data-config="collection_enabled"> 托管 QuoteFactory</label>
+<label>行情存储根目录 <input data-config="storage_root"></label>
+<label>统一交易日历 <input data-config="calendar_file"></label>
+<label>原生 Writer 部署配置 <input data-config="collection_config"></label>
+<label>归档回执目录 <input data-config="archive_receipts_dir"></label>
+<div class="bar"><button class="primary" data-save>发布配置</button></div>
+</div>
+<div class="panel form">
+<h2>归档回执</h2><div class="bar"><button id="load-receipts">刷新回执</button><input id="archive-day" type="number" placeholder="YYYYMMDD" aria-label="补数交易日"><button id="archive-retry">补数重试</button></div>
+<table><thead><tr><th>交易日</th><th>状态</th><th>缺失项</th></tr></thead><tbody id="receipts"></tbody></table>
+</div>
+</section>
+<section id="strategy" class="page" hidden>
+<div class="bar"><button class="primary" data-call="/api/services/wt_monitor/start">启动 WtMonSvr</button></div>
+<div class="panel form">
+<label>WtMonSvr 端口 <input data-config="wt_monitor_port" type="number"></label>
+<label>WtMonSvr 登录材料路径 <input data-config="wt_credentials_file"></label>
+<label>策略部署目录 <input data-config="strategy_root"></label>
+<label>在线和回测 Python <input data-config="wt_python"></label>
+<label>受管策略组登记 <textarea data-config="strategies" data-json rows="8"></textarea></label>
+<div class="bar"><button class="primary" data-save>发布配置</button></div>
+</div>
+</section>
+<section id="logs" class="page" hidden>
+<div class="bar"><select id="log-unit" aria-label="日志服务"><option value="web">观衡 Web</option><option value="wt_monitor">WtMonSvr</option><option value="observation">市场观察</option><option value="collection">QuoteFactory</option></select><button id="load-log">刷新日志</button><a href="/api/diagnostics" download>下载诊断包</a></div>
+<pre id="log-content" class="panel" tabindex="0">暂无日志</pre>
+</section>
+<section id="settings" class="page" hidden>
+<div class="panel form">
+<h2>启动与外观</h2>
+<label>页面主题 <select data-config="theme"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
+<label>管理器端口 <input data-config="manager_port" type="number"></label>
+<label>启动时托管的基础服务 <textarea data-config="autostart_services" data-json rows="2"></textarea></label>
+<label>Guardian 初始退避秒数 <input data-config="guardian_base_seconds" type="number"></label>
+<label>Guardian 最大退避秒数 <input data-config="guardian_max_seconds" type="number"></label>
+<label>Guardian 稳定运行重置秒数 <input data-config="guardian_healthy_seconds" type="number"></label>
+<div class="bar"><button class="primary" data-save>发布配置</button><label class="check" id="startup" hidden><input type="checkbox" id="autostart"> Windows 登录自启</label></div>
+</div>
+<div class="panel form">
+<h2>配置交接</h2>
+<div class="bar"><button id="export">导出配置</button><label>导入配置 <input id="import" type="file" accept="application/json,.json"></label></div>
+</div>
+<div class="bar"><button class="danger" data-exit="close">完全退出管理器</button></div>
+</section>
+</main>
+</div>
+<dialog id="exit-dialog">
+<h2>退出与活动核对</h2>
+<p id="exit-summary"></p>
+<div class="bar"><button id="exit-check">重新核对</button><button id="exit-confirm" class="danger">确认停止</button><button id="exit-cancel">恢复任务准入</button><button id="exit-dismiss">关闭提示</button></div>
+</dialog>
+</body>
+</html>

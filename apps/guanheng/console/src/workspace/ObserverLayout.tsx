@@ -6,6 +6,9 @@ import brand from '../../config/project-branding.json'
 import './observer-theme.css'
 import { SecurityAutocomplete } from './SecurityAutocomplete'
 import { ObserverThemeSwitch } from './ObserverTheme'
+import { useWorkspaceAccess } from './workspaceAccess'
+import { runLabel, type CurrentRun } from './currentRun'
+import { absoluteChinaTime } from '../components/RelativeTime'
 
 const destinations = [
   { id: 'dashboard', label: '总览', icon: LayoutDashboard },
@@ -23,6 +26,15 @@ const navigationGroups = [
   { label: '策略与账户', items: destinations.slice(3, 7) },
   { label: '运维', items: destinations.slice(7) },
 ]
+const homepageKey = 'guanheng.workspace.homepage'
+
+export function readWorkspaceHomepage() {
+  try {
+    const preferred = window.localStorage.getItem(homepageKey)
+    if (destinations.some(({ id }) => preferred === `/${id}`)) return preferred!
+  } catch { /* 浏览器存储不可用时使用总览。 */ }
+  return '/dashboard'
+}
 
 function chinaDate(now: Date) {
   return new Intl.DateTimeFormat('zh-CN', {
@@ -31,13 +43,18 @@ function chinaDate(now: Date) {
 }
 
 /** 统一只读工作区外壳；连接标识仅代表观衡接口，账户/行情状态由各页事实说明。 */
-export function ObserverLayout({ children, connected, failed = false }: {
-  children: ReactNode; connected: boolean; failed?: boolean
+export function ObserverLayout({ children, connected, failed = false, currentRun: run }: {
+  children: ReactNode; connected: boolean; failed?: boolean; currentRun?: CurrentRun | null
 }) {
   const [today, setToday] = useState(() => new Date())
+  const [homepage, setHomepage] = useState(readWorkspaceHomepage)
   const location = useLocation()
   const navigate = useNavigate()
-  const strategy = new URLSearchParams(location.search).get('strategy')
+  const { account, permissions, preferredStrategy } = useWorkspaceAccess()
+  const strategy = new URLSearchParams(location.search).get('strategy') ?? preferredStrategy
+  const accountLabel = account ? [account.environment === 'simulation' ? '仿真' : account.environment === 'live' ? '实盘' : '环境待核实', account.label].filter(Boolean).join(' · ')
+    : permissions?.account.enabled === false ? '不可用' : '待核实'
+  const permissionLabels = { account: '查询账户', watchlist: '管理自选', backtest: '运行回测', strategy: '控制策略' } as const
   const observation = location.pathname === '/observation' || location.pathname.startsWith('/observation/')
   // ObservationShell保留自己的主内容地标，其余独立页面由统一外壳提供main。
   const Content = observation ? 'div' : 'main'
@@ -68,7 +85,22 @@ export function ObserverLayout({ children, connected, failed = false }: {
         <span className={`observer-service-state${failed ? ' observer-service-warning' : ''}`} role="status" title="表示观衡接口的读取状态；具体账户和行情时间见对应页面。">
           <Circle size={8} fill="currentColor" aria-hidden="true" />{failed ? connected ? '刷新待重试' : '连接待恢复' : connected ? '观衡连接正常' : '正在连接'}
         </span>
-        <span className="observer-mode">只读</span>
+        {permissions ? <>
+          <NavLink className="observer-mode observer-context-label" to="/account"
+            title={account ? absoluteChinaTime(account.observed_at) : permissions.account.reason ?? undefined}>查看账户 · {accountLabel}</NavLink>
+          <NavLink className="observer-mode observer-context-label" to="/strategies"
+            title={run?.observed_at ? absoluteChinaTime(run.observed_at) : undefined}>策略 · {runLabel(run)}</NavLink>
+          <details className="observer-access"><summary>权限</summary><div className="observer-access-panel">
+            <ul>{(Object.keys(permissionLabels) as (keyof typeof permissionLabels)[]).map(name => <li key={name}>
+              <strong>{permissionLabels[name]} · {permissions[name].enabled ? '可用' : '受限'}</strong>
+              {permissions[name].reason ? <small>{permissions[name].reason}</small> : null}</li>)}</ul>
+            {destinations.some(({ id }) => location.pathname === `/${id}`) ? <button type="button"
+              disabled={homepage === location.pathname} onClick={() => {
+                try { localStorage.setItem(homepageKey, location.pathname); setHomepage(location.pathname) }
+                catch { /* 浏览器存储不可用时保留此前的首页。 */ }
+              }}>{homepage === location.pathname ? '当前工作区已设为首页' : '设为首页'}</button> : null}
+          </div></details>
+        </> : <span className="observer-mode">只读</span>}
         <time dateTime={today.toISOString()}>{chinaDate(today)}</time>
         <ObserverThemeSwitch />
       </div>

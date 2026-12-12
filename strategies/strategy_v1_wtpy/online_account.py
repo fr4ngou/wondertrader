@@ -5,11 +5,12 @@ import time
 
 
 class Account:
-    def __init__(self, sdk, binding, source, freshness):
+    def __init__(self, sdk, launch, freshness):
         from qmt.proxy.v1 import accounts_pb2, reference_pb2
         self.api, self.reference, self.timeout = sdk.accounts, sdk.reference, sdk.timeout
         self.messages, self.reference_messages = accounts_pb2, reference_pb2
-        self.binding, self.source, self.freshness = binding, source, freshness
+        self.sdk, self.launch = sdk, launch
+        self.binding, self.freshness = launch.expected['binding_id'], freshness
 
     def trading_days(self, start, end):
         """查询八 ETF 共用的沪深日历；参数为上海日期 [start, end)，结果为升序 date 元组。"""
@@ -35,10 +36,12 @@ class Account:
         return tuple(common)
 
     def snapshot(self, day):
+        generation = self.launch.check(self.sdk)
         observed = []
 
         def validate(obs):
-            if (obs.binding_id, obs.source_id, obs.trading_day) != (self.binding, self.source, day):
+            if (obs.process_generation != generation or obs.trading_day != day
+                    or any(getattr(obs, key) != value for key, value in self.launch.expected.items())):
                 raise ValueError("账户观测来自其他配对、账户或交易日")
             observed.append(obs.observed_at_ms)
 
@@ -78,6 +81,8 @@ class Account:
                 symbol = fill.instrument.stock_code
                 stamp = datetime.fromtimestamp(fill.executed_at_ms/1000, timezone.utc)
                 opening_fills.setdefault(symbol, []).append(stamp)
+        if self.launch.check(self.sdk) != generation:
+            raise ValueError('账户观测期间 Proxy 进程已变化，须重查完整基线')
         now_ms = time.time_ns()//1_000_000
         if any(not 0 <= now_ms-stamp <= self.freshness*1000 for stamp in observed):
             raise ValueError("账户观测过期或时钟不同步")

@@ -3,8 +3,10 @@ import { useQuery } from '@tanstack/react-query'
 import { GroupControl } from './WtRunControls'
 import { Link } from 'react-router-dom'
 import { fetchReadJson } from '../api'
-import { fetchOperations } from './operationsApi'
-import { fetchStrategyCatalog } from './strategyCatalogApi'
+import { useOperationsStatus } from './useOperationsStatus'
+import { StrategyPicker, strategyKey, useStrategySelection } from './StrategyPicker'
+import { useBacktestArchiveSummaries } from './useBacktestReports'
+import { absoluteChinaTime } from '../components/RelativeTime'
 
 type StrategyTrade = {
   code: string // 原版 WT 的合约代码。
@@ -17,10 +19,59 @@ type StrategyTrade = {
 }
 
 export default function NativeStrategyWorkspace({ tradesOnly = false }: { tradesOnly?: boolean }) {
+  return tradesOnly ? <StrategyRecords tradesOnly /> : <NativeStrategyPage />
+}
+
+function NativeStrategyPage() {
+  const operations = useOperationsStatus()
+  const currentRun = operations.isError ? undefined : operations.data?.current_run
+  const monitor = operations.data?.native_wt_monitor
+  const archive = useBacktestArchiveSummaries()
+  const selection = useStrategySelection(archive.data?.runs)
+  const selected = selection.selected
+  const settings = currentRun?.settings ?? (currentRun === undefined && monitor?.state === 'available' ? monitor.run_settings : undefined)
+  const report = currentRun?.report
+  return <section className="workspace-page strategy-catalog-workspace">
+    <header className="strategy-page-heading"><h1>策略</h1><div className="strategy-page-controls">
+      <StrategyPicker selection={selection} archivePending={archive.isPending} />
+      {selected ? <Link to={'/backtests?' + new URLSearchParams({ strategy: strategyKey(selected) })}>查看该策略回测 →</Link> : null}
+    </div></header>
+    <GroupControl group={monitor?.state === 'available' ? monitor.group_id : undefined}
+      currentRun={currentRun} selectedStrategy={selected} refresh={() => { void operations.refetch() }} />
+    {currentRun && !['unregistered', 'stopped'].includes(currentRun.state) ? <section className="surface-card run-summary" aria-label="本次运行证据">
+      <h2>本次运行</h2>
+      <dl className="run-summary-values">
+        <div><dt>初始化</dt><dd>{runEvidence(report?.initialization)}</dd></div>
+        <div><dt>最近行情</dt><dd>{report?.last_market_at ? absoluteChinaTime(report.last_market_at) : runEvidence(report?.market)}</dd></div>
+        <div><dt>最近决策</dt><dd>{report?.last_decision_at ? absoluteChinaTime(report.last_decision_at) : runEvidence(report?.decision)}</dd></div>
+        <div><dt>交易通道</dt><dd>{runEvidence(report?.trade_channel)}</dd></div>
+        <div><dt>最近心跳</dt><dd>{report?.heartbeat_at || currentRun.last_report_at ? absoluteChinaTime((report?.heartbeat_at ?? currentRun.last_report_at)!) : '待核实'}</dd></div>
+      </dl>
+    </section> : null}
+    {settings ? <details className="surface-card run-summary"><summary>本次实际参数</summary>
+      <p>{currentRun?.strategy_id ?? ('strategy' in settings ? String(settings.strategy) : '')} {currentRun?.strategy_version ?? ''} · {settings.entry}</p>
+      {currentRun?.run_id ? <p>运行编号 {currentRun.run_id}{currentRun.observed_at ? ` · ${absoluteChinaTime(currentRun.observed_at)}` : ''}
+        {' '}<Link to={'/orders?' + new URLSearchParams({ run: currentRun.run_id })}>核对本次运行记录</Link></p> : null}
+      <p>交易标的 {settings.instruments.join('、')} · 业绩基准 {settings.benchmarks.join('、') || '无'}</p>
+      <dl className="run-summary-values">{Object.entries(settings.parameters).map(([key, value]) =>
+        <div key={key}><dt>{key}</dt><dd>{String(value)}</dd></div>)}</dl>
+    </details> : null}
+    {selected ? <p>{selected.description}</p> : null}
+    <StrategyRecords />
+  </section>
+}
+
+function runEvidence(value: unknown): string {
+  if (typeof value === 'string' && value.trim()) return value
+  if (value && typeof value === 'object' && 'state' in value && typeof value.state === 'string') {
+    return 'label' in value && typeof value.label === 'string' ? value.label : value.state
+  }
+  return '待核实'
+}
+
+function StrategyRecords({ tradesOnly = false }: { tradesOnly?: boolean }) {
   const [selection, setSelection] = useState('')
-  const operations = useQuery({ queryKey: ['operations'], refetchInterval: tradesOnly ? false : 5000, queryFn: ({ signal }) => fetchOperations(signal), retry: false })
-  const definitions = useQuery({ queryKey: ['strategy-catalog'], queryFn: ({ signal }) => fetchStrategyCatalog(signal),
-    enabled: !tradesOnly, retry: false })
+  const operations = useOperationsStatus()
   const monitor = operations.data?.native_wt_monitor
   const names = monitor?.state === 'available' ? monitor.strategies : []
   const strategy = names.includes(selection) ? selection : names[0]
@@ -31,30 +82,21 @@ export default function NativeStrategyWorkspace({ tradesOnly = false }: { trades
     void operations.refetch()
     if (strategy) void trades.refetch()
   }
-  return <section className="workspace-page">
+  return <section className={tradesOnly ? 'workspace-page' : 'surface-card run-summary'}>
     <header className="page-heading">
-      <h1>{tradesOnly ? 'WT 策略成交' : '策略'}</h1>
+      {tradesOnly ? <h1>WT 策略成交</h1> : <h2>WT 策略成交</h2>}
       <button onClick={refresh}>刷新</button>
     </header>
     {operations.isPending ? <p role="status">正在读取原版 WT…</p> : null}
     {operations.isError || monitor?.state === 'unavailable' ? <p role="alert">原版 WT 监控暂不可用。</p> : null}
     {monitor?.state === 'available' ? <>
       <p>{monitor.group_id} · {monitor.running === null ? '进程未监测' : monitor.running ? '策略组运行中' : '策略组已停止'}</p>
-      {!tradesOnly && monitor.run_settings && <details><summary>本次启动参数</summary>
-        <p>{monitor.run_settings.strategy} · {monitor.run_settings.entry}</p>
-        <p>交易标的 {monitor.run_settings.instruments.join('、')} · 业绩基准 {monitor.run_settings.benchmarks.join('、') || '无'}</p>
-        <dl>{Object.entries(monitor.run_settings.parameters).map(([key,value]) =>
-          <div key={key}><dt>{key}</dt><dd>{String(value)}</dd></div>)}</dl>
-      </details>}
       {names.length === 0 ? <p>当前策略组暂无策略记录。</p> : null}
     </> : null}
-    {!tradesOnly && <GroupControl group={monitor?.state === 'available' ? monitor.group_id : undefined}
-      running={monitor?.state === 'available' ? monitor.running : null} refresh={refresh} />}
     {strategy ? <>
-      <label>策略 <select value={strategy} onChange={event => setSelection(event.target.value)}>
+      <label>WT 成交来源 <select value={strategy} onChange={event => setSelection(event.target.value)}>
         {names.map(name => <option key={name} value={name}>{name}</option>)}
       </select></label>
-      {!tradesOnly ? <p><Link to="/backtests">查看回测归档</Link></p> : null}
       {trades.isError ? <p role="alert">WT 策略成交暂不可用。</p> : null}
       {trades.isPending ? <p role="status">正在读取策略成交…</p> : null}
       {trades.data ? trades.data.trades.length ?
@@ -69,10 +111,5 @@ export default function NativeStrategyWorkspace({ tradesOnly = false }: { trades
           })}</tbody>
         </table></div> : <p>当前策略暂无成交记录。</p> : null}
     </> : null}
-    {!tradesOnly && definitions.data?.length ? <ul aria-label="策略目录">
-      {definitions.data.map(row => <li key={row.strategy_id + '@' + row.strategy_version}>
-        {row.display_name}{row.strategy_version ? ' · ' + row.strategy_version : ''}
-      </li>)}
-    </ul> : null}
   </section>
 }

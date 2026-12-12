@@ -44,22 +44,24 @@ class Online(BaseCtaStrategy):
         self.clock = clock
         self.market = self.market_day = self.minute = self.last_error = None
         self.execution_enabled = False
+        self.heartbeat = None
         self.config = RetainedConfig('wtpy-online-v1', params['budget_fraction'])
         self.ticks = {}
         self.callback_lock = Lock()
 
     def on_init(self, ctx):
         for symbol in SYMBOLS:
-            code = wt_symbol(symbol)
-            ctx.stra_sub_ticks(code)
-            ctx.stra_prepare_bars(code, 'd1', 2)
-            ctx.stra_prepare_bars(code+'-', 'd1', 2)
+            ctx.stra_sub_ticks(wt_symbol(symbol))
         ctx.stra_prepare_bars(wt_symbol('510300.SH'), 'm1', 2, isMain=True)
+        if self.heartbeat:
+            self.heartbeat.update(initialization='ready')
 
     def on_tick(self, ctx, code, tick):
         stamp = datetime.strptime(f"{tick['action_date']:08d}{tick['action_time']:09d}", '%Y%m%d%H%M%S%f').replace(tzinfo=SHANGHAI)
         price = Decimal(str(tick['price']))
         if price.is_finite() and price > 0:
+            if self.heartbeat:
+                self.heartbeat.market()
             self.ticks[code] = price, stamp
             if len(self.ticks) == len(SYMBOLS):
                 self.on_calculate(ctx)
@@ -72,25 +74,23 @@ class Online(BaseCtaStrategy):
         if not calendar or calendar[-1] != today:
             raise ValueError('尚未取得今日沪深交易日历')
         days = calendar[:-1]
+        cutoff = self.clock()
 
         def read_pair(symbol, dates, labels):
             code = wt_symbol(symbol)
             pair = []
             for suffix, adjustment in (('', 'none'), ('-', 'front_ratio')):
-                data = ctx.stra_get_bars(code+suffix, 'd1', len(days)+1)
-                rows = tuple(Candle(int(r['date']), *(float(r[k]) for k in
-                    ('open','high','low','close','volume','turnover'))) for r in data.ndarray
-                    if labels[0] <= int(r['date']) <= labels[-1]) if data is not None else ()
-                if tuple(r.trading_day for r in rows) != labels:
-                    start = datetime.combine(dates[0], datetime.min.time(), SHANGHAI)
-                    end = datetime.combine(today, datetime.min.time(), SHANGHAI)
-                    result = self.source.query(code, 'd1', start, end, as_of=self.clock(),
-                        adjustment=adjustment)
-                    rows = tuple(Candle(int(b.start.strftime('%Y%m%d')), b.open,b.high,b.low,b.close,b.volume,b.amount)
-                                 for b in result.bars)
-                    if not result.complete or tuple(r.trading_day for r in rows) != labels:
-                        raise ValueError(f'{code}{suffix} 缺少共同交易日')
-                pair.extend((_digest(rows), rows))
+                start = datetime.combine(dates[0], datetime.min.time(), SHANGHAI)
+                end = datetime.combine(today, datetime.min.time(), SHANGHAI)
+                result = self.source.query(code, 'd1', start, end, as_of=cutoff, adjustment=adjustment)
+                rows = tuple(Candle(int(b.start.strftime('%Y%m%d')), b.open,b.high,b.low,b.close,b.volume,b.amount)
+                             for b in result.bars)
+                if (not result.complete or result.source != 'qmt' or result.gaps
+                        or tuple(r.trading_day for r in rows) != labels
+                        or any(b.start != datetime.combine(day, datetime.min.time(), SHANGHAI)
+                               for b, day in zip(result.bars, dates))):
+                    raise ValueError(f'{code}{suffix} 缺少共同交易日或闭合日线')
+                pair.extend((_digest((adjustment, result.source_version, rows)), rows))
             return pair
 
         self.market = build_daily_market(days, self.clock, read_pair, 'wt-live-front-ratio')
@@ -104,6 +104,8 @@ class Online(BaseCtaStrategy):
             self.calculate(ctx)
             self.last_error = None
         except Exception as exc:
+            if self.heartbeat:
+                self.heartbeat.decision('skipped')
             if str(exc) != self.last_error:
                 print('暂停八 ETF 本轮计算', exc, flush=True)
                 self.last_error = str(exc)
@@ -156,6 +158,8 @@ class Online(BaseCtaStrategy):
                       for e in state.get('exits', []) if (e['symbol'], e['cycle_id']) in active)
         result = evaluate_current_view(RetainedInput(self.config, market.history, market.analysis, market.view,
             tuple(cycles), captured, valid, cutoff, exits)).to_dict()
+        if self.heartbeat:
+            self.heartbeat.decision()
         if not self.execution_enabled or result.get('source_allocation_date') is None:
             return
         at = self.clock()

@@ -5,8 +5,9 @@ import json
 from pathlib import Path
 import re
 from threading import Lock
+from concurrent.futures import ThreadPoolExecutor, wait
 from time import monotonic, time_ns
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from .account_projection import DATATYPES, FIELD_MAP, integer, require, unknown
 from .contracts.account import AccountField, AccountGroupV3, AccountOverviewV3, AccountRow, ProxyAccountSource
@@ -58,6 +59,8 @@ def project_account_view(frame=None, *, reason, runtime_state, max_age=None):
             require(received <= published and len(batch['rows']) <= MAX_ROWS)
             allowed = FIELD_MAP[kind].keys() | ({'market_value'} if kind == 'account' else
                                                 {'direction'} if kind == 'position' else set())
+            if kind == 'order' and 'freshness' in batch:
+                allowed |= {'normalized_status', 'working_quantity', 'average_fill_price', 'status_message'}
             rows = [AccountRow(identity=row['identity'], fields={
                 key: unknown() if row['fields'].get(key) is None else
                 AccountField(availability='present', value=row['fields'][key]) for key in sorted(allowed)
@@ -65,6 +68,11 @@ def project_account_view(frame=None, *, reason, runtime_state, max_age=None):
             groups[kind] = AccountGroupV3(datatype=kind, status='complete', rows=rows, source=source,
                                           received_at=received.isoformat(), published_at=published.isoformat(),
                                           revision=frame['revision'])
+            if 'freshness' in batch:
+                groups[kind] = groups[kind].model_copy(update=dict(
+                    scope_id=frame['scope'], trading_day=batch['trading_day'],
+                    observed_at=datetime.fromtimestamp(batch['observed_ms']/1000, timezone.utc).isoformat(),
+                    valid_for_ms=batch['valid_for_ms'], freshness=batch['freshness']))
             days.append(batch['trading_day'])
         if len(days) == len(DATATYPES) and len(set(days)) == 1:
             result.update(status='complete', trade_date=AccountField(availability='present', value=days[0]))
@@ -124,6 +132,14 @@ def _row(kind, row):
         if kind == 'order':
             fields = dict(side=side, quantity=row.ordered_quantity, filled=row.filled_quantity,
                           price=_optional(row, 'limit_price', _amount), state=_optional(row, 'source_order_status'))
+            require(row.filled_quantity <= row.ordered_quantity)
+            states = ('unknown', 'pending', 'accepted', 'partially_filled', 'filled', 'cancel_pending', 'canceled', 'rejected')
+            state = states[row.status] if 0 <= row.status < len(states) else 'unknown'
+            working = None if state == 'unknown' else (0 if state in ('canceled', 'filled', 'rejected')
+                                                        else row.ordered_quantity - row.filled_quantity)
+            fields.update(normalized_status=state, working_quantity=working,
+                          average_fill_price=_optional(row, 'average_fill_price', _amount),
+                          status_message=_optional(row, 'status_message'))
             stamp = _optional(row, 'created_at_ms')
         else:
             identity['m_strTradeID'] = row.execution_id
@@ -142,108 +158,171 @@ class RouteChanged(ValueError):
 
 
 class QmtAccount:
-    """按 Proxy 进程代与路由代复用短时缓存。所有连接由行情客户端关闭。"""
+    """连接由行情模块持有。每类观测独立刷新，只在同代内复用。"""
 
-    def __init__(self, market, pair):
+    def __init__(self, market):
         from qmt.proxy.v1 import accounts_pb2, accounts_pb2_grpc
 
         self.market = market
         self.pb = accounts_pb2
         self.stub = accounts_pb2_grpc.AccountQueryServiceStub(market.channel)
-        pair = Path(pair).resolve(strict=True)
-        profile = json.loads((pair / 'proxy.json').read_bytes())
-        binding = profile['channel']['profile']['trade_binding']
-        self.binding = binding['binding_id']
-        self.source = profile['source_id']
-        self.counter_environment = binding['account_environment']
-        require(bool(self.binding and self.source) and self.counter_environment in ('simulation', 'live'))
-        self.control = pair / '.manager'
+        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='account')
         self.lock = Lock()
-        self.route = self.cached = None
-        self.scope = None
+        self.probe = Lock()
         self.revision = 0
-        self.expires = 0
+        self._clear()
 
-    def _route(self):
-        route = json.loads((self.control / 'trade_route.json').read_bytes())
-        mode, epoch = route['mode'], route['route_epoch']
-        if route['switch_state'] != 'committed':
-            raise RouteChanged
-        process = json.loads((self.control / 'process.json').read_bytes())
-        generation = process['generation']
-        if (mode not in ('local_paper', 'qmt_counter') or type(epoch) is not int or epoch < 1
-                or process['state'] != 'ready' or process.get('trade_route') != mode
-                or not isinstance(generation, str) or str(UUID(generation)) != generation
-                or (self.control / ('stop-' + generation)).is_file()):
-            raise RouteChanged
-        return mode, epoch, generation
+    def close(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
 
-    def _batch(self, kind, method, field, route, environment, deadline):
+    def _clear(self):
+        self.route = self.day = self.scope = None
+        self.batches = {}
+        self.pending = {}
+        self.errors = {}
+
+    def _route(self, deadline):
+        # 串行核验轻量状态，避免先发请求晚返回后把代际倒退。
+        if not self.probe.acquire(timeout=max(0, deadline-monotonic())):
+            raise RouteChanged
+        try:
+            info = self.market.runtime(deadline)
+            a = info.account
+            require(info.HasField('account') and a.route_committed and a.binding_id and info.source_id
+                    and a.route_epoch and a.active_trade_route in ('local_paper', 'qmt_counter')
+                    and a.account_environment in ('simulation', 'live')
+                    and (a.active_trade_route == 'local_paper') == bool(a.paper_ledger_generation)
+                    and all(op in info.operations for _, op, _ in QUERIES))
+            from .manager_bridge import identity_digest
+            identity = identity_digest(info.source_id, a.binding_id, a.active_trade_route, a.route_epoch,
+                                       a.paper_ledger_generation)
+            route = (identity, info.process_generation, a.account_environment, a.binding_id, a.active_trade_route)
+            day = datetime.strptime(str(a.trading_day), '%Y%m%d').date().isoformat() if a.trading_day else None
+            with self.lock:
+                if self.route != route or (self.day and self.day != day):
+                    self._clear()
+                    self.scope = uuid4().hex
+                self.route, self.day = route, day
+                return self.scope, route, day
+        except (ValueError, TimeoutError, self.market.grpc.RpcError) as exc:
+            with self.lock:
+                self._clear()
+            raise RouteChanged from exc
+        finally:
+            self.probe.release()
+
+    def context(self):
+        result = dict(status='unavailable', scope_id=None, trading_day=None, environment=None, label='账户待核验')
+        try:
+            scope, route, day = self._route(monotonic() + 1)
+            label = '本地仿真' if route[4] == 'local_paper' else ('实盘柜台' if route[2] == 'live' else '仿真柜台')
+            result.update(status='ready', scope_id=scope, trading_day=day, environment=route[2], label=label)
+        except RouteChanged:
+            pass
+        return dict(result, observed_at=datetime.now(timezone.utc).isoformat())
+
+    def _batch(self, kind, method, field, route, deadline):
+        from .manager_bridge import identity_digest
         request_type = self.pb.AccountListRequest if field else self.pb.AccountRequest
-        request = request_type(binding_id=self.binding)
-        options = {'metadata': (('x-qmt-paper-only', '1'),)} if route[0] == 'local_paper' else {}
-        rows, seen, observation = [], set(), None
+        request = request_type(binding_id=route[3])
+        options = {'metadata': (('x-qmt-paper-only', '1'),)} if route[4] == 'local_paper' else {}
+        rows, seen, observation, fills = [], set(), None, {}
         while True:
             reply = getattr(self.stub, method)(request, timeout=self.market.remaining(deadline), **options)
             observed = reply.info.observation if field else reply.observation
-            if (observed.account_environment != environment or observed.route_epoch != route[1]
-                    or observed.binding_id != self.binding or observed.source_id != self.source):
+            key = identity_digest(observed.source_id, observed.binding_id, observed.active_trade_route,
+                                  observed.route_epoch, observed.paper_ledger_generation)
+            if (key != route[0] or observed.process_generation != route[1] or observed.account_environment != route[2]
+                    or (observation is not None and observation != observed)):
                 raise RouteChanged
-            require(0 < observed.observed_at_ms <= time_ns() // 1_000_000
-                    and (observation is None or observation == observed))
+            require(0 < observed.observed_at_ms <= time_ns() // 1_000_000 + 2000)
             observation = observed
             batch = getattr(reply, field) if field else (reply,)
-            require(len(rows) + len(batch) <= MAX_ROWS)
-            rows.extend(_row(kind, row) for row in batch)
+            require(len(rows) + len(batch) <= MAX_ROWS and len(seen) < MAX_ROWS)
+            for row in batch:
+                if kind == 'deal':
+                    fill_id = (row.instrument.stock_code[-2:], row.execution_id)
+                    if fill_id in fills:
+                        require(fills[fill_id] == row)
+                        continue
+                    fills[fill_id] = row
+                rows.append(_row(kind, row))
             token = reply.info.next_page_token if field else b''
             if not token:
-                raw_day = str(observed.trading_day)
-                require(len(raw_day) == 8)
-                day = datetime.strptime(raw_day, '%Y%m%d').date().isoformat()
-                return dict(received_ms=observed.observed_at_ms, trading_day=day, rows=rows)
+                day = datetime.strptime(str(observed.trading_day), '%Y%m%d').date().isoformat()
+                return dict(received_ms=time_ns() // 1_000_000, observed_ms=observed.observed_at_ms,
+                            trading_day=day, rows=rows, received=monotonic())
             require(bool(batch) and token not in seen)
             seen.add(token)
             request.page_token = token
 
-    def observe(self, deadline):
-        def unavailable(reason):
-            return project_account_view(reason=reason, runtime_state='starting')
-
-        # 同时刷新账户页时，让出共用读池，避免排队占满行情读取线程。
-        if not self.lock.acquire(timeout=min(.1, max(0, deadline - monotonic() - .05))):
-            return unavailable('QMT Proxy 账户查询暂时繁忙')
+    def _refresh(self, scope, route, query, deadline):
+        kind = query[0]
+        error = None
         try:
-            route = self._route()
-            if route != self.route:
-                self.route, self.scope = route, uuid4().hex
-                self.cached = None
-            if self.cached is not None and monotonic() < self.expires:
-                return self.cached
-            self.cached = None
-            environment = 'simulation' if route[0] == 'local_paper' else self.counter_environment
-            groups = {}
-            for kind, method, field in QUERIES:
-                try:
-                    groups[kind] = self._batch(kind, method, field, route, environment, deadline - .05)
-                except self.market.grpc.RpcError as error:
-                    groups[kind] = dict(error=error.code().name)
-                except RouteChanged:
-                    raise
-                except TimeoutError:
-                    groups[kind] = dict(error='DEADLINE_EXCEEDED')
-                except (ValueError, OverflowError, OSError):
-                    groups[kind] = dict(error='INVALID_OBSERVATION')
-            if self._route() != route:
+            batch = self._batch(*query, route, deadline)
+            current, _, day = self._route(deadline)
+            if current != scope or batch['trading_day'] != day:
                 raise RouteChanged
-            self.revision += 1
-            frame = dict(scope=self.scope, environment=environment, revision=self.revision,
-                         published_ms=time_ns() // 1_000_000, groups=groups)
-            result = project_account_view(frame, reason='QMT Proxy 账户暂不可用', runtime_state='ready')
-            if result.status == 'complete':
-                self.cached, self.expires = result, monotonic() + CACHE_SECONDS
-            return result
-        except (OSError, KeyError, TypeError, ValueError):
-            self.route = self.cached = None
-            return unavailable('QMT Proxy 账户路由暂未确认，请稍后刷新')
-        finally:
-            self.lock.release()
+        except self.market.grpc.RpcError as exc:
+            error = exc.code().name
+        except RouteChanged:
+            error = 'FAILED_PRECONDITION'
+        except TimeoutError:
+            error = 'DEADLINE_EXCEEDED'
+        except (ValueError, OverflowError, OSError):
+            error = 'INVALID_OBSERVATION'
+        with self.lock:
+            if self.scope != scope:
+                return
+            self.pending.pop(kind, None)
+            if error in ('FAILED_PRECONDITION', 'PERMISSION_DENIED', 'UNAUTHENTICATED'):
+                self._clear()
+            elif error:
+                self.errors[kind] = error, monotonic() + .5
+            else:
+                self.revision += 1
+                self.errors.pop(kind, None)
+                self.batches[kind] = batch
+
+    def observe(self, deadline):
+        try:
+            scope, route, day = self._route(deadline)
+            required = []
+            with self.lock:
+                if self.scope != scope:
+                    raise RouteChanged
+                now = monotonic()
+                for query in QUERIES:
+                    kind = query[0]
+                    batch = self.batches.get(kind)
+                    age = now - batch['received'] if batch and day else float('inf')
+                    if age <= CACHE_SECONDS:
+                        continue
+                    if age >= 10:
+                        self.batches.pop(kind, None)
+                    if kind not in self.pending and self.errors.get(kind, ('', 0))[1] <= now:
+                        self.pending[kind] = self.pool.submit(self._refresh, scope, route, query, deadline - .15)
+                    if age >= 10 and kind in self.pending:
+                        required.append(self.pending[kind])
+            if required:
+                wait(required, timeout=max(0, deadline - monotonic() - .12))
+                if self._route(deadline)[0] != scope:
+                    raise RouteChanged
+            with self.lock:
+                if self.scope != scope:
+                    raise RouteChanged
+                groups = {}
+                for kind in DATATYPES:
+                    batch = self.batches.get(kind)
+                    age = monotonic() - batch['received'] if batch else float('inf')
+                    if age >= 10 or not self.day or batch['trading_day'] != self.day:
+                        groups[kind] = dict(error=self.errors.get(kind, ('DEADLINE_EXCEEDED',))[0])
+                    else:
+                        groups[kind] = dict(batch, valid_for_ms=int((10-age)*1000),
+                                            freshness='fresh' if age <= CACHE_SECONDS else 'stale')
+                frame = dict(scope=scope, environment=route[2], revision=max(1, self.revision),
+                             published_ms=time_ns() // 1_000_000, groups=groups)
+            return project_account_view(frame, reason='QMT Proxy 账户暂不可用', runtime_state='ready')
+        except (RouteChanged, ValueError):
+            return project_account_view(reason='账户来源暂未确认，请稍后刷新', runtime_state='starting')

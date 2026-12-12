@@ -209,6 +209,11 @@ def build(target):
         run(sys.executable, '-B', script, 'qmt-proxy', '--no-zip', *options)
         run(sys.executable, '-I', '-B', MANAGER, '--check')
     if target in ('all', 'guanheng'):
+        if not WT.is_file():
+            raise ValueError('请先运行 scripts/setup.cmd')
+        run(WT, '-I', '-B', ROOT / 'src/QmtAdapters/proxy/generate.py', '--output', BUILD / 'qmt-stubs')
+        if not (BUILD / 'calendar.json').exists():
+            run(WT, '-I', '-B', ROOT / 'scripts/qmt_calendar.py')
         if not GH.is_file():
             raise ValueError('请先运行 scripts/setup.cmd')
         npm('run', 'build')
@@ -221,6 +226,7 @@ def build(target):
 def check():
     """只运行离线样本和本机 mock，不读取在线策略部署文件。"""
     run(sys.executable, '-I', '-B', MANAGER, '--check')
+    run(WT, '-I', '-B', ROOT / 'scripts/guanheng_manager.py', 'check')
     run(GH, '-I', '-B', '-c', 'from guanheng_app.settings import ConsoleSettings; '
         'import sys; ConsoleSettings.load(sys.argv[1])', CONFIG)
     with TemporaryDirectory(dir=BUILD) as tmp:
@@ -235,6 +241,21 @@ def check():
     print('PASS: Manager, Guanheng config, CTA/HFT backtests, mock Parser/Trader/history')
 
 
+def start_guanheng_manager(arguments, headless=False):
+    if not WT.is_file():
+        raise ValueError('请先运行 scripts/setup.cmd')
+    script = ROOT / 'scripts/guanheng_manager.py'
+    if headless:
+        run(WT, '-I', '-B', script, 'serve', *arguments)
+        return
+    launcher = WT.with_name('pythonw.exe')
+    if not launcher.is_file():
+        raise ValueError('WT Python 环境未提供 pythonw.exe')
+    subprocess.Popen([launcher, '-I', '-B', script, 'serve', *arguments], cwd=ROOT,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     creationflags=subprocess.CREATE_NO_WINDOW)
+
+
 def main():
     if (sys.platform != 'win32' or sys.implementation.name != 'cpython'
             or sys.version_info[:2] != (3, 12) or sys.maxsize <= 2**32
@@ -246,6 +267,11 @@ def main():
     commands.add_parser('build').add_argument('target', nargs='?', default='all',
         choices=['all', 'guanheng', 'qmt-proxy', 'adapters', 'check'])
     commands.add_parser('start-qmt-proxy').add_argument('--check', action='store_true')
+    guanheng_manager = commands.add_parser('start-guanheng-manager')
+    guanheng_manager.add_argument('--headless', action='store_true')
+    guanheng_manager.add_argument('--minimized', action='store_true')
+    guanheng_manager.add_argument('--root', type=Path)
+    guanheng_manager.add_argument('--port', type=int)
     commands.add_parser('start-guanheng').add_argument('--port', type=int, default=18120)
     commands.add_parser('start-wt-monitor').add_argument('--port', type=int, default=8080)
     args = parser.parse_args()
@@ -256,16 +282,21 @@ def main():
         check() if args.target == 'check' else build(args.target)
     elif args.command == 'start-qmt-proxy':
         run(sys.executable, '-I', '-B', MANAGER, *(['--check'] if args.check else []))
+    elif args.command == 'start-guanheng-manager':
+        options = []
+        if args.headless:
+            options.append('--headless')
+        if args.minimized:
+            options.append('--minimized')
+        if args.root is not None:
+            options.extend(['--root', str(args.root.resolve())])
+        if args.port is not None:
+            options.extend(['--port', str(args.port)])
+        start_guanheng_manager(options, headless=args.headless)
     elif args.command == 'start-guanheng':
-        sys.path.insert(0, str(SUPPORT))
-        from guanheng_start import launch_environment
-        with launch_environment(CONFIG, MANAGER.parent) as env:
-            run(GH, '-I', '-B', '-m', 'guanheng_app', '--config', CONFIG, '--static-directory', WEB / 'dist',
-                '--port', str(args.port), cwd=WEB, env=env)
+        start_guanheng_manager(['--web-port', str(args.port)])
     else:
-        run(WT, '-I', '-B', '-c', 'import sys; from wtpy.monitor import WtMonSvr; '
-            'WtMonSvr(deploy_dir=sys.argv[1]).run(host="127.0.0.1", port=int(sys.argv[2]))',
-            str(ROOT / 'strategies'), str(args.port), cwd=MONITOR)
+        start_guanheng_manager(['--wt-port', str(args.port)])
 
 
 if __name__ == '__main__':
