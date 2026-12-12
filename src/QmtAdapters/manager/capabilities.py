@@ -79,6 +79,8 @@ def business_profile(base, account_id, binding_id='', *, environment='live'):
     clean_binding = (binding_id or '').strip()
     if not clean_account:
         raise ValueError('请填写业务账户资金账号')
+    if clean_account == '000000':
+        raise ValueError('000000 仅为示例，请填写本机 QMT 的资金账号')
     if environment not in ('live', 'simulation'):
         raise ValueError('账户环境必须为 live 或 simulation')
     value = compose(base, set(MARKET.keys()), list(PERIODS.keys()), clean_account, environment, paper=None)

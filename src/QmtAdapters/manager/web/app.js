@@ -1223,8 +1223,9 @@
               <input class="input mono" id="wiz-port" value="${esc(draft.port)}">
             </div>
             <div class="form-row span-2">
-              <label class="form-label">该实例专属 QMT 安装目录（国金实盘/仿真需分设目录）</label>
+              <label class="form-label">本机 QMT 安装目录（请核对实际路径）</label>
               <input class="input mono" id="wiz-qmt" value="${esc(draft.qmt)}">
+              <div class="card-subtitle">生成配对时只读取 QMT 的 SDK 信息。请先在 QMT 创建、保存并编译同名模型，再到「QMT Agent 与配对」手动安装。</div>
             </div>
             <div class="form-row">
               <label class="form-label">QMT Python 模型名</label>
@@ -1244,6 +1245,10 @@
               draft.name = el('wiz-name').value.trim();
               draft.port = el('wiz-port').value.trim();
               draft.qmt = el('wiz-qmt').value.trim();
+              if (!draft.qmt) {
+                toast('请填写本机 QMT 安装目录', true);
+                return;
+              }
               draft.model = el('wiz-model').value.trim();
               draft.listen = el('wiz-listen').value.trim();
               if (draft.role === 'collection' && draft.model === 'WT_QMT_PROXY') draft.model = 'WT_QMT_COLLECTION';
@@ -1261,7 +1266,8 @@
             </div>
             <div class="form-row">
               <label class="form-label">QMT 资金账号 (account_id)</label>
-              <input class="input mono" id="wiz-account" value="${esc(draft.account_id)}" placeholder="填写券商资金账号">
+              <input class="input mono" id="wiz-account" value="${esc(draft.account_id)}" placeholder="000000">
+              <div class="card-subtitle">000000 仅为示例。请填写本机 QMT 的资金账号，换账号需重新生成配对。</div>
             </div>
             <div class="form-row span-2">
               <label class="form-label">初始交易路由（创建后可在「交易路由与账本」随时切换，无需改 Agent）</label>
@@ -1278,6 +1284,11 @@
             onClick: async () => {
               draft.binding_id = el('wiz-binding').value.trim();
               draft.account_id = el('wiz-account').value.trim();
+              if (!draft.account_id || draft.account_id === '000000') {
+                toast('请填写本机 QMT 的资金账号，不能使用示例值 000000', true);
+                el('wiz-account').focus();
+                return;
+              }
               draft.initial_route = el('wiz-route').value;
               closeModal();
               const created = await runAction(api('/api/instances', { method: 'POST', body: draft }), '已创建并纳管新业务实例');

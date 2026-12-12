@@ -2,9 +2,9 @@
 # requires-python = ">=3.10"
 # dependencies = ["pypinyin==0.55.0"]
 # ///
-"""从公开的东方财富沪深证券列表生成供观衡离线搜索的目录。"""
+"""从公开的沪深证券列表生成供观衡离线搜索的目录。"""
 from argparse import ArgumentParser
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from http.client import RemoteDisconnected
 import json
@@ -89,8 +89,50 @@ def directory(read_page=fetch):
                 source=dict(provider="东方财富", url=URL, counts=counts, excluded_extended_codes=excluded), securities=rows)
 
 
-def publish(target):
-    result = directory()
+def baostock_directory(bs, today):
+    # 周末、节假日及当日名单发布前，直接查询最近有数据的交易日。
+    if bs.login().error_code != "0":
+        raise RuntimeError("BaoStock 登录失败")
+    try:
+        for offset in range(15):
+            day = today - timedelta(days=offset)
+            if day.weekday() >= 5:
+                continue
+            cursor = bs.query_all_stock(day.isoformat())
+            groups = {kind: [] for kind in MARKETS}
+            while cursor.error_code == "0" and cursor.next():
+                symbol, _, name = cursor.get_row_data()
+                if symbol.startswith(("sh.60", "sh.68", "sz.00", "sz.30")):
+                    kind = "stock"
+                elif symbol.startswith(("sh.5", "sz.15")):
+                    kind = "etf"
+                elif symbol.startswith(("sh.00", "sz.39")):
+                    kind = "index"
+                else:
+                    continue
+                market, code = symbol.split(".")
+                groups[kind].append(dict(f12=code, f13=int(market == "sh"), f14=name))
+            # 0.9.4 在翻页断线时也可能返回 False，并保留上一整页。
+            if cursor.error_code != "0" or len(cursor.data) >= int(cursor.per_page_count):
+                raise RuntimeError("BaoStock 证券列表未完整返回")
+            if not any(groups.values()):
+                continue
+            if any({row["f13"] for row in rows} != {0, 1} for rows in groups.values()):
+                raise ValueError("BaoStock 缺少沪深证券分类")
+            result = directory(lambda kind, page: dict(total=len(groups[kind]), diff=groups[kind]))
+            result["source"] = dict(provider="BaoStock", date=day.isoformat(), counts=result["source"]["counts"])
+            return result
+        raise ValueError("近期没有可用的沪深证券名单")
+    finally:
+        bs.logout()
+
+
+def publish(target, source="eastmoney"):
+    if source == "baostock":
+        import baostock
+        result = baostock_directory(baostock, datetime.now(timezone(timedelta(hours=8))).date())
+    else:
+        result = directory()
     target.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile("w", dir=target.parent, encoding="utf8", delete=False) as output:
         pending = Path(output.name)
@@ -106,4 +148,6 @@ def publish(target):
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
-    publish(parser.parse_args().output)
+    parser.add_argument("--source", choices=("eastmoney", "baostock"), default="eastmoney")
+    args = parser.parse_args()
+    publish(args.output, args.source)

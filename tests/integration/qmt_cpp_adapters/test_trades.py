@@ -128,6 +128,13 @@ class TradeTest(unittest.TestCase):
         req.instrument.stock_code = '510300.SH'
         return req
 
+    def test_auto_observer_cannot_query_counter_after_route_switch(self):
+        self.ctx.invocation_metadata = lambda: (('x-qmt-paper-only', '1'),)
+        self.call = Mock(side_effect=AssertionError('unexpected counter request'))
+        with self.assertRaisesRegex(SourceError, 'FAILED_PRECONDITION'):
+            self.service.GetAccount(acct.AccountRequest(binding_id='fixture'), self.ctx)
+        self.call.assert_not_called()
+
     def test_access_pagination_and_source_day(self):
         r = acct.AccountListRequest(binding_id='fixture')
         balance = self.service.GetAccount(acct.AccountRequest(binding_id='fixture'),self.ctx)

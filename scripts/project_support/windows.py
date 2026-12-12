@@ -75,6 +75,26 @@ def configure():
         json.dump(settings, stream, ensure_ascii=False, indent=2)
 
 
+def setup_catalog():
+    config = json.loads(CONFIG.read_text(encoding='utf-8-sig'))
+    target = WEB / 'security-catalog.json'
+    if 'security_catalog_file' in config or 'GUANHENG_SECURITY_CATALOG_FILE' in os.environ:
+        print('Keeping custom security catalog setting')
+        return
+    if target.is_file():
+        print('Keeping', target)
+        return
+    for source in ('baostock', 'eastmoney'):
+        print('Building security catalog:', source, flush=True)
+        try:
+            run(GH, '-I', '-B', ROOT / 'scripts/build_security_catalog.py',
+                '--source', source, '--output', target, timeout=180)
+            return
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+            print(f'{source} 证券目录生成失败', flush=True)
+    print('证券搜索暂不可用。网络恢复后请重新运行 scripts\\setup.cmd。', flush=True)
+
+
 def pip_environment():
     """uv 不读 pip.ini。保留显式 uv 配置，否则沿用 pip 的 HTTPS 源。"""
     env = os.environ.copy()
@@ -120,6 +140,7 @@ def setup():
         run(uv, 'pip', 'sync', '--python', GH, requirements, cwd=APP, env=env)
     npm('ci', '--no-audit', '--no-fund')
     configure()
+    setup_catalog()
     print('Setup complete. Next: scripts\\build.cmd')
 
 
@@ -200,8 +221,12 @@ def main():
     elif args.command == 'start-qmt-proxy':
         run(sys.executable, '-I', '-B', MANAGER, *(['--check'] if args.check else []))
     elif args.command == 'start-guanheng':
-        run(GH, '-I', '-B', '-m', 'guanheng_app', '--config', CONFIG, '--static-directory', WEB / 'dist',
-            '--port', str(args.port), cwd=WEB)
+        sys.path.insert(0, str(SUPPORT))
+        from guanheng_start import launch_environment
+        observer = ROOT / 'src/QmtAdapters/examples/account_monitor.py'
+        with launch_environment(CONFIG, MANAGER.parent, GH, observer) as env:
+            run(GH, '-I', '-B', '-m', 'guanheng_app', '--config', CONFIG, '--static-directory', WEB / 'dist',
+                '--port', str(args.port), cwd=WEB, env=env)
     else:
         run(WT, '-I', '-B', '-c', 'import sys; from wtpy.monitor import WtMonSvr; '
             'WtMonSvr(deploy_dir=sys.argv[1]).run(host="127.0.0.1", port=int(sys.argv[2]))',

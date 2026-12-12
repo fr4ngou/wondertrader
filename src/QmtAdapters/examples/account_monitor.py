@@ -78,7 +78,8 @@ def project_row(kind, row):
     return {'identity': identity, 'fields': fields}
 
 
-def _collect_round(stub, messages, binding, source, timeout, rpc_error):
+def _collect_round(stub, messages, binding, source, timeout, rpc_error, *, paper_only=False):
+    options = {'metadata': (('x-qmt-paper-only', '1'),)} if paper_only else {}
     """每个组独立验证；同时收集本轮成功观测到的路由环境与代际，用于剔除跨切换混合采样。"""
     groups = {}
     observed_routes = set()
@@ -93,7 +94,7 @@ def _collect_round(stub, messages, binding, source, timeout, rpc_error):
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise TimeoutError
-                reply = getattr(stub, method)(request, timeout=min(remaining, timeout))
+                reply = getattr(stub, method)(request, timeout=min(remaining, timeout), **options)
                 observed = reply.info.observation if field else reply.observation
                 if (observed.binding_id != binding or observed.source_id != source
                         or not 0 < observed.observed_at_ms <= time_ns()//1_000_000
@@ -183,6 +184,17 @@ def _load_metadata(args):
     return metadata, transitioning
 
 
+def _paper_ready(control):
+    try:
+        route = json.loads((control / 'trade_route.json').read_bytes())
+        process = json.loads((control / 'process.json').read_bytes())
+        return (isinstance(route, dict) and isinstance(process, dict)
+                and route.get('mode') == 'local_paper' and route.get('switch_state') == 'committed'
+                and process.get('state') == 'ready' and process.get('trade_route') == 'local_paper')
+    except (OSError, ValueError):
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('client', 'output'):
@@ -190,6 +202,7 @@ def main():
     parser.add_argument('--pair', type=Path, help='legacy local server pairing')
     parser.add_argument('--stubs', type=Path, help='generated public protocol modules')
     parser.add_argument('--account-profile', type=Path, help='read-only binding and source metadata')
+    parser.add_argument('--local-paper', type=Path, help='only observe the local simulator in this control directory')
     parser.add_argument('--standalone', action='store_true', help='run until stopped by the service manager')
     parser.add_argument('--interval', type=float, default=INTERVAL_SECONDS, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -229,6 +242,10 @@ def main():
         stub = accounts_pb2_grpc.AccountQueryServiceStub(channel)
         while not stop.is_set():
             started = monotonic()
+            if args.local_paper and not _paper_ready(args.local_paper):
+                args.output.unlink(missing_ok=True)
+                stop.wait(min(2, interval_seconds))
+                continue
             try:
                 meta_before, trans_before = _load_metadata(args)
             except (OSError, json.JSONDecodeError):
@@ -237,9 +254,18 @@ def main():
             if (meta_before['binding_id'] != metadata['binding_id']
                     or meta_before['source_id'] != metadata['source_id']):
                 raise ValueError('QMT account observer identity changed')
+            if args.local_paper and meta_before['account_environment'] != 'simulation':
+                args.output.unlink(missing_ok=True)
+                stop.wait(min(2, interval_seconds))
+                continue
             groups, observed_routes, ok_count, transient_errors = _collect_round(
-                stub, accounts_pb2, meta_before['binding_id'], meta_before['source_id'], timeout, grpc.RpcError
-            )
+                stub, accounts_pb2, meta_before['binding_id'], meta_before['source_id'], timeout, grpc.RpcError,
+                paper_only=bool(args.local_paper))
+            if args.local_paper and (not _paper_ready(args.local_paper)
+                                     or any(env != 'simulation' for env, _ in observed_routes)):
+                args.output.unlink(missing_ok=True)
+                stop.wait(min(2, interval_seconds))
+                continue
             try:
                 meta_after, trans_after = _load_metadata(args)
             except (OSError, json.JSONDecodeError):

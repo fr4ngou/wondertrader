@@ -4,13 +4,15 @@
 
 ## Windows 快速部署
 
-准备 Git、CPython 3.12 x64（含 pip 和 venv）。编译原生插件还要装 Visual Studio 2022 或更新的 Build Tools，勾选「使用 C++ 的桌面开发」。从工程根目录执行：
+准备 Git、CPython 3.12 x64（含 pip 和 venv）。编译原生插件还要装 Visual Studio 2022 或更新的 Build Tools，勾选「使用 C++ 的桌面开发」。首次部署时在工程根目录运行以下命令。
 
 ```powershell
-.\scripts\setup.cmd
-.\scripts\build.cmd
-.\scripts\build.cmd check
+.\scripts\init.cmd
 ```
+
+`init.cmd` 顺序运行安装和构建，任一阶段失败都会停止。完成后运行 `scripts\start-qmt-proxy.cmd`，在管理器中创建实例，按下文安装并运行 Agent。最后运行 `scripts\start-guanheng.cmd`。初始化不会创建账户配对，也不会往 QMT 模型目录写文件。
+
+需要分步安装、更新或验证时可使用下面的命令。
 
 - `setup.cmd` 自动找 Python 3.12，安装工程专用 uv、wtpy、观衡与前端依赖，生成协议桩和首次运行配置。本机 Node.js 不满足前端依赖时，自动从官网获取 Node.js 22.22.2 Windows x64 并核对 SHA-256。工具放在 `build/deploy-tools`，不用切换系统默认 Python，也不用提前安装 py 或 uv。wtpy 和观衡安装时优先使用显式设置的 uv 源，其次沿用 pip 的公开 HTTPS 源（如阿里云）。观衡仍核对锁文件中的版本和哈希。QMT Proxy 发行包继续独立校验并使用锁定的 wheel。
 - `build.cmd` 生成 QMT Proxy 运行目录并自检、发布观衡前端、编译行情与交易插件、SDK、QuoteFactory 和 Writer。单独更新可用 `build.cmd qmt-proxy`、`build.cmd guanheng`、`build.cmd adapters`。更新前先关闭相应程序。拉取代码后如果依赖或协议有变动，先重跑 setup。
@@ -24,7 +26,11 @@
 .\scripts\start-wt-monitor.cmd
 ```
 
-第一个命令打开管理器，实例是否自启取决于已有设置。加 `--check` 只检查发行包。观衡默认访问 <http://127.0.0.1:18120/>。原版 WtMonSvr 默认监听 `127.0.0.1:8080`，数据保存在 `build/wt-monitor`。两个 Web 服务均可加 `--port`。查看本地回测无需启动监控。新环境仍需单独配置行情、账户和监控连接，脚本不会生成交易授权或启用在线策略。
+第一个命令打开管理器，实例是否自启取决于已有设置。加 `--check` 只检查发行包。观衡默认访问 <http://127.0.0.1:18120/>。原版 WtMonSvr 默认监听 `127.0.0.1:8080`，数据保存在 `build/wt-monitor`。两个 Web 服务均可加 `--port`。查看本地回测无需启动监控。同机只有一个业务实例时，观衡自动连接它，跳过全推实例。WT 监控连接仍需单独配置。初始化和启动观衡均不会给客户端增加交易授权，也不会启动在线策略。
+
+启动时，脚本读取当前管理器的实例登记和公开行情能力，使用业务配对内置的只读客户端。行情由观衡后端按需查询。业务路由为本地仿真时，脚本还会用相同客户端启动独立的账户采集器，每 15 秒更新资金、持仓、委托和成交。快照放在 `build/guanheng` 下的本次运行目录，退出观衡时一起清理。切到柜台后，自动采集暂停。若在柜台模式下启动了观衡，切回本地仿真后重启观衡以启用采集。
+
+自动配置仅在本次运行生效，不改写 `guanheng.local.json`。已手工配置同一业务实例的内置客户端时，仍可自动补齐账户采集。已指定其他行情源或账户来源时沿用原设置。没有业务实例或有多个业务实例时，脚本会提示，不会猜测连接目标。创建或更换配对后请重启观衡。
 
 观衡的 `build/guanheng/.venv` 与策略、监控共用的 `build/wtpy` 都由同一个 3.12 创建，依赖各自隔离。wtpy 0.9.9.3 声明的 pandas 1.3.5 没有 3.12 对应的 wheel，安装脚本用 uv 的依赖覆盖功能选用 pandas 2.2.3 和 NumPy 1.26.4，沿用官方 wtpy 的 DLL。直接 pip 安装或 pip check 仍会按上游声明处理。QMT 内置 Agent 沿用券商终端自带的 Python。
 
@@ -57,7 +63,7 @@ $env:QMT_MANAGER_PYTHON = $python312
 1. 在安装 QMT 的 Windows x64 电脑上进入生成的运行目录，或把 ZIP 解压到独立目录。管理器需要 CPython 3.12 x64（安装时包含 venv 和 pip，界面采用本机环回 HTTP 服务 + Edge `--app` / 浏览器与 Win32 系统托盘，无需安装 Tcl/Tk）。QMT 配套的 3.6.8 解释器用于采集终端 SDK 信息。
 2. 在运行目录执行 `.\Start-QmtManager.cmd --check`。它用包内 wheel 准备本地环境并检查启动依赖，无需启动或登录 QMT。检查通过后，运行 `.\Start-QmtManager.cmd` 打开多实例管理器。配置了 Windows 登录自启时，登录任务会直接启动管理器并驻留托盘。
 3. 首次启动会自动认领既有单实例 `default_instance` 与 `collection/collection.json`，也可以通过「+ 新建实例」两步向导创建多套独立实例（每套实例独立绑定 QMT 安装目录、模型名与监听端口；如国金实盘、国金仿真、全推采集网关）。业务主通道配对在创建时固化完整行情、历史与账户/下单能力，之后可在「交易路由与账本」中随时切换 **Proxy 本地仿真撮合**（`trade_paper.sqlite3`）或 **直连 QMT 柜台**（`trade_qmt.sqlite3`），无需改动 QMT Agent；全推采集网关则在「数据采集与归档」中配置统一历史行情根目录（`storage_root`）与盘后 DSB 归档时间（默认 `16:00`）。
-4. 选择实际安装目录，例如国金 QMT 的 `C:\gjzqqmt`。登录对应 QMT 后，在「模型研究」中新建与实例同名的 Python 模型，保存、编译并关闭编辑器。回到管理器对应实例的「QMT Agent 与配对」，点击「安装 / 更新 QMT Agent」，并在四步核验条中确认目录、模型和脚本一致。握手在下一步核对。
+4. 创建配对前核对本机 QMT 安装目录，`C:\gjzqqmt` 只是默认路径。业务实例要填本机 QMT 资金账号，`000000` 仅为占位提示。全推实例不填账号。生成配对只在配对目录中生成 `strategy.py`。登录对应 QMT 后，在「模型研究」中新建与实例同名的 Python 模型，保存、编译并关闭编辑器。回到管理器对应实例的「QMT Agent 与配对」，点击「安装 / 更新 QMT Agent」，并在四步核验条中确认目录、模型和脚本一致。握手在下一步核对。
 5. 在管理器顶部启动 Proxy（支持开启「随管理器启动」与「崩溃自动拉起守护」），在 QMT 中打开刚安装的同名模型，用终端内置 Python 运行。回到「运行与拓扑」，分别确认 **Proxy 运行中**和 **QMT Agent 已握手连通**。如果一直等待握手，先核对 QMT 实际运行的模型名，以及安装的 Agent 和当前 Proxy 是否来自同一配对。
 
 异机 WT 客户端还需配置可访问的监听地址并登记客户端证书，见[SDK 使用说明](../src/QmtAdapters/sdk/README.md)。多版本 Python 的选择和升级时如何保留配对，见[随包部署说明](../src/QmtAdapters/distribution/README.txt)。
@@ -133,7 +139,7 @@ if result.complete:
 
 行情能力 JSON 示例为 `{"operations":["GetSnapshot","QueryBars","GetTradingDays"],"calendar_coverage":{"SH":[20240101,20261231],"SZ":[20240101,20261231]}}`。日期须匹配服务端真实覆盖。同机运行时，观衡可从 `qmt_market_pair_dir` 下的 `proxy.json` 读取能力，从 `sdk/` 加载协议桩。回测和行情共用这套桩，也可以用 `qmt_client_stubs` 单独指定桩目录。异机运行时请同时提供公开能力文件和桩目录。
 
-在观衡所在机器独立运行只读账户采集。`observer-account.json` 仅包含管理员提供的 `binding_id`、`source_id` 和 `account_environment`（`simulation` 或 `live`）。`--output` 与 Web 的账户快照路径一致。Windows 可将命令写成一行。
+异机或自定义账户源部署时，在观衡所在机器独立运行只读账户采集。同机自动接入无需再运行这条命令。`observer-account.json` 仅包含管理员提供的 `binding_id`、`source_id` 和 `account_environment`（`simulation` 或 `live`）。`--output` 与 Web 的账户快照路径一致。Windows 可将命令写成一行。
 
 ```text
 python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <协议模块目录> --account-profile <observer-account.json> --client <账户客户端配置> --output <账户快照路径>
@@ -165,13 +171,13 @@ python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <协�
 
 ### 观衡的自选与市场观察
 
-行情页顶部的证券搜索读取本地证券目录。首次部署或需要刷新简称时，在工程根目录执行以下命令。生成器分页读取东方财富的沪深股票、ETF 和指数代码表，生成带拼音的本地文件，成功后才替换旧目录。
+行情页顶部的证券搜索读取本地证券目录。`init.cmd` 或 `setup.cmd` 首次运行时，优先用 BaoStock 最近一个有数据的交易日生成带拼音的沪深股票、ETF 和指数目录，失败后尝试东方财富。已有目录或自定义设置会保留。两个来源都失败时，安装会提示搜索不可用，可在网络恢复后重跑 `setup.cmd`。手工刷新默认目录可用以下命令。
 
 ```powershell
-uv run --script scripts/build_security_catalog.py --output build/guanheng/security-catalog.json
+.\build\guanheng\.venv\Scripts\python.exe -I -B scripts/build_security_catalog.py --source baostock --output build/guanheng/security-catalog.json
 ```
 
-在 `--config` 指定的观衡配置文件中，把 `security_catalog_file` 设为生成文件的绝对路径，然后重启观衡。用 `/v1/ui/securities/search?query=510300` 检查是否返回沪深 300 ETF，再查看该证券快照和 K 线。目录只用于搜索，报价仍取自 QMT。
+用 `start-guanheng.cmd` 启动时自动读取默认目录。自定义位置才需在观衡配置文件中把 `security_catalog_file` 设为生成文件的绝对路径。刷新后重启观衡。用 `/v1/ui/securities/search?query=510300` 检查是否返回沪深 300 ETF，再查看该证券快照和 K 线。目录只用于搜索，报价仍取自 QMT。
 
 若来源断开且生成失败，可以沿用已有证券目录。没有目录的新部署可以先启动观衡、查看策略清单和运行本地示例回测，证券搜索等目录生成后再验证。
 

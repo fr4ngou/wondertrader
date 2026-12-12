@@ -24,7 +24,7 @@ wondertrader/
 │   └── examples/                     独立账户采集入口
 ├── proto/qmt/proxy/v1/                新增 · 对外 gRPC 接口与消息
 ├── connectors/qmt_shm/                新增 · 配对、认证及 Windows 共享内存底层
-├── scripts/                           新增 · setup.cmd、build.cmd 和三个 start-*.cmd
+├── scripts/                           新增 · init.cmd、setup.cmd、build.cmd 和三个 start-*.cmd
 │   ├── project_support/windows.py     Windows 安装、构建、离线自检和启动
 │   └── qmt_build.py                   编译适配器和打包管理器
 ├── apps/guanheng/                     新增 · 观衡 Web 后端与前端

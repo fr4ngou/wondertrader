@@ -272,6 +272,9 @@ class TradeServices:
 
     def query_account(self, op, req, ctx, principal, result_type=None, field=None):
         self.authorize(principal, req.binding_id, op)
+        # 观衡自动观察只允许本地撮合。客户端检查后若端口已切到柜台，也不能转发查询。
+        if ('x-qmt-paper-only', '1') in getattr(ctx, 'invocation_metadata', lambda: ())():
+            check(self.paper is not None and self._route_write_committed(), 'FAILED_PRECONDITION')
         key = (principal['client_id'], op, req.binding_id, getattr(req, 'page_size', 0))
         if result_type and req.page_token:
             data, offset = self.pages.read(req.page_token, key)

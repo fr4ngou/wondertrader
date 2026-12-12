@@ -2645,3 +2645,99 @@ const sandbox = {
 """
     out = subprocess.check_output([node_bin, '-e', node_driver, str(app_js_path)], text=True)
     assert 'UI_SYNC_OK' in out
+
+
+def test_guanheng_auto_connection_uses_business_pair_and_observes_paper_only(tmp_path, monkeypatch):
+    import os
+    monkeypatch.syspath_prepend(str(ROOT / 'integrations'))
+    monkeypatch.syspath_prepend(str(ROOT))
+    from manager.service import ApiError
+    from guanheng_app.qmt_account_observation import observe_proxy_account
+    from scripts.project_support.guanheng_start import launch_environment
+    from guanheng_app.settings import ConsoleSettings
+    from guanheng_app.qmt_market import QmtMarket
+
+    for key in list(os.environ):
+        if key.startswith('GUANHENG_'):
+            monkeypatch.delenv(key)
+    class Terminal(DualMockTerminal):
+        def call(self, op, args, deadline):
+            if op == 'GetTradingDays':
+                return {'days': [DAY]}
+            if op == 'QueryBars':
+                return [dict(start_ms=STAMP, trading_day=DAY, open=10, high=12, low=9, close=11, volume=100)]
+            if op == 'PrepareHistory':
+                return {}
+            return super().call(op, args, deadline)
+
+    manager = tmp_path / 'manager'
+    pair = tmp_path / 'business'
+    qmt = tmp_path / 'custom QMT'
+    (qmt / 'python').mkdir(parents=True)
+    ctrl = ManagerController(manager, sdk_collector=_mock_sdk_collector, pair_creator=_mock_pair_creator)
+    try:
+        draft = dict(role='business', name='自动接入测试', qmt=str(qmt), model='BUSINESS',
+                     port=18670, pair=str(pair), binding_id='fixture', environment='live', initial_route='local_paper')
+        with pytest.raises(ApiError, match='000000'):
+            ctrl.create_instance(dict(draft, account_id='000000'))
+        assert not pair.exists()
+        ctrl.create_instance(dict(draft, account_id='66001234'))
+        assert (pair / 'strategy.py').is_file()
+        assert not list((qmt / 'python').iterdir())
+        terminal = Terminal()
+        svc, _, stop = _start_mtls_proxy(pair, terminal)
+        try:
+            control = pair / '.manager'
+            (control / 'process.json').write_text(json.dumps(dict(state='ready', trade_route='local_paper')))
+            (control / 'network.json').write_text(json.dumps(dict(server='127.0.0.1', port=svc._test_port)))
+            config = tmp_path / 'guanheng.local.json'
+            original = json.dumps(dict(qmt_client_stubs=str(pair / 'sdk')))
+            config.write_text(original)
+            observer = ADAPTER / 'examples/account_monitor.py'
+            with launch_environment(config, manager, sys.executable, observer) as env:
+                with patch.dict(os.environ, env):
+                    settings = ConsoleSettings.load(config)
+                assert settings.account_source == 'qmt_proxy'
+                assert settings.uses_qmt_market
+                market = QmtMarket('', settings.qmt_market_client_config, stubs=settings.qmt_client_stubs,
+                                   capabilities=settings.qmt_market_capabilities_file)
+                try:
+                    assert market.history_supported
+                    with patch('guanheng_app.qmt_market.epoch_time', return_value=STAMP / 1000):
+                        assert market.quote('510300.SH', time.monotonic() + 3)['data_available']
+                    now = datetime.fromtimestamp(STAMP / 1000 + 600, timezone.utc)
+                    with patch('guanheng_app.qmt_market.utc_now', return_value=now):
+                        for period in ('1m', '5m'):
+                            chart = market.chart('510300.SH', period, 10, None, time.monotonic() + 3)
+                            assert [bar.close for bar in chart.candles] == [11], chart
+                finally:
+                    market.close()
+                snapshot = Path(settings.qmt_account_snapshot_file)
+                deadline = time.monotonic() + 8
+                while not snapshot.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                result = json.loads(snapshot.read_bytes())
+                assert result['environment'] == 'simulation'
+                assert all('rows' in group for group in result['groups'].values())
+                assert observe_proxy_account(snapshot, time.monotonic() + 2).status == 'complete'
+                assert not terminal.trade_calls
+            assert not snapshot.exists()
+            assert config.read_text() == original
+            # 已经配过行情的同机部署也能补齐账户。切到柜台时，即使声明为模拟也不自动查账户。
+            config.write_text(json.dumps(dict(qmt_client_stubs=str(pair / 'sdk'),
+                                              qmt_market_client_config=str(pair / 'client.json'),
+                                              qmt_market_capabilities_file=settings.qmt_market_capabilities_file)))
+            with patch('subprocess.Popen') as launch:
+                with launch_environment(config, manager, sys.executable, observer) as env:
+                    assert env['GUANHENG_ACCOUNT_SOURCE'] == 'qmt_proxy'
+                    assert 'GUANHENG_QMT_MARKET_CLIENT_CONFIG' not in env
+                launch.assert_called_once()
+                launch.return_value.stdin.close.assert_called_once()
+                trade_route.write_route(pair, 'qmt_counter')
+                with launch_environment(config, manager, sys.executable, observer) as env:
+                    assert 'GUANHENG_ACCOUNT_SOURCE' not in env
+                launch.assert_called_once()
+        finally:
+            stop()
+    finally:
+        ctrl.close()

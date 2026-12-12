@@ -26,7 +26,7 @@ guanheng-console = "guanheng_app.__main__:main"
 guanheng-observation = "guanheng_app.observation.worker:main"
 
 [project.optional-dependencies]
-qmt-market = ["grpcio==1.71.0", "protobuf==5.29.6"]
+qmt-market = ["grpcio==1.71.0", "protobuf==5.29.6", "pypinyin==0.55.0"]
 observation-collection = ["httpx==0.28.1", "httpcore==1.0.9", "baostock==0.9.4", "pandas==3.0.6", "numpy==2.5.4", "python-dateutil==2.9.0.post0", "six==1.17.0", "pypdf==6.14.2", "xlrd==2.0.2"]
 
 [dependency-groups]

@@ -796,7 +796,7 @@ class ManagerController:
             if role not in ('business', 'collection'):
                 raise ApiError('请选择实例角色（business 或 collection）')
             name = _safe_str(payload.get('name')) or ('全推采集网关' if role == 'collection' else '业务主通道')
-            qmt_dir = _safe_str(payload.get('qmt'))
+            qmt_dir = _safe_str(payload.get('qmt')) or self.instances.get_preferences().get('default_qmt_dir', '')
             model = _safe_str(payload.get('model')) or ('WT_QMT_COLLECTION' if role == 'collection' else 'WT_QMT_PROXY')
             listen = _safe_str(payload.get('listen')) or '127.0.0.1'
             server = _safe_str(payload.get('server')) or 'localhost'
@@ -909,7 +909,7 @@ class ManagerController:
                 owns_pair_dir = True
                 create_pair_with_collector(
                     pair_path,
-                    qmt_dir=qmt_dir or self.instances.get_preferences().get('default_qmt_dir', ''),
+                    qmt_dir=qmt_dir,
                     approved_profile_dict=profile,
                     listen=listen,
                     server_name=server,

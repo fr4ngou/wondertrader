@@ -75,3 +75,73 @@ class WindowsCommandsTest(unittest.TestCase):
             archive = Path(call.kwargs['env']['GUANHENG_BACKTEST_ARCHIVE_ROOT'])
             self.assertNotEqual(archive, win.BUILD / 'backtests')
             self.assertFalse(archive.exists())
+
+    def test_catalog_setup_retries_other_source_then_keeps_existing_and_custom_catalog(self):
+        import subprocess
+        win = self.commands
+        win.configure()
+        catalog = win.WEB / 'security-catalog.json'
+        with patch.dict(os.environ, {}, clear=True), patch.object(win, 'run') as run:
+            run.side_effect = [subprocess.TimeoutExpired('baostock', 180), None]
+            win.setup_catalog()
+            self.assertEqual([call.args[-3] for call in run.call_args_list], ['baostock', 'eastmoney'])
+            catalog.write_text('keep')
+            win.setup_catalog()
+            self.assertEqual(catalog.read_text(), 'keep')
+            catalog.unlink()
+            win.CONFIG.write_text('{"security_catalog_file":"custom.json"}')
+            win.setup_catalog()
+            self.assertEqual(run.call_count, 2)
+
+    def test_no_business_or_multiple_business_instances_never_choose_collection(self):
+        import sqlite3
+        from scripts.project_support.guanheng_start import launch_environment
+        win = self.commands
+        win.configure()
+        catalog = win.WEB / 'security-catalog.json'
+        catalog.touch()
+        manager = win.MANAGER.parent
+        manager.mkdir(parents=True)
+        db = sqlite3.connect(manager / 'instances.sqlite3')
+        self.addCleanup(db.close)
+        db.execute('CREATE TABLE managed_instances(instance_id, role, pair)')
+        db.execute("INSERT INTO managed_instances VALUES ('collection','collection','capture')")
+        with patch.dict(os.environ, {}, clear=True), patch('subprocess.Popen') as popen:
+            for count in (0, 2):
+                db.executemany("INSERT INTO managed_instances VALUES (?, 'business', 'biz')", [(i,) for i in range(count)])
+                db.commit()
+                with launch_environment(win.CONFIG, manager, win.GH, 'observer') as env:
+                    self.assertEqual(env, {'GUANHENG_SECURITY_CATALOG_FILE': str(catalog)})
+            win.CONFIG.write_text('{"security_catalog_file":"custom.json","qmt_market_client_config":"manual"}')
+            with patch('scripts.project_support.guanheng_start._business') as lookup:
+                with launch_environment(win.CONFIG, manager, win.GH, 'observer') as env:
+                    self.assertEqual(env, {})
+                lookup.assert_not_called()
+            popen.assert_not_called()
+
+    def test_baostock_skips_weekends_and_rejects_truncated_pages(self):
+        from datetime import date
+        from unittest.mock import Mock
+        from scripts import build_security_catalog as catalog
+        bs = Mock()
+        bs.login.return_value.error_code = '0'
+        symbols = ['sh.600519', 'sz.002594', 'sh.510300', 'sz.159919', 'sh.000300', 'sz.399001', 'bj.920001']
+        rows = [[code, '1', code] for code in symbols]
+
+        def cursor(data, size=2000):
+            result = Mock(error_code='0', data=data, per_page_count=size)
+            result.next.side_effect = [True] * len(data) + [False]
+            result.get_row_data.side_effect = data
+            return result
+
+        bs.query_all_stock.side_effect = [cursor([]), cursor(rows), cursor(rows, len(rows))]
+        with patch.object(catalog, 'directory') as generate:
+            generate.return_value = {'source': {'counts': {}}}
+            result = catalog.baostock_directory(bs, date(2026, 12, 12))
+            self.assertEqual(result['source']['date'], '2026-12-10')
+            read = generate.call_args.args[0]
+            self.assertEqual([read(kind, 1)['total'] for kind in catalog.MARKETS], [2, 2, 2])
+            with self.assertRaisesRegex(RuntimeError, '未完整'):
+                catalog.baostock_directory(bs, date(2026, 12, 11))
+            generate.assert_called_once()
+        self.assertEqual(bs.logout.call_count, 2)
