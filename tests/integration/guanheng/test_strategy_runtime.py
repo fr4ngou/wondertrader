@@ -114,6 +114,8 @@ def test_page_generation_rejected(runtime, launch):
 
 
 def test_atomic_heartbeat_survives_attribution_failure(runtime, launch, tmp_path, monkeypatch):
+    from guanheng_app.published_json import CollectionStatusPending, read_status_snapshot
+
     verified = launch.start()
     state_db = tmp_path/'commands.sqlite'
     with sqlite3.connect(state_db) as db:
@@ -126,9 +128,13 @@ def test_atomic_heartbeat_survives_attribution_failure(runtime, launch, tmp_path
         status.market()
         status.decision('skipped')
         deadline = monotonic()+2
+        report = {}
         while monotonic() < deadline:
-            report = json.loads(status.target.read_bytes())
-            if report['attribution_sequence'] == 2:
+            try:
+                report = read_status_snapshot(status.target).value
+            except CollectionStatusPending:
+                pass
+            if report.get('attribution_sequence') == 2:
                 break
             sleep(.01)
         assert report['sequence'] >= 3 and report['attribution_sequence'] == 2
