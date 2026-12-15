@@ -42,7 +42,7 @@
 .market-periods, .market-ranges { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 4px; overflow: hidden; }
 .observer-design :is(.market-periods, .market-ranges) button { border: 0; border-right: 1px solid var(--line); border-radius: 0; min-height: 32px; padding: 5px 12px; }
 .observer-design :is(.market-periods, .market-ranges) button:last-child { border-right: 0; }
-.observer-design :is(.market-periods, .market-ranges) button[aria-pressed=true] { background: var(--accent); color: white; }
+.observer-design :is(.market-periods, .market-ranges) button[aria-pressed=true] { background: var(--accent); color: var(--on-accent); }
 .observer-design .market-refresh { display: inline-flex; gap: 6px; align-items: center; border: 0; padding: 5px; margin-left: auto; }
 .market-shortcuts { position: relative; color: var(--muted); font-size: 12px; }
 .market-shortcuts summary { display: flex; align-items: center; gap: 5px; cursor: pointer; list-style: none; }

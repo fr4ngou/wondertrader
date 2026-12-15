@@ -64,10 +64,6 @@
   border-color: var(--line);
 }
 .observer-design :is(.market-periods, .market-ranges) button { background: transparent; box-shadow: none; }
-.observer-design :is(.market-periods, .market-ranges) button[aria-pressed=true] {
-  background: var(--accent);
-  color: var(--on-accent);
-}
 .market-data-footer { background: var(--panel-soft); }
 
 /* ---------- 策略 / 回测 / 运行控制 ---------- */
