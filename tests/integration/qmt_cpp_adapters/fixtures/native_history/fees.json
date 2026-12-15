@@ -1,0 +1,14 @@
+{
+  "SSE.ETF": {
+    "byvolume": false,
+    "open": 0.0003,
+    "close": 0.0003,
+    "closetoday": 0.0003
+  },
+  "SZSE.ETF": {
+    "byvolume": false,
+    "open": 0.0003,
+    "close": 0.0003,
+    "closetoday": 0.0003
+  }
+}

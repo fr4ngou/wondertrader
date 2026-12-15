@@ -1,1 +1,22 @@
 dist/*
+# QMT adapter and Guanheng local build output
+/build/
+/apps/guanheng/console/build/
+/apps/guanheng/console/dist/
+/apps/guanheng/console/node_modules/
+*.tsbuildinfo
+__pycache__/
+.venv/
+/.qmt-runtime/
+guanheng.local.json
+/.idea/
+
+.guanheng-runs/
+
+/strategies/strategy_v1_wtpy/online.local.json
+/strategies/strategy_v1_wtpy/.online/
+/strategies/strategy_v1_wtpy/generated/
+
+/strategies/wtpy_demos/*/online.local.json
+/strategies/wtpy_demos/*/.online/
+/strategies/wtpy_demos/*/generated/

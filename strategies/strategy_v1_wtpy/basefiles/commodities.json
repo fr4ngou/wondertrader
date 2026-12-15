@@ -1,0 +1,36 @@
+{
+  "SSE": {
+    "ETF": {
+      "name": "Cash ETF",
+      "exchg": "SSE",
+      "category": 0,
+      "covermode": 3,
+      "pricemode": 0,
+      "precision": 3,
+      "pricetick": 0.001,
+      "trademode": 2,
+      "volscale": 1,
+      "lotstick": 100,
+      "minlots": 100,
+      "session": "SD0930",
+      "holiday": "CHINA"
+    }
+  },
+  "SZSE": {
+    "ETF": {
+      "name": "Cash ETF",
+      "exchg": "SZSE",
+      "category": 0,
+      "covermode": 3,
+      "pricemode": 0,
+      "precision": 3,
+      "pricetick": 0.001,
+      "trademode": 2,
+      "volscale": 1,
+      "lotstick": 100,
+      "minlots": 100,
+      "session": "SD0930",
+      "holiday": "CHINA"
+    }
+  }
+}

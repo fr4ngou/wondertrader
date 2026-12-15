@@ -1,0 +1,13 @@
+env:
+  name: cta
+  mode: product
+  product:
+    session: SD0930
+data:
+  store:
+    module: WtDataStorage
+    path: ./realtime/
+parsers:
+  - {active: true, id: qmt, module: ParserQmtProxy}
+traders:
+  - {active: true, id: qmt, module: TraderQmtProxy}

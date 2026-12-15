@@ -1,0 +1,7 @@
+# Python 3.12, used together with wtpy-overrides.txt.
+-r ../../src/QmtAdapters/proxy/requirements.txt
+wtpy==0.9.9.3
+numpy==1.26.4
+tzdata
+itsdangerous
+python-multipart

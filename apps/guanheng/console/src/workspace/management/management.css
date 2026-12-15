@@ -1,0 +1,92 @@
+.mgmt { grid-template-columns: minmax(0, 1fr); }
+.mgmt [hidden] { display: none; }
+.mgmt .mgmt-tabs {
+  display: flex; gap: 22px; overflow-x: auto; border-bottom: 1px solid var(--line);
+}
+.mgmt-tabs a {
+  flex: none; padding: 7px 1px 10px; color: var(--muted); border-bottom: 2px solid transparent;
+  font-size: 13px; text-decoration: none;
+}
+.mgmt-tabs a:hover, .mgmt-tabs [aria-current] { color: var(--accent); }
+.mgmt-tabs [aria-current] { border-color: currentColor; font-weight: 600; }
+.observer-design .mgmt-tabs a:focus-visible { outline-offset: -2px; }
+.mgmt-actions, .mgmt-heading, .mgmt-banner, .mgmt-unavailable {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px;
+}
+.mgmt-heading, .mgmt-banner { justify-content: space-between; }
+.mgmt-heading { margin-bottom: 12px; }
+.mgmt .archive-receipt-failures p { margin: 6px 0 0; max-height: 12rem; overflow: auto; white-space: normal; overflow-wrap: anywhere; }
+.mgmt .mgmt-heading h2, .mgmt-unavailable :is(h2,p), .mgmt-dialog h2 { margin: 0; }
+.mgmt .mgmt-note, .mgmt small, .mgmt-dialog .mgmt-note { font-size: 12px; color: var(--muted); }
+.mgmt .mgmt-note { margin: 10px 0 0; }
+.mgmt button, .mgmt td a { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.mgmt button.mgmt-primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.mgmt button.mgmt-primary:hover:not(:disabled) { background: var(--accent-strong); }
+.mgmt .mgmt-dialog .mgmt-danger { background: var(--negative-soft); color: var(--negative); border-color: currentColor; }
+.mgmt .account-table-scroll { overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+.mgmt :is(td,th) { text-align: left; }
+.mgmt tbody tr:last-child td { border-bottom: 0; }
+.mgmt td:first-child, .mgmt td:last-child:has(button) { white-space: nowrap; }
+.mgmt td :is(button,a) { min-height: 27px; padding: 3px 9px; font-size: 12px; color: var(--accent); }
+.mgmt-state { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); white-space: nowrap; }
+.mgmt-state::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.mgmt-state:is([data-state=ready],[data-state=published]) { color: var(--positive); }
+.mgmt-state:is([data-state=degraded],[data-state=circuit_open],[data-state=stop_timeout],[data-state=unreachable]) { color: var(--negative); }
+.mgmt-state:is([data-state=waiting],[data-state=unknown],[data-state=backoff],[data-state=pending]) { color: var(--warning); }
+.mgmt .mgmt-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; max-width: 960px; margin-top: 16px; }
+.mgmt-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%,220px), 1fr)); align-items: end; gap: 14px; }
+.mgmt label { min-width: 0; font-size: 13px; }
+.mgmt-form label:not(.mgmt-check) { display: grid; gap: 6px; color: var(--muted); }
+.mgmt-form :is(input:not([type=checkbox]),textarea) { width: 100%; min-width: 0; }
+.mgmt .mgmt-check { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; margin-right: 16px; }
+.mgmt .mgmt-check input { margin: 0; width: 15px; height: 15px; }
+@media (forced-colors: none) {
+  .mgmt .mgmt-check input[role=switch] {
+    appearance: none; cursor: pointer; width: 32px; height: 18px; padding: 3px; border: none;
+    border-radius: 10px; background: var(--muted); box-sizing: border-box;
+  }
+  .mgmt .mgmt-check input[role=switch]::after {
+    content: ''; display: block; width: 12px; height: 12px; border-radius: 50%; background: var(--panel);
+  }
+  .mgmt .mgmt-check input[role=switch]:checked { background: var(--accent); }
+  .mgmt .mgmt-check input[role=switch]:checked::after { transform: translateX(14px); }
+  .mgmt .mgmt-check input[role=switch]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+}
+.mgmt details > summary { cursor: pointer; color: var(--accent); font-size: 13px; }
+.mgmt details > :not(summary) { margin-top: 14px; }
+.mgmt pre, .mgmt .mgmt-form textarea { font: 13px/1.6 Consolas, monospace; resize: vertical; }
+.mgmt pre { overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; background: var(--panel-soft); padding: 14px; }
+.mgmt-banner { padding: 8px 12px; background: var(--accent-soft); color: var(--accent); border-radius: 6px; font-size: 13px; }
+.mgmt-banner[role=alert] { background: var(--negative-soft); color: var(--negative); }
+.mgmt-unavailable { flex-wrap: nowrap; align-items: flex-start; }
+.mgmt-unavailable svg { color: var(--warning); flex: none; }
+.mgmt-unavailable p { margin-top: 6px; color: var(--muted); }
+.mgmt-dialog {
+  width: min(540px, 94vw); border: 1px solid var(--line); border-radius: 10px; padding: 20px;
+  background: var(--panel-solid); color: var(--ink);
+}
+.mgmt-dialog::backdrop { background: rgb(12 24 38 / 38%); }
+.mgmt-dialog .mgmt-actions { justify-content: flex-end; margin-top: 18px; }
+@media (max-width: 700px) {
+  .mgmt .mgmt-tabs { gap: 0 15px; flex-wrap: wrap; }
+  .mgmt .page-heading { flex-wrap: wrap; gap: 6px; }
+  .mgmt .account-table-scroll table { min-width: 0; }
+  .mgmt .account-table-scroll :is(td, th) { white-space: normal; overflow-wrap: anywhere; }
+  .mgmt :is(.mgmt-services,.mgmt-upstreams) thead {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+  }
+  .mgmt :is(.mgmt-services,.mgmt-upstreams) tbody { display: grid; }
+  .mgmt :is(.mgmt-services,.mgmt-upstreams) tr {
+    display: grid; grid-template-columns: 1fr auto auto; align-items: center;
+    padding: 10px; gap: 5px 12px;
+  }
+  .mgmt :is(.mgmt-services,.mgmt-upstreams) tr + tr { border-top: 1px solid var(--line); }
+  .observer-design .mgmt :is(.mgmt-services,.mgmt-upstreams) tbody tr td { padding: 0; border: 0; }
+  .mgmt .mgmt-services td:last-child { grid-column: 3; grid-row: 1; }
+  .mgmt .mgmt-services td.mgmt-empty { display: none; }
+  .mgmt :is(.mgmt-services,.mgmt-upstreams) td:nth-child(n+3):not(:has(button,a)) {
+    grid-column: 1 / -1; color: var(--muted);
+  }
+  .mgmt td[data-label]::before { content: attr(data-label); margin-right: 8px; }
+  .mgmt .mgmt-upstreams tr { grid-template-columns: 1fr auto; }
+}

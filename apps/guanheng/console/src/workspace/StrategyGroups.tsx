@@ -1,0 +1,103 @@
+import { useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { request, type Choice } from './WtRunControls'
+
+type Member = { name: string; instruments?: string[]; parameters?: Record<string, unknown> }
+type Definition = {
+  name: string; strategy: string; revision: string; members: Member[]; guard: boolean
+  weekdays: string; start?: string; stop?: string; alert?: string; armed?: boolean
+}
+type Directory = { slots: string[]; groups: Record<string, Definition> }
+
+export function StrategyGroups({ selected, primary, choose, strategies, enabled }: {
+  selected?: string; primary?: string | null; choose: (id: string, strategy?: string) => void
+  strategies: Choice[]; enabled: boolean
+}) {
+  const query = useQuery({ queryKey: ['strategy-groups'], queryFn: ({ signal }) =>
+    request<Directory>('strategy-control/groups', 'GET', undefined, signal), refetchInterval: 10000, retry: false })
+  const [draft, setDraft] = useState<{ group: string; original?: Definition }>()
+  const [message, setMessage] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [removing, setRemoving] = useState(false)
+  const [template, setTemplate] = useState('')
+  const [members, setMembers] = useState<Member[]>([])
+  const groups = query.data?.groups ?? {}
+  const slots = query.data?.slots ?? []
+  const id = selected || primary || ''
+  const current = groups[id]
+  const free = slots.filter(g => !Object.hasOwn(groups, g))
+  const original = draft?.original
+  const item = strategies.find(s => s.id === template)
+  function edit(group: string, row?: Definition) {
+    setDraft({ group, original: row })
+    setTemplate(row?.strategy ?? strategies[0]?.id ?? '')
+    setMembers(row?.members ?? [])
+    setMessage('')
+    setRemoving(false)
+  }
+  async function save(data?: FormData) {
+    if (!draft || busy) return
+    setBusy(true)
+    setMessage('')
+    try {
+      const group = data ? String(data.get('group')) : draft.group
+      const path = 'strategy-control/groups/' + encodeURIComponent(group)
+      if (data) {
+        await request(path, 'PUT', { name: data.get('name'), revision: original?.revision ?? '', strategy: template,
+          guard: data.has('guard'), start: data.get('start') || null, stop: data.get('stop') || null,
+          weekdays: Array.from({ length: 7 }, (_, i) => data.has('day' + i) ? '1' : '0').join(''),
+          members: members.map((_, i) => ({ name: data.get('id' + i), instruments: [data.get('code' + i)],
+            parameters: JSON.parse(String(data.get('params' + i)) || '{}') })) })
+      } else await request(path + '?revision=' + encodeURIComponent(original!.revision), 'DELETE')
+      setDraft(undefined)
+      await query.refetch()
+      choose(data ? group : '', data ? template : undefined)
+    } catch (error) {
+      setMessage(error instanceof SyntaxError ? '成员参数须为 JSON 对象' : error instanceof Error ? error.message : '保存失败')
+    } finally { setBusy(false) }
+  }
+  if (query.isError) return <p role="alert">无法核对组合授权。<button onClick={() => void query.refetch()}>重试</button></p>
+  if (!slots.length && !Object.keys(groups).length) return null
+  return <section className="surface-card run-summary" aria-label="组合管理">
+    <div className="run-actions">
+      <label>受管组合<select value={id} disabled={busy || !!draft} onChange={e => choose(e.target.value, groups[e.target.value]?.strategy)}>
+        {primary && !groups[primary] && <option value={primary}>默认组 · {primary}</option>}
+        {Object.entries(groups).map(([g, row]) => <option key={g} value={g}>{row.name} · {g}</option>)}
+      </select></label>
+      {current && <span>{current.strategy} · {1 + current.members.length} 个成员</span>}
+      {!draft && enabled && <><button disabled={!free.length} onClick={() => edit(free[0])}>新建组合</button>
+        {current && <button onClick={() => edit(id, current)}>编辑组合</button>}</>}
+    </div>
+    {Object.entries(groups).map(([g, row]) => row.alert && <p key={g} role="alert">{row.name} · {row.alert}</p>)}
+    {current && (current.start || current.stop || current.guard) && <p>北京时间 · {current.start && current.start+' 启动 '}{current.stop && current.stop+' 停止 '}
+      {current.guard && '异常守护 '}{current.armed ? '已启用' : '待手动确认启动'}</p>}
+    {draft && <form className="bt-run-form" onSubmit={e => { e.preventDefault(); void save(new FormData(e.currentTarget)) }}>
+      <fieldset disabled={busy}><legend>组合定义</legend>
+        <label>授权编号<select name="group" defaultValue={draft.group}>{(original ? [draft.group] : free).map(g => <option key={g}>{g}</option>)}</select></label>
+        <label>组合名称<input name="name" required maxLength={48} defaultValue={original?.name} /></label>
+        <label>策略模板<select value={template} required onChange={e => { setTemplate(e.target.value); setMembers([]) }}>
+          {strategies.map(s => <option key={s.id} value={s.id}>{s.name} · {s.engine}</option>)}</select></label>
+        {item?.multi_instance && <button type="button" disabled={members.length >= 15}
+          onClick={() => setMembers([...members, { name: '', instruments: item.instruments }])}>添加策略实例</button>}
+      </fieldset>
+      {members.map((m, i) => <fieldset key={i} disabled={busy}><legend>成员 {i+2} · 共用账户，未填参数沿用模板默认值</legend>
+        <label>成员编号<input name={'id'+i} required defaultValue={m.name} pattern="[a-zA-Z][a-zA-Z0-9_]{0,39}" /></label>
+        <label>WT 标的<input name={'code'+i} required defaultValue={m.instruments?.[0]} /></label>
+        <label>参数覆盖（JSON）<input name={'params'+i} defaultValue={JSON.stringify(m.parameters ?? {})} /></label>
+        {i === members.length-1 && <button type="button" onClick={() => setMembers(members.slice(0, -1))}>移除成员</button>}
+      </fieldset>)}
+      <fieldset disabled={busy}><legend>定时与守护 · 北京时间</legend>
+        {Array.from('日一二三四五六').map((day, i) => <label key={day}>周{day}<input type="checkbox" name={'day'+i} defaultChecked={(original?.weekdays ?? '0111110')[i] === '1'} /></label>)}
+        <label>启动时间<input name="start" type="time" defaultValue={original?.start ?? ''} /></label>
+        <label>停止时间<input name="stop" type="time" defaultValue={original?.stop ?? ''} /></label>
+        <label>异常重启一次<input type="checkbox" name="guard" defaultChecked={original?.guard} /></label>
+        <small>只读或本地仿真首次手动启动后生效，手动停止即解除。请留意节假日。</small>
+      </fieldset>
+      {message && <p role="alert">{message}</p>}
+      <button disabled={busy || !enabled}>保存组合</button>
+      <button type="button" disabled={busy} onClick={() => setDraft(undefined)}>取消</button>
+      {original && <button type="button" disabled={busy || !enabled} onClick={() => removing ? void save() : setRemoving(true)}>
+        {removing ? '确认删除登记并保留运行文件' : '删除组合'}</button>}
+    </form>}
+  </section>
+}

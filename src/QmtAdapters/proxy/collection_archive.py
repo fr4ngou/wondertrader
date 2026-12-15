@@ -1,0 +1,374 @@
+"""核验 WT 采集工作区，发布标准历史 DSB。每次处理一个已归档交易日。"""
+import ctypes as C
+from configparser import ConfigParser
+from contextlib import contextmanager
+from datetime import datetime, time, timedelta
+import math
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+import grpc
+
+from history.bars import MAX_CLOSED_BATCH, SHANGHAI, day_number, expected_recent, from_day
+from proxy.collection_profile import STOCK_OR_ETF
+from manager.runtime import _lease, _load, _save
+
+
+PERIODS = {'m1': ('min1', 'm1'), 'm5': ('min5', 'm5'), 'd1': ('day', 'd')}
+EXCHANGE = {'SH': 'SSE', 'SZ': 'SZSE'}
+AUTO_RETRY_LIMIT = 3
+AUTO_RETRY_DELAY_MS = 60 * 60 * 1000
+
+
+def archive_retry_plan(previous, *, now_ms, mtime_ms, manual):
+    """按交易日回执决定是否开始一轮补跑。旧回执用最后落盘时间起算。"""
+    count = previous.get('auto_retry_count', 0)
+    if type(count) is not int or not 0 <= count <= AUTO_RETRY_LIMIT:
+        raise ValueError('归档回执的自动重试次数无效')
+    last = previous.get('last_attempt_at_ms')
+    if 'last_attempt_at_ms' not in previous and previous.get('in_progress') is False and previous.get('failures'):
+        last = mtime_ms
+    if last is not None and (type(last) is not int or last <= 0):
+        raise ValueError('归档回执的上次完成时间无效')
+    next_retry = (last + AUTO_RETRY_DELAY_MS if last is not None and count < AUTO_RETRY_LIMIT else None)
+    if not manual and (count >= AUTO_RETRY_LIMIT or (next_retry is not None and now_ms < next_retry)):
+        return None
+    return dict(auto_retry_count=count, auto_retry_limit=AUTO_RETRY_LIMIT,
+                last_attempt_at_ms=last, next_auto_retry_at_ms=next_retry)
+
+
+class Bar(C.Structure):
+    """WtDtHelper 的公开 WTSBarStruct 布局。"""
+    _pack_ = 8
+    _fields_ = [('date', C.c_uint32), ('reserve', C.c_uint32), ('time', C.c_uint64),
+                *[(key, C.c_double) for key in ('open', 'high', 'low', 'close', 'settle',
+                                               'money', 'vol', 'hold', 'diff')]]
+
+
+class Dsb:
+    def __init__(self, library):
+        self.lib = C.CDLL(str(library))
+        self.bar_callback = C.CFUNCTYPE(None, C.POINTER(Bar), C.c_uint32, C.c_bool)
+        self.count_callback = C.CFUNCTYPE(None, C.c_uint32)
+        self.lib.read_dsb_bars.argtypes = [C.c_char_p, self.bar_callback, self.count_callback, C.c_void_p]
+        self.lib.read_dsb_bars.restype = C.c_uint32
+        self.lib.store_bars.argtypes = [C.c_char_p, C.POINTER(Bar), C.c_int, C.c_char_p, C.c_void_p]
+        self.lib.store_bars.restype = C.c_bool
+
+    def read(self, path):
+        if not path.exists():
+            return []
+        chunks, counts = [], []
+
+        @self.bar_callback
+        def bars(pointer, count, _last):
+            chunks.append(C.string_at(pointer, count * C.sizeof(Bar)))
+
+        count = self.lib.read_dsb_bars(str(path).encode(), bars, self.count_callback(counts.append), None)
+        payload = b''.join(chunks)
+        if not count or counts != [count] or len(payload) != count * C.sizeof(Bar):
+            raise ValueError(f'原生 Reader 未读回完整 DSB：{path}')
+        return list((Bar * count).from_buffer_copy(payload))
+
+    def publish_ticks(self, source, target):
+        import shutil
+        if not source.is_file() or source.stat().st_size == 0:
+            raise ValueError('缺少 Tick 源文件')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tick_callback = C.CFUNCTYPE(None, C.c_void_p, C.c_uint32, C.c_bool)
+        reader = self.lib.read_dsb_ticks
+        reader.argtypes = [C.c_char_p, tick_callback, self.count_callback, C.c_void_p]
+        reader.restype = C.c_uint32
+        with TemporaryDirectory(prefix='.pending-', dir=target.parent) as directory:
+            staged = Path(directory) / target.name
+            shutil.copyfile(source, staged)
+            counts, batches = [], []
+            received = tick_callback(lambda ptr, size, last: batches.append(size if ptr else 0))
+            count = reader(str(staged).encode(), received, self.count_callback(counts.append), None)
+            if not count or counts != [count] or sum(batches) != count:
+                raise ValueError('原生 Reader 未读回完整 Tick 文件')
+            os.replace(staged, target)
+
+    def publish(self, path, rows, wt_period):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = (Bar * len(rows))(*rows)
+        with TemporaryDirectory(prefix='.pending-', dir=path.parent) as directory:
+            staged = Path(directory) / path.name
+            if not self.lib.store_bars(str(staged).encode(), content, len(rows), wt_period.encode(), None):
+                raise OSError('原生 Writer 写入 DSB 失败')
+            readback = self.read(staged)
+            if b''.join(map(bytes, readback)) != bytes(content):
+                raise ValueError('原生 Reader 回读结果与待发布数据不同')
+            os.replace(staged, path)
+
+
+def archived_through(staging):
+    marker = ConfigParser(interpolation=None)
+    marker.read(staging / 'marker.ini', encoding='ascii')
+    return marker.getint('markers', 'SD0930', fallback=0)
+
+
+def archive_ready(staging, day):
+    return archived_through(staging) >= day
+
+
+def label(stamp, period):
+    date = day_number(stamp.date())
+    if period == 'd1':
+        return date, 0
+    return date, (date - 19900000) * 10000 + stamp.hour * 100 + stamp.minute
+
+
+def label_of(row, period):
+    return row.date, 0 if period == 'd1' else row.time
+
+
+def valid(row):
+    return (all(math.isfinite(value) and value > 0 for value in (row.open, row.high, row.low, row.close))
+            and row.low <= min(row.open, row.close) <= max(row.open, row.close) <= row.high
+            and all(math.isfinite(value) and value >= 0 for value in (row.vol, row.money)))
+
+
+def index(rows, period):
+    result = {}
+    previous = None
+    for row in rows:
+        key = label_of(row, period)
+        if previous is not None and key <= previous:
+            raise ValueError('归档存在乱序或重复的时间标签')
+        result[key] = row
+        previous = key
+    return result
+
+
+def bar_path(symbol, period):
+    return Path('his') / PERIODS[period][0] / EXCHANGE[symbol[-2:]] / (symbol[:6] + '.dsb')
+
+
+def day_window(day, period):
+    start = datetime.combine(from_day(day), time(), SHANGHAI)
+    end = start + timedelta(days=1)
+    expected = tuple(label(stamp, period) for stamp in expected_recent([day], period, start, end))
+    return start, end, expected
+
+
+def staged_day(codec, path, day, period, expected):
+    try:
+        staged = index((row for row in codec.read(path) if row.date == day), period)
+    except (OSError, ValueError):
+        return {}
+    return {key: staged[key] for key in expected if key in staged and valid(staged[key])}
+
+
+def verified_bars(result, period, day):
+    # QMT 返回的有效记录是当日归档内容，覆盖缺口不用于推定当天应有的根数。
+    corrected = {}
+    previous = None
+    minutes = {'m1': 1, 'm5': 5}.get(period)
+    for data in result.bars:
+        stamp = data.time
+        if minutes and (stamp.second or stamp.microsecond or stamp.minute % minutes):
+            return None  # WT 分钟 DSB 的标签按 HHMM 保存，不对齐的来源时间不可截断。
+        key = label(stamp, period)
+        if key[0] != day or (previous is not None and key <= previous):
+            return None
+        previous = key
+        corrected[key] = Bar(date=key[0], time=key[1], open=data.open, high=data.high,
+                             low=data.low, close=data.close, vol=data.volume, money=data.amount)
+    if not corrected or not all(map(valid, corrected.values())):
+        return None
+    return corrected
+
+
+def publish_bars(codec, path, day, period, have, *, complete=True):
+    before = index(codec.read(path), period)
+    if complete:
+        merged = {key: row for key, row in before.items() if key[0] != day}
+        merged.update(have)
+    else:
+        # 单查补数后仍有缺口，只追加新时间点，保留已发布 K 线。
+        merged = have | before
+    labels = sorted(merged)
+    if labels != list(before) or any(bytes(merged[key]) != bytes(before[key]) for key in labels):
+        codec.publish(path, [merged[key] for key in labels], PERIODS[period][1])
+
+
+def query_day(source, code, period, day, start, end, cached=None):
+    if cached is not None and cached.complete and not cached.gaps:
+        have = verified_bars(cached, period, day)
+        if have is not None:
+            return have, cached.source_version, True
+    # 批读有缺口、为空或数据无效时，通过单证券入口按权限下载并回读。
+    result = source.query(code, period, start, end, as_of=end, adjustment='none')
+    return verified_bars(result, period, day), result.source_version, result.complete and not result.gaps
+
+
+def take_day(codec, source, staging, published, day, symbol, period, *, reconcile=False):
+    relative = bar_path(symbol, period)
+    start, end, expected = day_window(day, period)
+    have = {} if reconcile else staged_day(codec, staging / relative, day, period, expected)
+    version, complete = None, True
+    if len(have) != len(expected):
+        code = f'{EXCHANGE[symbol[-2:]]}.{symbol[:6]}'
+        have, version, complete = query_day(source, code, period, day, start, end)
+        if have is None:
+            return False, None
+    publish_bars(codec, published / relative, day, period, have, complete=complete)
+    return complete, version
+
+
+def publish_period(codec, source, staging, published, day, symbols, period, *, reconcile, state, should_stop):
+    failures, finished, versions = state
+    start, end, expected = day_window(day, period)
+    pending = {}
+    for symbol in symbols:
+        key = f'{symbol}/{period}'
+        relative = bar_path(symbol, period)
+        path = published / relative
+        if key in finished and path.is_file():
+            continue
+        if should_stop and should_stop():
+            return False
+        finished.discard(key)
+        versions.pop(key, None)
+        have = {} if reconcile else staged_day(codec, staging / relative, day, period, expected)
+        if len(have) != len(expected):
+            pending[f'{EXCHANGE[symbol[-2:]]}.{symbol[:6]}'] = (key, path)
+            continue
+        try:
+            publish_bars(codec, path, day, period, have)
+        except (OSError, ValueError) as error:
+            failures[key] = type(error).__name__
+        else:
+            finished.add(key)
+
+    batch = {}
+    batch_read = getattr(type(source), 'query_closed_batch', None)
+    if batch_read and len(pending) > 1:
+        if should_stop and should_stop():
+            return False
+        try:
+            batch = batch_read(source, list(pending), period, day) or {}
+        except (OSError, ValueError, grpc.RpcError) as error:
+            failures.update({key: type(error).__name__ for key, _ in pending.values()})
+            return True
+    for code, (key, path) in pending.items():
+        if should_stop and should_stop():
+            return False
+        try:
+            have, version, complete = query_day(source, code, period, day, start, end, batch.get(code))
+            if have is None:
+                failures[key] = 'source_incomplete'
+                continue
+            publish_bars(codec, path, day, period, have, complete=complete)
+        except (OSError, ValueError, grpc.RpcError) as error:
+            failures[key] = type(error).__name__
+        else:
+            if complete:
+                finished.add(key)
+                if version is not None:
+                    versions[key] = version
+            else:
+                failures[key] = 'source_incomplete'
+    return True
+
+
+@contextmanager
+def publication_lease(root):
+    with _lease(root / 'qmt-archive.lock') as acquired:
+        if not acquired:
+            raise RuntimeError('已经有一个收盘任务在写入正式历史目录')
+        run = uuid4().hex
+        with _lease(root / 'qmt-archive-progress.lock', token=run) as active:
+            if not active:
+                raise RuntimeError('行情归档运行状态正在核对')
+            yield run
+
+
+def publish_day(codec, source, staging, published, day, symbols, *,
+                reconcile=False, refresh=False, should_stop=None, manifest_version=None, archive_tick=False,
+                history_only=False, retry_plan=None, clock_ms=None):
+    """只在收盘标记之后使用工作区。无 Writer 补数须按固化清单全量核验 QMT。"""
+    if (staging == published or staging.is_relative_to(published) or published.is_relative_to(staging)
+            or (staging.exists() and published.exists() and os.path.samefile(staging, published))):
+        raise ValueError('采集工作区与正式历史目录必须分开')
+    if history_only:
+        if not reconcile or not manifest_version:
+            raise ValueError('无原生归档标记时须按日清单核验完整历史')
+    elif not archive_ready(staging, day):
+        raise ValueError('尚未读到 WT 的当日归档完成标记')
+    if not symbols or any(not STOCK_OR_ETF.fullmatch(code) for code in symbols):
+        raise ValueError('采集证券清单无效')
+    published.mkdir(parents=True, exist_ok=True)
+    versions = {}
+    finished = set()
+    ordered = sorted(set(symbols))
+    receipt_file = published / f'qmt-archive-{day}.json'
+    retry_file = published / f'qmt-retry-{day}.json'
+    with publication_lease(published) as run:
+        old = _load(receipt_file)
+        # 已发布的回执在复核全部通过前保留。中断后只能接续本轮复核的进度。
+        progress_file = retry_file if old.get('state') == 'published' else receipt_file
+        if progress_file == retry_file and (refresh or retry_file.exists()):
+            old = _load(progress_file)
+        if (old.get('symbols') == ordered and old.get('reconcile') == reconcile and old.get('staging') == str(staging)
+                and old.get('manifest_version') == manifest_version and old.get('archive_tick', False) == archive_tick
+                and (not history_only or old.get('history_only'))):
+            finished.update(old.get('finished', ()))
+            versions.update(old.get('source_versions', {}))
+        failures = {}
+        receipt = dict(schema='qmt.collection-publication.v1', day=day, symbols=ordered,
+                       staging=str(staging), reconcile=reconcile, state='pending', failures=failures,
+                       source_versions=versions, in_progress=True, history_only=history_only, archive_run=run)
+        if retry_plan is not None:
+            receipt.update(retry_plan)
+        if archive_tick:
+            receipt['archive_tick'] = True
+        if manifest_version is not None:
+            receipt['manifest_version'] = manifest_version
+        _save(progress_file, dict(receipt, finished=sorted(finished)))
+        for offset in range(0, len(ordered), MAX_CLOSED_BATCH):
+            group = ordered[offset:offset + MAX_CLOSED_BATCH]
+            for period in PERIODS:
+                if not publish_period(codec, source, staging, published, day, group, period,
+                                      reconcile=reconcile, state=(failures, finished, versions), should_stop=should_stop):
+                    receipt.update(in_progress=False, finished=sorted(finished))
+                    _save(progress_file, receipt)
+                    return receipt
+            if archive_tick:
+                for symbol in group:
+                    if should_stop and should_stop():
+                        receipt.update(in_progress=False, finished=sorted(finished))
+                        _save(progress_file, receipt)
+                        return receipt
+                    tick_key = f'{symbol}/tick'
+                    tick_path = Path('his/ticks') / EXCHANGE[symbol[-2:]] / str(day) / (symbol[:6] + '.dsb')
+                    if history_only:
+                        finished.discard(tick_key)
+                        failures[tick_key] = 'missing_writer_archive'
+                    elif tick_key not in finished or not (published/tick_path).is_file():
+                        finished.discard(tick_key)
+                        try:
+                            codec.publish_ticks(staging/tick_path, published/tick_path)
+                            finished.add(tick_key)
+                        except (OSError, ValueError, AttributeError) as error:
+                            failures[tick_key] = type(error).__name__
+            if offset + len(group) < len(ordered):
+                _save(progress_file, dict(receipt, finished=sorted(finished)))
+        receipt.update(state='pending' if failures else 'published', in_progress=False, finished=sorted(finished))
+        if retry_plan is not None:
+            count = retry_plan['auto_retry_count']
+            if retry_plan['last_attempt_at_ms'] is not None and not refresh:
+                count += 1
+            last = clock_ms()
+            receipt.update(auto_retry_count=count, last_attempt_at_ms=last,
+                           next_auto_retry_at_ms=(last + AUTO_RETRY_DELAY_MS
+                                                  if failures and count < AUTO_RETRY_LIMIT else None))
+        if failures:
+            _save(progress_file, receipt)
+        else:
+            _save(receipt_file, receipt)
+            retry_file.unlink(missing_ok=True)
+    return receipt

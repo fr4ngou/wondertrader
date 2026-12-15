@@ -1,0 +1,616 @@
+"""End-to-end state and recovery checks using only mock WatchDog and local fixture scripts."""
+from pathlib import Path
+from hashlib import sha256
+import sys
+from time import monotonic, sleep, time
+from uuid import uuid4
+
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+import pytest
+
+from guanheng_app.job_publication import OWNER, atomic
+from guanheng_app.settings import ConsoleSettings
+from guanheng_app.wt_run_control import router
+from guanheng_app.wtpy_native_results import locations
+
+
+UI = '/v1/ui'
+CONTROL = UI + '/strategy-control'
+ORIGIN = {'origin': 'http://localhost'}
+AUTH = {'authorization': 'Bearer test-direction-token'}
+GROUP = 'test_in_memory'
+BODY = dict(strategy='dual_thrust_etf', strategy_version='v1', start='2019-01-02', end='2019-01-08')
+FUNDS = 'date,closeprofit,positionprofit,dynbalance,fee\n20190108,100,0,100,0\n'
+TRADES = 'code,time,direct,action,price,qty,tag,fee,barno\n'
+
+
+def eventually(client, url, expected, seconds=8):
+    limit = monotonic() + seconds
+    while monotonic() < limit:
+        row = client.get(url).json()
+        if row['state'] in expected:
+            return row
+        sleep(.05)
+    raise AssertionError(row)
+
+
+def workspace(tmp_path, script='pass'):
+    source = Path(ConsoleSettings().strategy_root)
+    tree = tmp_path/'strategies'
+    demo = tree/'wtpy_demos/cta'
+    demo.mkdir(parents=True)
+    (tree/'wtpy_demos/common').mkdir()
+    (tree/'wtpy_demos/storage').mkdir()
+    (tree/'backtest_paths.py').write_bytes((source/'backtest_paths.py').read_bytes())
+    (demo/'strategy.json').write_bytes((source/'wtpy_demos/cta/strategy.json').read_bytes())
+    for filename in ('DualThrust.py', 'strategy.py', 'configbt.yaml', 'run.py'):
+        (demo/filename).touch()
+    (demo/'online.local.json').write_text('{}')
+    (demo/'runBT.py').write_text(script)
+    return ConsoleSettings(backtest_archive_root=str(tmp_path/'reports'), strategy_root=str(tree),
+                           backtest_python=sys.executable)
+
+
+def browser(settings, tmp_path, monitor=None, preflight=None):
+    def authorize(request):
+        if request.headers.get('authorization') != AUTH['authorization'] or 'origin' in request.headers:
+            raise HTTPException(403, 'manager identity required')
+
+    application = FastAPI()
+    application.include_router(router(settings, monitor, preflight=preflight, internal_authorize=authorize,
+                                      runs_root=tmp_path/'runs', config_version=2))
+    return TestClient(application, base_url='http://localhost', client=('127.0.0.1', 50123))
+
+
+class WatchDog:
+    def __init__(self):
+        self.snapshot = None
+        self.running = False
+        self.commands = []
+
+    def bound_group(self):
+        return GROUP
+
+    def control_enabled(self):
+        return True
+
+    def registration(self, _deadline):
+        return dict(group_id=GROUP, registered=self.snapshot is not None, running=self.running, snapshot=self.snapshot)
+
+    def start_selected(self, _deadline, group, _manifest, descriptor, _python):
+        assert group == GROUP
+        self.commands.append(('start', descriptor['run_id']))
+        self.snapshot = dict(run_id=descriptor['run_id'], strategy_version=descriptor['strategy_version'],
+                             settings={key: descriptor[key] for key in ('strategy', 'entry', 'instruments',
+                                                                        'benchmarks', 'parameters')})
+        self.running = True
+
+    def control(self, _deadline, group, action, *, expected_run, expected_digest=None):
+        assert group == GROUP and action == 'stop' and expected_run == self.snapshot['run_id']
+        self.commands.append(('stop', expected_run))
+        self.running = False
+
+
+def test_previews_bind_session_tab_and_fresh_manager_identity(tmp_path, monkeypatch):
+    from guanheng_app import strategy_control
+    from guanheng_app.job_publication import read
+    def acknowledge(_):
+        if not monitor.snapshot or not monitor.running:
+            return
+        folder = tmp_path/'runs'/monitor.snapshot['run_id']
+        request = read(folder/'stop-request.json')
+        if request:
+            atomic(folder/'status.json', dict(run_id=request['run_id'], pid=123, process_created='mock',
+                   sequence=1, heartbeat_at=time(), stop_ready=True, stop_operation_id=request['operation_id']))
+    monkeypatch.setattr(strategy_control, 'sleep', acknowledge)
+    monkeypatch.setattr(strategy_control, 'identity', lambda _: dict(pid=123, created='mock') if monitor.running else None)
+    settings = workspace(tmp_path)
+    monitor = WatchDog()
+    manager_calls = []
+    route = ['verified']
+
+    def preflight(payload, _deadline):
+        manager_calls.append(payload)
+        if 'run_id' not in payload:
+            return dict(preflight_id='initial', expires_at=int(time())+30, target={'role': 'strategy'},
+                        execution_mode='read_only', blocking_reasons=[])
+        if route[0] == 'changed':
+            raise HTTPException(409, '交易路由已变化')
+        folder = tmp_path/'runs'/payload['run_id']
+        folder.mkdir(parents=True)
+        runtime = tmp_path/'strategy-runtime'/payload['strategy_id']/('e'*64)
+        atomic(folder/'expected.json', dict(run_id=payload['run_id'], runtime_dir=str(runtime)))
+        return dict(run_id=payload['run_id'], recovery_id='e'*64, descriptor_ref=payload['run_id']+'/expected.json',
+                    descriptor_digest=sha256((folder/'expected.json').read_bytes()).hexdigest())
+
+    with browser(settings, tmp_path, monitor, preflight) as client, browser(
+            settings, tmp_path, monitor, preflight) as other:
+        assert client.get(CONTROL).json()['current_run']['state'] == 'unregistered'
+        other.get(CONTROL)
+        preview_body = dict(group_id=GROUP, tab_id=uuid4().hex, strategy='dual_thrust_etf', version='v1')
+
+        def preview():
+            result = client.post(CONTROL+'/preview', json=preview_body, headers=ORIGIN)
+            assert result.status_code == 200
+            record = result.json()
+            assert record['blockers'] == [] and record['preflight']['target'] == {'role': 'strategy'}
+            return dict(action='start', group_id=GROUP, operation_id=uuid4().hex,
+                        preview_id=record['preview_id'], tab_id=preview_body['tab_id'])
+
+        first = preview()
+        assert monitor.commands == []
+        assert other.post(CONTROL, json=first, headers=ORIGIN).status_code == 409
+        assert client.post(CONTROL, json=first | {'tab_id': uuid4().hex}, headers=ORIGIN).status_code == 409
+        assert client.post(CONTROL, json=first, headers=ORIGIN).status_code == 200
+        result = eventually(client, CONTROL+'/operations/'+first['operation_id'], {'succeeded'})
+        assert manager_calls[-1]['config_version'] == 2
+        assert client.post(CONTROL, json=first, headers=ORIGIN).json() == result
+        assert monitor.commands == [('start', result['run_id'])]
+        stop = dict(action='stop', group_id=GROUP, operation_id=uuid4().hex, run_id=result['run_id'])
+        assert client.post(CONTROL, json=stop, headers=ORIGIN).status_code == 200
+        eventually(client, CONTROL+'/operations/'+stop['operation_id'], {'succeeded'})
+        second = preview()
+        route[0] = 'changed'
+        assert client.post(CONTROL, json=second, headers=ORIGIN).status_code == 200
+        refused = eventually(client, CONTROL+'/operations/'+second['operation_id'], {'failed'})
+        assert refused['message'] == '交易路由已变化'
+        assert monitor.commands == [('start', result['run_id']), ('stop', result['run_id'])]
+        route[0] = 'verified'
+        third = preview()
+        assert client.post(CONTROL, json=third, headers=ORIGIN).status_code == 200
+        latest = eventually(client, CONTROL+'/operations/'+third['operation_id'], {'succeeded'})
+        assert latest['run_id'] != result['run_id']
+        stale = stop | {'operation_id': uuid4().hex}
+        assert client.post(CONTROL, json=stale, headers=ORIGIN).status_code == 200
+        eventually(client, CONTROL+'/operations/'+stale['operation_id'], {'failed'})
+        assert monitor.commands[-1] == ('start', latest['run_id'])
+
+
+def test_start_failures_and_lost_reply_are_distinct(tmp_path, monkeypatch):
+    from guanheng_app.native_wt_monitor import NativeWtMonitor
+    monkeypatch.setattr('guanheng_app.strategy_control.identity', lambda _: None)
+
+    settings = workspace(tmp_path)
+    config = tmp_path/'monitor.json'
+    atomic(config, dict(endpoint='http://localhost:1', group_id=GROUP, loginid='test',
+                        password='mock', allow_group_control=True))
+    monitor = NativeWtMonitor(config)
+    groups, watches, calls = {}, {}, []
+    fault = 'registration'
+
+    def post(route, body, deadline):
+        if route == 'login':
+            return {}
+        if route == 'qrygrp':
+            return {'groups': list(groups.values())}
+        if route == 'qrymons':
+            return {'schedules': watches}
+        if route == 'qrymon':
+            return {'config': watches[GROUP]}
+        if route == 'addgrp':
+            if fault == 'registration':
+                raise TimeoutError()
+            groups[GROUP] = dict(body, id=GROUP, running=False)
+        elif route == 'cfgmon':
+            watches[GROUP] = body['config']
+        elif route == 'startgrp':
+            calls.append(route)
+            if fault == 'lost reply':
+                raise TimeoutError()
+            # 已应答，子进程在首次心跳前退出，保留创建凭据。
+            run = monitor._registered_snapshot(groups[GROUP], watches[GROUP])['run_id']
+            atomic(tmp_path/'runs'/run/'process.json', dict(run_id=run, pid=123, process_created='exited'))
+        else:
+            raise AssertionError(route)
+        return {}
+
+    def preflight(payload, _deadline):
+        if 'run_id' not in payload:
+            return dict(preflight_id='initial', expires_at=int(time())+30, blocking_reasons=[])
+        folder = tmp_path/'runs'/payload['run_id']
+        folder.mkdir(parents=True)
+        runtime = tmp_path/'strategy-runtime'/payload['strategy_id']/('e'*64)
+        atomic(folder/'expected.json', dict(run_id=payload['run_id'], runtime_dir=str(runtime)))
+        return dict(run_id=payload['run_id'], recovery_id='e'*64, descriptor_ref=payload['run_id']+'/expected.json',
+                    descriptor_digest=sha256((folder/'expected.json').read_bytes()).hexdigest())
+
+    monitor._post = post
+    with browser(settings, tmp_path, monitor, preflight) as client:
+        for fault in ('registration', 'early exit', 'lost reply'):
+            preview = dict(group_id=GROUP, tab_id=uuid4().hex, strategy='dual_thrust_etf', version='v1')
+            record = client.post(CONTROL+'/preview', json=preview, headers=ORIGIN).json()
+            assert record['blockers'] == []
+            start = dict(action='start', group_id=GROUP, operation_id=uuid4().hex,
+                         preview_id=record['preview_id'], tab_id=preview['tab_id'])
+            assert client.post(CONTROL, json=start, headers=ORIGIN).status_code == 200
+            expected = 'unknown' if fault == 'lost reply' else 'failed'
+            eventually(client, CONTROL+'/operations/'+start['operation_id'], {expected})
+            inventory = client.get('/internal/activity', headers=AUTH).json()
+            assert inventory['complete'] == (expected == 'failed')
+            assert len(inventory['pending_operations']) == int(expected == 'unknown')
+        assert calls == ['startgrp', 'startgrp']
+
+
+def test_cancel_reopened_worker_tree_and_release_only_matching_drain(tmp_path):
+    settings = workspace(tmp_path, """
+from pathlib import Path
+import subprocess
+import sys
+import time
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from backtest_paths import backtest_run
+with backtest_run('dual_thrust_etf') as path:
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(25)'])
+    (path/'child.txt').write_text(str(child.pid))
+    time.sleep(25)
+""")
+    key, drain = uuid4(), uuid4()
+    job = UI+'/backtest-jobs/'+key.hex
+    tasks = UI+'/backtest-tasks'
+    root = Path(settings.backtest_archive_root)
+    directory = root/'.jobs'/key.hex
+    with browser(settings, tmp_path) as client:
+        assert client.put(job, headers=ORIGIN, json=BODY).status_code == 200
+        limit = monotonic()+5
+        while monotonic() < limit and not list(root.glob('*/*/child.txt')):
+            sleep(.05)
+        assert list(root.glob('*/*/child.txt'))
+        assert (directory/'worker.json').is_file() and (directory/'engine.json').is_file()
+        assert client.put('/internal/drain/'+drain.hex).status_code == 403
+        active = client.put('/internal/drain/'+drain.hex, headers=AUTH).json()
+        assert active['complete'] and active['active_drain_id'] == drain.hex
+        assert [item['key'] for item in active['backtest_tasks']] == [str(key)]
+        assert client.put(job, headers=ORIGIN, json=BODY).status_code == 200
+        assert client.put(UI+'/backtest-jobs/'+uuid4().hex, headers=ORIGIN, json=BODY).status_code == 409
+
+    with browser(settings, tmp_path) as reopened:
+        assert reopened.get('/internal/activity', headers=AUTH).json()['active_drain_id'] == drain.hex
+        assert reopened.delete('/internal/drain/'+uuid4().hex, headers=AUTH).status_code == 409
+        assert reopened.get(job).json()['state'] == 'running'
+        assert reopened.post(tasks+'/'+key.hex+'/cancel', headers=ORIGIN).status_code == 200
+        cancelled = eventually(reopened, job, {'cancelled'})
+        assert reopened.post(tasks+'/'+key.hex+'/cancel', headers=ORIGIN).json() == cancelled
+        assert (directory/'cancel.json').is_file()
+        assert list((directory/'incomplete').glob('*/.wtpy-running'))
+        assert list(locations(root, lambda: None)) == []
+        assert reopened.get(tasks, params={'state': 'cancelled'}).json() == [cancelled]
+        for _ in range(2):
+            released = reopened.delete('/internal/drain/'+drain.hex, headers=AUTH).json()
+            assert released['active_drain_id'] is None and released['backtest_tasks'] == []
+
+
+def test_recovers_released_native_files_only_with_process_evidence(tmp_path):
+    settings = workspace(tmp_path)
+    root = Path(settings.backtest_archive_root)
+    identifiers = [uuid4(), uuid4()]
+    for key, verified in zip(identifiers, (True, False), strict=True):
+        directory = root/'.jobs'/key.hex
+        directory.mkdir(parents=True)
+        output = root/'dual_thrust_etf'/('20190108-100303-'+key.hex[:12])
+        output.mkdir(parents=True)
+        relative = output.relative_to(root).as_posix()
+        atomic(output/OWNER, dict(key=key.hex, relative=relative))
+        atomic(directory/'request.json', BODY)
+        atomic(directory/'output.json', dict(relative=relative))
+        atomic(directory/'cancel.json', dict(requested_at='interrupted'))
+        atomic(directory/'accepted.json', dict(accepted_at='2019-01-08T00:00:00+00:00'))
+        if verified:
+            atomic(directory/'engine_exit.json', dict(launched=True, tree_exited=True, exit_code=0))
+        (output/'funds.csv').write_text(FUNDS)
+        (output/'trades.csv').write_text(TRADES)
+    assert list(locations(root, lambda: None)) == []
+    with browser(settings, tmp_path) as client:
+        recovered, unknown = [client.get(UI+'/backtest-jobs/'+key.hex).json() for key in identifiers]
+        assert recovered['state'] == 'completed'
+        assert unknown['state'] == 'unknown'
+        published, = locations(root, lambda: None)
+        assert identifiers[0].hex[:12] in published.name
+        assert client.get('/internal/activity', headers=AUTH).json()['complete'] is False
+
+
+def test_nonzero_engine_exit_never_publishes_released_files(tmp_path):
+    settings = workspace(tmp_path, f"""
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from backtest_paths import backtest_run
+with backtest_run('dual_thrust_etf') as output:
+    native = output / 'dual_thrust_etf'
+    native.mkdir()
+    (native/'funds.csv').write_text({FUNDS!r})
+    (native/'trades.csv').write_text({TRADES!r})
+raise SystemExit(7)
+""")
+    key = uuid4()
+    job = UI + '/backtest-jobs/' + key.hex
+    root = Path(settings.backtest_archive_root)
+    directory = root / '.jobs' / key.hex
+    with browser(settings, tmp_path) as client:
+        assert client.put(job, headers=ORIGIN, json=BODY).status_code == 200
+        assert eventually(client, job, {'failed', 'completed'})['state'] == 'failed'
+        assert list(locations(root, lambda: None)) == []
+    (directory/'finished.json').unlink()
+    atomic(directory/'cancel.json', dict(requested_at='interrupted'))
+    with browser(settings, tmp_path) as client:
+        assert client.get(job).json()['state'] == 'cancelled'
+        assert list(locations(root, lambda: None)) == []
+        assert list(root.glob('dual_thrust_etf/*/funds.csv'))
+
+
+def test_waiting_for_worker_identity_keeps_task_accepted(tmp_path, monkeypatch):
+    from threading import Event
+    from guanheng_app import backtest_jobs
+
+    settings = workspace(tmp_path)
+    waiting, release = Event(), Event()
+
+    class Child:
+        def wait(self):
+            waiting.set()
+            release.wait(3)
+
+    monkeypatch.setattr(backtest_jobs.subprocess, 'Popen', lambda *args, **kwargs: Child())
+    jobs = backtest_jobs.BacktestJobs(settings)
+    key = uuid4()
+    try:
+        jobs.start(key, backtest_jobs.BacktestRequest(**BODY))
+        assert waiting.wait(2)
+        assert jobs.status(key)['state'] == 'accepted'
+        assert jobs.cancel(key)['state'] == 'cancelling'
+    finally:
+        release.set()
+    deadline = monotonic() + 2
+    while key in jobs.dispatching and monotonic() < deadline:
+        sleep(.01)
+    assert jobs.status(key)['state'] == 'unknown'
+
+
+@pytest.mark.parametrize(('source', 'kind'), [('qmt_proxy', 'qmt_terminal'), ('wt_local', 'local_archive')])
+def test_etf_native_settings_keep_report_identity_and_numbers(tmp_path, source, kind):
+    from guanheng_app.wtpy_native_results import read
+    from guanheng_app.strategy_catalog import strategy_catalog
+    from guanheng_app.backtest_jobs import local_registrations
+
+    catalog = strategy_catalog(registered=local_registrations(ConsoleSettings()))
+    entry, = [item for item in catalog['strategies'] if item['strategy_id'] == 'resonance_v1']
+    assert entry['strategy_version'] == 'resonance-regime-v1'
+    assert entry['archive_alias'] == {'id': 'resonance-regime-v1', 'version': '1.2.2'}
+    output = tmp_path/'resonance_v1'/'20261211-160000-abcdef012345'
+    output.mkdir(parents=True)
+    (output/'funds.csv').write_text(FUNDS)
+    (output/'trades.csv').write_text(TRADES)
+    atomic(output/'result.json', dict(strategy_id='resonance-regime-v1', strategy_version='1.2.2',
+                                     initial_capital_cny='123456', source=source,
+                                     parameters=dict(budget_fraction=.7, fee_reserve_cny='5.5')))
+    params = dict(capital=123456, fee_reserve=5.5, budget_fraction=.7)
+    _, legacy, _ = read(tmp_path, output, 'test', lambda: None)
+    assert legacy['provenance']['parameters'] == params
+    atomic(output/'run-settings.json', dict(strategy='resonance_v1', strategy_version='resonance-regime-v1',
+                                            parameters=params, private='not-public', instruments=['SSE.ETF.510300'],
+                                            benchmarks=[], slippage=dict(value=4, unit='bps', ignored='not-public')))
+    item, detail, _ = read(tmp_path, output, 'test', lambda: None, summaries=True)
+    assert detail['source'] == source and detail['provenance']['kind'] == kind
+    assert item['summary']['strategy'] == detail['strategy'] == entry['archive_alias']
+    assert detail['receipt_sha256'] != legacy['receipt_sha256']
+    assert 'slippage' not in legacy['provenance']
+    assert detail['provenance']['slippage'] == dict(value=4, unit='bps')
+    assert detail['provenance']['benchmarks'] == []
+    assert detail['provenance']['instruments'] == ['SSE.ETF.510300']
+    assert item['summary']['trade_count'] == detail['trades']['total']
+    assert item['summary']['net_pnl_cny'] == detail['funds'][-1]['dynbalance']
+    assert item['summary']['fees_cny'] == detail['funds'][-1]['fee']
+    assert detail['provenance']['parameters'] == params and 'not-public' not in str(detail)
+
+
+def test_local_replay_uses_published_market_paths(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import json
+    from guanheng_app.backtest_jobs import BacktestJobs, BacktestRequest
+    from strategies import market_data
+
+    config = tmp_path/'market_data.json'
+    storage = tmp_path/'store'
+    (storage/'history/his').mkdir(parents=True)
+    calendar = tmp_path/'calendar.json'
+    atomic(calendar, {'version': 'mock'})
+    atomic(config, dict(version=1, storage_root=str(storage), calendar_file=str(calendar)))
+    settings = workspace(tmp_path).model_copy(update={'market_data_config': str(config)})
+    manifest_file = Path(settings.strategy_root)/'wtpy_demos/cta/strategy.json'
+    data = json.loads(manifest_file.read_bytes())
+    data['backtest']['market_data'] = dict(mode='wt_local', adjustment='none')
+    atomic(manifest_file, data)
+    jobs = BacktestJobs(settings)
+    body = BacktestRequest(**BODY)
+    manifest, values = jobs._prepare(body)
+    work = tmp_path/'job'
+    work.mkdir()
+    command = jobs._command(work, manifest, body)
+    path = Path(command[command.index('--market-data-config') + 1])
+    assert path == config
+    assert '--client' not in command and '--stubs' not in command
+    checked = {}
+    monkeypatch.setattr(market_data, '_configure_replay',
+                        lambda _engine, _manifest, _values, _args, _output, config, _assets: checked.update(config))
+    market_data.configure_backtest(None, manifest.data, values, SimpleNamespace(
+        market_data_config=path, start=None), work)
+    assert checked['storage_root'] == storage and checked['calendar'] == {'version': 'mock'}
+    assert str(storage) not in (work/'run-settings.json').read_text()
+
+
+
+def test_native_close_summary_is_independent_of_page_and_capital(tmp_path):
+    from guanheng_app.wtpy_native_results import read
+    from guanheng_app.wtpy_archive import DATASETS
+    folder = tmp_path/'demo'
+    folder.mkdir()
+    (folder/'funds.csv').write_text(FUNDS)
+    (folder/'trades.csv').write_text(TRADES + 'SSE.ETF.510300,201901080930,LONG,OPEN,1,100,entry,1,1\n'
+                                     + 'SSE.ETF.510300,201901080931,LONG,CLOSE,2,100,exit,1,2\n')
+    header = ','.join(DATASETS['closes'][1])
+    (folder/'closes.csv').write_text(header+'\n'+''.join(
+        f'SSE.ETF.510300,{direction},201901080930,1,201901080931,2,100,{profit},3,0,0,,,1,2\n'
+        for direction,profit in [('LONG','1.25'),('SHORT','-0.5'),('LONG','0')]))
+    _, detail, _ = read(tmp_path, folder, 'demo', lambda: None, limit=1)
+    assert detail['trade_days'] == {'20190108': dict(buy=1, sell=1)}
+    assert detail['outcomes'] == [
+        dict(side='ALL', wins=1, losses=1, flat=1, gross='0.75'),
+        dict(side='LONG', wins=1, losses=0, flat=1, gross='1.25'),
+        dict(side='SHORT', wins=0, losses=1, flat=0, gross='-0.5')]
+    item, _, _ = read(tmp_path, folder, 'demo', lambda: None, summaries=True)
+    assert item['summary']['performance'] is None and item['summary']['net_pnl_cny'] == '100'
+
+
+def test_group_crud_members_and_discovery(tmp_path):
+    import json
+    from guanheng_app.backtest_jobs import discover
+    settings = workspace(tmp_path)
+    root = Path(settings.strategy_root)
+    custom = root/'another'
+    custom.mkdir()
+    spec = json.loads((root/'wtpy_demos/cta/strategy.json').read_bytes())
+    atomic(custom/'strategy.json', dict(spec, id='another'))
+    (custom/'runBT.py').touch()
+    (custom/'run.py').touch()
+    assert 'another' in discover(root)
+    group_url = CONTROL + '/groups/' + GROUP
+    with browser(settings, tmp_path, WatchDog(), lambda *_: dict(preflight_id='p', expires_at=time()+20,
+                 execution_mode='read_only', automation_pin='pinned', target={}, blocking_reasons=[])) as client:
+        assert 'another' in [m['id'] for m in client.get(CONTROL).json()['strategies']]
+        assert 'another' in [m['id'] for m in client.get(UI+'/backtest-jobs').json()]
+        body = dict(strategy='dual_thrust_etf', name='dual', guard=True,
+                    members=[dict(name='another', parameters={'days':2}, instruments=['SSE.ETF.510500'])])
+        assert client.put(group_url, json=body).status_code == 403
+        assert client.put(group_url+'x', json=body, headers=ORIGIN).status_code == 403
+        assert client.put(group_url, json=body, headers=ORIGIN).status_code == 200
+        assert client.put(group_url, json=body, headers=ORIGIN).status_code == 409
+        row = client.get(CONTROL+'/groups').json()['groups'][GROUP]
+        preview = client.post(CONTROL+'/preview', json=dict(group_id=GROUP, tab_id=uuid4().hex,
+                              strategy=body['strategy']), headers=ORIGIN).json()
+        assert preview['members'][0]['parameters']['days'] == 2
+        assert preview['members'][0]['instance_name'] == 'another'
+        assert client.put(group_url, json=dict(body, revision=row['revision'], name='new'), headers=ORIGIN).status_code == 200
+        assert client.delete(group_url+'?revision='+row['revision'], headers=ORIGIN).status_code == 409
+        rev = client.get(CONTROL+'/groups').json()['groups'][GROUP]['revision']
+        assert client.delete(group_url+'?revision='+rev, headers=ORIGIN).status_code == 200
+        assert client.get(CONTROL+'/groups').json()['groups'] == {}
+    (root/'third').mkdir()
+    atomic(root/'third/strategy.json', dict(spec, id='another'))
+    assert 'another' not in discover(root)
+
+
+def test_automation_rechecks_pin_and_never_repeats(tmp_path, monkeypatch):
+    from datetime import datetime
+    from guanheng_app.strategy_groups import Definition
+    settings = workspace(tmp_path)
+    dog = WatchDog()
+    pin = ['initial']
+    def preflight(*_):
+        return dict(preflight_id='ok', expires_at=time()+40, execution_mode='local_paper',
+                    automation_pin=pin[0], target={}, blocking_reasons=[])
+    with browser(settings, tmp_path, dog, preflight) as client:
+        base = client.app.state.strategy_control
+        groups = base.groups
+        spec = Definition(strategy='dual_thrust_etf', name='etf', guard=True, start='09:30', stop='15:30')
+        groups.save(GROUP, '', spec)
+        rev = groups.rows()[GROUP]['revision']
+        run = uuid4().hex
+        current = dict(state='stopped', run_id=run, group_id=GROUP)
+        monkeypatch.setattr(base, 'current_run', lambda *_: current)
+        calls = []
+        monkeypatch.setattr(base, 'submit', lambda op, *_, **kwargs: calls.append(op.action))
+        arm = dict(run=run, seen=False, pin='initial', config=2, created=time(), retried=False, settings={})
+        groups.event(GROUP, rev, arm=arm)
+        groups.tick(datetime(2026,12,13,9,30))
+        assert not calls
+        groups.tick(datetime(2026,12,14,9,30))
+        groups.tick(datetime(2026,12,14,9,30))
+        assert calls == ['start']
+        current['state'] = 'running'
+        groups.tick(datetime(2026,12,14,15,30))
+        assert calls == ['start','stop']
+        groups.tick(datetime(2026,12,14,15,30))
+        current['state'] = 'stopped'
+        groups.tick(datetime(2026,12,14,15,31))
+        assert groups.rows()[GROUP]['arm']['parked']
+        pin[0] = 'different'
+        groups.tick(datetime(2026,12,15,9,30))
+        assert groups.rows()[GROUP]['alert'] and not groups.rows()[GROUP]['arm']
+        assert calls == ['start','stop']
+
+
+def test_exclusive_writer_and_stale_guard(tmp_path, monkeypatch):
+    import pytest
+    from guanheng_app.strategy_groups import Definition
+    with browser(workspace(tmp_path), tmp_path, WatchDog()) as client:
+        base = client.app.state.strategy_control
+        groups = base.groups
+        spec = Definition(strategy='dual_thrust_etf', name='shared')
+        groups.save(GROUP, '', spec)
+        original = groups.rows()[GROUP]
+        groups.event(GROUP, original['revision'], arm=None)
+        groups.event(GROUP, original['revision'], expected=original, arm={'seen': True})
+        assert not groups.rows()[GROUP].get('arm')
+        groups.save(GROUP, original['revision'])
+        groups.save(GROUP, '', spec)
+        assert groups.rows()[GROUP]['uid'] != original['uid']
+        monkeypatch.setattr(base, 'current_run', lambda *a, **k: dict(state='running', run_id='r', group_id=GROUP))
+        with pytest.raises(HTTPException, match='account_busy'):
+            groups.reserve_writer('other', 'local_paper')
+        groups.reserve_writer('other', 'read_only')
+        monkeypatch.setattr(base, 'pending', lambda: [dict(group_id=GROUP, action='start')])
+        with pytest.raises(HTTPException, match='writer_pending'):
+            groups.reserve_writer('other', 'local_paper')
+
+
+def test_secondary_controller_dispatch_and_activity(tmp_path, monkeypatch):
+    from guanheng_app.native_wt_monitor import NativeWtMonitor
+    config = tmp_path/'monitor.json'
+    atomic(config, dict(endpoint='http://localhost:1', group_id=GROUP, loginid='test',
+                        password='mock', allow_group_control=True))
+    monitor = NativeWtMonitor(config)
+    groups, watches, calls = {}, {}, []
+    def post(self, route, body, deadline):
+        if route == 'login':
+            return {'userinfo': {'products': [GROUP,'second']}}
+        if route == 'qrygrp':
+            return {'groups': list(groups.values())}
+        if route == 'qrymons':
+            return {'schedules': watches}
+        if route == 'qrymon':
+            return {'config': watches[body['groupid']]}
+        assert self.bound_group() == 'second'
+        if route == 'addgrp':
+            groups['second'] = dict(body, id='second', running=False)
+        elif route == 'cfgmon':
+            watches['second'] = body['config']
+        elif route == 'startgrp':
+            calls.append(body['groupid'])
+            groups['second']['running'] = True
+        else:
+            raise AssertionError(route)
+        return {}
+    monkeypatch.setattr(NativeWtMonitor, '_post', post)
+    def preflight(payload, _deadline):
+        assert payload['group_id'] == 'second'
+        if 'run_id' not in payload:
+            return dict(preflight_id='init', expires_at=int(time())+30, execution_mode='read_only')
+        return dict(run_id=payload['run_id'], recovery_id='e'*64, descriptor_ref=payload['run_id']+'/expected.json',
+                    descriptor_digest='f'*64)
+    with browser(workspace(tmp_path), tmp_path, monitor, preflight) as client:
+        client.get(CONTROL)
+        group_url = CONTROL+'/groups/second'
+        body = dict(strategy='dual_thrust_etf', name='second')
+        assert client.put(group_url, json=body, headers=ORIGIN).status_code == 200
+        tab = uuid4().hex
+        preview = client.post(CONTROL+'/preview', json=dict(group_id='second', strategy=body['strategy'],
+                              tab_id=tab), headers=ORIGIN).json()
+        operation = uuid4().hex
+        assert client.post(CONTROL, headers=ORIGIN, json=dict(group_id='second', tab_id=tab,
+             action='start', operation_id=operation, preview_id=preview['preview_id'])).status_code == 200
+        eventually(client, CONTROL+'/operations/'+operation, {'succeeded'})
+        assert calls == ['second']
+        assert client.get(CONTROL).json()['current_run']['state'] == 'unregistered'
+        assert client.get(CONTROL+'?group_id=second').json()['current_run']['state'] == 'awaiting_report'
+        assert [s['group_id'] for s in client.get('/internal/activity', headers=AUTH).json()['active_strategies']] == ['second']
+        assert client.delete(group_url+'?revision='+preview['group_revision'], headers=ORIGIN).status_code == 409

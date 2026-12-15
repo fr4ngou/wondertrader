@@ -1,0 +1,426 @@
+{
+  "CFFEX": {
+    "IF": [
+      {
+        "date": 20190102,
+        "from": "",
+        "newclose": 2962.2,
+        "oldclose": 0.0,
+        "to": "IF1901"
+      },
+      {
+        "date": 20190117,
+        "from": "IF1901",
+        "newclose": 3131.0,
+        "oldclose": 3129.4,
+        "to": "IF1902"
+      },
+      {
+        "date": 20190214,
+        "from": "IF1902",
+        "newclose": 3405.2,
+        "oldclose": 3397.4,
+        "to": "IF1903"
+      },
+      {
+        "date": 20190314,
+        "from": "IF1903",
+        "newclose": 3725.0,
+        "oldclose": 3720.8,
+        "to": "IF1904"
+      },
+      {
+        "date": 20190418,
+        "from": "IF1904",
+        "newclose": 4086.2,
+        "oldclose": 4080.6,
+        "to": "IF1905"
+      },
+      {
+        "date": 20190516,
+        "from": "IF1905",
+        "newclose": 3692.6,
+        "oldclose": 3715.2,
+        "to": "IF1906"
+      },
+      {
+        "date": 20190620,
+        "from": "IF1906",
+        "newclose": 3691.8,
+        "oldclose": 3718.4,
+        "to": "IF1907"
+      },
+      {
+        "date": 20190718,
+        "from": "IF1907",
+        "newclose": 3782.8,
+        "oldclose": 3794.6,
+        "to": "IF1908"
+      },
+      {
+        "date": 20190815,
+        "from": "IF1908",
+        "newclose": 3653.6,
+        "oldclose": 3673.4,
+        "to": "IF1909"
+      },
+      {
+        "date": 20190919,
+        "from": "IF1909",
+        "newclose": 3901.2,
+        "oldclose": 3904.2,
+        "to": "IF1910"
+      },
+      {
+        "date": 20191017,
+        "from": "IF1910",
+        "newclose": 3914.0,
+        "oldclose": 3917.8,
+        "to": "IF1911"
+      },
+      {
+        "date": 20191114,
+        "from": "IF1911",
+        "newclose": 3897.0,
+        "oldclose": 3900.0,
+        "to": "IF1912"
+      },
+      {
+        "date": 20191219,
+        "from": "IF1912",
+        "newclose": 4052.8,
+        "oldclose": 4038.4,
+        "to": "IF2001"
+      },
+      {
+        "date": 20200116,
+        "from": "IF2001",
+        "newclose": 4174.8,
+        "oldclose": 4163.2,
+        "to": "IF2002"
+      },
+      {
+        "date": 20200220,
+        "from": "IF2002",
+        "newclose": 4052.6,
+        "oldclose": 4049.2,
+        "to": "IF2003"
+      },
+      {
+        "date": 20200319,
+        "from": "IF2003",
+        "newclose": 3585.2,
+        "oldclose": 3610.0,
+        "to": "IF2004"
+      },
+      {
+        "date": 20200416,
+        "from": "IF2004",
+        "newclose": 3763.8,
+        "oldclose": 3789.4,
+        "to": "IF2005"
+      },
+      {
+        "date": 20200514,
+        "from": "IF2005",
+        "newclose": 3915.0,
+        "oldclose": 3958.8,
+        "to": "IF2006"
+      },
+      {
+        "date": 20200618,
+        "from": "IF2006",
+        "newclose": 3943.6,
+        "oldclose": 4007.0,
+        "to": "IF2007"
+      },
+      {
+        "date": 20200716,
+        "from": "IF2007",
+        "newclose": 4723.8,
+        "oldclose": 4736.2,
+        "to": "IF2008"
+      },
+      {
+        "date": 20200820,
+        "from": "IF2008",
+        "newclose": 4701.8,
+        "oldclose": 4729.4,
+        "to": "IF2009"
+      },
+      {
+        "date": 20200917,
+        "from": "IF2009",
+        "newclose": 4615.8,
+        "oldclose": 4648.2,
+        "to": "IF2010"
+      },
+      {
+        "date": 20201015,
+        "from": "IF2010",
+        "newclose": 4785.0,
+        "oldclose": 4813.6,
+        "to": "IF2011"
+      },
+      {
+        "date": 20201119,
+        "from": "IF2011",
+        "newclose": 4873.2,
+        "oldclose": 4885.6,
+        "to": "IF2012"
+      },
+      {
+        "date": 20201217,
+        "from": "IF2012",
+        "newclose": 4944.0,
+        "oldclose": 4955.0,
+        "to": "IF2101"
+      },
+      {
+        "date": 20210114,
+        "from": "IF2101",
+        "newclose": 5572.4,
+        "oldclose": 5578.6,
+        "to": "IF2102"
+      },
+      {
+        "date": 20210219,
+        "from": "IF2102",
+        "newclose": 5735.8,
+        "oldclose": 5747.2,
+        "to": "IF2103"
+      },
+      {
+        "date": 20210318,
+        "from": "IF2103",
+        "newclose": 5039.0,
+        "oldclose": 5074.2,
+        "to": "IF2104"
+      },
+      {
+        "date": 20210415,
+        "from": "IF2104",
+        "newclose": 4939.2,
+        "oldclose": 4976.8,
+        "to": "IF2105"
+      },
+      {
+        "date": 20210520,
+        "from": "IF2105",
+        "newclose": 5151.0,
+        "oldclose": 5173.0,
+        "to": "IF2106"
+      },
+      {
+        "date": 20210617,
+        "from": "IF2106",
+        "newclose": 5046.2,
+        "oldclose": 5081.0,
+        "to": "IF2107"
+      },
+      {
+        "date": 20210715,
+        "from": "IF2107",
+        "newclose": 5052.4,
+        "oldclose": 5075.0,
+        "to": "IF2108"
+      },
+      {
+        "date": 20210819,
+        "from": "IF2108",
+        "newclose": 4850.8,
+        "oldclose": 4879.0,
+        "to": "IF2109"
+      },
+      {
+        "date": 20210916,
+        "from": "IF2109",
+        "newclose": 4852.2,
+        "oldclose": 4869.8,
+        "to": "IF2110"
+      },
+      {
+        "date": 20211014,
+        "from": "IF2110",
+        "newclose": 4925.6,
+        "oldclose": 4935.6,
+        "to": "IF2111"
+      },
+      {
+        "date": 20211118,
+        "from": "IF2111",
+        "newclose": 4881.8,
+        "oldclose": 4880.4,
+        "to": "IF2112"
+      },
+      {
+        "date": 20211216,
+        "from": "IF2112",
+        "newclose": 5015.0,
+        "oldclose": 5009.2,
+        "to": "IF2201"
+      },
+      {
+        "date": 20220120,
+        "from": "IF2201",
+        "newclose": 4792.8,
+        "oldclose": 4788.4,
+        "to": "IF2202"
+      },
+      {
+        "date": 20220217,
+        "from": "IF2202",
+        "newclose": 4612.0,
+        "oldclose": 4612.4,
+        "to": "IF2203"
+      },
+      {
+        "date": 20220317,
+        "from": "IF2203",
+        "newclose": 4140.0,
+        "oldclose": 4152.2,
+        "to": "IF2204"
+      },
+      {
+        "date": 20220414,
+        "from": "IF2204",
+        "newclose": 4137.2,
+        "oldclose": 4147.8,
+        "to": "IF2205"
+      },
+      {
+        "date": 20220519,
+        "from": "IF2205",
+        "newclose": 3958.0,
+        "oldclose": 3982.4,
+        "to": "IF2206"
+      },
+      {
+        "date": 20220616,
+        "from": "IF2206",
+        "newclose": 4244.8,
+        "oldclose": 4277.4,
+        "to": "IF2207"
+      },
+      {
+        "date": 20220714,
+        "from": "IF2207",
+        "newclose": 4287.2,
+        "oldclose": 4306.6,
+        "to": "IF2208"
+      },
+      {
+        "date": 20220818,
+        "from": "IF2208",
+        "newclose": 4206.8,
+        "oldclose": 4214.2,
+        "to": "IF2209"
+      },
+      {
+        "date": 20220915,
+        "from": "IF2209",
+        "newclose": 4066.4,
+        "oldclose": 4068.8,
+        "to": "IF2210"
+      },
+      {
+        "date": 20221020,
+        "from": "IF2210",
+        "newclose": 3768.6,
+        "oldclose": 3775.2,
+        "to": "IF2211"
+      },
+      {
+        "date": 20221117,
+        "from": "IF2211",
+        "newclose": 3844.6,
+        "oldclose": 3838.8,
+        "to": "IF2212"
+      },
+      {
+        "date": 20221215,
+        "from": "IF2212",
+        "newclose": 3970.0,
+        "oldclose": 3960.8,
+        "to": "IF2301"
+      },
+      {
+        "date": 20230119,
+        "from": "IF2301",
+        "newclose": 4148.0,
+        "oldclose": 4133.4,
+        "to": "IF2302"
+      },
+      {
+        "date": 20230216,
+        "from": "IF2302",
+        "newclose": 4127.4,
+        "oldclose": 4120.4,
+        "to": "IF2303"
+      },
+      {
+        "date": 20230316,
+        "from": "IF2303",
+        "newclose": 3989.8,
+        "oldclose": 3986.4,
+        "to": "IF2304"
+      },
+      {
+        "date": 20230420,
+        "from": "IF2304",
+        "newclose": 4133.0,
+        "oldclose": 4125.2,
+        "to": "IF2305"
+      },
+      {
+        "date": 20230518,
+        "from": "IF2305",
+        "newclose": 3949.8,
+        "oldclose": 3960.2,
+        "to": "IF2306"
+      },
+      {
+        "date": 20230615,
+        "from": "IF2306",
+        "newclose": 3832.4,
+        "oldclose": 3860.6,
+        "to": "IF2307"
+      },
+      {
+        "date": 20230720,
+        "from": "IF2307",
+        "newclose": 3858.0,
+        "oldclose": 3854.8,
+        "to": "IF2308"
+      },
+      {
+        "date": 20230817,
+        "from": "IF2308",
+        "newclose": 3831.0,
+        "oldclose": 3821.2,
+        "to": "IF2309"
+      },
+      {
+        "date": 20230914,
+        "from": "IF2309",
+        "newclose": 3745.8,
+        "oldclose": 3739.6,
+        "to": "IF2310"
+      },
+      {
+        "date": 20231019,
+        "from": "IF2310",
+        "newclose": 3617.8,
+        "oldclose": 3613.2,
+        "to": "IF2311"
+      },
+      {
+        "date": 20231116,
+        "from": "IF2311",
+        "newclose": 3614.6,
+        "oldclose": 3610.0,
+        "to": "IF2312"
+      }
+    ]
+  }
+}

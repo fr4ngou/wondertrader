@@ -1,0 +1,166 @@
+"""八 ETF 原生 CTA。WT 分钟回调推进模型，券商快照确认实际持仓。"""
+from datetime import datetime, timedelta
+from decimal import Decimal
+from threading import Lock
+
+from wtpy import BaseCtaStrategy
+from guanheng_strategy_v1 import CycleExit, PositionCycle, RetainedConfig, RetainedInput, SYMBOLS, evaluate_current_view
+from market import build_daily_market
+from strategy import daily_bars, SHANGHAI, wt_symbol, _digest
+
+
+class Online(BaseCtaStrategy):
+    def __init__(self, params, guard, journal, clock=lambda: datetime.now(SHANGHAI)):
+        super().__init__('resonance_v1')
+        self.params, self.guard, self.journal = params, guard, journal
+        self.clock = clock
+        self.market = self.market_day = self.minute = self.last_error = None
+        self.execution_enabled = False
+        self.heartbeat = None
+        self.factor_check = None
+        self.config = RetainedConfig('wtpy-online-v1', params['budget_fraction'])
+        self.ticks = {}
+        self.callback_lock = Lock()
+
+    def on_init(self, ctx):
+        for symbol in SYMBOLS:
+            code = wt_symbol(symbol)
+            ctx.stra_sub_ticks(code)
+            for series in (code, code + '-'):
+                ctx.stra_prepare_bars(series, 'd1', 366)
+        ctx.stra_prepare_bars(wt_symbol('510300.SH'), 'm1', 2, isMain=True)
+        if self.heartbeat:
+            self.heartbeat.update(initialization='ready')
+
+    def on_tick(self, ctx, code, tick):
+        stamp = datetime.strptime(f"{tick['action_date']:08d}{tick['action_time']:09d}", '%Y%m%d%H%M%S%f').replace(tzinfo=SHANGHAI)
+        price = Decimal(str(tick['price']))
+        if price.is_finite() and price > 0:
+            if self.heartbeat:
+                self.heartbeat.market()
+            self.ticks[code] = price, stamp
+            if len(self.ticks) == len(SYMBOLS):
+                self.on_calculate(ctx)
+
+    def daily(self, ctx, today):
+        if self.market_day == today:
+            return self.market
+        if self.factor_check:
+            self.factor_check(today)
+        days = self.guard.closed_days(today)
+
+        def read_pair(symbol, dates, labels):
+            code = wt_symbol(symbol)
+            pair = []
+            for suffix, adjustment in (('', 'none'), ('-', 'front_ratio')):
+                rows = daily_bars(ctx, code + suffix, len(labels) + 1)
+                # 日线窗口有时包含今天未闭合的一根，禁止把盘中价格当收盘价。
+                if rows and rows[-1].trading_day == int(today.strftime('%Y%m%d')):
+                    rows = rows[:-1]
+                if len(rows) > len(labels) and rows[0].trading_day < labels[0]:
+                    rows = rows[1:]
+                if tuple(r.trading_day for r in rows) != labels:
+                    raise ValueError(f'{code}{suffix} 缺少共同交易日或闭合日线')
+                pair.extend((_digest((adjustment, rows)), rows))
+            return pair
+
+        self.market = build_daily_market(days, self.clock, read_pair, 'wt-live-front-ratio')
+        self.market_day = today
+        return self.market
+
+    def on_calculate(self, ctx):
+        lock = self.heartbeat.callback_lock if self.heartbeat else self.callback_lock
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            if self.heartbeat and self.heartbeat.stop.is_set():
+                return
+            self.calculate(ctx)
+            self.last_error = None
+        except Exception as exc:
+            if self.heartbeat:
+                self.heartbeat.decision('skipped')
+            if str(exc) != self.last_error:
+                print('暂停八 ETF 本轮计算', exc, flush=True)
+                self.last_error = str(exc)
+        finally:
+            lock.release()
+
+    def calculate(self, ctx):
+        now = self.clock()
+        minute = now.replace(second=0, microsecond=0)
+        hhmm = now.hour*100 + now.minute
+        if (self.minute == minute or ctx.stra_get_date() != int(now.strftime('%Y%m%d'))
+                or not (930 <= hhmm < 1130 or 1300 <= hhmm < 1500)):
+            return
+        if any(s not in self.ticks or not 0 <= (now-self.ticks[s][1]).total_seconds() <= self.guard.freshness
+               for s in map(wt_symbol, SYMBOLS)):
+            return
+        self.minute = minute
+        market = self.daily(ctx, now.date())
+        proof = self.guard.reconcile(ctx, self.journal, self.heartbeat)
+        if proof is None:
+            return
+        state, positions, opened, captured, valid = proof.state, proof.positions, proof.opened, proof.captured, proof.valid
+        cutoff = self.clock()
+        cycles = []
+        for s in SYMBOLS:
+            source = _digest((s, positions.get(s, 0), captured.isoformat()))
+            if s in positions:
+                cycles.append(PositionCycle(s, 'held', positions[s], source, _digest((s, opened[s])),
+                                            datetime.fromisoformat(opened[s])))
+            else:
+                cycles.append(PositionCycle(s, 'flat', 0, source))
+        active = {(c.symbol,c.cycle_id) for c in cycles if c.quantity}
+        exits = tuple(CycleExit(e['symbol'], e['cycle_id'], datetime.fromisoformat(e['trade_date']).date(), e['path'])
+                      for e in state.get('exits', []) if (e['symbol'], e['cycle_id']) in active)
+        result = evaluate_current_view(RetainedInput(self.config, market.history, market.analysis, market.view,
+            tuple(cycles), captured, valid, cutoff, exits)).to_dict()
+        if self.heartbeat:
+            self.heartbeat.decision()
+        if not self.execution_enabled or result.get('source_allocation_date') is None:
+            return
+        at = self.clock()
+        if at >= valid or at.replace(second=0,microsecond=0) != minute:
+            return
+        prices = {}
+        for s in SYMBOLS:
+            price, stamp = self.ticks[wt_symbol(s)]
+            if not 0 <= (at-stamp).total_seconds() <= self.guard.freshness:
+                return
+            prices[s] = price
+        capital = Decimal(str(self.params['capital']))
+        equity = capital + Decimal(str(ctx.stra_get_fund_data(0)))
+        if not equity.is_finite() or equity <= 0:
+            raise ValueError('WT 策略权益无效')
+        cap = min(capital, equity, proof.asset_limit)
+        invested = sum(prices[s] * q for s, q in positions.items())
+        cash = max(Decimal(0), min(equity - invested, proof.cash_limit))
+        targets = {}
+        weights = result['targets']
+        allocation_key = _digest((weights, result['configuration_sha256'], self.params))
+        desired = dict(state.get('desired', {})) if state.get('allocation_key') == allocation_key else {
+            s: int(cap*Decimal(str(w)) // (100*prices[s]))*100 for s,w in weights.items()}
+
+        for s, desired_qty in sorted(desired.items()):
+            current, sellable = positions.get(s, 0), proof.sellable.get(s, 0)
+            target = max(desired_qty, current-sellable)
+            if target > current:
+                fee = Decimal(str(self.params['fee_reserve']))
+                lots = max(0, int(cash // (100*prices[s]+fee)))
+                target = min(target, current+100*lots)
+                if target > current:
+                    cash -= (target-current)*prices[s]+((target-current)//100)*fee
+            if target:
+                targets[s] = target
+        if self.heartbeat and not self.heartbeat.allow_write():
+            self.heartbeat.decision('skipped')
+            return
+        if self.clock() >= valid or self.clock().replace(second=0, microsecond=0) != minute:
+            return
+        # 先登记绝对目标，掉电后只有持仓与 WT 缓存均已对齐才重新接管。
+        self.journal.save(dict(targets=targets, desired=desired, allocation_key=allocation_key, submitted_at=at.isoformat(), opened={s: opened[s] for s in targets if s in opened},
+                               exits=result['next_exits']))
+        for s in SYMBOLS:
+            if targets.get(s,0) != positions.get(s,0):
+                ctx.stra_set_position(wt_symbol(s), targets.get(s,0), 'resonance_v1')

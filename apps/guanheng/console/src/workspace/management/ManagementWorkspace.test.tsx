@@ -1,0 +1,158 @@
+import { afterEach, expect, test, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter } from 'react-router-dom'
+import IndependentApp from '../IndependentApp'
+import { ObserverThemeProvider } from '../ObserverTheme'
+import { observerThemeKey } from '../observerAppearance'
+
+const sessionKey = 'guanheng.manager.session'
+const unit = { state: 'stopped', desired: false }
+const status = {
+  services: { collection: unit, observation: unit, wt_monitor: unit },
+  upstreams: { business: { state: 'ready', active_trade_route: 'local_paper' }, strategy: unit, fullpush: unit },
+  exit: { state: 'idle' },
+}
+const config = {
+  version: 5, config: {
+    collection: { contracts: '', archive_time: '16:00', archive_tick: false }, collection_enabled: true,
+    observation: { max_workers: 3, request_timeout_sec: 20, overlap_days: 7, tasks: {} },
+    strategies: {}, wt_monitor_port: 8080, allow_group_control: true, autostart_services: [], theme: 'system',
+    strategy_root: 'strategies', backtest_archive_root: 'backtests',
+  },
+}
+function mount(path: string, authorized = true, interrupted = false) {
+  if (authorized) sessionStorage.setItem(sessionKey, 'mock-admin')
+  const fetch = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === '/v1/ui/capabilities') return Response.json({ read_only: true, features: { minute_chart: { available: false } } })
+    if (path === '/admin/api/status') return Response.json(status)
+    if (path === '/admin/api/config') return Response.json(config)
+    if (path === '/v1/ui/archive/status') return Response.json({
+      enabled: true, status: 'unknown', trading_day: '2026-12-14', missing_count: null, in_progress: !interrupted,
+      progress: { trading_day: '2026-12-14', updated_at: '2026-12-14T14:37:53Z',
+        in_progress: !interrupted, interrupted, retry: false, history_only: true, total_count: 300, completed_count: 150, pending_count: 30 },
+    })
+    if (path === '/admin/api/collection/receipts') return Response.json({ receipts: [
+      { day: '20261214', state: 'pending', in_progress: !interrupted, interrupted, failures: { '510300.SH/m1': 'source_incomplete' },
+        completed_count: 150, total_count: 300, auto_retry_count: 2, auto_retry_limit: 3 },
+      { day: '20261213', state: 'pending', in_progress: false, completed_count: 299, total_count: 300,
+        auto_retry_count: 3, auto_retry_limit: 3, failures: { '159915.SZ/m1': 'DATA_LOSS' } },
+    ] })
+    return Response.json({}, { status: 404 })
+  })
+  vi.stubGlobal('fetch', fetch)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[path]}>
+    <ObserverThemeProvider><IndependentApp /></ObserverThemeProvider>
+  </MemoryRouter></QueryClientProvider>)
+  return fetch
+}
+
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+  sessionStorage.removeItem(sessionKey)
+  localStorage.removeItem(observerThemeKey)
+  delete document.documentElement.dataset.observerTheme
+})
+
+test('点击系统管理只切换右侧工作区，保留搜索、主题和原导航，管理会话只随管理请求传递', async () => {
+  const fetch = mount('/account')
+  const main = screen.getByRole('navigation', { name: '主要工作区' })
+  const search = screen.getByRole('combobox', { name: '全局证券搜索' })
+  const manage = within(main).getByRole('link', { name: '系统管理' })
+  fireEvent.click(screen.getByRole('button', { name: '黑色' }))
+  fireEvent.click(manage)
+  expect(await screen.findByRole('table', { name: '基础服务' })).toBeVisible()
+  expect(screen.getByText('本地仿真')).toBeVisible()
+  expect(manage).toHaveAttribute('aria-current', 'page')
+  expect(screen.getByRole('navigation', { name: '主要工作区' })).toBe(main)
+  expect(screen.getByRole('combobox', { name: '全局证券搜索' })).toBe(search)
+  expect(screen.getByRole('button', { name: '黑色', pressed: true })).toBeVisible()
+  const tabs = within(screen.getByRole('navigation', { name: '管理分组' }))
+  expect(tabs.getAllByRole('link')).toHaveLength(7)
+  fireEvent.click(tabs.getByText('市场观察'))
+  const workers = await screen.findByLabelText('并行任务数')
+  fireEvent.change(workers, { target: { value: '6' } })
+  fireEvent.click(tabs.getByText('行情采集'))
+  expect(screen.getByLabelText('托管 QuoteFactory')).toBeVisible()
+  fireEvent.click(tabs.getByText('市场观察'))
+  expect(screen.getByLabelText('并行任务数')).toHaveValue(6)
+  fireEvent.click(screen.getByRole('button', { name: '保存设置' }))
+  await waitFor(() => expect(fetch.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(true))
+  const payload = fetch.mock.calls.find(([, init]) => init?.method === 'PUT')![1]!.body
+  expect(JSON.parse(String(payload))).toEqual({ version: 5, config: { ...config.config, observation: { ...config.config.observation, max_workers: 6 } } })
+  for (const [url, init] of fetch.mock.calls) {
+    expect(new Headers(init?.headers).get('X-Guanheng-Session')).toBe(url.startsWith('/admin/api/') ? 'mock-admin' : null)
+  }
+  fireEvent.click(within(main).getByRole('link', { name: '账户' }))
+  expect(screen.queryByRole('navigation', { name: '管理分组' })).toBeNull()
+})
+
+test('WT 策略服务读取策略组开关，保存时只更改该权限', async () => {
+  const fetch = mount('/management')
+  const tabs = await screen.findByRole('navigation', { name: '管理分组' })
+  fireEvent.click(within(tabs).getByText('WT 策略服务'))
+  const toggle = await screen.findByRole('switch', { name: '允许观衡启停在线策略组' })
+  expect(toggle).toBeChecked()
+  fireEvent.click(toggle)
+  fireEvent.click(screen.getByRole('button', { name: '保存设置' }))
+  await waitFor(() => expect(fetch.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(true))
+  const payload = fetch.mock.calls.find(([, init]) => init?.method === 'PUT')![1]!.body
+  expect(JSON.parse(String(payload))).toEqual({ version: 5, config: { ...config.config, allow_group_control: false } })
+})
+
+test('行情采集显示归档进度，缺项明细默认收起', async () => {
+  mount('/management')
+  const tabs = await screen.findByRole('navigation', { name: '管理分组' })
+  fireEvent.click(within(tabs).getByText('行情采集'))
+  const progress = await screen.findByRole('progressbar', { name: '已检查归档项目' })
+  expect(progress).toHaveAttribute('value', '180')
+  expect(progress).toHaveAttribute('max', '300')
+  expect(screen.getByText('已检查 180 / 300 项 · 60%')).toBeVisible()
+  expect(screen.getByText('2026-12-14 · QMT 历史补数')).toBeVisible()
+  expect(screen.getByText('2026-12-14 22:37:53（北京时间）')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: '刷新回执' }))
+  const current = (await screen.findByText('20261214')).closest('tr')!
+  const details = within(current).getByText('1 项待补').closest('details')
+  expect(details).not.toHaveAttribute('open')
+  expect(details).toHaveTextContent('510300.SH/m1 QMT 数据不完整')
+  expect(within(current).getByText('150 / 300')).toBeVisible()
+  expect(within(current).getByText('2 / 3')).toBeVisible()
+  expect(screen.getByText('已达上限，可手工补数')).toBeVisible()
+})
+
+test('归档中断时保留上次进度，回执不显示正在归档', async () => {
+  mount('/management?tab=collection', true, true)
+  expect(await screen.findByText(/归档中断 · 上次进度/)).toBeVisible()
+  expect(screen.getByRole('progressbar')).toHaveAttribute('value', '180')
+  fireEvent.click(screen.getByRole('button', { name: '刷新回执' }))
+  expect(await screen.findByText('归档中断')).toBeVisible()
+  expect(screen.queryByText('正在归档')).toBeNull()
+})
+
+test('普通访问只显示权限提示，仍可从左侧切换到其他业务页', async () => {
+  const fetch = mount('/management', false)
+  expect(await screen.findByText('需要管理权限')).toBeVisible()
+  expect(fetch.mock.calls.some(([url]) => url.startsWith('/admin/'))).toBe(false)
+  expect(screen.queryByText('启动基础服务')).toBeNull()
+  fireEvent.click(screen.getByRole('link', { name: '账户' }))
+  expect(await screen.findByRole('heading', { level: 1, name: '账户' })).toBeVisible()
+})
+
+test('会话过期后撤下管理操作，不保留上次的服务状态', async () => {
+  const fetch = mount('/management')
+  expect(await screen.findByRole('table', { name: '基础服务' })).toBeVisible()
+  fetch.mockResolvedValueOnce(Response.json({ detail: '会话已过期' }, { status: 403 }))
+  fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+  expect(await screen.findByText('需要管理权限')).toBeVisible()
+  expect(screen.queryByRole('table', { name: '基础服务' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '启动基础服务' })).toBeNull()
+  expect(screen.getByRole('link', { name: '系统状态' })).toBeVisible()
+})
+
+test('策略监控跳转日志页只预选 WT 服务，不自动读取日志', async () => {
+  const fetch = mount('/management?tab=logs&service=wt_monitor')
+  expect(await screen.findByLabelText('日志服务')).toHaveValue('wt_monitor')
+  expect(fetch.mock.calls.some(([path]) => path.startsWith('/admin/api/logs/'))).toBe(false)
+})
