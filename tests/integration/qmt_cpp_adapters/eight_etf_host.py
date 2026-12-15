@@ -17,6 +17,9 @@ from plugin_rpc import (Source, accounts_pb2_grpc, credentials, grpc, market, ma
                         reports_pb2_grpc, orders_pb2_grpc, stubs)
 from qmt.proxy.v1 import history_pb2 as bars, history_pb2_grpc, reference_pb2_grpc
 
+sys.path.insert(0, str(ROOT/'integrations'))
+from guanheng_market_client.runtime_status import CollectionStatusPending, read_status
+
 
 class Mock(Source, Market):
     def __init__(self, identity):
@@ -54,7 +57,7 @@ class Mock(Source, Market):
         context.abort(grpc.StatusCode.PERMISSION_DENIED, 'read only')
 
 
-def stage_online_market(work, instruments):
+def stage_online_market(work, instruments, config_version):
     import wtpy
     from wtpy.wrapper import WtDataHelper
     from wtpy_native_history import porters
@@ -63,7 +66,7 @@ def stage_online_market(work, instruments):
     first = today - timedelta(days=365)
     hashes = {purpose: porters(mode, Path(wtpy.__file__).parent)['sha256']
               for purpose, mode in (('online', 'live'), ('backtest', 'backtest'))}
-    shared, storage = write_market_config(work, first, today, instruments, hashes)
+    shared, storage = write_market_config(work, first, today, instruments, hashes, config_version=config_version)
     (storage/'work/market').mkdir(parents=True)
     write_history(WtDataHelper(), wtpy.WTSBarStruct, Market(), storage, instruments, first, today)
     return shared
@@ -89,11 +92,11 @@ def stage_launch(work, deployment, identity):
     config = folder/'online.local.json'
     config.write_text(json.dumps(deployment))
     spec = json.loads(manifest.read_bytes())
-    shared = stage_online_market(work, spec['instruments'])
     values = dict(strategy=spec['id'], entry=entry.name, instruments=spec['instruments'],
                   benchmarks=spec['benchmarks'], parameters={k: v['default'] for k, v in spec['parameters'].items()})
     run = uuid4().hex
     common = dict(run_id=run, strategy_version='mock', config_version=1, parameters_digest=digest(values))
+    shared = stage_online_market(work, spec['instruments'], common['config_version'])
     expected = dict(**identity, **common, strategy_id=spec['id'], enable_execution=deployment['enable_execution'],
                     identity_digest=digest([1, *(identity[key] for key in FIELDS)]),
                     client_config=deployment['client'], market_data_config=str(shared),
@@ -154,7 +157,10 @@ def main(args):
                     while proc.poll() is None and monotonic()<deadline:
                         logs = list(work.rglob('*.log'))
                         # 日线按交易时段内的首组完整 Tick 请求，启动验收不依赖当地时钟。
-                        state = json.loads(status.read_bytes()) if status.is_file() else {}
+                        try:
+                            state = read_status(status)
+                        except (FileNotFoundError, CollectionStatusPending):
+                            state = {}
                         if (state.get('initialization')=='ready' and state.get('runtime_state')=='running'
                                 and state.get('trade_channel') == 'ready'
                                 and any('Trading channel ready' in f.read_text(errors='replace') for f in logs)

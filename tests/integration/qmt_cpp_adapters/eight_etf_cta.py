@@ -2,6 +2,7 @@
 import csv
 from datetime import date, datetime, time, timedelta, timezone
 import json
+from math import isclose
 import os
 from pathlib import Path
 import subprocess
@@ -86,7 +87,7 @@ def write_history(helper, bar_type, market, storage, instruments, first, last):
             raise RuntimeError(f'未写入合成日线 {code}')
 
 
-def write_market_config(root, first, last, instruments, porter_hashes):
+def write_market_config(root, first, last, instruments, porter_hashes, *, config_version=1):
     from history.factors import PROOF, SNAPSHOT, wt_rows
     from proxy.exchange_calendar import calendar_version
 
@@ -107,7 +108,7 @@ def write_market_config(root, first, last, instruments, porter_hashes):
     (factors/PROOF).write_text(json.dumps(dict(schema=1, source_id='mock-etf', code=benchmark, through=end,
                                             factors=wt_rows(records[benchmark], end), porters=porter_hashes)))
     config = root/'market-data.json'
-    config.write_text(json.dumps(dict(storage_root=str(storage), calendar_file=str(calendar_file))))
+    config.write_text(json.dumps(dict(version=config_version, storage_root=str(storage), calendar_file=str(calendar_file))))
     return config, storage
 
 
@@ -151,7 +152,12 @@ def main():
         assert (trade['code'], trade['time'], trade['action'], float(trade['price']), int(trade['qty']),
                 float(trade['fee'])) == ('SSE.ETF.510500', '202409101500', 'OPEN', 9., 11100, 29.97)
         assert [float(r['dynbalance']) for r in funds] == [0.] + [-29.97]*4
-        assert all(r['result']['targets']['510500.SH'] == .20005332980598162 for r in decisions)
+        for decision in decisions:
+            weights = decision['result']['targets']
+            assert set(weights) == CODES
+            # Check the signal within 0.1 bp of portfolio weight. Execution is checked exactly above.
+            assert isclose(weights['510500.SH'], .20005332980598162, rel_tol=0, abs_tol=1e-5), weights
+            assert all(weights[code] == 0 for code in CODES - {'510500.SH'}), weights
         market.omit = date(2024, 9, 2)
         write_history(helper, wtpy.WTSBarStruct, market, storage, ['SSE.ETF.510500'], first, END)
         bad = subprocess.run(cmd, capture_output=True, env=env)
