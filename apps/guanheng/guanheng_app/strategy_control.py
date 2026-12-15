@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 from .backtest_jobs import STRATEGY_ID, discover, demo_manifest, strategy_version
 from .job_publication import atomic, digest, now, read
 from .native_wt_monitor import StartNotSent, registration_snapshot
-from .process_evidence import identity
+from .process_evidence import ProcessIdentityChanged, identity
 from .run_admission import problem
 from .strategy_manifest import RunOptions
 
@@ -210,10 +210,12 @@ class StrategyControl:
             raise TargetConflict('Process and heartbeat disagree')
         if registration.get('pid') not in (None, 0, pid):
             raise TargetConflict('WatchDog and strategy process disagree')
-        os_identity = identity(pid)
-        matches = os_identity is not None and os_identity['created'] == created
-        if os_identity and not matches and registration.get('running') is not False:
-            raise TargetConflict('Runtime process identity has changed')
+        try:
+            matches = identity(pid, expected_created=created, raise_on_mismatch=True) is not None
+        except ProcessIdentityChanged as exc:
+            if registration.get('running') is not False:
+                raise TargetConflict('Runtime process identity has changed') from exc
+            matches = False
         if registration.get('running') is False and not matches:
             return None, False, False
         if report is None:
@@ -630,7 +632,7 @@ class StrategyControl:
         pid = witness.get('pid')
         if (witness.get('run_id') != run or type(pid) is not int or pid <= 0
                 or not witness.get('process_created')
-                or identity(pid) != dict(pid=pid, created=witness['process_created'])):
+                or identity(pid, expected_created=witness['process_created']) is None):
             raise LookupError('策略进程身份未通过复核')
         accepted = next((r for r in self.records() if r and r['action'] == 'start'
                          and r['run_id'] == run and r['group_id'] == item['group_id']), None)

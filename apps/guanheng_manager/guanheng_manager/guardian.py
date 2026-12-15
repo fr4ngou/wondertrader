@@ -26,41 +26,18 @@ def observation_owner(root, launcher, worker):
     return (isinstance(record, dict)
             and record.get('launcher') == launcher and record.get('worker') == worker
             and bool(record.get('launcher_birth')) and bool(record.get('worker_birth'))
-            and process_identity(launcher) == record['launcher_birth']
-            and process_identity(worker) == record['worker_birth'])
+            and process_identity(launcher, expected_created=record['launcher_birth']) == record['launcher_birth']
+            and process_identity(worker, expected_created=record['worker_birth']) == record['worker_birth'])
 
 
-def process_identity(pid):
+def process_identity(pid, *, expected_created=None):
     if type(pid) is not int or pid < 1:
         return None
     if os.name == 'nt':
-        import ctypes
-        from ctypes import wintypes as w
+        from guanheng_app.process_evidence import identity
 
-        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-        kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
-        kernel.OpenProcess.restype = w.HANDLE
-        kernel.GetProcessTimes.argtypes = [w.HANDLE, *([ctypes.POINTER(w.FILETIME)] * 4)]
-        kernel.CloseHandle.argtypes = [w.HANDLE]
-        kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
-        kernel.WaitForSingleObject.restype = w.DWORD
-        handle = kernel.OpenProcess(0x00101000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
-        if not handle:
-            if ctypes.get_last_error() != 87:  # ERROR_INVALID_PARAMETER after exit
-                raise OSError('无法核实受管进程身份')
-            return None
-        try:
-            result = kernel.WaitForSingleObject(handle, 0)
-            if result == 0:
-                return None
-            if result != 258:
-                raise OSError('无法核实受管进程状态')
-            creation, exit_time, system, user = (w.FILETIME() for _ in range(4))
-            if not kernel.GetProcessTimes(handle, creation, exit_time, system, user):
-                raise ctypes.WinError(ctypes.get_last_error())
-            return str((creation.dwHighDateTime << 32) | creation.dwLowDateTime)
-        finally:
-            kernel.CloseHandle(handle)
+        record = identity(pid, expected_created=expected_created)
+        return record['created'] if record is not None else None
     if sys.platform == 'linux':
         try:
             raw = (Path('/proc') / str(pid) / 'stat').read_text()
@@ -232,7 +209,7 @@ class Guardian:
         if unit.pid is None or (unit.process and unit.process.poll() is not None):
             return False
         try:
-            birth = process_identity(unit.pid)
+            birth = process_identity(unit.pid, expected_created=unit.birth)
         except (OSError, subprocess.SubprocessError):
             return None
         if birth is None:
@@ -348,7 +325,7 @@ class Guardian:
 
     @staticmethod
     def _signal(pid, birth):
-        if process_identity(pid) != birth:
+        if process_identity(pid, expected_created=birth) != birth:
             return
         if os.name == 'nt':
             python = str(Path(sys.executable).with_name('python.exe'))

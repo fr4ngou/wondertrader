@@ -137,7 +137,7 @@ def test_previews_bind_session_tab_and_fresh_manager_identity(tmp_path, monkeypa
             atomic(folder/'status.json', dict(run_id=request['run_id'], pid=123, process_created='mock',
                    sequence=1, heartbeat_at=time(), stop_ready=True, stop_operation_id=request['operation_id']))
     monkeypatch.setattr(strategy_control, 'sleep', acknowledge)
-    monkeypatch.setattr(strategy_control, 'identity', lambda _: dict(pid=123, created='mock') if monitor.running else None)
+    monkeypatch.setattr(strategy_control, 'identity', lambda _, **kwargs: dict(pid=123, created='mock') if monitor.running else None)
     settings = workspace(tmp_path)
     monitor = WatchDog()
     manager_calls = []
@@ -202,7 +202,7 @@ def test_previews_bind_session_tab_and_fresh_manager_identity(tmp_path, monkeypa
 
 def test_start_failures_and_lost_reply_are_distinct(tmp_path, monkeypatch):
     from guanheng_app.native_wt_monitor import NativeWtMonitor
-    monkeypatch.setattr('guanheng_app.strategy_control.identity', lambda _: None)
+    monkeypatch.setattr('guanheng_app.strategy_control.identity', lambda _, **kwargs: None)
 
     settings = workspace(tmp_path)
     config = tmp_path/'monitor.json'

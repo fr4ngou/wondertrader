@@ -24,7 +24,7 @@ import urllib.parse
 
 from proxy import identity, paper_config, paper_ledger, trade_route
 from proxy.collection_profile import collection_profile, collection_symbols
-from proxy.manifest import verify_manifest
+from proxy.manifest import PairManifestChanged, verify_manifest
 
 from . import autostart, configuration, install, network
 from .capabilities import MARKET, business_profile, describe_static_capabilities
@@ -73,6 +73,19 @@ def _serialize_instance_mutation(method):
         with self._inst_lock(instance_id):
             return method(self, instance_id, *args, **kwargs)
     return serialized
+
+
+def _checked_client_mutation(method):
+    @_serialize_instance_mutation
+    @wraps(method)
+    def checked(self, instance_id, payload):
+        row = self._require_instance(instance_id)
+        try:
+            with self._runtime_for_row(row).checked_pair() as (_, digest):
+                return method(self, instance_id, payload, pair_digest=digest)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ApiError(str(exc)) from exc
+    return checked
 
 
 class ManagerController:
@@ -256,7 +269,7 @@ class ManagerController:
         cached = self._runtimes.get(row['instance_id'])
         if cached is not None and cached.pair == pair_path:
             return cached
-        rt = ProxyRuntime(pair_path)
+        rt = ProxyRuntime(pair_path, registered_manifest=self.instances.registered_manifest)
         self._runtimes[row['instance_id']] = rt
         return rt
 
@@ -281,6 +294,8 @@ class ManagerController:
                     st = rt.start()
                     started.append({'instance_id': inst_id, 'status': st})
                 except Exception as exc:
+                    if isinstance(exc, PairManifestChanged):
+                        self._clear_start_request(inst_id)
                     self._record_guardian_event(inst_id, row['name'], 'boot_start_failed', str(exc))
                     started.append({'instance_id': inst_id, 'error': str(exc)})
         return started
@@ -388,6 +403,11 @@ class ManagerController:
                         )
                         actions.append({'instance_id': inst_id, 'action': 'restarted', 'status': new_st})
                     except Exception as exc:
+                        if isinstance(exc, PairManifestChanged):
+                            self._clear_start_request(inst_id)
+                            self._record_guardian_event(inst_id, row['name'], 'restart_rejected', str(exc))
+                            actions.append({'instance_id': inst_id, 'action': 'failed', 'error': str(exc)})
+                            continue
                         self._guardian_backoff[inst_id] = (new_attempts, now + backoff)
                         if new_attempts >= self.MAX_GUARDIAN_FAILURES:
                             self._guardian_paused_logged.add(inst_id)
@@ -930,7 +950,7 @@ class ManagerController:
             except Exception as exc:
                 raise ApiError(f'所选配对目录无效: {exc}') from exc
             rt = self._runtime_for_row(row)
-            if rt.status().get('state') in ('ready', 'starting', 'unknown'):
+            if rt.status().get('state') not in ('stopped', 'faulted'):
                 raise ApiError('请先停止当前 Proxy 再切换绑定配对目录')
             proxy_cfg = json.loads((new_pair / 'proxy.json').read_bytes())
             profile = (proxy_cfg.get('channel') or {}).get('profile') or {}
@@ -941,8 +961,13 @@ class ManagerController:
             next_model = payload.get('model') if payload.get('model') is not None else row['model']
             self._check_agent_target_unique(next_qmt, next_model, exclude_instance_id=instance_id)
             try:
-                updated = self.instances.rebind_managed_pair(instance_id, new_pair, qmt=next_qmt, model=next_model)
-            except ValueError as exc:
+                with rt.maintain_pair():
+                    pending = new_pair / '.manager' / 'pair-refresh-pending'
+                    if pending.exists() or pending.is_symlink():
+                        raise ApiError('所选配对目录仍有未完成的更新，请选择无待恢复记录的独立配对目录', status=409)
+                    updated = self.instances.rebind_managed_pair(instance_id, new_pair, qmt=next_qmt, model=next_model)
+                    self._clear_start_request(instance_id)
+            except (OSError, RuntimeError, ValueError) as exc:
                 raise ApiError(str(exc)) from exc
             if row['role'] == 'business' and not trade_route.is_legacy_paper_only(profile) and not trade_route.route_file(new_pair).is_file():
                 trade_route.write_route(new_pair, 'local_paper')
@@ -984,6 +1009,15 @@ class ManagerController:
 
     # ---- Runtime Control ----
 
+    def _reset_guardian_retry(self, instance_id: str) -> None:
+        self._guardian_backoff.pop(instance_id, None)
+        self._guardian_ready_since.pop(instance_id, None)
+        self._guardian_paused_logged.discard(instance_id)
+
+    def _clear_start_request(self, instance_id: str) -> None:
+        self._desired_running[instance_id] = False
+        self._reset_guardian_retry(instance_id)
+
     def start_proxy(self, instance_id: str) -> dict:
         with self._inst_lock(instance_id):
             row = self._require_instance(instance_id)
@@ -991,16 +1025,18 @@ class ManagerController:
             self._guardian_backoff.pop(instance_id, None)
             self._guardian_ready_since.pop(instance_id, None)
             self._guardian_paused_logged.discard(instance_id)
+            try:
+                st = self._runtime_for_row(row).start()
+            except Exception as exc:
+                if isinstance(exc, PairManifestChanged):
+                    self._clear_start_request(instance_id)
+                raise ApiError(str(exc)) from exc
             warnings = []
             try:
                 self._sync_instance_public_files(row)
             except Exception as exc:
-                logging.warning('启动实例 %s 前同步公开配置文件失败: %s', instance_id, exc)
+                logging.warning('启动实例 %s 后同步公开配置文件失败: %s', instance_id, exc)
                 warnings.append(f'同步公开观察配置失败（不影响 Proxy 启动）: {exc}')
-            try:
-                st = self._runtime_for_row(row).start()
-            except Exception as exc:
-                raise ApiError(str(exc)) from exc
             return {
                 'runtime': st,
                 'instance': self._build_instance_payload(row),
@@ -1030,19 +1066,19 @@ class ManagerController:
         with self._inst_lock(instance_id):
             row = self._require_instance(instance_id)
             self._desired_running[instance_id] = True
-            self._guardian_backoff.pop(instance_id, None)
-            self._guardian_ready_since.pop(instance_id, None)
-            self._guardian_paused_logged.discard(instance_id)
+            self._reset_guardian_retry(instance_id)
+            try:
+                st = self._runtime_for_row(row).restart()
+            except Exception as exc:
+                if isinstance(exc, PairManifestChanged):
+                    self._clear_start_request(instance_id)
+                raise ApiError(str(exc)) from exc
             warnings = []
             try:
                 self._sync_instance_public_files(row)
             except Exception as exc:
-                logging.warning('重启实例 %s 前同步公开配置文件失败: %s', instance_id, exc)
+                logging.warning('重启实例 %s 后同步公开配置文件失败: %s', instance_id, exc)
                 warnings.append(f'同步公开观察配置失败（不影响 Proxy 重启）: {exc}')
-            try:
-                st = self._runtime_for_row(row).restart()
-            except Exception as exc:
-                raise ApiError(str(exc)) from exc
             return {
                 'runtime': st,
                 'instance': self._build_instance_payload(row),
@@ -1063,12 +1099,15 @@ class ManagerController:
             try:
                 result = self._runtime_for_row(row).switch_trade_route(mode, paper_broker=paper_broker)
             except Exception as exc:
-                try:
-                    cur = trade_route.read_route(pair_path)
-                    if cur and cur.get('switch_state', 'committed') != 'committed':
-                        self._desired_running[instance_id] = False
-                except Exception:
-                    pass
+                if isinstance(exc, PairManifestChanged):
+                    self._clear_start_request(instance_id)
+                else:
+                    try:
+                        cur = trade_route.read_route(pair_path)
+                        if cur and cur.get('switch_state', 'committed') != 'committed':
+                            self._desired_running[instance_id] = False
+                    except Exception:
+                        pass
                 raise ApiError(str(exc)) from exc
 
             # 一旦 switch_trade_route 返回，说明新路由已在磁盘上 committed（若在线切换则新代已 ready）。
@@ -1168,9 +1207,11 @@ class ManagerController:
                 raise ApiError('请先停止当前 Proxy 再更新配对', status=409)
             try:
                 with runtime.maintain_pair() as control_root:
-                    backup = install.refresh_pair(pair, control_root, qmt_dir=row['qmt'],
-                                                  sdk_python=row['sdk'] or None, sdk_collector=self.sdk_collector)
-            except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                    expected = self.instances.registered_manifest(pair)
+                    backup, digest = install.refresh_pair(pair, control_root, expected=expected, qmt_dir=row['qmt'],
+                                                          sdk_python=row['sdk'] or None, sdk_collector=self.sdk_collector)
+                    self.instances.refresh_manifest(pair, expected, digest)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError, sqlite3.Error) as exc:
                 raise ApiError(f'原地更新配对失败：{exc}') from exc
             finally:
                 self._manifest_cache.pop(str(pair), None)
@@ -1184,11 +1225,12 @@ class ManagerController:
                 raise ApiError('请先填写本实例的 QMT 安装目录与模型名称')
             self._check_agent_target_unique(row['qmt'], row['model'], exclude_instance_id=instance_id)
             try:
-                pair_resolved = Path(row['pair']).resolve()
                 qmt_resolved = Path(row['qmt']).resolve()
                 target_model = install.model_path(qmt_resolved, row['model'])
                 expected = install.digest(install._existing(target_model))
-                msg, backup = install.install_agent(pair_resolved, qmt_resolved, row['model'], expected)
+                with self._runtime_for_row(row).checked_pair() as (pair, digest):
+                    msg, backup = install.install_agent(pair, qmt_resolved, row['model'], expected,
+                                                       expected_pair_digest=digest)
             except Exception as exc:
                 raise ApiError(str(exc)) from exc
             return {
@@ -1218,23 +1260,28 @@ class ManagerController:
             else:
                 expected_rev = str(expected_rev)
             try:
-                pair = Path(row['pair'])
-                ca = (pair / 'ca.pem').read_bytes()
-                bundle_paths = [child / 'client.json' for child in self._local_bundle_dirs(instance_id, pair)
-                                if (child / 'ca.pem').is_file() and (child / 'ca.pem').read_bytes() == ca]
-                network.save_settings(pair, listen, server, port, expected_rev, bundle_paths=bundle_paths)
+                rt = self._runtime_for_row(row)
+                with rt.checked_pair() as (pair, _):
+                    ca = (pair / 'ca.pem').read_bytes()
+                    bundle_paths = [child / 'client.json' for child in self._local_bundle_dirs(instance_id, pair)
+                                    if (child / 'ca.pem').is_file() and (child / 'ca.pem').read_bytes() == ca]
+                    network.save_settings(pair, listen, server, port, expected_rev, bundle_paths=bundle_paths)
                 if payload.get('restart'):
                     self._desired_running[instance_id] = True
-                    self._runtime_for_row(row).restart()
+                    self._reset_guardian_retry(instance_id)
+                    rt.restart()
             except Exception as exc:
+                if payload.get('restart') and isinstance(exc, PairManifestChanged):
+                    self._clear_start_request(instance_id)
                 raise ApiError(str(exc)) from exc
             return {'instance': self._build_instance_payload(row)}
 
-    def _issue_external(self, row, request, destination, download, binding, alias, writes_enabled):
+    def _issue_external(self, row, request, destination, download, binding, alias, writes_enabled, pair_digest):
         try:
             pair = Path(row['pair'])
             client_id = identity.issue(pair, request, destination, download=download, binding=binding or None,
-                                       alias=alias or None, writes_enabled=writes_enabled)
+                                       alias=alias or None, writes_enabled=writes_enabled,
+                                       expected_pair_digest=pair_digest)
             return self._certificate_result(row, client_id, destination) | {'writes_enabled': writes_enabled}
         except Exception as exc:
             raise ApiError(str(exc)) from exc
@@ -1253,8 +1300,8 @@ class ManagerController:
             'server': net['server'], 'port': net['port'], 'instance': self._build_instance_payload(row),
         }
 
-    @_serialize_instance_mutation
-    def issue_client(self, instance_id: str, payload: dict) -> dict:
+    @_checked_client_mutation
+    def issue_client(self, instance_id: str, payload: dict, *, pair_digest: str) -> dict:
         row = self._require_instance(instance_id)
         pair_path = Path(row['pair'])
         alias = _safe_str(payload.get('alias'))
@@ -1285,11 +1332,11 @@ class ManagerController:
                 except UnicodeError as exc:
                     raise ApiError('请提供 PEM 格式的 CSR') from exc
                 return self._issue_external(row, request, request.with_suffix('.pem'),
-                                            download, binding_id, alias, writes_enabled)
+                                            download, binding_id, alias, writes_enabled, pair_digest)
         if csr_path_raw:
             csr_file = Path(csr_path_raw)
             dest = Path(_safe_str(payload.get('destination')) or str(csr_file.with_name('client.pem')))
-            result = self._issue_external(row, csr_file, dest, download, binding_id, alias, writes_enabled)
+            result = self._issue_external(row, csr_file, dest, download, binding_id, alias, writes_enabled, pair_digest)
             return {**result, 'cert_file': str(dest)}
 
         # 一键签发客户端目录独立存于 state_root/issued-clients/<instance_id>/，与 pair 目录隔离。
@@ -1314,6 +1361,7 @@ class ManagerController:
                 binding=binding_id or None,
                 alias=alias or client_label,
                 writes_enabled=writes_enabled,
+                expected_pair_digest=pair_digest,
             )
             identity.activate(target_dir, cert_file, pair_path / 'ca.pem', net_cfg['server'], net_cfg['port'])
         except Exception as exc:
@@ -1326,8 +1374,8 @@ class ManagerController:
             'writes_enabled': writes_enabled,
         }
 
-    @_serialize_instance_mutation
-    def set_client_writes(self, instance_id: str, payload: dict) -> dict:
+    @_checked_client_mutation
+    def set_client_writes(self, instance_id: str, payload: dict, *, pair_digest: str) -> dict:
         row = self._require_instance(instance_id)
         if row['role'] != 'business':
             raise ApiError('仅业务通道支持调整客户端下单写权限')
@@ -1335,7 +1383,8 @@ class ManagerController:
         if type(payload.get('writes_enabled')) is not bool:
             raise ApiError('请指定布尔值 writes_enabled')
         try:
-            rights = identity.set_writes(Path(row['pair']), client_id, payload['writes_enabled'])
+            rights = identity.set_writes(Path(row['pair']), client_id, payload['writes_enabled'],
+                                         expected_pair_digest=pair_digest)
         except Exception as exc:
             raise ApiError(str(exc)) from exc
         return {'rights': rights, 'instance': self._build_instance_payload(row)}
@@ -1351,8 +1400,8 @@ class ManagerController:
             raise ApiError(str(exc)) from exc
         return {'alias': saved, 'instance': self._build_instance_payload(row)}
 
-    @_serialize_instance_mutation
-    def rotate_client(self, instance_id: str, payload: dict) -> dict:
+    @_checked_client_mutation
+    def rotate_client(self, instance_id: str, payload: dict, *, pair_digest: str) -> dict:
         row = self._require_instance(instance_id)
         pair_path = Path(row['pair'])
         csr_file = Path(_safe_str(payload.get('csr_path')))
@@ -1368,6 +1417,7 @@ class ManagerController:
                 binding=binding,
                 rotate=True,
                 expected_fingerprint=_safe_str(payload.get('fingerprint')) or None,
+                expected_pair_digest=pair_digest,
             )
         except Exception as exc:
             raise ApiError(str(exc)) from exc

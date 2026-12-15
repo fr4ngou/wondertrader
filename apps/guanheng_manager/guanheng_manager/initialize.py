@@ -40,7 +40,7 @@ def _reserve_groups(root, account, registry):
         return
     if registry and registry.is_file():
         unit = read(registry).get('wt_monitor', {})
-        birth = process_identity(unit.get('pid'))
+        birth = process_identity(unit.get('pid'), expected_created=unit.get('created_at'))
         if birth and birth == unit.get('created_at'):
             return
     with closing(sqlite3.connect(database.as_uri()+'?mode=rw', uri=True)) as db, db:
@@ -69,7 +69,7 @@ def _upgrade_monitor(store, path, version, registry):
         # WtMonSvr 启动时将账号载入内存，退出启动器后仍可能独立运行。
         if registry and registry.is_file():
             unit = read(registry).get('wt_monitor', {})
-            birth = process_identity(unit.get('pid'))
+            birth = process_identity(unit.get('pid'), expected_created=unit.get('created_at'))
             if birth and birth == unit.get('created_at'):
                 raise RuntimeError('请先在观衡停止 WtMonSvr，再升级登录格式')
         # 只转换旧版初始化程序登记的账号。核对原值，避免覆盖后来手工改过的密码。

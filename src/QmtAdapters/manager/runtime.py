@@ -12,6 +12,8 @@ import threading
 import time
 from uuid import UUID, uuid4
 
+from proxy.manifest import PairManifestChanged
+
 
 ENTRY = Path(__file__).resolve().parents[1] / 'qmt_proxy.py'
 
@@ -137,7 +139,7 @@ def current_activity(pair, runtime):
 class ProxyOwner:
     """serve 在接触 SHM 前持锁，完成 gRPC、回报及 SHM 清理后才交回所有权。"""
 
-    def __init__(self, pair, public_dir, generation=None):
+    def __init__(self, pair, public_dir, generation=None, *, publish_starting=True):
         self.root = _control_root(pair)                  # 当前私有配对所有的管理目录。
         self.generation = _generation(generation) if generation else str(uuid4())  # 本次启动身份。
         self.run = dict(generation=self.generation, pid=os.getpid(), state='starting',
@@ -145,13 +147,15 @@ class ProxyOwner:
         self.receipt = self.root / 'process.json'        # 当前代实际状态；不携带凭据。
         self.stop_request = self.root / ('stop-' + self.generation)
         self.lock = None  # 本配对独占事务；进程异常退出由内核释放。
+        self.publish_starting = publish_starting
 
     def __enter__(self):
         self.lock = _owner_db(self.root, 1)
         try:
             # 短时等待只用于避开 UI 正在读取的状态；整个运行期独占本配对。
             self.lock.execute('BEGIN EXCLUSIVE')
-            _save(self.receipt, self.run)
+            if self.publish_starting:
+                _save(self.receipt, self.run)
         except BaseException as exc:
             self.lock.close()
             if isinstance(exc, sqlite3.OperationalError) and _busy(exc):
@@ -202,7 +206,7 @@ class ProxyRuntime:
     START_READY_TIMEOUT_SECONDS = 30.0
     FAILED_SWITCH_RELEASE_SECONDS = 5.0
 
-    def __init__(self, pair_directory, public_status_dir=None):
+    def __init__(self, pair_directory, public_status_dir=None, *, registered_manifest=None):
         self.pair = Path(pair_directory).resolve(strict=True)
         self.public_dir = (Path(public_status_dir).resolve() if public_status_dir is not None
                            else self.pair.with_name(self.pair.name + '-status'))
@@ -211,6 +215,7 @@ class ProxyRuntime:
         self.root = self.pair / '.manager'             # 生命周期与这一个配对绑定。
         self.log_file = self.root / 'proxy.log'        # 只写本机私有目录。
         self.last_child = None                        # 本窗口启动时可直接观察早退；其他窗口依赖实例锁。
+        self._registered_manifest = registered_manifest
 
     def _snapshot(self):
         file = self.root / 'process.json'
@@ -290,9 +295,11 @@ class ProxyRuntime:
                 result['detail'] = 'Proxy 已监听，暂无有效的 Agent 状态快照，请检查 Proxy 日志'
         return result
 
-    def _spawn(self, generation):
+    def _spawn(self, generation, manifest_digest):
         cmd = [sys.executable, '-I', '-B', str(ENTRY), 'serve', '--pair', str(self.pair),
                '--run-id', generation, '--public-status-dir', str(self.public_dir)]
+        if manifest_digest is not None:
+            cmd.extend(['--pair-manifest-sha256', manifest_digest])
         _regular(self.log_file)
         with self.log_file.open('ab') as log:
             return subprocess.Popen(cmd, cwd=self.pair, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
@@ -321,22 +328,34 @@ class ProxyRuntime:
     def _verify_start_pair(self):
         from . import install
         from proxy.manifest import verify_manifest
+        expected = self._registered_manifest(self.pair) if self._registered_manifest is not None else None
         try:
             (self.root / 'pair-refresh-pending').lstat()
         except FileNotFoundError:
             pass
         else:
             with self.maintain_pair() as root:
-                install.recover_pair_refresh(self.pair, root)
-        verify_manifest(self.pair)
+                install.recover_pair_refresh(self.pair, root, expected=expected)
+        if expected is None:
+            digest = install.digest((self.pair / 'pair.json').read_bytes())
+            verify_manifest(self.pair, expected_digest=digest)
+            return digest
+        return install.digest(install.verify_registered_pair(self.pair, self.root, expected))
+
+    @contextmanager
+    def checked_pair(self):
+        """与启停串行，在操作已登记配对前完成中断恢复和身份核验。"""
+        with self._command():
+            yield self.pair, self._verify_start_pair()
 
     def start(self):
         with self._command():
-            self._verify_start_pair()
+            manifest_digest = self._verify_start_pair()
             self._ensure_route_confirmed()
-            return self._start()
+            return self._start(manifest_digest=manifest_digest)
 
-    def _start(self, *, generation=None, require_ready=False, expected_route=None, timeout_seconds=None):
+    def _start(self, *, generation=None, require_ready=False, expected_route=None, timeout_seconds=None,
+               manifest_digest=None):
         if not require_ready:
             running, _ = self._snapshot()
             if running:
@@ -349,7 +368,7 @@ class ProxyRuntime:
                 raise TimeoutError('上次启动器仍在退出，请刷新后重试') from exc
             self.last_child = None
         generation = generation or str(uuid4())
-        child = self.last_child = self._spawn(generation)
+        child = self.last_child = self._spawn(generation, manifest_digest)
         # 普通启动等所有权交接（10s）；路由切换需等待冷启动/gRPC/账本初始化及上报目标路由（默认 30s）。
         wait_seconds = (
             float(timeout_seconds) if timeout_seconds is not None
@@ -358,6 +377,11 @@ class ProxyRuntime:
         deadline = time.monotonic() + wait_seconds
         while True:
             value = self.status()
+            exitcode = child.poll()
+            if exitcode is not None:
+                value = self.status()  # 退出收据可能在上一次读取之后才发布。
+            if value['generation'] == generation and value.get('last_error') == 'PairManifestChanged':
+                raise PairManifestChanged('Proxy 启动时配对清单已变化，请核对实例配对后重试')
             if not require_ready:
                 if value['generation'] == generation and value['pid'] is not None:
                     return value
@@ -369,7 +393,6 @@ class ProxyRuntime:
                     return value
                 if value['generation'] == generation and value.get('state') == 'faulted':
                     raise RuntimeError('Proxy 切换路由启动失败，请查看 ' + str(self.log_file))
-            exitcode = child.poll()
             if exitcode is not None:
                 if not require_ready and value['pid'] is not None:
                     return value  # 同时直接运行 serve，真正的锁持有人胜出。
@@ -431,17 +454,17 @@ class ProxyRuntime:
     def restart(self):
         """只等本次捕获的旧代交还资源；同时从命令行启动的新代不会被停止。"""
         with self._command():
-            self._verify_start_pair()
+            manifest_digest = self._verify_start_pair()
             self._ensure_route_confirmed()
             old = self._stop()
             if old['state'] in ('stopped', 'faulted') and old['pid'] is None:
-                return self._start()
+                return self._start(manifest_digest=manifest_digest)
             # 停服需允许已有 RPC 排空，再等待 SHM 线程的 I/O 和服务端释放句柄。
             deadline = time.monotonic() + self._shutdown_budget()
             while True:
                 active, record = self._snapshot()
                 if not active:
-                    return self._start()
+                    return self._start(manifest_digest=manifest_digest)
                 if record.get('generation') != old['generation']:
                     return self.status()
                 if time.monotonic() >= deadline:
@@ -483,10 +506,11 @@ class ProxyRuntime:
     def switch_trade_route(self, mode, paper_broker=None):
         """两阶段切换交易路由（local_paper <-> qmt_counter），失败后不自动切入未确认路由。"""
         from proxy import paper_config, trade_route
+        from proxy.manifest import verify_manifest
         if mode not in trade_route.ROUTE_MODES:
             raise ValueError(f'不支持的交易路由模式: {mode!r}')
         with self._command():
-            self._verify_start_pair()
+            manifest_digest = self._verify_start_pair()
             profile = _load(self.pair / 'proxy.json')['channel']['profile']
             if trade_route.is_legacy_paper_only(profile):
                 raise ValueError('旧版纯本地仿真配对不支持切换柜台路由，请新建双模式业务实例')
@@ -515,17 +539,22 @@ class ProxyRuntime:
             if old.get('state') not in ('stopped', 'faulted') or old.get('pid') is not None:
                 self._wait_stopped(old['generation'])
 
+            verify_manifest(self.pair, expected_digest=manifest_digest)
             next_gen = str(uuid4())
             trade_route.begin_switch(
                 self.pair, mode, paper_broker=paper_broker, pending_generation=next_gen,
                 updated_at_ms=int(time.time() * 1000),
             )
             try:
-                status = self._start(generation=next_gen, require_ready=True, expected_route=mode)
+                status = self._start(generation=next_gen, require_ready=True, expected_route=mode,
+                                     manifest_digest=manifest_digest)
                 if status.get('state') != 'ready' or status.get('active_trade_route') != mode:
                     raise TimeoutError(f'Proxy 尚未就绪确认目标路由 {mode}（当前状态: {status.get("state")}）')
                 route = trade_route.commit_switch(self.pair, updated_at_ms=int(time.time() * 1000))
                 return {'route': route, 'status': status}
+            except PairManifestChanged:
+                # 旧路由仍受切换栅栏保护。此目录已不是选中的配对，不能向它发停止请求或更新路由。
+                raise
             except Exception as exc:
                 try:
                     stop_marker = self.root / ('stop-' + next_gen)

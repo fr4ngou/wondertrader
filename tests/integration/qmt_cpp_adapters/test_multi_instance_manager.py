@@ -2,6 +2,7 @@
 from concurrent import futures
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from http import cookies
 import ast
 import json
@@ -157,6 +158,9 @@ def test_refresh_pair_reuses_credentials_and_installs_into_existing_model(tmp_pa
     ctrl.install_agent(instance_id)
     old_strategy = model.read_bytes()
     old_manifest = (directory / 'pair.json').read_bytes()
+    old_digest = sha256(old_manifest).hexdigest()
+    registered = ctrl.instances.rows()
+    assert ctrl.instances.default()[3] == old_digest
     preserved = {name: (directory / name).read_bytes() for name in (
         'proxy.json', 'ca.pem', 'ca.key', 'server.pem', 'server.key', 'client.json', 'client.id', 'client.pem', 'client.key')}
     channel = json.loads(preserved['proxy.json'])['channel']
@@ -180,6 +184,8 @@ def test_refresh_pair_reuses_credentials_and_installs_into_existing_model(tmp_pa
     verify_manifest(directory)
     assert (directory / 'strategy.py').read_bytes() == model.read_bytes() == old_strategy
     assert (directory / 'pair.json').read_bytes() == old_manifest
+    assert ctrl.instances.default()[3] == old_digest
+    assert ctrl.instances.rows() == registered
 
     runtime = ctrl._runtime_for_row(ctrl._require_instance(instance_id))
     with runtime.maintain_pair() as root:
@@ -217,15 +223,175 @@ def test_refresh_pair_reuses_credentials_and_installs_into_existing_model(tmp_pa
     assert (backup / 'sdk/qmt/proxy/v1/history_pb2.py').is_file()
     assert all((directory / name).read_bytes() == data for name, data in preserved.items())
     verify_manifest(directory)
+    new_digest = sha256((directory / 'pair.json').read_bytes()).hexdigest()
+    assert new_digest != old_digest
+    assert ctrl.instances.default()[3] == new_digest
+    assert ctrl.instances.rows() == registered
     new_strategy = (directory / 'strategy.py').read_bytes()
     embedded = next(node.value for node in ast.parse(new_strategy).body if isinstance(node, ast.Assign)
                     and getattr(node.targets[0], 'id', None) == '_settings')
     assert ast.literal_eval(embedded) == dict(channel, profile=market_profile(channel['profile']))
     assert b'_BAR_REPLY_COLUMNS' in new_strategy
     assert model.read_bytes() == old_strategy
-    assert not ctrl.refresh_agent_pair(instance_id)['updated']
+    # A previous build could complete the pair refresh with the old digest still registered.
+    with closing(sqlite3.connect(ctrl.instances.file)) as db, db:
+        db.execute('UPDATE instances SET manifest_sha256=? WHERE pair=?', (old_digest, registered[0][0]))
+    assert ctrl.instances.rows() == []
+    with patch.object(runtime, '_start', return_value={'state': 'starting'}) as start:
+        runtime.start()
+        start.assert_called_once_with(manifest_digest=new_digest)
+    with patch.object(install, 'install_agent', return_value=('已安装', None)) as deploy:
+        ctrl.install_agent(instance_id)
+        deploy.assert_called_once()
+    with patch.object(ctrl, 'sdk_collector', side_effect=AssertionError('published files should be reused')):
+        assert not ctrl.refresh_agent_pair(instance_id)['updated']
+    assert ctrl.instances.default()[3] == new_digest
+    assert ctrl.instances.rows() == registered
+
+    with runtime.maintain_pair() as root:
+        pending = root / 'pair-refresh-pending'
+        backup.parent.rename(pending)
+    with closing(sqlite3.connect(ctrl.instances.file)) as db, db:
+        db.execute('UPDATE instances SET manifest_sha256=? WHERE pair=?', (old_digest, registered[0][0]))
+    with patch.object(ctrl, 'sdk_collector', side_effect=AssertionError('published files should be reused')):
+        assert ctrl.refresh_agent_pair(instance_id)['updated']
+    assert not pending.exists()
+    assert ctrl.instances.default()[3] == new_digest
+    verify_manifest(directory)
     ctrl.install_agent(instance_id)
     assert model.read_bytes() == new_strategy
+
+
+def test_managed_pair_requires_explicit_rebind_before_use(tmp_path, monkeypatch):
+    from manager import install
+    from proxy import pair as generator
+    from proxy.manifest import verify_manifest
+
+    qmt = tmp_path / 'qmt'
+    (qmt / 'python').mkdir(parents=True)
+    ctrl = ManagerController(tmp_path / 'manager', sdk_collector=_mock_sdk_collector, pair_creator=_mock_pair_creator)
+    try:
+        instance = ctrl.create_instance({'role': 'collection', 'port': 21573, 'qmt': str(qmt), 'model': 'WT_MODEL'})
+        instance_id = instance['instance_id']
+        directory = Path(instance['pair'])
+        original_manifest = (directory / 'pair.json').read_bytes()
+        original = json.loads((directory / 'proxy.json').read_bytes())
+        original_dir = directory.with_name('original-pair')
+        directory.rename(original_dir)
+        _mock_pair_creator(pair=directory, sdk_path=qmt, license_file=original_dir / 'CPYTHON-LICENSE.txt',
+                           profile_dict=original['channel']['profile'], listen='127.0.0.1',
+                           server_name='localhost', port=21573)
+        verify_manifest(directory)
+        replacement = (directory / 'pair.json').read_bytes()
+        assert (directory / 'ca.pem').read_bytes() != (original_dir / 'ca.pem').read_bytes()
+
+        ctrl.update_instance(instance_id, {'qmt': str(qmt), 'model': 'WT_MODEL'})
+        runtime = ctrl._runtime_for_row(ctrl._require_instance(instance_id))
+        with runtime.maintain_pair() as root:
+            record = root / ('pair-backup-' + uuid.uuid4().hex)
+            (record / 'previous').mkdir(parents=True)
+            (record / 'previous' / 'pair.json').write_bytes(original_manifest)
+            (record / 'next.json').write_bytes(replacement)
+            pending = root / 'pair-refresh-pending'
+            record.rename(pending)
+        with pytest.raises(ApiError, match='切换绑定配对目录'):
+            ctrl.refresh_agent_pair(instance_id)
+        assert pending.is_dir()
+        with pytest.raises(ApiError, match='独立配对目录') as blocked:
+            ctrl.attach_pair(instance_id, {'pair': str(directory)})
+        assert blocked.value.status == 409
+        assert ctrl.instances.default()[3] == install.digest(original_manifest)
+        pending.rename(record)
+        with patch.object(runtime, '_start') as start, patch.object(runtime, '_stop') as stop, \
+                patch.object(ctrl, '_sync_instance_public_files') as publish:
+            for command in (ctrl.refresh_agent_pair, ctrl.install_agent, ctrl.start_proxy, ctrl.restart_proxy):
+                with pytest.raises(ApiError, match='切换绑定配对目录'):
+                    command(instance_id)
+            with pytest.raises(ApiError, match='切换绑定配对目录'):
+                ctrl.save_network(instance_id, {'listen': '127.0.0.1', 'server': 'localhost',
+                                                'port': 21575, 'restart': True})
+            assert ctrl.guardian_tick() == []
+            # A running instance may retain intent from a previous, valid start.
+            ctrl._desired_running[instance_id] = True
+            actions = ctrl.guardian_tick()
+            assert len(actions) == 1 and actions[0]['action'] == 'failed'
+            assert '切换绑定配对目录' in actions[0]['error']
+            assert ctrl.guardian_tick() == []
+            start.assert_not_called()
+            stop.assert_not_called()
+            publish.assert_not_called()
+        assert not (qmt / 'python' / 'WT_MODEL.py').exists()
+        assert not (directory / '.manager' / 'network.json').exists()
+        assert ctrl.instances.default()[3] == install.digest(original_manifest)
+        assert ctrl.instances.rows() == []
+        assert (directory / 'pair.json').read_bytes() == replacement
+
+        record.rename(pending)
+        selected = tmp_path / 'selected-pair'
+        _mock_pair_creator(pair=selected, sdk_path=qmt, license_file=original_dir / 'CPYTHON-LICENSE.txt',
+                           profile_dict=original['channel']['profile'], listen='127.0.0.1',
+                           server_name='localhost', port=21573)
+        assert ctrl.attach_pair(instance_id, {'pair': str(selected)})['instance_id'] == instance_id
+        assert pending.is_dir()
+        assert ctrl.instances.default()[3] == install.digest((selected / 'pair.json').read_bytes())
+        rebound_runtime = ctrl._runtime_for_row(ctrl._require_instance(instance_id))
+        with patch.object(rebound_runtime, '_start') as start:
+            assert ctrl.guardian_tick() == []
+            start.assert_not_called()
+        monkeypatch.setattr(generator, '_prepare_runtime', lambda *_: ('# frozen runtime', {'runtime_sha256': 'a' * 64}))
+        assert ctrl.refresh_agent_pair(instance_id)['updated']
+        verify_manifest(selected)
+        assert ctrl.instances.rows()
+        ctrl.install_agent(instance_id)
+        assert (qmt / 'python' / 'WT_MODEL.py').read_bytes() == (selected / 'strategy.py').read_bytes()
+    finally:
+        ctrl.close()
+
+
+def test_child_and_certificate_operations_refuse_replaced_pair(tmp_path):
+    from shutil import copy2
+    from proxy.manifest import verify_manifest
+
+    qmt = tmp_path / 'qmt'
+    qmt.mkdir()
+    ctrl = ManagerController(tmp_path / 'manager', sdk_collector=_mock_sdk_collector, pair_creator=_mock_pair_creator)
+    try:
+        instance = ctrl.create_instance({'role': 'business', 'port': 21576, 'qmt': str(qmt), 'model': 'WT_MODEL',
+                                         'account_id': '66001234', 'initial_route': 'local_paper'})
+        instance_id = instance['instance_id']
+        pair = Path(instance['pair'])
+        original = json.loads((pair / 'proxy.json').read_bytes())
+        replacement = tmp_path / 'replacement'
+        _mock_pair_creator(pair=replacement, sdk_path=qmt, license_file=pair / 'CPYTHON-LICENSE.txt',
+                           profile_dict=original['channel']['profile'], listen='127.0.0.1',
+                           server_name='localhost', port=21576)
+        runtime = ctrl._runtime_for_row(ctrl._require_instance(instance_id))
+
+        def released_old_generation():
+            for path in replacement.iterdir():
+                if path.is_file():
+                    copy2(path, pair / path.name)
+            verify_manifest(pair)
+            return {'state': 'stopped', 'pid': None}
+
+        with patch.object(runtime, '_stop', side_effect=released_old_generation):
+            with pytest.raises(ApiError, match='Proxy 启动时配对清单已变化'):
+                ctrl.restart_proxy(instance_id)
+        assert runtime.status()['last_error'] == 'PairManifestChanged'
+        assert ctrl.guardian_tick() == []
+        assert not ctrl._desired_running[instance_id]
+
+        with patch.object(identity, 'issue') as sign, patch.object(identity, 'set_writes') as writes:
+            for command, payload in ((ctrl.issue_client, {'alias': 'test-readonly'}),
+                                     (ctrl.rotate_client, {}),
+                                     (ctrl.set_client_writes, {'client_id': 'test', 'writes_enabled': True})):
+                with pytest.raises(ApiError, match='切换绑定配对目录'):
+                    command(instance_id, payload)
+            sign.assert_not_called()
+            writes.assert_not_called()
+        assert not (pair / 'client-registry.sqlite3').exists()
+    finally:
+        ctrl.close()
 
 
 def _write_contracts_json(path: Path) -> Path:
@@ -1367,6 +1533,9 @@ def test_network_revision_roundtrip_and_agent_dict_handshake(tmp_path: Path):
         }
         from manager import network
         real_save = network._save
+        ctrl._guardian_backoff[instance_id] = (5, float('inf'))
+        ctrl._guardian_ready_since[instance_id] = 1.0
+        ctrl._guardian_paused_logged.add(instance_id)
 
         def fail_network_commit(path, data, **kwargs):
             if path.name == 'network.json':
@@ -1375,15 +1544,27 @@ def test_network_revision_roundtrip_and_agent_dict_handshake(tmp_path: Path):
 
         with patch.object(network, '_save', side_effect=fail_network_commit):
             with pytest.raises(ApiError, match='network write failed'):
-                ctrl.save_network(instance_id, change)
+                ctrl.save_network(instance_id, change | {'restart': True})
         configs = [paired_config] + [Path(item['client_json']) for item in issued]
         assert all(json.loads(path.read_bytes())['endpoint'].endswith(':18570') for path in configs)
         saved = ctrl.save_network(instance_id, change)
         assert saved['instance']['network']['port'] == 18571
         assert all(json.loads(path.read_bytes())['endpoint'] == 'localhost:18571' for path in configs)
         assert (pair / 'client.json').read_bytes() == frozen_client
+        assert ctrl._guardian_backoff[instance_id] == (5, float('inf'))
+        assert ctrl._guardian_ready_since[instance_id] == 1.0
+        assert instance_id in ctrl._guardian_paused_logged
 
         runtime = ctrl._runtime_for_row(ctrl._require_instance(instance_id))
+        with patch.object(runtime, 'restart', return_value={}) as restart:
+            ctrl.save_network(instance_id, change | {'port': 18572, 'restart': True,
+                                                    'expected_revision': saved['instance']['network_revision']})
+        restart.assert_called_once_with()
+        assert ctrl._desired_running[instance_id] is True
+        assert instance_id not in ctrl._guardian_backoff
+        assert instance_id not in ctrl._guardian_ready_since
+        assert instance_id not in ctrl._guardian_paused_logged
+
         with patch.object(runtime, '_snapshot', return_value=(True, {})), patch.object(runtime, '_stop') as stop:
             with pytest.raises(ValueError, match='initial_cash'):
                 runtime.switch_trade_route('local_paper', {'initial_cash': '0'})
@@ -2004,7 +2185,7 @@ def test_route_ready_confirmation_running_account_monitor_and_create_db_rollback
             svc_orphan.init_trades(target_pair)
 
         # Only when _start confirms state=='ready' AND active_trade_route=='qmt_counter' does switch commit!
-        def _confirm_ready(*, generation=None, require_ready=False, expected_route=None):
+        def _confirm_ready(*, generation=None, require_ready=False, expected_route=None, manifest_digest=None):
             assert require_ready is True and expected_route == 'qmt_counter'
             return {'generation': generation, 'state': 'ready', 'pid': 33333, 'active_trade_route': 'qmt_counter'}
 
@@ -2286,7 +2467,7 @@ def test_switch_public_sync_failure_nonfatal(tmp_path: Path):
         live_svc_holder = {}
         rt = ctrl._runtime_for_row(ctrl._require_instance(biz_id))
 
-        def _fake_start(*, generation=None, require_ready=False, expected_route=None):
+        def _fake_start(*, generation=None, require_ready=False, expected_route=None, manifest_digest=None):
             gen = generation or 'gen-sync-live'
             svc, _, stop = _start_mtls_proxy(pair_dir, terminal, run_generation=gen)
             live_svc_holder['svc'] = svc

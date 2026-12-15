@@ -12,7 +12,7 @@ import uuid
 
 from proxy import trade_mode, trade_route
 from proxy.collection_profile import collection_symbols
-from proxy.manifest import verify_manifest
+from proxy.manifest import PairManifestChanged, verify_manifest
 
 ADAPTER = Path(__file__).resolve().parents[1]
 ROOT = ADAPTER.parents[1]
@@ -103,6 +103,25 @@ class Instances:
         with self._connect() as db:
             db.execute('INSERT OR REPLACE INTO instances VALUES (?,?,?,?)',
                        (os.path.normcase(str(pair)), str(qmt), model, manifest_digest))
+
+    def registered_manifest(self, pair):
+        key = os.path.normcase(str(Path(pair).resolve(strict=True)))
+        with self._connect() as db:
+            row = db.execute('SELECT manifest_sha256 FROM instances WHERE pair=?', (key,)).fetchone()
+        if not row or not row[0]:
+            raise PairManifestChanged('找不到配对的登记摘要，请使用「切换绑定配对目录」重新登记')
+        return row[0]
+
+    def refresh_manifest(self, pair, expected, digest):
+        pair = Path(pair).resolve(strict=True)
+        verify_manifest(pair)
+        if not self.matches(pair, digest):
+            raise ValueError('配对清单已变化，请重新核验')
+        with self._connect() as db:
+            result = db.execute('UPDATE instances SET manifest_sha256=? WHERE pair=? AND manifest_sha256=?',
+                                (digest, os.path.normcase(str(pair)), expected))
+            if result.rowcount != 1:
+                raise ValueError('配对登记已变化，请刷新实例后重试')
 
     def default(self):
         with self._connect() as db:
@@ -258,12 +277,8 @@ class Instances:
             )
             if {'qmt', 'model'} & updates.keys():
                 row = db.execute('SELECT pair, qmt, model FROM managed_instances WHERE instance_id=?', (instance_id,)).fetchone()
-                if row:
-                    p = Path(row[0])
-                    if (p / 'pair.json').is_file():
-                        digest = sha256((p / 'pair.json').read_bytes()).hexdigest()
-                        db.execute('INSERT OR REPLACE INTO instances VALUES (?,?,?,?)',
-                                   (os.path.normcase(str(p)), row[1], row[2], digest))
+                db.execute('UPDATE instances SET qmt=?, model=? WHERE pair=?',
+                           (row[1], row[2], os.path.normcase(row[0])))
         return self.get_managed(instance_id)
 
     def remove_managed(self, instance_id):

@@ -34,7 +34,7 @@ def setup_run(tmp_path):
 def test_bad_heartbeat_allows_cooperative_stop_but_no_automatic_kill(tmp_path, monkeypatch):
     control, registration, operation, status = setup_run(tmp_path)
     process = {'pid': 123, 'created': 'old'}
-    monkeypatch.setattr(strategy_control, 'identity', lambda _: process or None)
+    monkeypatch.setattr(strategy_control, 'identity', lambda _, **kwargs: process or None)
     atomic(status, dict(run_id=operation['run_id'], pid=123, process_created='old', sequence=1, heartbeat_at=time()))
     assert control.current_run(monotonic()+1)['state'] == 'running'
     status.write_text('{')
@@ -53,7 +53,7 @@ def test_bad_heartbeat_allows_cooperative_stop_but_no_automatic_kill(tmp_path, m
 
 def test_lost_monitor_orphan_receives_only_run_scoped_request(tmp_path, monkeypatch):
     control, registration, operation, status = setup_run(tmp_path)
-    monkeypatch.setattr(strategy_control, 'identity', lambda _: dict(pid=123, created='original'))
+    monkeypatch.setattr(strategy_control, 'identity', lambda _, **kwargs: dict(pid=123, created='original'))
     registration.update(running=False)
     atomic(status.with_name('expected.json'), {'run_id': operation['run_id']})
     atomic(status, dict(run_id=operation['run_id'], pid=123, process_created='original',
@@ -63,14 +63,18 @@ def test_lost_monitor_orphan_receives_only_run_scoped_request(tmp_path, monkeypa
     control._stop(operation, monotonic()+1)
     assert read(status.with_name('stop-request.json')) == {k: operation[k] for k in ('run_id','operation_id')}
     assert control.current_run(monotonic()+1)['state'] == 'unknown'
-    monkeypatch.setattr(strategy_control, 'identity', lambda _: None)
+    monkeypatch.setattr(strategy_control, 'identity', lambda _, **kwargs: None)
     assert control.current_run(monotonic()+1)['state'] == 'stopped'
     assert not control.pending()
 
 
 def test_stop_rejects_different_process_and_releases_unsent_operation(tmp_path, monkeypatch):
     control, registration, operation, status = setup_run(tmp_path)
-    monkeypatch.setattr(strategy_control, 'identity', lambda _: dict(pid=123, created='reused'))
+    def reused(pid, *, expected_created, raise_on_mismatch):
+        assert pid == 123 and expected_created == 'original' and raise_on_mismatch
+        raise process_evidence.ProcessIdentityChanged('Process creation time changed')
+
+    monkeypatch.setattr(strategy_control, 'identity', reused)
     atomic(status, dict(run_id=operation['run_id'], pid=123, process_created='original',
                         sequence=1, heartbeat_at=time()))
     assert control.current_run(monotonic()+1)['target_conflict']
@@ -80,6 +84,37 @@ def test_stop_rejects_different_process_and_releases_unsent_operation(tmp_path, 
     registration.update(snapshot=None)
     assert control.current_run(monotonic()+1)['state'] == 'awaiting_report'
     assert not control.pending()
+
+
+def test_stopped_strategy_is_recognized_when_reused_windows_pid_cannot_be_waited_on(tmp_path, monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+    from types import SimpleNamespace
+
+    control, registration, operation, status = setup_run(tmp_path)
+    atomic(status, dict(run_id=operation['run_id'], pid=123, process_created='100', sequence=1, heartbeat_at=time()))
+    accesses = []
+
+    def open_process(access, _, pid):
+        assert pid == 123
+        accesses.append(access)
+        if access != 0x1000:
+            raise PermissionError('wait access denied')
+        return 42
+
+    def process_times(handle, creation, *other):
+        assert handle == 42
+        ctypes.cast(creation, ctypes.POINTER(wintypes.FILETIME)).contents.dwLowDateTime = 200
+        return True
+
+    winapi = SimpleNamespace(OpenProcess=open_process, GetExitCodeProcess=lambda _: 259, CloseHandle=lambda _: None)
+    monkeypatch.setattr(process_evidence, 'os', SimpleNamespace(name='nt'))
+    for name, value in dict(_winapi=winapi, _get_times=process_times, ctypes=ctypes, w=wintypes).items():
+        monkeypatch.setattr(process_evidence, name, value, raising=False)
+    assert control.current_run(monotonic() + 1)['target_conflict']
+    registration['running'] = False
+    assert control.current_run(monotonic() + 1)['state'] == 'stopped'
+    assert accesses == [0x1000, 0x1000]
 
 
 def test_switch_does_not_consume_previous_groups_cached_trades(tmp_path, monkeypatch):
@@ -154,7 +189,7 @@ def test_force_recovery_keeps_evidence_if_the_leader_exits_between_group_signals
 def test_watchdog_restart_during_initialization_needs_process_evidence(tmp_path, monkeypatch):
     c, reg, op, status = setup_run(tmp_path)
     reg.update(running=False, pid=123)
-    monkeypatch.setattr(strategy_control, 'identity', lambda _: dict(pid=123, created='original'))
+    monkeypatch.setattr(strategy_control, 'identity', lambda _, **kwargs: dict(pid=123, created='original'))
     assert c.current_run(monotonic()+1)['state'] == 'unknown'
     reg.pop('pid')
     assert c.current_run(monotonic()+1)['state'] == 'unknown'
@@ -163,7 +198,7 @@ def test_watchdog_restart_during_initialization_needs_process_evidence(tmp_path,
     reg.update(running=True)
     assert c.current_run(monotonic()+1)['state'] == 'awaiting_report'
     reg.update(running=False)
-    monkeypatch.setattr(strategy_control, 'identity', lambda _: None)
+    monkeypatch.setattr(strategy_control, 'identity', lambda _, **kwargs: None)
     assert c.current_run(monotonic()+1)['state'] == 'stopped'
 
 
@@ -173,7 +208,7 @@ def test_force_requires_separate_confirmation_of_same_stop(tmp_path, monkeypatch
     c.authorized = lambda _: True
     calls = []
     c.monitor.control = lambda *a, **kw: calls.append(kw['expected_run'])
-    monkeypatch.setattr(strategy_control, 'identity', lambda _: dict(pid=123, created='old'))
+    monkeypatch.setattr(strategy_control, 'identity', lambda _, **kwargs: dict(pid=123, created='old'))
     atomic(status, dict(run_id=op['run_id'], pid=123, process_created='old', sequence=2,
                         heartbeat_at=time(), stop_ready=True, stop_operation_id=uuid4().hex))
     request = strategy_control.OperationRequest(action='stop', group_id='mock', run_id=op['run_id'],
@@ -186,6 +221,6 @@ def test_force_requires_separate_confirmation_of_same_stop(tmp_path, monkeypatch
     c.submit(request, 'session')
     assert calls == [op['run_id']]
     reg['running'] = False
-    monkeypatch.setattr(strategy_control, 'identity', lambda _: None)
+    monkeypatch.setattr(strategy_control, 'identity', lambda _, **kwargs: None)
     assert c.current_run(monotonic()+1)['state'] == 'stopped'
     assert not c.pending()

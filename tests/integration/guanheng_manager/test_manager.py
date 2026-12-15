@@ -388,7 +388,7 @@ def test_guardian_keeps_stop_timeout_and_unverifiable_process(tmp_path, monkeypa
     watch = guardian.Guardian(tmp_path, private, Mock(), Mock(), [])
     watch.units['web'] = guardian.Unit(pid=101, birth='a', state='ready')
     monkeypatch.setattr(watch, '_signal', Mock())
-    monkeypatch.setattr(guardian, 'process_identity', lambda pid: 'a')
+    monkeypatch.setattr(guardian, 'process_identity', lambda pid, **_: 'a')
     assert not watch.stop('web', timeout=0)
     watch.tick('web')
     assert watch.snapshot()['web']['state'] == 'stop_timeout'
@@ -399,9 +399,88 @@ def test_guardian_keeps_stop_timeout_and_unverifiable_process(tmp_path, monkeypa
     watch._signal.assert_called_once()
     watch.spec.assert_not_called()
     watch.probe.assert_not_called()
-    monkeypatch.setattr(guardian, 'process_identity', lambda pid: 'b')
+    monkeypatch.setattr(guardian, 'process_identity', lambda pid, **_: 'b')
     watch.tick('web')
     assert watch.snapshot()['web']['state'] == 'stopped'
+
+
+def test_windows_process_identity_checks_liveness_after_low_access_identity_probe(tmp_path, monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+    from types import SimpleNamespace
+    from unittest.mock import Mock, call
+    from guanheng_app import process_evidence
+    from guanheng_manager import collection, guardian
+
+    winapi = SimpleNamespace(OpenProcess=Mock(), GetExitCodeProcess=Mock(), CloseHandle=Mock(),
+                             WaitForSingleObject=Mock(), WAIT_OBJECT_0=0, WAIT_TIMEOUT=258)
+    windows = SimpleNamespace(name='nt')
+    monkeypatch.setattr(guardian, 'os', windows)
+    monkeypatch.setattr(process_evidence, 'os', windows)
+    monkeypatch.setattr(process_evidence, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(process_evidence, '_winapi', winapi, raising=False)
+    monkeypatch.setattr(process_evidence, 'ctypes', ctypes, raising=False)
+    monkeypatch.setattr(process_evidence, 'w', wintypes, raising=False)
+
+    def get_times(handle, creation, *_):
+        assert handle == 42
+        creation_time = ctypes.cast(creation, ctypes.POINTER(wintypes.FILETIME)).contents
+        creation_time.dwHighDateTime = 1
+        creation_time.dwLowDateTime = 123
+        return True
+
+    monkeypatch.setattr(process_evidence, '_get_times', get_times, raising=False)
+    for probe, evidence in ((process_evidence.identity, {'pid': 101, 'created': str((1 << 32) + 123)}),
+                            (guardian.process_identity, str((1 << 32) + 123))):
+        winapi.OpenProcess.reset_mock()
+        winapi.CloseHandle.reset_mock()
+        winapi.OpenProcess.side_effect = [42, 43]
+        winapi.GetExitCodeProcess.return_value = 259
+        winapi.WaitForSingleObject.return_value = winapi.WAIT_TIMEOUT
+        assert probe(101) == evidence
+        assert winapi.OpenProcess.call_args_list == [call(0x1000, False, 101), call(0x00100000, False, 101)]
+        winapi.WaitForSingleObject.assert_called_with(43, 0)
+        assert winapi.CloseHandle.call_args_list == [call(43), call(42)]
+
+        winapi.OpenProcess.side_effect = [42, 43]
+        winapi.WaitForSingleObject.return_value = winapi.WAIT_OBJECT_0
+        assert probe(101) is None  # 259 is also a valid exit code of a terminated process.
+
+        winapi.CloseHandle.reset_mock()
+        winapi.OpenProcess.side_effect = [42]
+        winapi.GetExitCodeProcess.return_value = 1
+        assert probe(101) is None
+        winapi.CloseHandle.assert_called_once_with(42)
+
+        missing = OSError()
+        missing.winerror = 87
+        denied = PermissionError()
+        denied.winerror = 5
+        winapi.OpenProcess.side_effect = [missing, denied]
+        assert probe(101) is None
+        with pytest.raises(PermissionError):
+            probe(101)
+
+        winapi.GetExitCodeProcess.return_value = 259
+        winapi.OpenProcess.reset_mock()
+        winapi.OpenProcess.side_effect = [42]
+        assert probe(101, expected_created='reused-pid') is None
+        winapi.OpenProcess.assert_called_once_with(0x1000, False, 101)
+
+        winapi.OpenProcess.side_effect = [42, denied]
+        with pytest.raises(PermissionError):
+            probe(101)
+
+    winapi.OpenProcess.side_effect = [42]
+    unit = guardian.Unit(pid=101, birth='reused-pid')
+    assert guardian.Guardian._live(None, unit) is False
+
+    config = {'storage_root': str(tmp_path), 'runtime_dir': str(tmp_path), 'receipts_dir': ''}
+    write(tmp_path / 'quotefactory.status.json', {'pid': 101, 'created_at': 'reused-pid', 'state': 'running'})
+    winapi.OpenProcess.reset_mock()
+    winapi.OpenProcess.side_effect = [42]
+    assert collection.collection_status(config)[0] == 'unknown'
+    winapi.OpenProcess.assert_called_once_with(0x1000, False, 101)
 
 
 def test_deployed_backtests_use_shared_market_paths_and_configurable_archive(tmp_path):
@@ -624,7 +703,7 @@ def test_upgrade_wt_console_login_and_group_control(tmp_path, enabled, monkeypat
 
     registry = tmp_path / 'services.json'
     write(registry, {'wt_monitor': {'pid': 123, 'created_at': 'mock-start'}})
-    monkeypatch.setattr('guanheng_manager.initialize.process_identity', lambda pid: 'mock-start')
+    monkeypatch.setattr('guanheng_manager.initialize.process_identity', lambda pid, **_: 'mock-start')
     with pytest.raises(RuntimeError, match='停止 WtMonSvr'):
         provision(store, tmp_path / 'helper', None, registry=registry)
     assert 'password_format' not in read(path)
@@ -739,7 +818,7 @@ def test_status_without_credentials_and_local_heartbeat(tmp_path, monkeypatch):
     assert app.probe('observation', version, 666) == ('ready', '')
     assert app.probe('observation', version, 667)[0] == 'unknown'
     births = {667: 'parent', 666: 'child'}
-    monkeypatch.setattr('guanheng_manager.guardian.process_identity', births.get)
+    monkeypatch.setattr('guanheng_manager.guardian.process_identity', lambda pid, **_: births.get(pid))
     write(tmp_path / 'cache/observation-worker.json', dict(
         launcher=667, worker=666, launcher_birth='parent', worker_birth='child'))
     assert app.probe('observation', version, 667) == ('ready', '')

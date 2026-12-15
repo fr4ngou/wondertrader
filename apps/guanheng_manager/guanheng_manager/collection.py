@@ -360,7 +360,8 @@ def collection_status(cfg):
         if isinstance(reason, str) and re.fullmatch('[A-Z_]{1,40}', reason):
             return 'degraded', f'证券目录 ListInstruments 查询失败（{reason}），等待重试'
         return 'degraded', '等待重试，请检查统一日历、全推网关与采集清单'
-    if state != 'running' or not status.get('created_at') or process_identity(status.get('pid')) != status.get('created_at'):
+    created = status.get('created_at')
+    if state != 'running' or not created or process_identity(status.get('pid'), expected_created=created) != created:
         return 'unknown', 'Writer 进程待核实'
     now = _clock()
     if Time(9, 30) <= now.time() <= Time(11, 30):
@@ -399,8 +400,9 @@ def run(cfg):
         legacy = work / 'quote-factory/quotefactory.status.json'
         for record in dict.fromkeys((status, legacy)):
             previous = read(record) if record.is_file() else {}
-            birth = process_identity(previous.get('pid'))
-            if birth and (not previous.get('created_at') or birth == previous['created_at']):
+            created = previous.get('created_at') or None
+            birth = process_identity(previous.get('pid'), expected_created=created)
+            if birth and (created is None or birth == created):
                 raise RuntimeError('上次登记的原生 Writer 尚未退出')
             if ((record == status or not status.exists()) and previous.get('state') == 'running'
                     and previous.get('storage_root', str(work.parent)) == str(work.parent)):

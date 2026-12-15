@@ -98,17 +98,17 @@ def save_settings(pair, listen, server, port, expected, *, bundle_paths=()):
             rollback.pop_all()
 
 
-def effective_network(pair, cfg):
+def effective_network(pair, cfg, *, ca_pem, server_pem):
     """返回本次 serve 冻结的监听端点与证书，以配对 CA 验证替代证书。"""
     override = _load(pair/'.manager'/'network.json')
     if not override:
-        return cfg['endpoint'], (pair/'server.pem').read_bytes()
+        return cfg['endpoint'], server_pem
     listen, server, port = (override[k] for k in ('listen', 'server', 'port'))
     _validate_hosts(listen, server, port)
     raw = override['pem'].encode('ascii')
     cert = x509.load_pem_x509_certificate(raw)
-    cert.verify_directly_issued_by(x509.load_pem_x509_certificate((pair/'ca.pem').read_bytes()))
-    original = x509.load_pem_x509_certificate((pair/'server.pem').read_bytes())
+    cert.verify_directly_issued_by(x509.load_pem_x509_certificate(ca_pem))
+    original = x509.load_pem_x509_certificate(server_pem)
     if (cert.public_key().public_numbers() != original.public_key().public_numbers()
             or hostname(server) not in cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
             or ExtendedKeyUsageOID.SERVER_AUTH not in cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value):

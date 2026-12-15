@@ -80,7 +80,7 @@ def windows_signal(pid, birth):
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.FreeConsole()
     target = int(pid)
-    if process_identity(target) != birth:
+    if process_identity(target, expected_created=birth) != birth:
         return
     if not kernel.AttachConsole(target):
         raise ctypes.WinError(ctypes.get_last_error())
@@ -90,7 +90,7 @@ def windows_signal(pid, birth):
         ignore_break = handler(lambda event: event == 1)
         if not kernel.SetConsoleCtrlHandler(ignore_break, True):
             raise ctypes.WinError(ctypes.get_last_error())
-        if process_identity(target) != birth:
+        if process_identity(target, expected_created=birth) != birth:
             return
         if not kernel.GenerateConsoleCtrlEvent(1, 0):
             raise ctypes.WinError(ctypes.get_last_error())

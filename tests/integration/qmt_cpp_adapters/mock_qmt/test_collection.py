@@ -736,6 +736,24 @@ def test_no_false_gap_on_session_open(collector, hour, minute):
         assert c.api.collection_status(c.cfg)[0] == 'degraded'
 
 
+def test_collection_recovery_checks_saved_creation_time_before_wait_access(collector):
+    c = collector
+    c.api.write(c.job / 'quotefactory.status.json', dict(state='running', day=20261209, pid=12, created_at='old'))
+    c.event.is_set.return_value = True
+
+    def identity(pid, *, expected_created=None):
+        if pid != 12:
+            return None
+        if expected_created == 'old':
+            return None  # Query access can exclude the reused PID without waiting on it.
+        raise PermissionError('等待权限不足')
+
+    with patch.object(c.api, 'process_identity', side_effect=identity) as probe:
+        c.api.run(c.cfg)
+    assert probe.call_args_list[0].args == (12,)
+    assert probe.call_args_list[0].kwargs == {'expected_created': 'old'}
+
+
 @pytest.mark.parametrize('archive_tick', [False, True])
 def test_first_start_after_close_queries_history_without_fabricating_marker_or_ticks(collector, archive_tick):
     c = collector

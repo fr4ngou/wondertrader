@@ -61,16 +61,19 @@ def main():
     cli.add_argument('--pair', type=Path, required=True)
     cli.add_argument('--public-status-dir', type=Path, help='可选，此服务独占且与配对分开的公开状态目录')
     cli.add_argument('--run-id', help=argparse.SUPPRESS)
+    cli.add_argument('--pair-manifest-sha256', help=argparse.SUPPRESS)
     args = cli.parse_args()
     directory = args.pair.resolve(strict=True)
     from manager.runtime import ProxyOwner
-    with ProxyOwner(directory, args.public_status_dir, args.run_id) as owner:
-        serve_pair(directory, args.public_status_dir, owner)
+    with ProxyOwner(directory, args.public_status_dir, args.run_id, publish_starting=False) as owner:
+        serve_pair(directory, args.public_status_dir, owner, manifest_digest=args.pair_manifest_sha256)
 
 
-def serve_pair(directory, public_dir, owner):
+def serve_pair(directory, public_dir, owner, *, manifest_digest=None):
     from proxy.manifest import verify_manifest
-    verify_manifest(directory)
+    frozen = verify_manifest(directory, expected_digest=manifest_digest,
+                             retain=('proxy.json', 'ca.pem', 'server.pem', 'server.key'))
+    owner.publish('starting')
     # 从随服务分发的协议生成，已有配对的签名材料保持不变。
     from proxy.generate import generate
     with tempfile.TemporaryDirectory(dir=directory / '.manager', prefix='public-proto-') as output:
@@ -78,12 +81,12 @@ def serve_pair(directory, public_dir, owner):
             raise RuntimeError('生成 QMT 公共协议失败')
         sys.path.insert(0, output)
         try:
-            _serve_current(directory, public_dir, owner)
+            _serve_current(directory, public_dir, owner, frozen)
         finally:
             sys.path.remove(output)
 
 
-def _serve_current(directory, public_dir, owner):
+def _serve_current(directory, public_dir, owner, frozen):
     from qmt.proxy.v1 import history_pb2_grpc, reference_pb2_grpc, market_pb2_grpc
     from qmt.proxy.v1 import accounts_pb2_grpc, orders_pb2_grpc, reports_pb2_grpc
     from proxy.trades import TradeServices
@@ -93,12 +96,13 @@ def _serve_current(directory, public_dir, owner):
     from shm.channel import Channel
     from shm.logon import interactive_route_owner
     from proxy.public_status import PublicStatus, ProxyStatus, configuration_digest
-    configuration = (directory/'proxy.json').read_bytes()
+    configuration = frozen['proxy.json']
     cfg = dict(DEFAULTS)
     cfg.update(json.loads(configuration))
     collection = collection_symbols(cfg['channel']['profile'])
     from manager.network import effective_network
-    cfg['endpoint'], server_cert = effective_network(directory, cfg)
+    cfg['endpoint'], server_cert = effective_network(directory, cfg, ca_pem=frozen['ca.pem'],
+                                                     server_pem=frozen['server.pem'])
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
     public_status = PublicStatus(public_dir, 'qmt_proxy', configuration_sha256=configuration_digest(configuration),
                                  private_dirs=(directory,))
@@ -124,8 +128,8 @@ def _serve_current(directory, public_dir, owner):
         market_pb2_grpc.add_MarketDataServiceServicer_to_server(service,server)
         history_pb2_grpc.add_HistoryServiceServicer_to_server(service,server)
         reference_pb2_grpc.add_ReferenceDataServiceServicer_to_server(service,server)
-        creds = grpc.ssl_server_credentials([((directory/'server.key').read_bytes(),
-            server_cert)],(directory/'ca.pem').read_bytes(),require_client_auth=True)
+        creds = grpc.ssl_server_credentials([(frozen['server.key'], server_cert)],
+                                            frozen['ca.pem'], require_client_auth=True)
         if not server.add_secure_port(cfg['endpoint'],creds):
             raise RuntimeError('QMT proxy failed to bind')
         with ExitStack() as resources:

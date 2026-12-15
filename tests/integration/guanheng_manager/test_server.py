@@ -84,6 +84,7 @@ def test_one_file(tmp_path):
 
 
 def test_strategy_generation_advances_until_loaded_web_settings_change(tmp_path, monkeypatch):
+    from guanheng_manager.preflight import Conflict
     from guanheng_manager.server import application, control
     from guanheng_manager.service import Manager
     from fastapi import HTTPException
@@ -103,8 +104,21 @@ def test_strategy_generation_advances_until_loaded_web_settings_change(tmp_path,
     saved = control(manager, 'PUT', '/api/config', {'config': {'theme': 'dark'}, 'version': version})
     assert saved == {'version': version + 1, 'web_restart_required': False}
     assert active_version() == preflight({'config_version': version + 1}, monotonic() + 3) == version + 1
-    with pytest.raises(HTTPException, match='重新预览'):
+    with pytest.raises(HTTPException, match='受管配置已变化，请重新预览'):
         preflight({'config_version': version}, monotonic() + 3)
+
+    def rejected_submission(payload):
+        raise payload['error']
+
+    monkeypatch.setattr(manager.preflight, 'submit', rejected_submission)
+    for error, detail in (
+        (Conflict('账户持仓或资金变化，请重新预览'), '账户持仓或资金变化，请重新预览'),
+        (Conflict('仿真账户可分配资金不足'), '仿真账户可分配资金不足'),
+        (OSError('private path'), '策略授权或目标核对失败，请重新预览'),
+    ):
+        with pytest.raises(HTTPException) as refused:
+            preflight({'config_version': version + 1, 'error': error}, monotonic() + 3)
+        assert refused.value.status_code == 409 and refused.value.detail == detail
 
     saved = control(manager, 'PUT', '/api/config', {
         'config': {'backtest_archive_root': str(tmp_path / 'other')}, 'version': version + 1})

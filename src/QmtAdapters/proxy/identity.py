@@ -170,12 +170,21 @@ def _audit(db, action, fp, rights):
                (datetime.now(timezone.utc).isoformat(), actor, action, fp, rights))
 
 
+def _authority_files(pair, expected_digest, names):
+    if expected_digest is None:
+        return {name: (pair / name).read_bytes() for name in names}
+    from proxy.manifest import verify_manifest
+    return verify_manifest(pair, expected_digest=expected_digest, retain=names)
+
+
 def issue(pair, request, destination, *, download=None, binding=None, rotate=False,
-          expected_fingerprint=None, expected_csr_sha256=None, alias=None, writes_enabled=None):
+          expected_fingerprint=None, expected_csr_sha256=None, alias=None, writes_enabled=None,
+          expected_pair_digest=None):
     """签发并登记唯一授权；再次导出相同 CSR 使用已有证书，密钥轮换须显式授权。"""
     from proxy import trade_mode
     pair = pair.resolve()
-    config = json.loads((pair/'proxy.json').read_bytes())
+    frozen = _authority_files(pair, expected_pair_digest, ('proxy.json', 'ca.pem', 'ca.key'))
+    config = json.loads(frozen['proxy.json'])
     profile = config['channel']['profile']
     raw_request = request.read_bytes()
     if expected_csr_sha256 is not None and expected_csr_sha256 != hashlib.sha256(raw_request).hexdigest():
@@ -184,8 +193,8 @@ def issue(pair, request, destination, *, download=None, binding=None, rotate=Fal
     identity = csr_id(csr)
     if any(v['client_id'] == identity for v in config['clients'].values()):
         raise ValueError('identity already bound by the paired local client')
-    ca = x509.load_pem_x509_certificate((pair/'ca.pem').read_bytes())
-    signer = serialization.load_pem_private_key((pair/'ca.key').read_bytes(),password=None)
+    ca = x509.load_pem_x509_certificate(frozen['ca.pem'])
+    signer = serialization.load_pem_private_key(frozen['ca.key'], password=None)
     public = csr.public_key()
     public_digest = hashlib.sha256(public.public_bytes(serialization.Encoding.DER,
                 serialization.PublicFormat.SubjectPublicKeyInfo)).digest()
@@ -281,14 +290,15 @@ def set_alias(pair, client_id, alias):
     return clean_alias
 
 
-def set_writes(pair, client_id, enabled):
+def set_writes(pair, client_id, enabled, *, expected_pair_digest=None):
     """在线调整已签发客户端证书的下单/撤单写入权限并写入审计日志（本机内置证书固定只读）。"""
     from proxy import trade_mode
     pair = Path(pair).resolve()
     clean_id = str(client_id).strip()
     if not clean_id:
         raise ValueError('客户端 ID 不能为空')
-    config = json.loads((pair / 'proxy.json').read_bytes())
+    frozen = _authority_files(pair, expected_pair_digest, ('proxy.json',))
+    config = json.loads(frozen['proxy.json'])
     profile = config['channel']['profile']
     if any(v['client_id'] == clean_id for v in config['clients'].values()):
         raise ValueError('本机内置客户端固定为只读，请为需要下单的策略单独签发可写客户端证书')

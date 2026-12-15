@@ -9,7 +9,10 @@ import stat
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from proxy.manifest import build_manifest, verify_manifest
+from proxy.manifest import PairManifestChanged, build_manifest, verify_manifest
+
+
+PAIR_CHANGED = '配对与实例登记不符，请使用「切换绑定配对目录」确认新配对'
 
 
 def _regular(path, directory=False):
@@ -132,17 +135,62 @@ def _finish_pair_refresh(pair, pending):
     return None
 
 
-def recover_pair_refresh(pair, control_root):
+def _frozen_files(manifest):
+    return {name: value for name, value in json.loads(manifest)['files'].items()
+            if name != 'strategy.py' and not name.startswith('sdk/')}
+
+
+def recover_pair_refresh(pair, control_root, *, expected=None):
     """持有 Proxy 生命周期锁时，完成上次中断的配对更新。"""
     pending = control_root / 'pair-refresh-pending'
     try:
         _regular(pending, directory=True)
     except FileNotFoundError:
         return None
-    return _finish_pair_refresh(_directory(pair), pending)
+    pair = _directory(pair)
+    _regular(pending / 'previous', directory=True)
+    previous = _existing(pending / 'previous' / 'pair.json')
+    current = _existing(pair / 'pair.json')
+    following = _existing(pending / 'next.json')
+    if previous is None or following is None or current not in (previous, following):
+        raise PairManifestChanged(PAIR_CHANGED)
+    if expected is not None and digest(previous) != expected:
+        raise PairManifestChanged(PAIR_CHANGED)
+    frozen = _frozen_files(previous)
+    if ((current != previous and _frozen_files(current) != frozen)
+            or any(digest(_existing(pair / name)) != value for name, value in frozen.items())):
+        raise PairManifestChanged(PAIR_CHANGED)
+    return _finish_pair_refresh(pair, pending)
 
 
-def refresh_pair(pair, control_root, *, qmt_dir, sdk_python, sdk_collector=None):
+def _recorded_refresh(control_root, expected, current):
+    """登记还指向旧清单时，只接受有完整提交记录且未更换冻结文件的更新。"""
+    for candidate in control_root.glob('pair-backup-*'):
+        if not re.fullmatch(r'pair-backup-[0-9a-f]{32}', candidate.name):
+            continue
+        try:
+            _regular(candidate, directory=True)
+            _regular(candidate / 'previous', directory=True)
+            previous = _existing(candidate / 'previous' / 'pair.json')
+            if (digest(previous) == expected and _existing(candidate / 'next.json') == current
+                    and _frozen_files(previous) == _frozen_files(current)):
+                return True
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    return False
+
+
+def verify_registered_pair(pair, control_root, expected):
+    manifest = _existing(pair / 'pair.json')
+    if manifest is None or (digest(manifest) != expected and not _recorded_refresh(control_root, expected, manifest)):
+        raise PairManifestChanged(PAIR_CHANGED)
+    verify_manifest(pair)
+    if _existing(pair / 'pair.json') != manifest:
+        raise PairManifestChanged(PAIR_CHANGED)
+    return manifest
+
+
+def refresh_pair(pair, control_root, *, expected, qmt_dir, sdk_python, sdk_collector=None):
     """原目录更新生成产物。调用方持有配对的 Proxy 生命周期锁。"""
     from manager.setup import collect_sdk
     from proxy.generate import generate
@@ -150,10 +198,12 @@ def refresh_pair(pair, control_root, *, qmt_dir, sdk_python, sdk_collector=None)
 
     pair = _directory(pair)
     pending = control_root / 'pair-refresh-pending'
-    backup = recover_pair_refresh(pair, control_root)
-    verify_manifest(pair)
+    backup = recover_pair_refresh(pair, control_root, expected=expected)
     manifest = pair / 'pair.json'
-    original_bytes = manifest.read_bytes()
+    original_bytes = verify_registered_pair(pair, control_root, expected)
+    if digest(original_bytes) != expected:
+        # 先补记已发布的版本，避免再次中断时登记跨过两次更新。
+        return backup, digest(original_bytes)
     original = json.loads(original_bytes)
     channel = json.loads((pair / 'proxy.json').read_bytes())['channel']
     with TemporaryDirectory(dir=control_root, prefix='pair-refresh-') as temp:
@@ -170,12 +220,16 @@ def refresh_pair(pair, control_root, *, qmt_dir, sdk_python, sdk_collector=None)
         updated['files'] = {name: value for name, value in original['files'].items()
                             if not name.startswith('sdk/')} | updated['files']
         if updated == original:
-            return backup
+            return backup, expected
+        if _existing(manifest) != original_bytes:
+            raise PairManifestChanged(PAIR_CHANGED)
+        verify_manifest(pair)
         previous = stage / 'previous'
         previous.mkdir()
         _private_file(previous / 'pair.json', original_bytes)
         _private_file(previous / 'strategy.py', (pair / 'strategy.py').read_bytes())
-        _private_file(stage / 'next.json', json.dumps(updated, indent=2).encode('utf-8'))
+        next_manifest = json.dumps(updated, indent=2).encode('utf-8')
+        _private_file(stage / 'next.json', next_manifest)
         sdk_exists = (pair / 'sdk').exists()
         if sdk_exists:
             _regular(pair / 'sdk', directory=True)
@@ -191,19 +245,17 @@ def refresh_pair(pair, control_root, *, qmt_dir, sdk_python, sdk_collector=None)
             verify_manifest(pair)
         finally:
             backup = _finish_pair_refresh(pair, pending)
-    return backup
+    return backup, digest(next_manifest)
 
 
-def install_agent(pair, qmt, model, expected):
+def install_agent(pair, qmt, model, expected, *, expected_pair_digest=None):
     """expected 为确认时旧文件 SHA-256，None 表示确认时不存在；返回结果和备份路径。"""
     pair = _directory(pair)
-    verify_manifest(pair)
-    source = pair / 'strategy.py'
-    _regular(source)
-    data = source.read_bytes()
-    wanted = json.loads((pair/'pair.json').read_bytes())['files']['strategy.py']
-    if not data or digest(data) != wanted:
+    _regular(pair / 'strategy.py')
+    data = verify_manifest(pair, expected_digest=expected_pair_digest, retain=('strategy.py',))['strategy.py']
+    if not data:
         raise ValueError('配对脚本摘要不符')
+    wanted = digest(data)
     target = model_path(qmt, model)
     if target.is_relative_to(pair) or pair.is_relative_to(target.parent):
         raise ValueError('模型目录和私有配对目录必须分开')

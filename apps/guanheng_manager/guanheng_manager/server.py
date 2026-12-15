@@ -128,9 +128,11 @@ def application(app):
                 if current is None:
                     raise HTTPException(409, WEB_RESTART_REQUIRED)
                 if current != payload.get('config_version'):
-                    raise Conflict('受管配置已变化')
+                    raise Conflict('受管配置已变化，请重新预览')
                 return app.preflight.submit(payload)
-            except (Conflict, OSError, ValueError, KeyError, RuntimeError, TypeError):
+            except Conflict as exc:
+                raise HTTPException(409, str(exc)) from None
+            except (OSError, ValueError, KeyError, RuntimeError, TypeError):
                 raise HTTPException(409, '策略授权或目标核对失败，请重新预览') from None
 
     return create_app(settings=ConsoleSettings.load(str(folder / 'guanheng.local.json')),

@@ -37,21 +37,41 @@ def _linux_process(pid):
                 state=fields[0])
 
 
-def identity(pid):
+class ProcessIdentityChanged(ValueError):
+    """The PID belongs to a different process incarnation."""
+
+
+def _expected_identity(created, expected_created, raise_on_mismatch):
+    if expected_created is None or created == expected_created:
+        return True
+    if raise_on_mismatch:
+        raise ProcessIdentityChanged('Process creation time changed')
+    return False
+
+
+def identity(pid, *, expected_created=None, raise_on_mismatch=False):
+    if os.name == 'nt':
+        return _windows_identity(pid, expected_created, raise_on_mismatch)
     if sys.platform.startswith('linux'):
         item = _linux_process(pid)
-        return dict(pid=pid, created=item['created']) if item and item['state'] not in ('Z', 'X') else None
-    if os.name == 'nt':
-        return _windows_identity(pid)
-    if sys.platform == 'darwin':
-        return _darwin_identity(pid)
-    raise OSError('Process identity is unsupported on this operating system')
+        record = dict(pid=pid, created=item['created']) if item and item['state'] not in ('Z', 'X') else None
+    elif sys.platform == 'darwin':
+        record = _darwin_identity(pid)
+    else:
+        raise OSError('Process identity is unsupported on this operating system')
+    if record and not _expected_identity(record['created'], expected_created, raise_on_mismatch):
+        return None
+    return record
 
 
 def match(record):
     if record is None:
         return False
-    return identity(record['pid']) == {key: record[key] for key in ('pid', 'created')}
+    if os.name == 'nt':
+        observed = identity(record['pid'], expected_created=record['created'])
+    else:
+        observed = identity(record['pid'])
+    return observed == {key: record[key] for key in ('pid', 'created')}
 
 
 def members(record):
@@ -155,6 +175,38 @@ if sys.platform == 'darwin':
             except ProcessLookupError:
                 continue
 
+
+def _windows_identity(pid, expected_created, raise_on_mismatch):
+    try:
+        handle = _winapi.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    except OSError as error:
+        if error.winerror == 87:  # ERROR_INVALID_PARAMETER
+            return None
+        raise
+    try:
+        if _winapi.GetExitCodeProcess(handle) != 259:  # STILL_ACTIVE
+            return None
+        times = [w.FILETIME() for _ in range(4)]
+        if not _get_times(handle, *(ctypes.byref(value) for value in times)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        created = str(times[0].dwHighDateTime << 32 | times[0].dwLowDateTime)
+        if not _expected_identity(created, expected_created, raise_on_mismatch):
+            return None
+        # 259 也可以是真实退出码。保留查询句柄，等待句柄仍指向同一个进程对象。
+        waiter = _winapi.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        try:
+            status = _winapi.WaitForSingleObject(waiter, 0)
+        finally:
+            _winapi.CloseHandle(waiter)
+        if status == _winapi.WAIT_OBJECT_0:
+            return None
+        if status != _winapi.WAIT_TIMEOUT:
+            raise OSError('无法确认进程是否已退出')
+        return dict(pid=pid, created=created)
+    finally:
+        _winapi.CloseHandle(handle)
+
+
 if os.name == 'nt':
     import ctypes
     from ctypes import wintypes as w
@@ -205,23 +257,6 @@ if os.name == 'nt':
             _winapi.CloseHandle(job)
             raise ctypes.WinError(error)
         # 不继承、不提前关闭该句柄。系统关闭进程句柄表时才结束作业。
-
-    def _windows_identity(pid):
-        try:
-            handle = _winapi.OpenProcess(0x1000 | 0x100000, False, pid)
-        except OSError as error:
-            if error.winerror == 87:
-                return None
-            raise
-        try:
-            if _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0:
-                return None
-            times = [w.FILETIME() for _ in range(4)]
-            if not _get_times(handle, *(ctypes.byref(value) for value in times)):
-                raise ctypes.WinError(ctypes.get_last_error())
-            return dict(pid=pid, created=str(times[0].dwHighDateTime << 32 | times[0].dwLowDateTime))
-        finally:
-            _winapi.CloseHandle(handle)
 
     def _job_active(name):
         handle = _open_job(0x4, False, name)
