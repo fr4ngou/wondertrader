@@ -1,9 +1,10 @@
 import { afterEach, expect, test, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { MemoryRouter, useLocation } from 'react-router-dom'
+import { Link, MemoryRouter, useLocation, useNavigate } from 'react-router-dom'
 import IndependentApp from './IndependentApp'
 import accountFixture from './account-v2.fixture.json'
+import { accountContextKey } from './workspaceAccess'
 
 const personalClients: QueryClient[] = []
 afterEach(() => { cleanup(); personalClients.splice(0).forEach(client => client.clear()); vi.unstubAllGlobals() })
@@ -59,6 +60,44 @@ test('交易记录路由复用只读账户能力，返回账户恢复默认持�
   fireEvent.click(screen.getByRole('link', { name: '账户' }))
   expect(await screen.findByRole('heading', { level: 1, name: '账户' })).toBeInTheDocument()
   expect(fetchMock).toHaveBeenCalledTimes(1)
+})
+
+test('查看账户暂不可用时保留交易筛选，换账户后返回时清除旧筛选', async () => {
+  const allowed = { enabled: true, reason: null }
+  let context = { scope_id: 'original' as string | null, trading_day: '2026-12-14', label: '测试账户',
+    environment: 'simulation', observed_at: '2026-12-14T02:00:00Z', status: 'ready' }
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input) === '/v1/ui/capabilities') return Response.json({ read_only: true,
+      features: { minute_chart: { available: false }, account: { available: true } },
+      permissions: { account: { ...allowed, direct: true }, strategy: allowed, backtest: allowed, watchlist: allowed } })
+    if (String(input) === '/v1/ui/account/context') return Response.json(context)
+    return Response.json({}, { status: 503 })
+  }))
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } }); personalClients.push(client)
+  function Navigation() {
+    const navigate = useNavigate()
+    const location = useLocation()
+    return <><button onClick={() => navigate(-1)}>浏览器后退</button><Link to="/orders?status=rejected">新拒单入口</Link>
+      <output aria-label="交易筛选地址">{location.search}</output></>
+  }
+  render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/orders?status=working&run=old&symbol=510300.SH&type=deal']}>
+    <IndependentApp /><Navigation />
+  </MemoryRouter></QueryClientProvider>)
+  await waitFor(() => expect(client.getQueryData(accountContextKey)).toMatchObject({ scope_id: 'original' }))
+  const current = context
+  context = { ...context, scope_id: null, status: 'unavailable' }
+  await act(async () => { await client.refetchQueries({ queryKey: accountContextKey }) })
+  context = current
+  await act(async () => { await client.refetchQueries({ queryKey: accountContextKey }) })
+  expect(screen.getByLabelText('交易筛选地址')).toHaveTextContent('?status=working&run=old&symbol=510300.SH&type=deal')
+  fireEvent.click(screen.getByRole('link', { name: '账户' }))
+  await screen.findByRole('heading', { name: '账户', level: 1 })
+  context = { ...context, scope_id: 'replacement' }
+  await act(async () => { await client.refetchQueries({ queryKey: accountContextKey }) })
+  fireEvent.click(screen.getByRole('button', { name: '浏览器后退' }))
+  await waitFor(() => expect(screen.getByLabelText('交易筛选地址')).toHaveTextContent(/^\?type=deal$/))
+  fireEvent.click(screen.getByRole('link', { name: '新拒单入口' }))
+  expect(screen.getByLabelText('交易筛选地址')).toHaveTextContent('?status=rejected')
 })
 
 test.each([['/research', '/market', '行情'], ['/research/legacy?tab=news', '/market', '行情'], ['/news', '/market', '行情'], ['/news/legacy', '/market', '行情'], ['/grafana/legacy', '/operations', '系统状态']])(

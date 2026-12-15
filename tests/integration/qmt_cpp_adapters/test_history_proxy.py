@@ -21,7 +21,7 @@ assert generate(Path(generated.name)) == 0
 sys.path.insert(0,generated.name)
 from proxy.services import Services, scan_gaps
 from shm.channel import Channel, SourceError, SourceQueueFull
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from qmt.proxy.v1 import history_pb2 as h, history_pb2_grpc as g
 from agent.market import Source
 
@@ -53,6 +53,25 @@ class Fixture:
         return source.call(op,args)
 
 class TestHistory(unittest.TestCase):
+    def test_batch_history_lock_is_collection_only(self):
+        cfg = dict(workers=1, page_ttl_seconds=2, max_page_tokens=3, source_id='test', rpc_timeout_seconds=5,
+                   channel={'profile': {'operations': ['QueryBars']}})
+        service = Services(Fixture(), cfg)
+        service.trading_days = Mock(return_value={'days': []})
+        service._batch_bars = Mock(return_value={'510300.SH': []})
+        req = h.QueryBarsBatchRequest(instruments=[{'stock_code': '510300.SH'}], period=h.BAR_PERIOD_DAY,
+                                      adjustment=h.ADJUSTMENT_RAW,
+                                      range={'start_ms': 1704211200000, 'end_ms': 1704384000000})
+        call = lambda: Services.QueryBarsBatch.__wrapped__(service, req, Mock(time_remaining=lambda: 5), {})
+        with service.collection_history:
+            self.assertEqual(call().results[0].instrument.stock_code, '510300.SH')
+            service.collection_symbols = {'510300.SH'}
+            with patch('proxy.services.datetime', wraps=datetime) as clock:
+                clock.now.return_value = datetime(2026, 12, 20, 16, tzinfo=timezone.utc)
+                with self.assertRaisesRegex(SourceError, 'RESOURCE_EXHAUSTED'):
+                    call()
+        self.assertEqual(service._batch_bars.call_count, 1)
+
     def test_local_queue_full_does_not_split_but_oversized_source_frames_do(self):
         channel = Channel.__new__(Channel)
         channel.lock = threading.Lock()

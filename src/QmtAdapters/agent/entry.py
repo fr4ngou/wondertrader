@@ -34,10 +34,13 @@ def init(ContextInfo):
 def _dispatch(req):
     reply = {'v': 1, 'id': req['id']}
     try:
-        if req['v'] != 1 or int(time.time() * 1000) >= req['expires_ms']:
-            raise SourceFault('DEADLINE_EXCEEDED')
+        trade = req['op'] in ('PlaceLimitOrder', 'CancelOrder')
+        if req['v'] != 1:
+            raise SourceFault('DATA_LOSS')
+        if int(time.time() * 1000) >= req['expires_ms']:
+            raise SourceFault('TRADE_EXPIRED_BEFORE_DISPATCH' if trade else 'DEADLINE_EXCEEDED')
         args = req['args']
-        if req['op'] in ('PlaceLimitOrder', 'CancelOrder'):
+        if trade:
             # SDK 最迟进入时刻同时受原业务命令和这次 SHM/RPC 的剩余预算约束。
             args = dict(args, expires_ms=min(args['expires_ms'], req['expires_ms']))
         value = _native.call(req['op'], args)

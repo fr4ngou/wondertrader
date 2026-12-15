@@ -3,6 +3,25 @@ from time import monotonic
 from guanheng_app.wt_monitor_panels import MonitorPanels, PANELS
 
 
+def test_pending_registration_for_authorized_secondary_group(tmp_path, monkeypatch):
+    from guanheng_app.native_wt_monitor import OWNER
+
+    reader = MonitorPanels(tmp_path/'monitor.json')
+    reader.config = dict(group_id='alpha', endpoint='http://localhost:8080')
+    reader.auth = {}
+    group = dict(id='beta', info=OWNER, path=str(tmp_path), running=False)
+    monkeypatch.setattr(reader, '_groups', lambda _: {'beta': group})
+
+    def request(route, args, _):
+        assert route == 'qrymon' and args['groupid'] == 'beta'
+        return {'config': {}}
+
+    monkeypatch.setattr(reader, '_post', request)
+    monkeypatch.setattr(reader, '_pending_registration', lambda candidate, watch: {'run_id': 'pending'})
+    result = reader._query(monotonic()+1, 'beta', 'portfolio', 'positions', '')
+    assert result['state'] == 'pending' and result['rows'] == []
+
+
 def test_authorized_groups_and_member_scopes(tmp_path):
     path = tmp_path/'monitor.json'
     path.write_text(json.dumps(dict(group_id='alpha', endpoint='http://localhost:8080',

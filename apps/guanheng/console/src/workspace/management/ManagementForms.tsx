@@ -17,6 +17,7 @@ function json(value: FormDataEntryValue | null) {
 export function ConfigForms({ page, settings, act, disabled, reload, control }: FormProps) {
   const { config, version } = settings
   const { observation, collection } = config
+  const restartNotice = '请从观衡启动器重启 Guanheng Server 以加载 Web 设置。'
   function form(id: Service | 'settings', title: string, children: ReactNode, action?: ReactNode) {
     return <section className="surface-card" hidden={page !== id}>
       <div className="mgmt-heading"><h2>{title}</h2><div className="mgmt-actions">
@@ -45,8 +46,9 @@ export function ConfigForms({ page, settings, act, disabled, reload, control }: 
             next.backtest_archive_root = text('backtests')
             next.strategies = json(data.get('strategies'))
           }
-          await change('config', { version, config: next })
+          const result = await change<{ web_restart_required?: boolean }>('config', { version, config: next })
           await reload()
+          if (result.web_restart_required) return '设置已保存。' + restartNotice
           return '设置已保存。运行中的服务在下次启动时使用新配置。'
         })
       }}>
@@ -56,6 +58,7 @@ export function ConfigForms({ page, settings, act, disabled, reload, control }: 
     </section>
   }
   return <>
+    {settings.web_restart_required && <p className="mgmt-note" role="status">{restartNotice}</p>}
     {form('observation', '观察任务', <>
       <div className="mgmt-fields">
         <label>并行任务数<input type="number" required min={1} name="workers" defaultValue={observation.max_workers} /></label>
@@ -105,8 +108,9 @@ export function ConfigForms({ page, settings, act, disabled, reload, control }: 
           if (!file) return
           void act(async () => {
             const bundle = json(await file.text())
-            await change('config/import', { bundle, version })
+            const result = await change<{ web_restart_required?: boolean }>('config/import', { bundle, version })
             await reload()
+            if (result.web_restart_required) return '配置已导入。' + restartNotice
             return '配置已导入。请按需重启对应服务。'
           })
         }} /></label>
@@ -131,11 +135,17 @@ export function Connections({ act, disabled, reload }: Editable) {
   function activate(local: boolean) {
     const data = new FormData(form.current!)
     const text = (key: string) => String(data.get(key) ?? '').trim()
-    const endpoint = { server: text('host'), port: Number(text('port')) }
+    const server = text('host')
+    const rawPort = text('port')
+    const port = Number(rawPort)
+    const override = Boolean(server || rawPort)
     const ca_sha256 = text('fingerprint')
     void act(async () => {
-      if (local) await change(path + 'local', { directory: text('directory'), ca_sha256, ...(endpoint.server ? endpoint : {}) })
-      else await change(path + 'activate', { ca_sha256, ...endpoint, certificate: text('certificate'), ca: text('ca') })
+      if ((!local || override) && (!server || !/^\d+$/.test(rawPort) || port < 1 || port > 65535)) {
+        throw new Error('请填写 Proxy 实际访问名称和有效端口（1–65535）。')
+      }
+      if (local) await change(path + 'local', { directory: text('directory'), ca_sha256, ...(override ? { server, port } : {}) })
+      else await change(path + 'activate', { ca_sha256, server, port, certificate: text('certificate'), ca: text('ca') })
       await reload()
       return '连接已激活。请按用途重启对应服务。'
     })

@@ -33,7 +33,8 @@ def control(app, method, route, data):
         values = document(config)
         if route.endswith('export'):
             return values
-        return dict(config=values, version=version, running_version=app.server_version)
+        return dict(config=values, version=version, running_version=app.server_version,
+                    web_restart_required=app.web_restart_required(version, config))
     if (method, route) in {('PUT', '/api/config'), ('POST', '/api/config/import')}:
         with app.mutation:
             if app.intent().get('state') in EXIT_PENDING | {'resuming'}:
@@ -42,8 +43,9 @@ def control(app, method, route, data):
             if not isinstance(values, dict) or 'server_port' in values and values['server_port'] != app.port:
                 raise ValueError('请在观衡启动器修改服务端口')
             version = apply(app.store, values, data['version'])
-            app.guardian.tuning = app.store.current()[1]
-            return dict(version=version)
+            _, config = app.store.current()
+            app.guardian.tuning = config
+            return dict(version=version, web_restart_required=app.web_restart_required(version, config))
     return admin_action(app, method, route, lambda: data)
 
 
@@ -109,10 +111,12 @@ def admin_router(app):
 def application(app):
     from guanheng_app.app import create_app
     from guanheng_app.settings import ConsoleSettings
+    from guanheng_app.strategy_control import WEB_RESTART_REQUIRED
 
     version, config = app.store.current()
     folder = app.store.config / str(version)
     app.port = config['web_port']
+    app.loaded_web_configuration = app.web_configuration(version, config)
     os.environ.update(app.web_env(version))
 
     def preflight(payload, deadline):
@@ -120,13 +124,19 @@ def application(app):
             if monotonic() >= deadline or app.intent().get('state') in EXIT_PENDING | {'resuming', 'completed'}:
                 raise HTTPException(409, '预检超时或正在停机')
             try:
+                current = app.strategy_config_version()
+                if current is None:
+                    raise HTTPException(409, WEB_RESTART_REQUIRED)
+                if current != payload.get('config_version'):
+                    raise Conflict('受管配置已变化')
                 return app.preflight.submit(payload)
             except (Conflict, OSError, ValueError, KeyError, RuntimeError, TypeError):
                 raise HTTPException(409, '策略授权或目标核对失败，请重新预览') from None
 
     return create_app(settings=ConsoleSettings.load(str(folder / 'guanheng.local.json')),
                       static_directory=config['static_directory'], management=admin_router(app),
-                      strategy_preflight=preflight, deployment_status=app.deployment_status)
+                      strategy_preflight=preflight, deployment_status=app.deployment_status,
+                      strategy_config_version=app.strategy_config_version)
 
 
 def run(root, mock):

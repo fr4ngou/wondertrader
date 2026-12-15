@@ -1,7 +1,7 @@
 """本地仿真配对的配置和行情 Agent 的能力边界。"""
 
 from decimal import Decimal, InvalidOperation
-import re
+from proxy.collection_profile import STOCK_OR_ETF
 
 BINDING = "paper-stock"
 DEFAULTS = dict(initial_cash="1000000", commission_bps="3", minimum_fee="5", sell_tax_bps="5", t0_etfs=[])
@@ -17,7 +17,8 @@ TRADE_OPS = {
 
 
 def is_etf(symbol):
-    return bool(re.fullmatch(r"(?:5[168][0-9]{4}\.SH|15[0-9]{4}\.SZ)", symbol))
+    match = STOCK_OR_ETF.fullmatch(symbol)
+    return match is not None and match.lastgroup == 'ETF'
 
 
 def settings(raw):

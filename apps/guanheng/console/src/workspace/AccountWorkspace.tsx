@@ -95,10 +95,10 @@ function RowIdentity({ row, kind }: { row: AccountRow; kind: AccountKind }) {
     {kind === 'deal' ? <small>委托：{id.m_strOrderSysID ?? '未知'}</small> : null}</td> : null}</>
 }
 
-export default function AccountWorkspace({ capability, view = 'account', initialOrderFilter = '', initialRunFilter = '',
+export default function AccountWorkspace({ capability, view = 'account', initialOrderFilter = '', initialRunFilter = '', initialSymbolFilter = '',
   initialRecordKind = 'order', observationAvailable = false }: {
   capability: Capabilities['features'][string]; view?: 'account' | 'trading-records' | 'overview'
-  initialOrderFilter?: string; initialRunFilter?: string; initialRecordKind?: 'order' | 'deal'; observationAvailable?: boolean
+  initialOrderFilter?: string; initialRunFilter?: string; initialSymbolFilter?: string; initialRecordKind?: 'order' | 'deal'; observationAvailable?: boolean
 }) {
   const recordsOnly = view === 'trading-records'
   const labels = {
@@ -111,7 +111,7 @@ export default function AccountWorkspace({ capability, view = 'account', initial
   const [page, setPage] = useState(0)
   const [orderFilter, setOrderFilter] = useState(initialOrderFilter)
   const [runFilter, setRunFilter] = useState(initialRunFilter)
-  const [symbolFilter, setSymbolFilter] = useState('')
+  const [symbolFilter, setSymbolFilter] = useState(initialSymbolFilter)
   const { directAccount, account, accountGeneration, permissions } = useWorkspaceAccess()
   const attribution = useQuery({ queryKey: ['account-attribution', account?.scope_id, account?.trading_day, accountGeneration],
     queryFn: ({ signal }) => fetchAttribution(signal), retry: false, refetchInterval: 10_000,
@@ -131,7 +131,8 @@ export default function AccountWorkspace({ capability, view = 'account', initial
   const groupPrevious = data?.groups[tab].status === 'unavailable' && group?.status === 'complete'
   const records = group?.rows.filter(row => {
     if (!recordsOnly || tab === 'position') return true
-    if (symbolFilter && ![row.identity.m_strInstrumentID, row.identity.wt_symbol].some(value => value?.toUpperCase().includes(symbolFilter.toUpperCase()))) return false
+    if (symbolFilter && ![row.identity.m_strInstrumentID, row.identity.wt_symbol,
+      `${row.identity.m_strInstrumentID}.${row.identity.m_strExchangeID}`].some(value => value?.toUpperCase().includes(symbolFilter.toUpperCase()))) return false
     if (directAccount && runFilter && runFor(row, tab) !== runFilter) return false
     if (tab === 'order' && orderFilter === 'working') return (numericField(row.fields.working_quantity) ?? 0) > 0
     return tab !== 'order' || !orderFilter || row.fields.normalized_status?.value === orderFilter

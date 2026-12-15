@@ -24,6 +24,7 @@ from .strategy_manifest import RunOptions
 
 SESSION = 'guanheng_control_session'
 TERMINAL = {'succeeded', 'failed'}
+WEB_RESTART_REQUIRED = 'Web 启动配置已变化，请从观衡启动器重启 Guanheng Server'
 
 GROUP_PATTERN = r'^[A-Za-z0-9_.+@-]{1,64}$'
 
@@ -104,12 +105,15 @@ class StrategyControl:
 
     def version(self):
         value = self.config_version() if callable(self.config_version) else self.config_version
-        if value is None:
+        if self.config_version is None:
             value = os.environ.get('GUANHENG_CONFIG_VERSION', '')
         try:
             return int(value) if int(value) > 0 else None
         except (ValueError, TypeError):
             return None
+
+    def restart_required(self, version):
+        return version is None and callable(self.config_version)
 
     def authorized(self, group):
         return bool(self.monitor and self.monitor.control_enabled() and self.monitor.bound_group() == group)
@@ -393,7 +397,9 @@ class StrategyControl:
         except ValueError as error:
             blockers.append(str(error))
         manager = {}
-        if self.preflight is None or self.runs_root is None or claim['config_version'] is None:
+        if self.restart_required(claim['config_version']):
+            blockers.append(WEB_RESTART_REQUIRED)
+        elif self.preflight is None or self.runs_root is None or claim['config_version'] is None:
             blockers.append('管理器受管预检尚未配置')
         else:
             try:
@@ -466,13 +472,16 @@ class StrategyControl:
             existing = [row for row in self.pending() if row['group_id'] == body.group_id]
             if body.action == 'start':
                 self.admission.require_open()
+                version = self.version()
+                if self.restart_required(version):
+                    raise problem(409, 'web_restart_required', WEB_RESTART_REQUIRED)
                 if existing:
                     raise problem(409, 'operation_pending', '策略组仍有未决操作')
                 with self.memory_lock:
                     preview = self.previews.get(body.preview_id.hex)
                     if (preview is None or preview['expires'] <= monotonic() or preview['session'] != session
                             or preview['tab_id'] != body.tab_id or preview['claim']['group_id'] != body.group_id
-                            or preview['claim']['config_version'] != self.version() or preview['summary']['blockers']):
+                            or preview['claim']['config_version'] != version or preview['summary']['blockers']):
                         raise problem(409, 'preview_invalid', '预览已过期、被使用或无法确认，请重新预览')
                     self.previews.pop(body.preview_id.hex)
                 run = uuid4().hex
@@ -490,7 +499,8 @@ class StrategyControl:
                                      state='accepted', request=request_data, accepted_at=now(), submitted=False,
                                      execution_mode=preview['summary']['preflight']['execution_mode'] if preview else None))
             self.dispatching.add(key)
-        Thread(target=self._execute, args=(item, preview), daemon=True).start()
+        # Graceful Server shutdown must allow an accepted WatchDog request to finish recording its outcome.
+        Thread(target=self._execute, args=(item, preview), daemon=False).start()
         return self.public(item)
 
     def _execute(self, item, preview):
@@ -560,6 +570,8 @@ class StrategyControl:
                       descriptor_digest=response['descriptor_digest'], runs_root=str(self.runs_root))
         _, registration_digest = registration_snapshot(item['group_id'], values)
         with self.admission.lock:
+            if claim['config_version'] != self.version():
+                raise LookupError('策略配置已变化，请重新预览')
             self._record(item, submitted=True, descriptor_ref=values['descriptor_ref'],
                          registration_digest=registration_digest,
                          descriptor_digest=values['descriptor_digest'], parameters_digest=values['parameters_digest'])

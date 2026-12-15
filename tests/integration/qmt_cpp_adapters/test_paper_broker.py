@@ -483,6 +483,56 @@ def test_quote_age_missing_book_and_fifo(tmp_path):
     db.close()
 
 
+def test_account_marks_include_quotes_received_during_the_snapshot_rpc(tmp_path):
+    host = Fixture(tmp_path)
+    try:
+        host.start()
+        try:
+            trade_mode.change(tmp_path, host.cfg["source_id"], False, True)
+            assert host.client.orders.PlaceLimitOrder(request()).phase == 4
+            until(lambda: any(ETF in selected for selected in host.source.selected))
+            host.tick(100)
+            original_call = host.source.call
+
+            def snapshot(op, args, deadline):
+                if op == "GetSnapshot":
+                    host.stamp += 10
+                    return dict(ticks=[dict(instrument={"stock_code": ETF}, time_ms=host.stamp, last=11)])
+                return original_call(op, args, deadline)
+
+            with patch.object(host.source, "call", side_effect=snapshot):
+                account = host.client.accounts.GetAccount(acct.AccountRequest(binding_id="paper-stock"))
+            assert account.market_value == "1100"
+            assert account.observation.observed_at_ms == host.stamp
+        finally:
+            host.stop()
+    finally:
+        host.clock.stop()
+
+
+def test_paper_sell_reserves_fees_across_partial_fill_rounding():
+    symbol = "520000.SH"
+    config = profile(commission_bps="1000", minimum_fee="0", t0_etfs=[symbol])
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    try:
+        broker = PaperBroker(db, config, lambda event: None)
+        db.execute("UPDATE paper_cash SET balance=0")
+        db.execute("INSERT INTO paper_positions VALUES(?,?,?,?,?,?)", (symbol, 100, 0, DAY, 1, STAMP))
+        ident = str(uuid.uuid4())
+        broker.dispatch(dict(command_id=ident, entrust_id=ident, operation="order.insert", side="sell",
+                             quantity=100, limit_price="0.001", symbol=symbol), STAMP)
+        broker.fill(broker.order(ident), 49, 1, STAMP + 1)
+        assert broker.balance() == 49
+        assert broker.frozen_cash() == 9
+        db.execute("UPDATE paper_cash SET balance=9")  # Another order spends the available cash.
+        broker.fill(broker.order(ident), 1, 1, STAMP + 2)
+        assert broker.balance() == 0
+        assert broker.frozen_cash() == 0
+    finally:
+        db.close()
+
+
 def test_same_client_after_paper_reset(tmp_path, monkeypatch):
     from manager.runtime import ProxyRuntime
     from proxy import paper_ledger
@@ -813,6 +863,92 @@ def test_member_recovery_without_resending(tmp_path, monkeypatch, case):
                 assert channel.group.books()["A"].position(ETF, DAY)["quantity"] == 100
             elif rows:
                 assert rows[0].ordered_quantity == 100
+    finally:
+        host.stop()
+        host.clock.stop()
+
+
+def test_legacy_pending_order_is_blocked_after_route_epoch_changes(tmp_path):
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(ROOT / "strategies"))
+    from paper_allocation import PaperChannel, preview
+    from proxy import trade_route
+    from runtime_paths import allocation_file
+
+    host = Fixture(tmp_path)
+    next(iter(host.cfg["clients"].values()))["writes_enabled"] = True
+    seeds = {"A": "4000"}
+    clock = lambda: host.stamp / 1000
+
+    def launch(expected):
+        return SimpleNamespace(root=tmp_path / "runs", expected=expected, enabled=True,
+                               generation=host.svc.runtime_generation, check=lambda sdk: None)
+
+    try:
+        trade_route.write_route(tmp_path, "local_paper", dict(initial_cash="10000"))
+        host.start()
+        try:
+            with closing(PaperChannel(launch(TARGET), host.client, seeds, clock)) as channel:
+                channel.submit("legacy", ETF, DAY, 10000, {"A": 100})
+                assert len(channel.group.pending()) == 1
+        finally:
+            host.stop()
+        with closing(sqlite3.connect(allocation_file(tmp_path, TARGET))) as db, db:
+            db.execute("UPDATE account SET identity=?", (json.dumps(TARGET),))
+            db.execute("ALTER TABLE account DROP COLUMN route_epoch")
+
+        # 只写临时路由配置，全程由 mock 源提供行情。
+        trade_route.write_route(tmp_path, "qmt_counter")
+        route = trade_route.write_route(tmp_path, "local_paper")
+        assert route["route_epoch"] == 3
+        host.start()
+        try:
+            current = dict(TARGET, route_epoch=3)
+            with pytest.raises(ValueError, match="跨路由切换的未结委托"):
+                preview(tmp_path, host.client, current, host.svc.runtime_generation, seeds, clock)
+            with pytest.raises(ValueError, match="跨路由切换的未结委托"):
+                PaperChannel(launch(current), host.client, seeds, clock)
+            with closing(sqlite3.connect(allocation_file(tmp_path, current))) as db:
+                assert db.execute("SELECT route_epoch FROM account").fetchone() == (1,)
+                assert db.execute("SELECT closed FROM plans").fetchone() == (0,)
+        finally:
+            host.stop()
+    finally:
+        host.clock.stop()
+
+
+def test_bar_signal_flushes_pending_reports_within_poll_throttle(tmp_path):
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(ROOT / "strategies"))
+    from paper_allocation import DualBatch, PaperChannel
+
+    host = Fixture(tmp_path)
+    host.start()
+    try:
+        trade_mode.change(tmp_path, host.cfg["source_id"], False, True)
+        seeds = {"A": "4000", "B": "4000"}
+        launch = SimpleNamespace(root=tmp_path / "runs", expected=TARGET, enabled=True,
+                                 generation=host.svc.runtime_generation, check=lambda sdk: None)
+        with closing(PaperChannel(launch, host.client, seeds, lambda: host.stamp / 1000)) as channel:
+            hb = SimpleNamespace(allow_write=lambda: True, decision=lambda *_: None)
+            batch = DualBatch(channel, list(seeds), "SSE.ETF.510300", hb)
+            for name in seeds:
+                batch.signal(name, DAY, 931, 10.0, True, False, 100)
+            assert channel.group.pending()
+            until(lambda: {ETF} in host.source.selected)
+            channel.poll()  # 设置 2 秒轮询节流窗口
+            host.tick(200)  # 窗口内完全成交，本地账本尚未追平
+            assert channel.group.pending()
+            for name in seeds:
+                batch.signal(name, DAY, 932, 10.0, False, False, 100)
+            # 新 K 线决策前强制追平：成交与终态回报已入账，不再被旧未结委托跳过。
+            assert not channel.group.pending()
+            assert channel.group.books()["A"].position(ETF, DAY)["quantity"] == 100
+            assert channel.group.books()["B"].position(ETF, DAY)["quantity"] == 100
     finally:
         host.stop()
         host.clock.stop()

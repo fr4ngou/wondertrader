@@ -6,7 +6,7 @@ import json
 import re
 import uuid
 
-from account_ledger import AccountLedger, Lot, continuous, cumulative_fee, initial_mills
+from account_ledger import AccountLedger, Lot, continuous, cumulative_fee, initial_mills, sell_fee_reserve
 from proxy.paper_config import is_etf
 from proxy.paper_ledger import ledger_state
 from proxy.services import check
@@ -121,8 +121,7 @@ class PaperBroker:
         return total
 
     def sell_fee_reserve(self, price, symbol, cumulative, charged):
-        # 首次可能只成交一股，预留成交额无法支付的最低佣金。
-        return AccountLedger.reserve(2, price, 1, self.fees(cumulative + price, symbol, 2) - charged)
+        return sell_fee_reserve(price, cumulative, charged, self.config, taxable=not is_etf(symbol))
 
     def position(self, symbol, day):
         frozen = self.db.execute(

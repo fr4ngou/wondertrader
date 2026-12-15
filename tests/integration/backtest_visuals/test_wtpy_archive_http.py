@@ -32,7 +32,7 @@ def example(root, trade_lines=None):
 
 
 def client(root):
-    return TestClient(create_app(ConsoleSettings(backtest_archive_root=str(root))))
+    return TestClient(create_app(ConsoleSettings(backtest_archive_root=str(root))), base_url='http://localhost')
 
 
 def test_wtpy_index_and_paged_native_outputs(tmp_path):

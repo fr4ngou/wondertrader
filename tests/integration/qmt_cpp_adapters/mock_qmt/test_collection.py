@@ -4,6 +4,8 @@ from datetime import date, datetime, time, timedelta
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
+import os
+import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -142,7 +144,9 @@ def next_ticks(stream):
     return next(frame.batch for frame in stream if frame.HasField('batch') and frame.batch.ticks)
 
 
-@pytest.mark.parametrize('unknown_expiry', [99999999, 10000991, '10000991', 10011000, '10011011', 10111111])
+@pytest.mark.parametrize('unknown_expiry', [
+    99999999, 10000991, '10011011', 10111111, 19700101, 20260230, 19901231, '未知',
+])
 def test_dynamic_directory_frozen_pages_membership_and_source_identity(tmp_path, unknown_expiry):
     base = json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes())
     profile = collection_profile(base)
@@ -187,9 +191,9 @@ def test_dynamic_directory_frozen_pages_membership_and_source_identity(tmp_path,
             sdk.reference.ListInstruments(req, timeout=2)
         assert denied.value.code() == grpc.StatusCode.PERMISSION_DENIED
         terminal.instruments[CODE]['ExpireDate'] = 20260230
-        with pytest.raises(grpc.RpcError) as invalid_date:
-            sdk.reference.ListInstruments(ref.ListInstrumentsRequest(), timeout=2)
-        assert invalid_date.value.code() == grpc.StatusCode.DATA_LOSS
+        verified = sdk.reference.ListInstruments(ref.ListInstrumentsRequest(), timeout=2)
+        etf = next(item for item in verified.instruments if item.instrument.stock_code == CODE)
+        assert etf.listing_day == 20120528 and not etf.HasField('delisting_day')
         terminal.instruments[CODE]['ExpireDate'] = 20270105
         terminal.instruments[CODE]['ExchangeID'] = 'SZ'
         with pytest.raises(grpc.RpcError) as malformed:
@@ -1288,3 +1292,183 @@ def test_range_stop_during_final_query(collector):
         c.query.side_effect = OSError
         ar.process(c.cfg, c.native, lambda: False)
         assert ar.status(c.cfg)['error_counts'] == {'OSError': 1}
+
+
+def test_range_distinguishes_transient_recovery_from_permanent_failures(collector):
+    from guanheng_manager import archive_range as ar
+    from guanheng_manager.connections import RuntimeUnavailable
+    from proxy.collection_archive import ArchiveLockBusy
+
+    c = collector
+    c.clock.return_value = datetime(2026, 12, 10, 8, 30, tzinfo=SHANGHAI)
+    payload = dict(start=20261209, end=20261209, symbols=[CODE], periods=['d1'])
+    ready = dict(source_id='mock', role='fullpush', agent_ready=True, calendar_version='v1')
+    with patch.object(ar, '_calendar', return_value=c.calendar), patch.object(ar, '_clock', c.clock):
+        # 1) 瞬时网络超时、Agent 未就绪、归档锁占用：保留进度并继续排队，恢复后自动完成。
+        job = ar.submit(c.cfg, payload)
+        with patch.object(ar, 'runtime', side_effect=RuntimeUnavailable('timeout', retryable=True)):
+            ar.process(c.cfg, c.native, lambda: False)
+            assert ar.status(c.cfg)['state'] == 'queued' and ar.status(c.cfg)['checked'] == 0
+        with patch.object(ar, 'runtime', return_value=dict(ready, agent_ready=False)):
+            ar.process(c.cfg, c.native, lambda: False)
+            assert ar.status(c.cfg)['state'] == 'queued' and '未就绪' in ar.status(c.cfg)['reason']
+        with patch.object(ar, 'runtime', return_value=ready), \
+                patch('proxy.collection_archive.publication_lease', side_effect=ArchiveLockBusy('busy')):
+            ar.process(c.cfg, c.native, lambda: False)
+            assert ar.status(c.cfg)['state'] == 'queued' and '下一轮调度' in ar.status(c.cfg)['reason']
+        with patch.object(ar, 'runtime', return_value=ready):
+            ar.process(c.cfg, c.native, lambda: False)
+            final = ar.status(c.cfg)
+            assert final['state'] == 'completed' and final['checked'] == 1 and 'reason' not in final
+            assert final['id'] == job['id']
+
+        # 2) 协议版本不兼容、日历版本变化、配对来源变化、计划损坏：进入 failed 并提示。
+        for fault, match in (
+            (RuntimeUnavailable('上游运行协议版本过低，请升级 Proxy', retryable=False), '升级 Proxy'),
+            (dict(ready, calendar_version='v2'), '日历版本已变化'),
+        ):
+            ar.submit(c.cfg, payload)
+            effect = dict(side_effect=fault) if isinstance(fault, Exception) else dict(return_value=fault)
+            with patch.object(ar, 'runtime', **effect):
+                ar.process(c.cfg, c.native, lambda: False)
+            assert ar.status(c.cfg)['state'] == 'failed' and match in ar.status(c.cfg)['reason']
+
+        sourced = ar.submit(c.cfg, payload)
+        ar.write(c.work / 'archive-range.json', dict(sourced, source='old-source'))
+        with patch.object(ar, 'runtime', return_value=ready):
+            ar.process(c.cfg, c.native, lambda: False)
+        assert ar.status(c.cfg)['state'] == 'failed' and '来源已变化' in ar.status(c.cfg)['reason']
+
+        ar.submit(c.cfg, payload)
+        ar.write(c.work / 'archive-range-plan.json', {'corrupt': True})
+        with patch.object(ar, 'runtime', return_value=ready):
+            ar.process(c.cfg, c.native, lambda: False)
+        assert ar.status(c.cfg)['state'] == 'failed' and '损坏' in ar.status(c.cfg)['reason']
+
+
+@pytest.mark.parametrize("rpc_status, batch", [
+    (grpc.StatusCode.UNAVAILABLE, False),
+    (grpc.StatusCode.DEADLINE_EXCEEDED, True),
+])
+def test_range_resumes_from_last_committed_batch(collector, rpc_status, batch):
+    from guanheng_manager import archive_range as ar
+
+    c = collector
+    symbols = [CODE, '000001.SZ'] if batch else [CODE]
+    payload = dict(start=20261208, end=20261208, symbols=symbols,
+                   periods=['m1', 'd1'], overwrite=True)
+    ready = dict(source_id='mock', role='fullpush', agent_ready=True, calendar_version='v1')
+    error = grpc.RpcError()
+    error.code = lambda: rpc_status
+    history = c.query.side_effect
+    observed = []
+
+    class Source:
+        def query_batch(self, codes, period, start, end, **kw):
+            observed.append(period)
+            if period == 'd1' and observed.count('d1') == 1:
+                raise error
+            return {code: history(code, period, start, end, adjustment='none', **kw) for code in codes}
+
+        def query(self, code, period, start, end, **kw):
+            observed.append(period)
+            if period == 'd1' and observed.count('d1') == 1:
+                raise error
+            return history(code, period, start, end, **kw)
+
+    with patch.object(ar, '_calendar', return_value=c.calendar), patch.object(ar, '_clock', c.clock), \
+            patch.object(ar, 'runtime', return_value=ready), patch('history.bars.HistorySource', return_value=Source()):
+        job = ar.submit(c.cfg, payload)
+        ar.process(c.cfg, c.native, lambda: False)
+        retry = ar.status(c.cfg)
+        assert retry['state'] == 'queued' and retry['id'] == job['id']
+        assert retry['checked'] == len(symbols) and retry['failed'] == 0
+        assert rpc_status.name in retry['reason']
+        ar.process(c.cfg, c.native, lambda: False)
+        finished = ar.status(c.cfg)
+        assert finished['state'] == 'completed' and finished['id'] == job['id']
+        assert finished['checked'] == 2 * len(symbols) and finished['failed'] == 0
+        assert observed == ['m1', 'd1', 'd1']
+
+
+def test_invalid_archive_request_is_released(collector):
+    request = collector.api.archive_request_path(collector.cfg)
+    request.write_text('{"day": 20261232}')
+    collector.api._archive_cycle(collector.cfg, collector.native, lambda: False, writer_idle=True)
+    assert not request.exists()
+    quarantined, = request.parent.glob('archive-retry-invalid-*.json')
+    assert quarantined.read_text() == '{"day": 20261232}'
+
+
+def test_dsb_replace_waits_for_windows_reader(tmp_path):
+    from proxy.collection_archive import _replace_dsb
+
+    stage, target = tmp_path/'stage.dsb', tmp_path/'history.dsb'
+    stage.write_bytes(b'new')
+    target.write_bytes(b'previous')
+    replace = os.replace
+    busy = PermissionError()
+    busy.winerror = 32
+
+    errors = iter([busy, busy, None])
+    def publish(source, destination):
+        assert target.read_bytes() == b'previous'
+        error = next(errors)
+        if error:
+            raise error
+        replace(source, destination)
+
+    with patch('proxy.collection_archive.os.replace', side_effect=publish) as move, \
+            patch('proxy.collection_archive.sleep') as delay:
+        _replace_dsb(stage, target)
+        assert move.call_count == 3 and delay.call_count == 2
+    assert target.read_bytes() == b'new'
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX Writer')
+def test_posix_writer_exec_keeps_registered_pid_and_workspace_lock(collector):
+    from guanheng_manager.writer import PosixWriter
+
+    work = collector.work
+    with (work/'child-lock').open('wb') as lock:
+        registered = []
+        command = [sys.executable, '-B', '-c',
+                   'import os, sys; os.fstat(int(sys.argv[1])); print(os.getpid(), file=open("pid", "w"))',
+                   str(lock.fileno())]
+        writer = PosixWriter(command, work, lock, registered.append)
+        try:
+            assert writer.child.wait(timeout=3) == 0
+        finally:
+            writer.stop()
+        assert int((work/'pid').read_text()) == registered[0]
+
+
+def test_staged_daily_publish_preserves_prior_verified_coverage(tmp_path):
+    from proxy.collection_archive import bar_path, publish_period, sync_batch
+
+    codec = Files()
+    staging = tmp_path / 'staging'
+    published = tmp_path / 'history'
+    relative = bar_path(CODE, 'd1')
+
+    def history(code, period, lower, upper, **kw):
+        stamps = [lower + timedelta(days=i) for i in range((upper - lower).days)]
+        return HistoryResult(tuple(SourceBar(t, 2, 2, 2, 2, 10, 20) for t in stamps), 'qmt', True)
+
+    source = Mock()
+    source.query.side_effect = history
+    # 先通过 QMT 核验发布 20261208 和 20261209
+    assert not any(r[2] for r in sync_batch(codec, source, published, [CODE], 'd1', [20261208, 20261209], overwrite=False))
+    assert source.query.call_count == 1
+
+    # 20261210 由 WT 工作区直接发布完整日线（未经 QMT 查询核验）
+    codec.publish(staging / relative, [Bar(date=20261210, open=3, high=3, low=3, close=3, vol=10, money=30)], 'd')
+    state = ({}, set(), {})
+    assert publish_period(codec, source, staging, published, 20261210, [CODE], 'd1', reconcile=False, state=state, should_stop=None)
+    assert source.query.call_count == 1
+
+    # 再次对 20261208..20261210 区间补数：前两日核验缓存仍有效（直接跳过），仅查询未经 QMT 核验的 20261210
+    result = list(sync_batch(codec, source, published, [CODE], 'd1', [20261208, 20261209, 20261210], overwrite=False))
+    assert not any(r[2] for r in result)
+    assert source.query.call_count == 2
+    assert source.query.call_args.args[2] == datetime(2026, 12, 10, tzinfo=SHANGHAI)

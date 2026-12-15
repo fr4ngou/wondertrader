@@ -22,6 +22,12 @@ def encode(value):
     )
 
 
+def persistent_identity(identity):
+    if not isinstance(identity, dict):
+        return None
+    return {k: v for k, v in identity.items() if k != "route_epoch"}
+
+
 def mills(value):
     amount = Decimal(str(value)) * 1000
     if not amount.is_finite() or amount != amount.to_integral_value():
@@ -48,9 +54,30 @@ def restore(data):
     return AccountLedger(**record)
 
 
+def affordable_buy(budget, price, wanted, symbol, fee_fn, *, lot=100, extra_reserve=0):
+    """按整单累计费用与按笔额外保守预留，计算最大可买整手股数。"""
+    natural(price, 1)
+    natural(lot, 1)
+    natural(wanted)
+    natural(extra_reserve)
+    if budget is None or budget <= extra_reserve or wanted < lot:
+        return 0
+    usable = budget - extra_reserve
+    lo, hi = 0, min(wanted // lot, usable // (price * lot))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        qty = mid * lot
+        if AccountLedger.reserve(1, price, qty, fee_fn(price * qty, symbol, 1)) <= usable:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo * lot
+
+
 class Allocation:
-    def __init__(self, path, identity, fee, t0=(), *, threaded=False):
+    def __init__(self, path, identity, fee, t0=(), *, threaded=False, sell_reserve=None):
         self.fee = fee  # (累计成交额, 证券, 方向) -> 整单费用
+        self._sell_reserve = sell_reserve
         self.t0 = frozenset(t0)
         self.db = sqlite3.connect(
             path, isolation_level=None, check_same_thread=not threaded
@@ -58,7 +85,7 @@ class Allocation:
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS account(id INTEGER PRIMARY KEY CHECK(id=1), identity TEXT NOT NULL,
-                unallocated INTEGER NOT NULL, cursor BLOB);
+                unallocated INTEGER NOT NULL, cursor BLOB, route_epoch INTEGER);
             CREATE TABLE IF NOT EXISTS opening(id INTEGER PRIMARY KEY CHECK(id=1), day INTEGER,
                 stamp INTEGER, plan TEXT NOT NULL, marks TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS members(id TEXT PRIMARY KEY, book TEXT NOT NULL);
@@ -73,12 +100,24 @@ class Allocation:
                 PRIMARY KEY(member, symbol));
             CREATE TABLE IF NOT EXISTS fills(event TEXT PRIMARY KEY, fact TEXT NOT NULL, allocations TEXT NOT NULL);
         """)
-        self.identity = encode(identity)
-        if not identity or (
-            self.account() and self.account()["identity"] != self.identity
-        ):
+        normalized = persistent_identity(identity)
+        self.identity = encode(normalized) if normalized else ""
+        try:
+            if not normalized:
+                raise ValueError("账户身份与已有账本不符")
+            with self.transaction():
+                columns = {row[1] for row in self.db.execute("PRAGMA table_info(account)")}
+                if "route_epoch" not in columns:
+                    self.db.execute("ALTER TABLE account ADD COLUMN route_epoch INTEGER")
+                row = self.account()
+                if row and row["route_epoch"] is None:
+                    # 旧库以 identity 保存代次。迁移只能使用原值，不能用本次启动代次猜测。
+                    epoch = json.loads(row["identity"]).get("route_epoch")
+                    if type(epoch) is int and 0 < epoch < 2**63:
+                        self.db.execute("UPDATE account SET route_epoch=? WHERE id=1", (epoch,))
+        except BaseException:
             self.close()
-            raise ValueError("账户身份与已有账本不符")
+            raise
 
     def close(self):
         self.db.close()
@@ -88,8 +127,8 @@ class Allocation:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             row = self.account()
-            if row and row["identity"] != self.identity:
-                raise ValueError("账户身份已变化")
+            if row and encode(persistent_identity(json.loads(row["identity"]))) != self.identity:
+                raise ValueError("账户身份与已有账本不符")
             yield
             self.db.commit()
         except BaseException:
@@ -233,13 +272,15 @@ class Allocation:
         inventory=None,
         baseline=None,
         cursor=None,
+        reset_cursor=False,
+        route_epoch=None,
         stamp=None,
         marks=None,
     ):
         """成员、留存、回报游标与期初估值一次提交。"""
         with self.transaction():
             snapshot = observe()
-            if encode(snapshot["identity"]) != self.identity:
+            if encode(persistent_identity(snapshot["identity"])) != self.identity:
                 raise ValueError("资金观测与账户身份不符")
             cash = snapshot["available"]
             check = self.preview(seeds, cash)
@@ -252,7 +293,18 @@ class Allocation:
                 raise ValueError("建账时账户基线变化，请重新预览")
             if not self.account():
                 self.db.execute(
-                    "INSERT INTO account VALUES(1,?,?,?)", (self.identity, cash, cursor)
+                    "INSERT INTO account(id,identity,unallocated,cursor,route_epoch) VALUES(1,?,?,?,?)",
+                    (self.identity, cash, cursor, route_epoch),
+                )
+            elif reset_cursor:
+                self.db.execute(
+                    "UPDATE account SET identity=?,cursor=?,route_epoch=? WHERE id=1",
+                    (self.identity, cursor, route_epoch),
+                )
+            else:
+                self.db.execute(
+                    "UPDATE account SET identity=?,route_epoch=coalesce(route_epoch,?) WHERE id=1",
+                    (self.identity, route_epoch),
                 )
             for name in check["new"]:
                 self.db.execute(
@@ -268,7 +320,7 @@ class Allocation:
             return check
 
     def reconcile(self, snapshot, *, allow_reduce_only=False):
-        if encode(snapshot["identity"]) != self.identity:
+        if encode(persistent_identity(snapshot["identity"])) != self.identity:
             raise ValueError("账户身份变化")
         if snapshot["working"] or snapshot["frozen"] != 0 or self.pending():
             raise ValueError("未结委托须先核对")
@@ -313,6 +365,13 @@ class Allocation:
             "SELECT * FROM plans WHERE closed=0 ORDER BY rowid"
         ).fetchall()
 
+    def cash_reserve(self, side, price, quantity, symbol, gross=0, *, member=True):
+        if side == 2 and self._sell_reserve is not None:
+            return self._sell_reserve(price, symbol, gross, member=member)
+        future = gross + price * (quantity if side == 1 else 1)
+        fee = self.fee(future, symbol, side) - self.fee(gross, symbol, side)
+        return AccountLedger.reserve(side, price, quantity, fee)
+
     def reserves(self):
         cash, quantities = {}, {}
         for plan in self.pending():
@@ -321,13 +380,8 @@ class Allocation:
                 if not remaining:
                     continue
                 # 尚未成交的成员也可能独自承担首笔最低佣金。只冻结，不重复扣费。
-                gross = plan["gross"]
-                worst = price * (remaining if side == 1 else 1)
-                fee = self.fee(gross + worst, symbol, side) - self.fee(
-                    gross, symbol, side
-                )
-                cash[name] = cash.get(name, 0) + AccountLedger.reserve(
-                    side, price, remaining, fee
+                cash[name] = cash.get(name, 0) + self.cash_reserve(
+                    side, price, remaining, symbol, plan["gross"]
                 )
                 if side == 2:
                     quantities[name, symbol] = (
@@ -352,13 +406,142 @@ class Allocation:
                 **book.valuation(marks),
             )
 
-    def prepare(self, decision, symbol, day, price, targets, observe, *, dispatch=None):
+    def executable_targets(
+        self,
+        symbol,
+        day,
+        price,
+        targets,
+        snapshot,
+        *,
+        lot=100,
+        extra_reserve=0,
+        partial_buy=True,
+    ):
+        """将成员期望仓位转换为满足申报单位、整户零股清算与费用约束的可执行目标。"""
+        natural(price, 1)
+        natural(day, 1)
+        natural(lot, 1)
+        natural(extra_reserve)
+        restriction = self.reconcile(snapshot, allow_reduce_only=True)
+        if day != snapshot["day"]:
+            raise ValueError("交易日不符")
+        books = self.books()
+        if not targets.keys() <= books.keys():
+            raise ValueError("未知成员")
+        intents = []
+        directions = set()
+        skipped = []
+        for name, book in books.items():
+            if name not in targets:
+                continue
+            pos = book.position(symbol, day, symbol in self.t0)
+            current = pos["quantity"]
+            delta = natural(targets[name]) - current
+            if not delta:
+                continue
+            direction = 1 if delta > 0 else 2
+            if restriction and direction == 1:
+                skipped.append((name, restriction))
+                continue
+            directions.add(direction)
+            intents.append((name, book, current, pos["sellable_quantity"], delta))
+        if len(directions) > 1:
+            return {}, [(symbol, "direction_conflict")]
+        if not intents:
+            return {}, skipped
+        side = next(iter(directions))
+        adjusted = {}
+        if side == 1:
+            available = snapshot["available"]
+            if available is None:
+                return {}, [(symbol, "cash_unknown")]
+            total = 0
+            for name, book, current, _, delta in intents:
+                rounded = (delta // lot) * lot
+                if not rounded or (not partial_buy and rounded != delta):
+                    skipped.append((name, "lot_round"))
+                    continue
+                qty = affordable_buy(
+                    book.cash, price, rounded, symbol, self.fee,
+                    lot=lot, extra_reserve=extra_reserve,
+                )
+                if not partial_buy and qty < rounded:
+                    qty = 0
+                while qty > 0 and AccountLedger.reserve(
+                    1, price, total + qty, self.fee(price * (total + qty), symbol, 1)
+                ) > available:
+                    qty = qty - lot if partial_buy else 0
+                if not qty:
+                    skipped.append((name, "insufficient_cash"))
+                    continue
+                adjusted[name] = current + qty
+                total += qty
+            return adjusted, skipped
+
+        account_sellable = snapshot["sellable"].get(symbol, 0)
+        candidates = []
+        for name, book, current, sellable, delta in intents:
+            wanted = min(-delta, sellable)
+            if not wanted:
+                skipped.append((name, "insufficient_sellable"))
+                continue
+            if self.cash_reserve(2, price, wanted, symbol) > book.cash:
+                skipped.append((name, "insufficient_cash"))
+                continue
+            round_qty = (wanted // lot) * lot
+            full_qty = wanted if wanted == sellable else round_qty
+            if not full_qty:
+                skipped.append((name, "lot_round"))
+                continue
+            candidates.append((name, current, full_qty, round_qty))
+        if not candidates:
+            return {}, skipped
+        base = sum(item[3] for item in candidates)
+        if base > account_sellable:
+            return {}, [*skipped, (symbol, "insufficient_sellable")]
+        # 成员零股只允许随其全部可卖量申报。先保留整手，再找可合并的零股组合。
+        # 同一数量优先选登记在前的成员，重算同一目标时分配顺序不变。
+        combinations = {0: ()}
+        for i, (_, _, full_qty, round_qty) in enumerate(candidates):
+            remainder = full_qty - round_qty
+            if not remainder:
+                continue
+            for previous, members in tuple(combinations.items()):
+                combined = previous + remainder
+                if base + combined > account_sellable:
+                    continue
+                choice = (*members, i)
+                if combined not in combinations or choice < combinations[combined]:
+                    combinations[combined] = choice
+        extra = max(qty for qty in combinations if qty % lot == 0 or base + qty == account_sellable)
+        with_remainder = set(combinations[extra])
+        selected = []
+        for i, (name, current, full_qty, round_qty) in enumerate(candidates):
+            qty = full_qty if i in with_remainder else round_qty
+            if not qty:
+                skipped.append((name, "odd_lot_blocked"))
+                continue
+            selected.append((name, current, qty))
+        total = sum(qty for _, _, qty in selected)
+        if not total:
+            return {}, skipped
+        if total > account_sellable or (total % lot and total != account_sellable):
+            return {}, [*skipped, (symbol, "insufficient_sellable")]
+        reserve = self.cash_reserve(2, price, total, symbol, member=False)
+        if reserve and (snapshot["available"] is None or reserve > snapshot["available"]):
+            return {}, [*skipped, (symbol, "insufficient_cash")]
+        for name, current, qty in selected:
+            adjusted[name] = current - qty
+        return adjusted, skipped
+
+    def prepare(self, decision, symbol, day, price, targets, observe, *, dispatch=None, raw_targets=None):
         """首期整户串行，每次须先核对前一笔。返回新命令，重放旧决策绝不触发再次提交。"""
         natural(price, 1)
         natural(day, 1)
         if not decision or not symbol or not targets:
             raise ValueError("缺少决策标识、证券或目标")
-        request = encode([symbol, day, price, targets])
+        request = encode([symbol, day, price, targets if raw_targets is None else raw_targets])
         with self.transaction():
             prior = self.db.execute(
                 "SELECT request FROM plans WHERE decision=?", (decision,)
@@ -394,8 +577,7 @@ class Allocation:
                     raise ValueError("成员可卖持仓不足")
                 if qty % 100 and (side == 1 or qty != position["sellable_quantity"]):
                     raise ValueError("委托数量不符合申报单位")
-                fee = self.fee(price * (qty if side == 1 else 1), symbol, side)
-                if AccountLedger.reserve(side, price, qty, fee) > book.cash:
+                if self.cash_reserve(side, price, qty, symbol) > book.cash:
                     raise ValueError("成员资金不足")
                 parts.append([name, qty])
             if not parts:
@@ -405,8 +587,7 @@ class Allocation:
                 sellable = snapshot["sellable"][symbol]
                 if total > sellable or total % 100 and total != sellable:
                     raise ValueError("账户可卖量或零股申报不符")
-            fee = self.fee(price * (total if side == 1 else 1), symbol, side)
-            reserve = AccountLedger.reserve(side, price, total, fee)
+            reserve = self.cash_reserve(side, price, total, symbol, member=False)
             if reserve and (snapshot["available"] is None or reserve > snapshot["available"]):
                 raise ValueError("账户可用资金不足")
             command = str(uuid4())
@@ -440,13 +621,18 @@ class Allocation:
     def accepted(self, command, day, order, cursor):
         with self.transaction():
             row = self.db.execute("SELECT * FROM plans WHERE command=?", (command,)).fetchone()
-            if (not row or row["closed"] or row["day"] != day or row["symbol"] != order.instrument.stock_code
+            if (not row or row["day"] != day or row["symbol"] != order.instrument.stock_code
                     or row["side"] != order.side or not order.broker_order_id or order.created_at_ms <= 0
                     or order.ordered_quantity != sum(q for _, q in json.loads(row["original"]))):
                 raise ValueError("委托受理信息与计划不符")
             prior = self.db.execute("SELECT broker,accepted FROM dispatch WHERE command=?", (command,)).fetchone()
-            if prior and prior["broker"] and tuple(prior) != (order.broker_order_id, order.created_at_ms):
-                raise ValueError("委托受理身份变化")
+            if prior and prior["broker"]:
+                if tuple(prior) != (order.broker_order_id, order.created_at_ms):
+                    raise ValueError("委托受理身份变化")
+                self.db.execute("UPDATE account SET cursor=?", (cursor,))
+                return
+            if row["closed"]:
+                raise ValueError("委托受理信息与计划不符")
             self.db.execute("UPDATE dispatch SET broker=?,accepted=? WHERE command=?",
                             (order.broker_order_id, order.created_at_ms, command))
             self.db.execute("UPDATE account SET cursor=?", (cursor,))

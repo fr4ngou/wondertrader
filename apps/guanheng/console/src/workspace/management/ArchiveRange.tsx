@@ -7,7 +7,7 @@ const states = {
   cancelled: '已停止', completed: '已完成', partial: '部分待补', failed: '执行失败',
 }
 type Job = {
-  id: string; state?: keyof typeof states; start: number; end: number; symbol_count: number
+  id: string; state?: keyof typeof states; stop_requested?: boolean; start: number; end: number; symbol_count: number
   total: number; checked: number; failed: number; failures: string[]; error_counts?: Record<string, number>; reason?: string
 }
 
@@ -20,6 +20,7 @@ export function ArchiveRange({ act, disabled }: { act: Action; disabled: boolean
   })
   const job = query.data
   const busy = job?.state && ['queued', 'running', 'paused'].includes(job.state)
+  const stateLabel = job?.state ? (busy && job.stop_requested ? '已提交停止请求，等待当前查询返回' : states[job.state]) : ''
   return <section className="surface-card">
     <h2>区间补数</h2>
     <p className="mgmt-note">按上海交易日同步不复权 K 线，含起止日。盘后每日归档优先，工作日 09:00 暂停。</p>
@@ -27,15 +28,24 @@ export function ArchiveRange({ act, disabled }: { act: Action; disabled: boolean
       event.preventDefault()
       const data = new FormData(event.currentTarget)
       const date = (key: string) => Number(String(data.get(key)).replaceAll('-', ''))
+      const start = date('start')
+      const end = date('end')
       const symbols = all ? [] : String(data.get('symbols')).trim().toUpperCase().split(/[,，\s]+/).filter(Boolean)
       const periods = data.getAll('period')
       const overwrite = data.has('overwrite')
+      if (!periods.length || start > end || (!all && !symbols.length)) {
+        act(async () => {
+          if (!periods.length) throw new Error('请至少选择一个周期')
+          if (start > end) throw new Error('开始交易日不能晚于结束交易日')
+          throw new Error('请输入沪深股票或 ETF 代码，例如 510300.SH')
+        })
+        return
+      }
       if ((overwrite || all) && !window.confirm(
-        `确认同步 ${date('start')} 至 ${date('end')}，${all ? '最近采集清单全部证券' : symbols.join('、')}？` +
+        `确认同步 ${start} 至 ${end}，${all ? '最近采集清单全部证券' : symbols.join('、')}？` +
         (overwrite ? '将替换所选周期中来源完整的当日记录。' : '仅补缺失记录。'))) return
       act(async () => {
-        if (!periods.length) throw new Error('请至少选择一个周期')
-        await change('collection/range', { start: date('start'), end: date('end'), symbols, periods, overwrite, latest_manifest: all })
+        await change('collection/range', { start, end, symbols, periods, overwrite, latest_manifest: all })
         await query.refetch()
         return '区间补数已登记。'
       })
@@ -53,14 +63,15 @@ export function ArchiveRange({ act, disabled }: { act: Action; disabled: boolean
       </div>
       <div className="mgmt-actions">
         <button disabled={disabled || !!busy || !query.isSuccess}>开始补数</button>
-        {busy && job && <button type="button" disabled={disabled} onClick={() => act(async () => {
+        {busy && job && <button type="button" disabled={disabled || !!job.stop_requested} onClick={() => act(async () => {
           await change('collection/range/stop', { id: job.id })
+          await query.refetch()
           return '已申请停止区间补数，保留已写入的数据。'
         })}>停止区间任务</button>}
       </div>
     </form>
     {query.isError ? <p role="alert">暂时无法读取区间任务。</p> : job?.state && <>
-      <p>{job.start} – {job.end} · {job.symbol_count} 只 · {states[job.state]} · 已检查 {job.checked} / {job.total} 项 · 待补 {job.failed} 项</p>
+      <p>{job.start} – {job.end} · {job.symbol_count} 只 · {stateLabel} · 已检查 {job.checked} / {job.total} 项 · 待补 {job.failed} 项</p>
       {job.reason && <p role="alert">{job.reason}</p>}
       {Object.entries(job.error_counts ?? {}).map(([code, count]) =>
         <p key={code}>{code === 'source_incomplete' ? '来源数据不完整' : code} · {count} 项</p>)}

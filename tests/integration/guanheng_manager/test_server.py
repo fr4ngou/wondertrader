@@ -83,6 +83,39 @@ def test_one_file(tmp_path):
     assert store.current()[0] == version + 1
 
 
+def test_strategy_generation_advances_until_loaded_web_settings_change(tmp_path, monkeypatch):
+    from guanheng_manager.server import application, control
+    from guanheng_manager.service import Manager
+    from fastapi import HTTPException
+    from guanheng_app import app as web
+
+    adapter_imports()
+    store = Store(tmp_path)
+    version = initialize_settings(store)
+    manager = Manager(store, private_root(tmp_path, True), mock=True, server_version=version)
+    for key in manager.web_env(version):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(web, 'create_app', lambda **kwargs: kwargs)
+    monkeypatch.setattr(manager.preflight, 'submit', lambda payload: payload['config_version'])
+    callbacks = application(manager)
+    active_version, preflight = callbacks['strategy_config_version'], callbacks['strategy_preflight']
+    assert active_version() == version
+    saved = control(manager, 'PUT', '/api/config', {'config': {'theme': 'dark'}, 'version': version})
+    assert saved == {'version': version + 1, 'web_restart_required': False}
+    assert active_version() == preflight({'config_version': version + 1}, monotonic() + 3) == version + 1
+    with pytest.raises(HTTPException, match='重新预览'):
+        preflight({'config_version': version}, monotonic() + 3)
+
+    saved = control(manager, 'PUT', '/api/config', {
+        'config': {'backtest_archive_root': str(tmp_path / 'other')}, 'version': version + 1})
+    assert saved == {'version': version + 2, 'web_restart_required': True}
+    assert control(manager, 'GET', '/api/config', {})['web_restart_required'] is True
+    assert active_version() is None
+    with pytest.raises(HTTPException, match='重启 Guanheng Server'):
+        preflight({'config_version': version + 2}, monotonic() + 3)
+    assert application(manager)['strategy_config_version']() == version + 2
+
+
 def test_server_restart_and_services(tmp_path):
     adapter_imports()
     store, private = Store(tmp_path), private_root(tmp_path, True)

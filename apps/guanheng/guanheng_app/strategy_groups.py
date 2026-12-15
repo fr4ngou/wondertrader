@@ -1,5 +1,7 @@
 """Managed WT portfolios. Each native group owns an independent controller and run history."""
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import sqlite3
 from time import monotonic, time
 from uuid import uuid4
 import re
@@ -16,6 +18,31 @@ from .strategy_manifest import RunOptions
 
 CHINA = timezone(timedelta(hours=8))
 CLOCK = r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$'
+OBSERVATION_GRACE_SECONDS = 60
+
+
+def has_portfolio_allocation(root, uid):
+    if root is None:
+        return False
+    prefix = uid + '/'
+    try:
+        try:
+            accounts = list((root.parent / 'allocation').iterdir())
+        except FileNotFoundError:
+            return False
+        for account in accounts:
+            if not re.fullmatch('[0-9a-f]{64}', account.name):
+                continue
+            path = account / 'ledger.sqlite'
+            if not path.exists():
+                continue
+            with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.5)) as db:
+                if db.execute('SELECT 1 FROM members WHERE substr(id, 1, ?) = ? LIMIT 1',
+                              (len(prefix), prefix)).fetchone() is not None:
+                    return True
+    except (sqlite3.Error, OSError):
+        raise problem(409, 'allocation_unverified', '无法核实组合分账，请先检查本地仿真账本') from None
+    return False
 
 
 class Member(RunOptions):
@@ -130,6 +157,9 @@ class Groups:
                 if spec is None:
                     if not old:
                         raise problem(404, 'unknown_group', '此组合不存在')
+                    # The UID is also the ledger namespace. A new definition cannot recover these books.
+                    if has_portfolio_allocation(control.runs_root, old['uid']):
+                        raise problem(409, 'allocation_exists', '此组合仍有分账成员，请保留组合以恢复原账本')
                     if current['state'] == 'stopped':
                         control.monitor.remove_owned(monotonic()+3, current['run_id'])
                     del rows[group]
@@ -198,9 +228,11 @@ class Groups:
                        config=summary['configuration_version'], retried=False)
         self.event(body.group_id, row['revision'], arm=arm, alert=None)
 
-    def tick(self, now=None):
+    def tick(self, now=None, *, stopping=None):
         now = now or datetime.now(CHINA)
         for group, row in self.rows().items():
+            if stopping is not None and stopping.is_set():
+                return
             if not row.get('arm'):
                 continue
             try:
@@ -211,24 +243,33 @@ class Groups:
     def check(self, group, row, now):
         control = self.select(group)
         arm, spec, rev = row['arm'], row['definition'], row['revision']
-        current = control.current_run(monotonic()+3)
-        state = current['state']
-        if arm.get('stop_pending'):
-            if current.get('run_id') != arm['run']:
-                raise ValueError('Stop target changed')
-            if state == 'stopped':
-                self.event(group, rev, expected=row, arm=dict(arm, stop_pending=None, seen=False, parked=True))
-            elif time()-arm['stop_pending'] >= 60:
-                raise ValueError('Stop not confirmed')
-            return
-        if state in ('starting', 'stopping', 'awaiting_report') and time()-arm['created'] < 60:
-            return
-        if current.get('run_id') != arm['run'] or state not in ('running', 'stopped') or control.version() != arm['config']:
-            raise ValueError('Unverified run')
         stamp = now.strftime('%Y%m%d %H:%M')
         due = spec['weekdays'][int(now.strftime('%w'))] == '1' and row.get('last') != stamp
+        current = control.current_run(monotonic()+3)
+        state = current['state']
+        if current.get('target_conflict') or current.get('run_id') not in (None, arm['run']):
+            raise ValueError('Run target changed')
+        if arm.get('stop_pending'):
+            if state == 'stopped' and current['run_id'] == arm['run']:
+                self.event(group, rev, expected=row, arm=dict(arm, stop_pending=None, seen=False, parked=True))
+            elif state == 'unregistered' or time()-arm['stop_pending'] >= OBSERVATION_GRACE_SECONDS:
+                raise ValueError('Stop not confirmed')
+            return
+        delayed_stop = arm.get('delayed_stop')
+        scheduled_stop = stamp if due and stamp[-5:] == spec['stop'] else delayed_stop
+        uncertain_since = arm.get('uncertain_since')
+        if uncertain_since is not None and time()-uncertain_since >= OBSERVATION_GRACE_SECONDS:
+            raise ValueError('Run observation did not recover')
+        if state in ('unknown', 'starting', 'stopping', 'awaiting_report'):
+            if uncertain_since is None or scheduled_stop != delayed_stop:
+                self.event(group, rev, expected=row, arm=dict(arm, uncertain_since=uncertain_since or time(),
+                                                             delayed_stop=scheduled_stop))
+            return
+        if current.get('run_id') != arm['run'] or state not in ('running', 'stopped'):
+            raise ValueError('Unverified run')
+        arm = {key: value for key, value in arm.items() if key not in ('uncertain_since', 'delayed_stop')}
         action = None
-        if due and stamp[-5:] == spec['stop']:
+        if scheduled_stop:
             action = 'stop'
         elif due and stamp[-5:] == spec['start']:
             action = 'start'
@@ -237,21 +278,25 @@ class Groups:
             if arm.get('parked'):
                 raise ValueError('Unexpected running process')
             if action != 'stop':
-                if not arm['seen']:
+                if not arm['seen'] or arm != row['arm']:
                     self.event(group, rev, expected=row, arm=dict(arm, seen=True))
                 return
             op = OperationRequest(action='stop', operation_id=uuid4(), run_id=arm['run'], group_id=group)
         else:
             if action == 'stop':
-                self.event(group, rev, expected=row, arm=dict(arm, seen=False, parked=True), last=stamp)
+                self.event(group, rev, expected=row, arm=dict(arm, seen=False, parked=True), last=scheduled_stop)
                 return
             if action != 'start':
                 if not arm['seen']:
+                    if arm != row['arm']:
+                        self.event(group, rev, expected=row, arm=arm)
                     return
                 if not spec['guard'] or arm['retried']:
                     self.event(group, rev, expected=row, alert='策略进程意外退出，请核对日志', arm=None)
                     return
                 retry = True
+            if control.version() != arm['config']:
+                raise ValueError('Deployment configuration has changed')
             preview = PreviewRequest(group_id=group, strategy=spec['strategy'], version=row['strategy_version'],
                                      tab_id=uuid4(), **arm['settings'])
             result = control.preview(preview, 'scheduler')
@@ -267,7 +312,7 @@ class Groups:
             self.gate.require_open()
             control.submit(op, 'scheduler', automatic=True)
             if op.action == 'stop':
-                self.event(group, rev, last=stamp, arm=dict(arm, seen=False, stop_pending=time()))
+                self.event(group, rev, last=scheduled_stop, arm=dict(arm, seen=False, stop_pending=time()))
             else:
                 updated = self.rows()[group]['arm']
                 self.event(group, rev, last=stamp, arm=dict(updated, retried=retry))

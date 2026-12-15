@@ -1,4 +1,5 @@
 """HTTP assembly for native strategy operations, backtest tasks and exit admission."""
+from asyncio import to_thread
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ from .backtest_jobs import BacktestJobs, BacktestRequest, BacktestState, discove
 from .backtest_shelf import router as shelf_router
 from .job_publication import now
 from .run_admission import Admission, problem
-from .strategy_control import OperationRequest, PreviewRequest, StrategyControl
+from .strategy_control import OperationRequest, PreviewRequest, StrategyControl, WEB_RESTART_REQUIRED
 from .strategy_groups import Definition, Groups
 from .ui_origin import require_ui_origin
 
@@ -50,16 +51,23 @@ def router(settings, monitor, *, preflight=None, internal_authorize=None, contro
     def automation(stopping):
         while not stopping.wait(3):
             try:
-                groups.tick()
+                groups.tick(stopping=stopping)
             except (OSError, ValueError, HTTPException):
                 continue
 
     def recover(stopping):
         while not stopping.is_set():
             try:
-                jobs.tasks(jobs.keys())
+                keys = jobs.keys()
             except (OSError, ValueError, HTTPException):
-                pass
+                keys = ()
+            for key in keys:
+                if stopping.is_set():
+                    return
+                try:
+                    jobs.status(key)
+                except (OSError, ValueError, HTTPException, TypeError):
+                    continue
             stopping.wait(2)
 
     @asynccontextmanager
@@ -69,11 +77,14 @@ def router(settings, monitor, *, preflight=None, internal_authorize=None, contro
         stopping = Event()
         thread = Thread(target=recover, args=(stopping,), daemon=True, name='guanheng-backtest-recovery')
         thread.start()
-        Thread(target=automation, args=(stopping,), daemon=True, name='guanheng-groups').start()
+        scheduler = Thread(target=automation, args=(stopping,), daemon=True, name='guanheng-groups')
+        scheduler.start()
         try:
             yield
         finally:
             stopping.set()
+            await to_thread(scheduler.join)
+            await to_thread(thread.join)
 
     routes = APIRouter(lifespan=lifecycle)
     ui = APIRouter(prefix='/v1/ui')
@@ -158,9 +169,11 @@ def router(settings, monitor, *, preflight=None, internal_authorize=None, contro
             open_for_start = True
         except HTTPException:
             open_for_start = False
+        version = selected.version()
         return dict(enabled=enabled, group_id=group, strategies=choices('online'),
                     start_enabled=enabled and preflight is not None and strategy.runs_root is not None
-                    and strategy.version() is not None and open_for_start,
+                    and version is not None and open_for_start,
+                    start_blocker=WEB_RESTART_REQUIRED if selected.restart_required(version) else None,
                     stop_enabled=enabled, current_run=current)
 
     @ui.post('/strategy-control/preview')

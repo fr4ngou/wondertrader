@@ -2,16 +2,16 @@
 
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING
 import json
 from hashlib import sha256
 from threading import RLock
 from time import monotonic, time
 from uuid import uuid4
 
-from account_ledger import AccountLedger, continuous, cumulative_fee
+from account_ledger import continuous, cumulative_fee, sell_fee_reserve
 from account_allocation import Allocation, encode, mills
-from runtime_paths import allocation_file
+from runtime_paths import allocation_file, ledger_identity
 from proxy.paper_config import settings, is_etf
 
 
@@ -45,7 +45,23 @@ def open_book(path, client, expected, generation):
     def fees(gross, symbol, side):
         return cumulative_fee(gross, rules, taxable=side == 2 and not is_etf(symbol))
 
-    return Allocation(path, expected, fees, rules["t0_etfs"], threaded=True)
+    def reserve_sale(price, symbol, gross, *, member):
+        taxable = not is_etf(symbol)
+        if not member:
+            return sell_fee_reserve(price, gross, fees(gross, symbol, 2), rules, taxable=taxable)
+        # 成员的首笔成交可能从合单的任意累计额开始。按分向上估算每项费用的增量。
+        minimum = int(Decimal(rules["minimum_fee"]) * 1000) if not gross else 0
+        commission = Decimal(rules["commission_bps"])
+        tax = Decimal(rules["sell_tax_bps"]) if taxable else Decimal(0)
+
+        def upper_fee(proceeds, rate):
+            return int((proceeds * rate / 100000).to_integral_value(rounding=ROUND_CEILING)) * 10
+
+        return max(0, *(max(minimum, upper_fee(proceeds, commission))
+                        + upper_fee(proceeds, tax) - proceeds for proceeds in range(price, price + 25)))
+
+    return Allocation(path, ledger_identity(expected), fees, rules["t0_etfs"], threaded=True,
+                      sell_reserve=reserve_sale)
 
 
 def snapshot(client, expected, generation, clock=time):
@@ -144,7 +160,12 @@ def snapshot(client, expected, generation, clock=time):
     )
 
 
-def _check_recovery(pending, seeds, new_members, plan):
+def _check_recovery(pending, seeds, new_members, plan, *, account, expected_epoch):
+    epoch = account["route_epoch"] if account else None
+    if type(epoch) is not int or epoch <= 0:
+        raise ValueError("无法核实未结委托的路由代次，请人工核对账本")
+    if epoch != expected_epoch:
+        raise ValueError("存在跨路由切换的未结委托，请人工核对账本")
     if any(name not in seeds for row in pending for name, _ in json.loads(row["original"])):
         raise ValueError("请使用含原委托成员的策略组恢复未结委托")
     if new_members or plan:
@@ -160,8 +181,10 @@ def preview(root, client, expected, generation, seeds, clock=time, *, inventory=
         result = allocation.preview(seeds, observation["available"])
         plan = allocation.inventory(observation, seeds, inventory) if inventory else {}
         pending = allocation.pending()
+        account = allocation.account()
         if pending:
-            _check_recovery(pending, seeds, result["new"], plan)
+            _check_recovery(pending, seeds, result["new"], plan,
+                            account=account, expected_epoch=expected["route_epoch"])
         elif "baseline" not in plan:
             allocation.reconcile(observation)
         elif inventory.get("quantities"):
@@ -216,20 +239,51 @@ class PaperChannel:
             if baseline != plan.get("baseline"):
                 raise ValueError("建账条件已变化，请重新预览")
             pending = self.group.pending()
+            account = self.group.account()
+            epoch = self.expected.get("route_epoch")
             if pending:
-                _check_recovery(pending, seeds, self.group.preview(seeds, obs["available"])["new"], plan)
+                _check_recovery(
+                    pending,
+                    seeds,
+                    self.group.preview(seeds, obs["available"])["new"],
+                    plan,
+                    account=account,
+                    expected_epoch=epoch,
+                )
                 # 已有账本不能经过首次建账的无冻结校验。只启动恢复，未核对前禁写。
                 self.state()
                 return
-            cursor = self.replay(bootstrap=bool(plan))
+            opening = account is None
+            epoch_changed = bool(account and account["route_epoch"] != epoch)
+            if opening and (obs["working"] or obs["frozen"]):
+                raise ValueError("存在未结委托或冻结")
+            if epoch_changed:
+                self.group.reconcile(obs)
+            cursor = self.replay(bootstrap=opening or epoch_changed)
             stamp = int(self.clock() * 1000)
             marks = opening_marks(sdk, plan, obs["day"], stamp) if plan else {}
+            baseline_state = (
+                obs["day"], obs["available"], obs["frozen"], obs["working"],
+                obs["positions"], obs["sellable"], obs["orders"], obs["fills"],
+            )
+
+            def verified_observe():
+                after = self.observe()
+                if (opening or epoch_changed) and (
+                    after["day"], after["available"], after["frozen"], after["working"],
+                    after["positions"], after["sellable"], after["orders"], after["fills"],
+                ) != baseline_state:
+                    raise ValueError("建账或切换路由核对期间账户发生变化，请重新启动")
+                return after
+
             self.group.start(
                 seeds,
-                self.observe,
+                verified_observe,
                 inventory=inventory,
                 baseline=baseline,
                 cursor=cursor,
+                reset_cursor=opening or epoch_changed,
+                route_epoch=epoch,
                 stamp=stamp,
                 marks=marks,
             )
@@ -249,7 +303,7 @@ class PaperChannel:
         from qmt.proxy.v1 import reports_pb2 as reports
 
         account = self.group.account()
-        cursor = account["cursor"] if account else None
+        cursor = account["cursor"] if account and not bootstrap else None
         start = dict(after_cursor=cursor) if cursor else dict(initial=1)
         stream = self.sdk.reports.WatchTradeReports(
             reports.WatchTradeReportsRequest(
@@ -264,8 +318,8 @@ class PaperChannel:
                     return cursor
                 event = frame.event
                 if bootstrap:
-                    # 首次建账前的回报已体现在完整账户基线中，不产生策略成交。
-                    if account or not event.cursor or not event.WhichOneof("report"):
+                    # 首次建账或已通过完整基线对账的跨路由恢复，刷新当前事件流游标。
+                    if not event.cursor or not event.WhichOneof("report"):
                         raise ValueError("无法确认期初回报游标")
                     cursor = event.cursor
                     continue
@@ -400,6 +454,14 @@ class PaperChannel:
                     print("分账通道暂停", type(exc).__name__, flush=True)
             return self.ready
 
+    def flush_pending(self):
+        """闭合 K 线触发决策且仍有未结委托时，绕过轮询节流强制追平一次回报。"""
+        with self.lock:
+            if self.group.pending():
+                self.next_poll = 0
+                return self.state()
+            return self.ready
+
     def drain(self):
         with self.lock:
             try:
@@ -408,26 +470,64 @@ class PaperChannel:
             except Exception:
                 return False
 
-    def submit(self, decision, symbol, day, price, targets):
+    def submit(
+        self,
+        decision,
+        symbol,
+        day,
+        price,
+        targets,
+        *,
+        lot=100,
+        extra_reserve=0,
+        partial_buy=True,
+        on_skip=None,
+    ):
         from qmt.proxy.v1 import orders_pb2 as orders
 
         with self.lock:
             if self.ready != day or not self.launch.enabled or self.group.pending():
-                return
+                return None
             # 心跳的上一次读数可能早于订单或回报变化。每笔都刷新证据。
             observation = self.poll()
             if self.ready != day or observation is None:
-                return
+                return None
             now = datetime.fromtimestamp(self.proxy_ms / 1000, timezone(timedelta(hours=8)))
             if not continuous(now) or int(now.strftime("%Y%m%d")) != day:
-                return
+                return None
+            request = encode([symbol, day, price, targets])
+            prior = self.group.db.execute(
+                "SELECT request FROM plans WHERE decision=?", (decision,)
+            ).fetchone()
+            if prior:
+                if request != prior["request"]:
+                    raise ValueError("同一决策内容冲突")
+                return True
+            adjusted, skipped = self.group.executable_targets(
+                symbol,
+                day,
+                price,
+                targets,
+                observation,
+                lot=lot,
+                extra_reserve=extra_reserve,
+                partial_buy=partial_buy,
+            )
+            for target_name, reason in skipped:
+                if on_skip is not None:
+                    on_skip(f"{target_name} {reason}")
+                else:
+                    print("分账标的跳过", symbol, target_name, reason, flush=True)
+            if not adjusted:
+                return False
             expires = self.proxy_ms + 5000
             order = self.group.prepare(
-                decision, symbol, day, price, targets, lambda: observation,
+                decision, symbol, day, price, adjusted, lambda: observation,
                 dispatch=(self.sdk.identity, expires),
+                raw_targets=targets,
             )
             if order is None:
-                return
+                return False
             command = order["command_id"]
             key = self._key(command)
             request = orders.PlaceLimitOrderRequest(
@@ -468,6 +568,7 @@ class PaperChannel:
                 self._pause("pending_order")
                 raise ValueError("命令结果待核对，禁止补发")
             self.next_poll = 0
+            return True
 
 
 class DualBatch:
@@ -493,6 +594,8 @@ class DualBatch:
             if len(self.signals) != len(self.names):
                 return
             signals, self.signals = self.signals, {}
+            if self.channel.group.pending():
+                self.channel.flush_pending()
             if not self.heartbeat.allow_write() or self.channel.group.pending():
                 return
             labels = {v[4] for v in signals.values() if v[4] is not None}
@@ -516,8 +619,7 @@ class DualBatch:
                     side, qty = 2, current["sellable_quantity"]
                 else:
                     continue
-                fee = group.fee(price * (qty if side == 1 else 1), self.symbol, side)
-                if AccountLedger.reserve(side, price, qty, fee) > book.cash:
+                if group.cash_reserve(side, price, qty, self.symbol) > book.cash:
                     self._skip(f"{member} 资金不足")
                     continue
                 directions.add(side)
@@ -529,4 +631,6 @@ class DualBatch:
                 self.channel.submit(
                     encode([self.names, day, next(iter(labels), bar), self.symbol]),
                     self.symbol, day, price, targets,
+                    partial_buy=False,
+                    on_skip=self._skip,
                 )

@@ -332,6 +332,7 @@ class QmtAccount:
             scope, route, day = self._route(deadline)
             required = []
             warming = []
+            checked_expired = set()
             with self.lock:
                 if self.scope != scope:
                     raise RouteChanged
@@ -344,6 +345,7 @@ class QmtAccount:
                         continue
                     if age >= 10:
                         self.batches.pop(kind, None)
+                        checked_expired.add(kind)
                     future = self._schedule(scope, route, query, deadline)
                     if age >= 10 and future:
                         required.append(future)
@@ -353,7 +355,28 @@ class QmtAccount:
                 wait(warming, timeout=max(0, min(REFRESH_WAIT_SECONDS, deadline - monotonic() - .12)))
             if required:
                 wait(required, timeout=max(0, deadline - monotonic() - .12))
-            if required or warming:
+            waited = bool(required or warming)
+            # 慢分项返回前，其他分项可能刚跨过有效期。用本轮剩余预算等其刷新。
+            while monotonic() < deadline - .12:
+                overdue = []
+                with self.lock:
+                    if self.scope != scope:
+                        raise RouteChanged
+                    now = monotonic()
+                    for query in QUERIES:
+                        kind = query[0]
+                        batch = self.batches.get(kind)
+                        if kind in checked_expired or (batch and now - batch['received'] < 10):
+                            continue
+                        checked_expired.add(kind)
+                        future = self._schedule(scope, route, query, deadline)
+                        if future:
+                            overdue.append(future)
+                if not overdue:
+                    break
+                wait(overdue, timeout=max(0, deadline - monotonic() - .12))
+                waited = True
+            if waited:
                 if self._route(deadline, scope)[0] != scope:
                     raise RouteChanged
             with self.lock:

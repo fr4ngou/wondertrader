@@ -5,14 +5,21 @@ const labels = { strategy_filters: '策略目标归零', code_filters: '证券�
 type Kind = keyof typeof labels
 type Filters = Record<Kind, string[]>
 type Snapshot = { options: Filters; selected: Filters; revision: string; editable: boolean }
+const readError = '暂无法核实过滤规则，请在观衡所在机器查看。'
+const writeError = '保存结果未知，请重新读取过滤器后核实。'
 
 async function request(group: string, body?: Filters & { revision: string }) {
   const response = await fetch('/v1/ui/strategy-control/filters?' + new URLSearchParams({ group_id: group }), {
     method: body ? 'PUT' : 'GET', cache: 'no-store', signal: AbortSignal.timeout(6000),
     headers: body ? { 'Content-Type': 'application/json' } : undefined, body: body ? JSON.stringify(body) : undefined,
-  })
-  const result = await response.json()
-  if (!response.ok) throw new Error(result.detail?.message || '暂无法核实过滤规则，请在观衡所在机器查看。')
+  }).catch(() => { throw new Error(body ? writeError : readError) })
+  const result = await response.json().catch(() => undefined)
+  const detail = result?.detail
+  if (!response.ok) throw new Error((typeof detail === 'string' ? detail : detail?.message) || (body ? writeError : readError))
+  if (body ? result?.saved !== true : !result || typeof result.revision !== 'string' || typeof result.editable !== 'boolean'
+    || Object.keys(labels).some(kind => !Array.isArray(result.selected?.[kind]) || !Array.isArray(result.options?.[kind]))) {
+    throw new Error(body ? writeError : readError)
+  }
   return result as Snapshot
 }
 
@@ -59,6 +66,7 @@ function Form({ group, data, refresh }: { group: string; data: Snapshot; refresh
 export default function WtFilters({ group }: { group: string }) {
   const [open, toggle] = useState(false)
   const [saved, mark] = useState(false)
+  const [reloadVersion, setReloadVersion] = useState(0)
   const snapshot = useQuery({
     queryKey: ['wt-filters', group], queryFn: () => request(group),
     enabled: open, retry: false, gcTime: 0, refetchOnWindowFocus: false,
@@ -68,10 +76,14 @@ export default function WtFilters({ group }: { group: string }) {
     {open && <>
       {snapshot.isFetching ? <p>正在核对规则…</p>
         : snapshot.isError ? <p role="status">{snapshot.error.message}</p>
-        : snapshot.data && <Form key={snapshot.data.revision} group={group} data={snapshot.data}
+        : snapshot.data && <Form key={`${snapshot.data.revision}:${reloadVersion}`} group={group} data={snapshot.data}
           refresh={() => { mark(true); void snapshot.refetch() }} />}
       {saved && !snapshot.isFetching && !snapshot.isError && <p role="status">规则已保存。下次以此恢复目录启动 CTA 时加载。</p>}
-      <button disabled={snapshot.isFetching} onClick={() => { mark(false); void snapshot.refetch() }}>重新读取过滤器</button>
+      <button disabled={snapshot.isFetching} onClick={() => {
+        mark(false)
+        setReloadVersion(version => version + 1)
+        void snapshot.refetch()
+      }}>重新读取过滤器</button>
     </>}
   </details>
 }

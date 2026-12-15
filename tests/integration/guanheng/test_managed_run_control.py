@@ -1,6 +1,7 @@
 """End-to-end state and recovery checks using only mock WatchDog and local fixture scripts."""
 from pathlib import Path
 from hashlib import sha256
+import os
 import sys
 from time import monotonic, sleep, time
 from uuid import uuid4
@@ -52,14 +53,14 @@ def workspace(tmp_path, script='pass'):
                            backtest_python=sys.executable)
 
 
-def browser(settings, tmp_path, monitor=None, preflight=None):
+def browser(settings, tmp_path, monitor=None, preflight=None, *, config_version=2):
     def authorize(request):
         if request.headers.get('authorization') != AUTH['authorization'] or 'origin' in request.headers:
             raise HTTPException(403, 'manager identity required')
 
     application = FastAPI()
     application.include_router(router(settings, monitor, preflight=preflight, internal_authorize=authorize,
-                                      runs_root=tmp_path/'runs', config_version=2))
+                                      runs_root=tmp_path/'runs', config_version=config_version))
     return TestClient(application, base_url='http://localhost', client=('127.0.0.1', 50123))
 
 
@@ -90,6 +91,38 @@ class WatchDog:
         assert group == GROUP and action == 'stop' and expected_run == self.snapshot['run_id']
         self.commands.append(('stop', expected_run))
         self.running = False
+
+
+def test_stale_preview_after_compatible_update_and_explicit_restart_required(tmp_path, monkeypatch):
+    from guanheng_app.strategy_control import WEB_RESTART_REQUIRED
+
+    monkeypatch.setenv('GUANHENG_CONFIG_VERSION', '2')
+    version = [2]
+    calls = []
+
+    def preflight(payload, _):
+        calls.append(payload['config_version'])
+        return dict(preflight_id='verified', expires_at=time()+30, execution_mode='read_only')
+
+    monitor = WatchDog()
+    with browser(workspace(tmp_path), tmp_path, monitor, preflight, config_version=lambda: version[0]) as client:
+        client.get(CONTROL)
+        body = dict(group_id=GROUP, tab_id=uuid4().hex, strategy='dual_thrust_etf', version='v1')
+        old = client.post(CONTROL+'/preview', json=body, headers=ORIGIN).json()
+        assert old['configuration_version'] == 2 and not old['blockers']
+        version[0] = 3
+        start = dict(action='start', group_id=GROUP, operation_id=uuid4().hex,
+                     preview_id=old['preview_id'], tab_id=body['tab_id'])
+        assert client.post(CONTROL, json=start, headers=ORIGIN).status_code == 409
+        fresh = client.post(CONTROL+'/preview', json=body, headers=ORIGIN).json()
+        assert fresh['configuration_version'] == 3 and not fresh['blockers']
+        version[0] = None
+        status = client.get(CONTROL).json()
+        assert not status['start_enabled'] and status['stop_enabled']
+        assert status['start_blocker'] == WEB_RESTART_REQUIRED
+        blocked = client.post(CONTROL+'/preview', json=body, headers=ORIGIN).json()
+        assert blocked['blockers'] == [WEB_RESTART_REQUIRED]
+        assert monitor.commands == [] and calls == [2, 3]
 
 
 def test_previews_bind_session_tab_and_fresh_manager_identity(tmp_path, monkeypatch):
@@ -278,6 +311,48 @@ with backtest_run('dual_thrust_etf') as path:
         for _ in range(2):
             released = reopened.delete('/internal/drain/'+drain.hex, headers=AUTH).json()
             assert released['active_drain_id'] is None and released['backtest_tasks'] == []
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX backtest session')
+def test_cancel_after_native_engine_exits_with_a_live_child(tmp_path):
+    from guanheng_app.process_evidence import identity
+
+    settings = workspace(tmp_path, """
+from pathlib import Path
+import os
+import subprocess
+import sys
+
+marker = Path(os.environ['GUANHENG_BACKTEST_ARCHIVE_ROOT']) / 'child.txt'
+subprocess.Popen([sys.executable, '-c', '''
+import os, signal, sys, time
+from pathlib import Path
+os.setpgid(0, 0)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+marker = Path(sys.argv[1])
+pending = marker.with_suffix('.tmp')
+pending.write_text(f'{os.getpid()} {sys.argv[2]}')
+pending.rename(marker)
+time.sleep(25)
+''', str(marker), str(os.getpid())])
+""")
+    root = Path(settings.backtest_archive_root)
+    marker = root/'child.txt'
+    key = uuid4().hex
+    job = UI+'/backtest-jobs/'+key
+    with browser(settings, tmp_path) as client:
+        assert client.put(job, headers=ORIGIN, json=BODY).status_code == 200
+        limit = monotonic()+5
+        while not marker.exists() and monotonic() < limit:
+            sleep(.025)
+        child, parent = map(int, marker.read_text().split())
+        while identity(parent) is not None and monotonic() < limit:
+            sleep(.025)
+        assert identity(parent) is None
+        assert identity(child) is not None
+        assert client.post(UI+'/backtest-tasks/'+key+'/cancel', headers=ORIGIN).status_code == 200
+        eventually(client, job, {'cancelled'})
+        assert identity(child) is None
 
 
 def test_recovers_released_native_files_only_with_process_evidence(tmp_path):
@@ -537,6 +612,51 @@ def test_automation_rechecks_pin_and_never_repeats(tmp_path, monkeypatch):
         groups.tick(datetime(2026,12,15,9,30))
         assert groups.rows()[GROUP]['alert'] and not groups.rows()[GROUP]['arm']
         assert calls == ['start','stop']
+
+
+def test_scheduled_stop_waits_for_same_run_evidence_after_version_change(tmp_path, monkeypatch):
+    from datetime import datetime
+    from guanheng_app.strategy_groups import Definition
+
+    with browser(workspace(tmp_path), tmp_path, WatchDog(), config_version=3) as client:
+        base = client.app.state.strategy_control
+        groups = base.groups
+        groups.save(GROUP, '', Definition(strategy='dual_thrust_etf', name='etf', stop='15:30'))
+        run = uuid4().hex
+        rev = groups.rows()[GROUP]['revision']
+        groups.event(GROUP, rev, arm=dict(run=run, seen=True, config=2, created=time()))
+        current = dict(state='unknown', run_id=None, group_id=GROUP)
+        monkeypatch.setattr(base, 'current_run', lambda *_: current)
+        calls = []
+        monkeypatch.setattr(base, 'submit', lambda op, *_, **kwargs: calls.append((op.action, op.run_id.hex)))
+        groups.tick(datetime(2026,12,14,15,30))
+        assert not calls and groups.rows()[GROUP]['arm']['delayed_stop']
+        current.update(state='running', run_id=run)
+        groups.tick(datetime(2026,12,14,15,31))
+        assert calls == [('stop', run)]
+        current.update(state='stopped')
+        groups.tick(datetime(2026,12,14,15,31))
+        assert groups.rows()[GROUP]['arm']['parked']
+
+
+def test_group_delete_keeps_existing_allocation_namespace(tmp_path):
+    from contextlib import closing
+    import sqlite3
+    from guanheng_app.strategy_groups import Definition
+
+    with browser(workspace(tmp_path), tmp_path, WatchDog()) as client:
+        groups = client.app.state.strategy_control.groups
+        groups.save(GROUP, '', Definition(strategy='dual_thrust_etf', name='etf'))
+        row = groups.rows()[GROUP]
+        ledger = tmp_path/'allocation'/('e'*64)/'ledger.sqlite'
+        ledger.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(ledger)) as db, db:
+            db.execute('CREATE TABLE members (id TEXT PRIMARY KEY, book TEXT NOT NULL)')
+            db.execute('INSERT INTO members VALUES (?, ?)', (row['uid']+'/dual_thrust_etf', '{}'))
+        with pytest.raises(HTTPException) as blocked:
+            groups.save(GROUP, row['revision'])
+        assert blocked.value.detail['code'] == 'allocation_exists'
+        assert groups.rows()[GROUP] == row
 
 
 def test_exclusive_writer_and_stale_guard(tmp_path, monkeypatch):

@@ -228,6 +228,36 @@ def main():
             assert member.allocation.submit.call_args.args[-1] == {'test':11100}
             assert len(ctx.sent) == 1
             group.close()
+        # 零股持仓无法整户清零时，记录跳过并继续提交后续可执行标的；买单费用按整单费率+按笔预留计算。
+        from account_ledger import cumulative_fee
+        from proxy.paper_config import DEFAULTS
+        with sqlite3.connect(':memory:') as private:
+            member = strategy()
+            member.journal = Journal(private)
+            rule_fee = lambda gross, sym, side: cumulative_fee(gross, DEFAULTS)
+            group = Allocation(':memory:', {'id':'mock'}, rule_fee)
+            seeds = {'test':'410000'}
+            # 账户持有 510300.SH 150 股（成员仅接管 50 股零股，整户余 100 股不可清零股），目标模型在 510500.SH 建仓。
+            obs = dict(observe(), positions={'510300.SH':150}, sellable={'510300.SH':150})
+            scope = dict(instruments=instruments)
+            baseline = group.inventory(obs, seeds, scope)['baseline']
+            choice = dict(scope, baseline=baseline, quantities={'test':{'510300.SH':50}})
+            group.start(seeds, lambda: obs, inventory=choice, baseline=baseline,
+                        marks={'510300.SH':10000}, stamp=int(now.timestamp()*1000)-5000)
+            attempts = []
+            def fake_submit(decision, sym, d, px, tgt, **kw):
+                attempts.append((sym, tgt, kw.get('extra_reserve')))
+                adjusted, _ = group.executable_targets(sym, d, px, tgt, obs, extra_reserve=kw.get('extra_reserve', 0))
+                return bool(adjusted)
+            member.allocation = SimpleNamespace(group=group, state=lambda: day, lock=RLock(), submit=fake_submit)
+            member.member_id = 'test'
+            member.execution_enabled = True
+            tick(member)
+            assert not member.last_error, member.last_error
+            # 第一顺位 510300.SH(减 50 股零股) 被跳过后，继续提交了后续标的买单，且按笔预留了 fee_reserve
+            assert attempts[0][0] == '510300.SH' and attempts[0][1] == {'test': 0}
+            assert len(attempts) == 2 and attempts[1][0] != '510300.SH' and attempts[1][1]['test'] > 0
+            group.close()
         print('PASS 八 ETF 在线 CTA：只读、实算目标、未结冻结、券商成交、持仓和重启')
 
 if __name__ == '__main__':

@@ -96,8 +96,7 @@ test('总览汇总策略组、通道、行情归档、市场观察和回测并�
         watchlist: granted, backtest: granted } },
     '/v1/ui/operations/status': {
       ...operationsFixture, current_run: { group_id: 'main', state: 'running', observed_at: at, strategy_id: 'etf',
-        execution_mode: 'local_paper', report: { market: 'received', trade_channel: 'reduce_only',
-          trade_channel_reason: 'cash_mismatch' } },
+        execution_mode: 'local_paper', report: { market: 'received', trade_channel: { state: 'reduce_only', reason: 'cash_mismatch' } } },
       native_wt_monitor: { state: 'available', group_id: 'main', running: true, strategies: ['etf'], channels: ['paper'],
         portfolios: [{ id: 'main', name: '仿真组合', running: true }, { id: 'other', name: '其他组合', running: null }] },
       deployment: { services: { web: { state: 'ready' }, collection: { state: 'idle' } },

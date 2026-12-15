@@ -32,7 +32,7 @@ type StrategyGroup = {
 }
 
 /** 目录拥有可选身份；URL保留用户选择，未知深链接等待用户重新选择。 */
-export function useStrategySelection(entries: readonly ArchiveEntry[] = [], preferArchive = false) {
+export function useStrategySelection(entries: readonly ArchiveEntry[] = [], preferArchive = false, groupDefault?: string) {
   const [params, setParams] = useSearchParams()
   const { preferredStrategy, setPreferredStrategy } = useWorkspaceAccess()
   const published = useQuery({ queryKey: ['strategy-catalog'], queryFn: ({ signal }) => fetchStrategyCatalog(signal),
@@ -84,11 +84,14 @@ export function useStrategySelection(entries: readonly ArchiveEntry[] = [], pref
   const archivedStrategy = selectedEntry && archiveKey(selectedEntry)
   const firstGroup = (preferArchive ? [...groups.values()].find(group => group.versions.some(item => archived.has(strategyKey(item)))) : undefined)
     ?? groups.values().next().value
+  const candidate = groupDefault ? definitions.get(groupDefault) : undefined
+  const registeredDefault = published.isSuccess && candidate && !candidate.historyOnly ? candidate : undefined
+  const defaultFromGroup = !requested && !archivedStrategy && Boolean(registeredDefault)
   const selected = requested ? definitions.get(requested) ?? definitions.get(aliases.get(requested) ?? '')
     : archivedStrategy ? definitions.get(archivedStrategy)
-      : (preferredStrategy ? definitions.get(preferredStrategy) : undefined) ?? (firstGroup && defaultVersion(firstGroup))
+      : registeredDefault ?? (preferredStrategy ? definitions.get(preferredStrategy) : undefined) ?? (firstGroup && defaultVersion(firstGroup))
   const selectedKey = selected && strategyKey(selected)
-  useEffect(() => { if (selectedKey) setPreferredStrategy?.(selectedKey) }, [selectedKey, setPreferredStrategy])
+  useEffect(() => { if (selectedKey && !defaultFromGroup) setPreferredStrategy?.(selectedKey) }, [selectedKey, setPreferredStrategy, defaultFromGroup])
   function selectVersion(value: string) {
     const next = new URLSearchParams(params)
     next.set('strategy', value)

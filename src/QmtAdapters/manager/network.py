@@ -1,6 +1,7 @@
 """私有实例的监听配置。端点和服务端证书同时发布，原配对和客户端登记继续复用。"""
 import hashlib
 import json
+from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -43,7 +44,21 @@ def revision(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
 
 
-def save_settings(pair, listen, server, port, expected):
+def _client_endpoint(config, endpoint):
+    return dict(config, endpoint=endpoint)
+
+
+def client_config(pair):
+    """Publish the managed endpoint beside the immutable client configuration and subscription state."""
+    path = pair/'managed-client.json'
+    endpoint = settings(pair)
+    config = _client_endpoint(_load(pair/'client.json'), address(endpoint['server'], endpoint['port']))
+    if _load(path) != config:
+        _save(path, config, private=True)
+    return path
+
+
+def save_settings(pair, listen, server, port, expected, *, bundle_paths=()):
     """串行比较并写入下一次启动配置；失败时旧配置仍可用。"""
     verify_manifest(pair)
     _validate_hosts(listen, server, port)
@@ -62,8 +77,25 @@ def save_settings(pair, listen, server, port, expected):
             cert = certificate(cert.subject, cert.public_key(), ca.subject, ca_key,
                                ExtendedKeyUsageOID.SERVER_AUTH, ('localhost','127.0.0.1',server),
                                issuer_expires=ca.not_valid_after_utc)
-        _save(root/'network.json', dict(listen=listen, port=port, server=server,
-                                        pem=cert.public_bytes(PEM).decode('ascii')))
+        endpoint = address(server, port)
+        paired = pair/'managed-client.json'
+        updates = [(paired, _load(paired), _client_endpoint(_load(pair/'client.json'), endpoint))]
+        for path in bundle_paths:
+            old = _load(path)
+            if old:
+                updates.append((path, old, _client_endpoint(old, endpoint)))
+        with ExitStack() as rollback:
+            for path, old, updated in updates:
+                if old == updated:
+                    continue
+                _save(path, updated, private=True)
+                if old:
+                    rollback.callback(_save, path, old, private=True)
+                else:
+                    rollback.callback(path.unlink, missing_ok=True)
+            _save(root/'network.json', dict(listen=listen, port=port, server=server,
+                                            pem=cert.public_bytes(PEM).decode('ascii')))
+            rollback.pop_all()
 
 
 def effective_network(pair, cfg):

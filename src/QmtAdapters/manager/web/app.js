@@ -8,7 +8,7 @@
     snippetTarget: 'wt_online',
     snippetClientId: '',
     snippetsCache: null,
-    tabDirty: false,
+    tabDraft: new Map(),
     pollTimer: null,
     connected: false,
     exited: false,
@@ -19,7 +19,7 @@
   };
 
   function isEditingTab() {
-    if (state.tabDirty) return true;
+    if (state.tabDraft.size) return true;
     const active = document.activeElement;
     const container = el('tab-content');
     if (!active || !container || !container.contains(active)) return false;
@@ -27,6 +27,10 @@
   }
 
   function el(id) { return document.getElementById(id); }
+
+  function chinaTime(ms) {
+    return new Date(ms).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + '（北京时间）';
+  }
 
   function esc(val) {
     return String(val == null ? '' : val)
@@ -56,14 +60,13 @@
     state.revision++;
     state.disconnects++;
     state.refreshing = 0;
-    state.tabDirty = false;
     state.snippetsCache = null;
     closeModal();
     el('hero-menu-dropdown').classList.add('hidden');
     el('guardian-pill').className = 'pill pill-warn';
     el('guardian-pill').textContent = '实例状态未知';
     el('state-root-label').textContent = '上次成功刷新：' +
-      (state.lastRefresh ? new Date(state.lastRefresh).toLocaleString() : '尚未连接');
+      (state.lastRefresh ? chinaTime(state.lastRefresh) : '尚未连接');
     el('connection-title').textContent = state.exited ? '管理器已退出' : '无法核实 Proxy 状态';
     el('connection-detail').textContent = detail;
     el('btn-reconnect').disabled = state.exited;
@@ -89,7 +92,7 @@
       const message = opts.method === 'POST'
         ? '未收到管理器的确认，操作结果未知。请重新连接并核对状态，勿重复提交。'
         : '管理服务没有响应，正在自动重试。';
-      if (!bootstrap && !state.exited && disconnects === state.disconnects) setConnected(false, message);
+      if (opts.method === 'POST' && !bootstrap && !state.exited && disconnects === state.disconnects) setConnected(false, message);
       throw new Error(message);
     }
     if (!resp.ok) {
@@ -119,11 +122,13 @@
   }
 
   function currentInstance() {
-    if (!state.bootstrap || !state.bootstrap.instances.length) return null;
+    if (!state.bootstrap) return null;
     const found = state.bootstrap.instances.find((i) => i.instance_id === state.selectedId);
     if (found) return found;
-    state.selectedId = state.bootstrap.instances[0].instance_id;
-    return state.bootstrap.instances[0];
+    const first = state.bootstrap.instances[0];
+    state.selectedId = first?.instance_id || null;
+    state.tabDraft = new Map();
+    return first || null;
   }
 
   function statePillInfo(inst) {
@@ -166,9 +171,10 @@
         </div>
       `;
       btn.addEventListener('click', () => {
+        if (state.selectedId === inst.instance_id) return;
         state.selectedId = inst.instance_id;
         state.snippetsCache = null;
-        state.tabDirty = false;
+        state.tabDraft = new Map();
         render();
       });
       list.appendChild(btn);
@@ -252,7 +258,7 @@
           <td class="mono">${esc(cid)}</td>
           <td>${esc(info.streams || 0)}</td>
           <td class="mono">${esc(info.last_rpc || '—')}</td>
-          <td class="mono">${esc(info.last_seen_ms ? new Date(info.last_seen_ms).toLocaleString() : '—')}</td>
+          <td class="mono">${esc(info.last_seen_ms ? chinaTime(info.last_seen_ms) : '—')}</td>
         </tr>`).join('')
       : '<tr><td colspan="4" style="color:var(--text-faint)">本次运行暂无活跃 RPC 或流连接记录</td></tr>';
 
@@ -262,7 +268,7 @@
     const guardianHtml = guardianEvents.length
       ? guardianEvents.map((ev) => `
         <div class="mono" style="padding:4px 0;border-bottom:1px solid var(--border)">
-          [${esc(new Date(ev.at_ms).toLocaleTimeString())}] ${esc(ev.event)} — ${esc(ev.detail)}
+          [${esc(chinaTime(ev.at_ms))}] ${esc(ev.event)} — ${esc(ev.detail)}
         </div>`).join('')
       : '<div style="color:var(--text-faint)">暂无自动拉起恢复记录</div>';
 
@@ -689,32 +695,42 @@
       bindNetworkTabEvents(inst);
       if (inst.role === 'business') loadSnippets(inst);
     }
+    for (const [id, value] of state.tabDraft) {
+      const input = el(id);
+      if (input && container.contains(input)) input.value = value;
+    }
   }
 
   async function refreshBootstrap({ background = false } = {}) {
     if (state.exited || (background && state.refreshing)) return;
     const revision = ++state.revision;
     state.refreshing = revision;
+    let data;
     try {
-      const data = await api('/api/bootstrap');
+      data = await api('/api/bootstrap');
       if (revision !== state.revision) return;
       if (data.schema !== 'qmt.manager-ui.v1' || !Array.isArray(data.instances) || !data.guardian || !data.preferences) {
         throw new Error('管理服务返回的状态无效。');
       }
-      const heroOpen = !el('hero-menu-dropdown').classList.contains('hidden');
-      const modalOpen = !el('modal-backdrop').classList.contains('hidden');
-      const skipTab = state.connected && background && (isEditingTab() || heroOpen || modalOpen);
-      state.bootstrap = data;
-      setConnected(true);
-      render({ skipTab });
-      state.lastRefresh = Date.now();
     } catch (err) {
       if (revision !== state.revision) return;
       setConnected(false, err.message);
       if (!background) throw err;
+      return;
     } finally {
       if (state.refreshing === revision) state.refreshing = 0;
     }
+    const previous = currentInstance();
+    const sameInstance = previous && data.instances.some(inst => inst.instance_id === previous.instance_id && inst.role === previous.role);
+    const heroOpen = !el('hero-menu-dropdown').classList.contains('hidden');
+    const modalOpen = !el('modal-backdrop').classList.contains('hidden');
+    const skipTab = state.connected && background && sameInstance && (isEditingTab() || heroOpen || modalOpen);
+    if (!sameInstance) state.tabDraft = new Map();
+    state.bootstrap = data;
+    state.lastRefresh = Date.now();
+    setConnected(true);
+    try { render({ skipTab }); }
+    catch (err) { toast('页面更新失败：' + err.message, true); }
   }
 
   function applyActionResult(res) {
@@ -753,7 +769,9 @@
     render();
   }
 
-  async function runAction(promise, okMessage) {
+  async function runAction(promise, okMessage, savedFields = []) {
+    const draft = state.tabDraft;
+    const saved = savedFields.map(id => [id, draft.get(id)]);
     let res;
     try {
       res = await promise;
@@ -761,8 +779,13 @@
       toast(err.message, true);
       return;
     }
-    state.tabDirty = false;
-    applyActionResult(res);
+    if (draft === state.tabDraft) {
+      for (const [id, value] of saved) {
+        if (draft.get(id) === value) draft.delete(id);
+      }
+    }
+    try { applyActionResult(res); }
+    catch (err) { toast('页面更新失败：' + err.message, true); }
     const warnText = res && Array.isArray(res.warnings) && res.warnings.length
       ? res.warnings.join('；')
       : (res && res.sync_warning ? res.sync_warning : '');
@@ -804,7 +827,7 @@
     if (gotoBtn) {
       gotoBtn.addEventListener('click', () => {
         state.activeTab = 'domain';
-        state.tabDirty = false;
+        state.tabDraft = new Map();
         render();
       });
     }
@@ -829,6 +852,7 @@
       t0_etfs: el('pb-t0-etfs').value.split(/[,，]/).map((s) => s.trim().toUpperCase()).filter(Boolean),
     };
   }
+  const paperFields = ['pb-initial-cash', 'pb-commission', 'pb-min-fee', 'pb-sell-tax', 'pb-t0-etfs'];
 
   function bindBusinessTabEvents(inst) {
     document.querySelectorAll('[data-switch-route]').forEach((btn) => {
@@ -850,7 +874,7 @@
               closeModal();
               await runAction(api(`/api/instances/${encodeURIComponent(inst.instance_id)}/trade-route`, {
                 method: 'POST', body: { mode: target, paper_broker: collectPaperFields() },
-              }), `已切换至${label}`);
+              }), `已切换至${label}`, paperFields);
             },
           },
         ]);
@@ -860,7 +884,7 @@
     el('btn-save-paper').addEventListener('click', () => {
       runAction(api(`/api/instances/${encodeURIComponent(inst.instance_id)}/paper-broker`, {
         method: 'POST', body: collectPaperFields(),
-      }), '本地仿真参数已保存');
+      }), '本地仿真参数已保存', paperFields);
     });
 
     el('btn-reset-paper').addEventListener('click', () => {
@@ -876,7 +900,7 @@
             closeModal();
             await runAction(api(`/api/instances/${encodeURIComponent(inst.instance_id)}/paper-ledger/reset`, {
               method: 'POST', body: { paper_broker: params, expected_generation: ledger.generation || '' },
-            }), '仿真账本已归档并重置');
+            }), '仿真账本已归档并重置', paperFields);
           },
         },
       ]);
@@ -888,7 +912,7 @@
       runAction(api(`/api/instances/${encodeURIComponent(inst.instance_id)}/update`, {
         method: 'POST',
         body: { qmt: el('agent-qmt').value.trim(), model: el('agent-model').value.trim() },
-      }), 'QMT 目录与模型设置已保存');
+      }), 'QMT 目录与模型设置已保存', ['agent-qmt', 'agent-model']);
     });
     el('btn-install-agent').addEventListener('click', async () => {
       try {
@@ -923,16 +947,18 @@
       if (!p) { toast('请输入要绑定的 pair 目录路径', true); return; }
       runAction(api(`/api/instances/${encodeURIComponent(inst.instance_id)}/attach-pair`, {
         method: 'POST', body: { pair: p },
-      }), '已切换绑定的配对目录');
+      }), '已切换绑定的配对目录', ['attach-pair-path']);
     });
   }
 
   async function loadSnippets(inst) {
+    const box = el('snippet-box');
+    const isCurrent = () => state.connected && state.selectedId === inst.instance_id && state.activeTab === 'network' && el('snippet-box') === box;
     try {
       const q = state.snippetClientId ? `?client_id=${encodeURIComponent(state.snippetClientId)}` : '';
       const data = await api(`/api/instances/${encodeURIComponent(inst.instance_id)}/snippets${q}`);
+      if (!isCurrent()) return;
       state.snippetsCache = data;
-      const box = el('snippet-box');
       const note = el('snippet-note');
       const cmdBox = el('snippet-cmd-box');
       if (box) box.textContent = data[state.snippetTarget] || '';
@@ -953,8 +979,7 @@
         }
       }
     } catch (err) {
-      const box = el('snippet-box');
-      if (box) box.textContent = '配置片段生成失败：' + err.message;
+      if (box && isCurrent()) box.textContent = '配置片段生成失败：' + err.message;
     }
   }
 
@@ -969,7 +994,7 @@
           expected_revision: inst.network_revision,
           restart,
         },
-      }), restart ? '网络设置已保存并重启 Proxy' : '网络设置已保存');
+      }), restart ? '网络设置已保存并重启 Proxy' : '网络设置已保存', ['net-listen', 'net-server', 'net-port']);
     };
     el('btn-save-net').addEventListener('click', () => saveNet(false));
     el('btn-save-net-restart').addEventListener('click', () => saveNet(true));
@@ -1359,15 +1384,16 @@
   function wireStaticEvents() {
     el('modal-close').addEventListener('click', closeModal);
     el('modal-backdrop').addEventListener('click', (e) => { if (e.target === el('modal-backdrop')) closeModal(); });
-    el('tab-content').addEventListener('input', () => { state.tabDirty = true; });
-    el('tab-content').addEventListener('change', (e) => {
-      if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) && e.target.type !== 'checkbox') {
-        state.tabDirty = true;
+    const rememberDraft = (e) => {
+      const input = e.target;
+      if (input?.id && /^(INPUT|TEXTAREA|SELECT)$/.test(input.tagName) && input.type !== 'checkbox') {
+        state.tabDraft.set(input.id, input.value);
       }
-    });
+    };
+    el('tab-content').addEventListener('input', rememberDraft);
+    el('tab-content').addEventListener('change', rememberDraft);
 
     const reconnect = async () => {
-      state.tabDirty = false;
       try {
         await refreshBootstrap();
         if (state.connected) toast('已刷新实时状态');
@@ -1403,8 +1429,9 @@
 
     document.querySelectorAll('#tabs-bar .tab-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (state.activeTab === btn.dataset.tab) return;
         state.activeTab = btn.dataset.tab;
-        state.tabDirty = false;
+        state.tabDraft = new Map();
         render();
       });
     });

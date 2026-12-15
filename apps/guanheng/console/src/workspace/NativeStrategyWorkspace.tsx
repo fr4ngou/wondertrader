@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import WtMonitor from './WtMonitor'
-import { StrategyGroups } from './StrategyGroups'
+import { StrategyGroups, useStrategyGroups } from './StrategyGroups'
 import { GroupControl, request, type ControlAccess } from './WtRunControls'
 import { Link, useSearchParams } from 'react-router-dom'
 import { fetchReadJson } from '../api'
@@ -27,16 +27,21 @@ export default function NativeStrategyWorkspace({ tradesOnly = false }: { trades
 
 function NativeStrategyPage() {
   const operations = useOperationsStatus()
-  const [params] = useSearchParams()
-  const monitorGroup = params.get('monitor_group') ?? ''
-  const [groupId, setGroup] = useState('')
+  const [params, setParams] = useSearchParams()
+  const groupId = params.get('monitor_group') ?? ''
+  const [definitionVersion, setDefinitionVersion] = useState(0)
   const control = useQuery({ queryKey: groupId ? ['strategy-control', groupId] : ['strategy-control'],
     queryFn: ({ signal }) => request<ControlAccess>('strategy-control' + (groupId ? '?group_id=' + encodeURIComponent(groupId) : ''), 'GET', undefined, signal),
     retry: false })
   const currentRun = groupId ? control.data?.current_run : operations.isError ? undefined : operations.data?.current_run
   const monitor = operations.data?.native_wt_monitor
   const archive = useBacktestArchiveSummaries()
-  const selection = useStrategySelection(archive.data?.runs)
+  const directory = useStrategyGroups()
+  const registered = groupId && directory.isSuccess && directory.data.groups?.[groupId]?.strategy
+  const choice = registered && control.isSuccess && control.data.group_id === groupId && Array.isArray(control.data.strategies)
+    ? control.data.strategies.find(item => item.id === registered && typeof item.strategy_version === 'string') : undefined
+  const defaultStrategy = choice ? strategyKey({ strategy_id: choice.id, strategy_version: choice.strategy_version ?? null }) : undefined
+  const selection = useStrategySelection(archive.data?.runs, false, defaultStrategy)
   const selected = selection.selected
   const settings = currentRun?.settings ?? (!groupId && currentRun === undefined && monitor?.state === 'available' ? monitor.run_settings : undefined)
   const report = currentRun?.report
@@ -45,11 +50,21 @@ function NativeStrategyPage() {
       <StrategyPicker selection={selection} archivePending={archive.isPending} />
       {selected ? <Link to={'/backtests?' + new URLSearchParams({ strategy: strategyKey(selected) })}>查看该策略回测 →</Link> : null}
     </div></header>
-    <StrategyGroups selected={groupId} primary={control.data?.group_id && !groupId ? control.data.group_id : operations.data?.current_run?.group_id}
-      enabled={!!control.data?.enabled} strategies={control.data?.strategies ?? []}
-      choose={(id, strategy) => { setGroup(id); if (strategy) selection.selectStrategy(strategy); void operations.refetch() }} />
-    <GroupControl key={groupId} groupId={groupId} group={monitor?.state === 'available' ? monitor.group_id : undefined}
-      currentRun={currentRun} selectedStrategy={selected} refresh={() => { void operations.refetch() }} />
+    <StrategyGroups directory={directory} selected={groupId} primary={control.data?.group_id && !groupId ? control.data.group_id : operations.data?.current_run?.group_id}
+      enabled={!!control.data?.enabled} strategies={control.data?.strategies ?? []} onDefinitionChange={() => setDefinitionVersion(version => version + 1)}
+      choose={(id, strategy) => {
+        const next = new URLSearchParams(params)
+        if (id) next.set('monitor_group', id)
+        else next.delete('monitor_group')
+        if (strategy && strategy !== selected?.strategy_id) {
+          next.delete('strategy')
+          next.delete('run'); next.delete('compare'); next.delete('job')
+        }
+        setParams(next)
+        void operations.refetch()
+      }} />
+    <GroupControl key={'control:' + groupId} groupId={groupId} group={monitor?.state === 'available' ? monitor.group_id : undefined}
+      currentRun={currentRun} selectedStrategy={selected} definitionVersion={definitionVersion} refresh={() => { void operations.refetch() }} />
     {currentRun && !['unregistered', 'stopped'].includes(currentRun.state) ? <section className="surface-card run-summary" aria-label="本次运行证据">
       <h2>本次运行</h2>
       <dl className="run-summary-values">
@@ -69,7 +84,7 @@ function NativeStrategyPage() {
         <div key={key}><dt>{key}</dt><dd>{String(value)}</dd></div>)}</dl>
     </details> : null}
     {selected ? <p>{selected.description}</p> : null}
-    <WtMonitor key={groupId || monitorGroup} initialGroup={groupId || monitorGroup}
+    <WtMonitor key={'monitor:' + groupId} initialGroup={groupId}
       runId={currentRun?.run_id ?? undefined} bound={groupId || (monitor?.state === 'available' ? monitor.group_id : undefined)} />
   </section>
 }

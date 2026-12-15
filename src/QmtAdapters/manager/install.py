@@ -114,7 +114,7 @@ def _finish_pair_refresh(pair, pending):
         previous_sdk = pending / 'previous' / 'sdk'
         if previous_sdk.exists() or (pending / 'no-previous-sdk').exists():
             if (pair / 'sdk').exists():
-                os.replace(pair / 'sdk', pending / 'discarded-sdk')
+                os.replace(pair / 'sdk', pending / ('discarded-sdk-' + uuid4().hex))
             if previous_sdk.exists():
                 os.replace(previous_sdk, pair / 'sdk')
         for name in ('strategy.py', 'pair.json'):
@@ -132,6 +132,16 @@ def _finish_pair_refresh(pair, pending):
     return None
 
 
+def recover_pair_refresh(pair, control_root):
+    """持有 Proxy 生命周期锁时，完成上次中断的配对更新。"""
+    pending = control_root / 'pair-refresh-pending'
+    try:
+        _regular(pending, directory=True)
+    except FileNotFoundError:
+        return None
+    return _finish_pair_refresh(_directory(pair), pending)
+
+
 def refresh_pair(pair, control_root, *, qmt_dir, sdk_python, sdk_collector=None):
     """原目录更新生成产物。调用方持有配对的 Proxy 生命周期锁。"""
     from manager.setup import collect_sdk
@@ -140,10 +150,7 @@ def refresh_pair(pair, control_root, *, qmt_dir, sdk_python, sdk_collector=None)
 
     pair = _directory(pair)
     pending = control_root / 'pair-refresh-pending'
-    backup = None
-    if pending.exists():
-        _regular(pending, directory=True)
-        backup = _finish_pair_refresh(pair, pending)
+    backup = recover_pair_refresh(pair, control_root)
     verify_manifest(pair)
     manifest = pair / 'pair.json'
     original_bytes = manifest.read_bytes()

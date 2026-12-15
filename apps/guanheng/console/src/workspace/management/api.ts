@@ -20,6 +20,7 @@ export type Activity = {
 }
 export type Settings = {
   version: number
+  web_restart_required?: boolean
   config: {
     observation: { max_workers: number; request_timeout_sec: number; overlap_days: number; tasks: unknown }
     collection: { archive_time: string; archive_tick: boolean; contracts: string }

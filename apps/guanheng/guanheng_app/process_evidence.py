@@ -17,7 +17,7 @@ def _process_rows(session):
                 yield item
         return
     if sys.platform == 'darwin':
-        yield from _darwin_group(session)
+        yield from _darwin_session(session)
         return
     raise OSError('Process groups are unsupported on this operating system')
 
@@ -68,6 +68,10 @@ def members(record):
     return {item['group'] for item in _process_rows(record['pid'])}
 
 
+def session_has_children(leader):
+    return any(item['pid'] != leader for item in _process_rows(leader))
+
+
 def signal_engine(record, *, force, witnesses=None):
     groups = members(record)
     if os.name == 'nt':
@@ -79,18 +83,20 @@ def signal_engine(record, *, force, witnesses=None):
     reason = signal.SIGKILL if force else signal.SIGTERM
     if not groups:
         return
-    # A numeric session id alone is not proof of ownership after the leader
-    # exits. Retain verified child identities across TERM -> KILL in this worker.
+    # The session number alone cannot prove ownership after the leader exits.
+    # Keep confirmed descendants for this pass and, if supplied, later escalation.
+    witnesses = {} if witnesses is None else witnesses
     rows = list(_process_rows(record['pid']))
-    observed = {row['pid']: identity(row['pid']) for row in rows}
+    groups.intersection_update(row['group'] for row in rows)
+    if not groups:
+        return
     if match(record):
-        if witnesses is not None:
-            witnesses.update({pid: value for pid, value in observed.items() if value})
+        witnesses.update({row['pid']: dict(pid=row['pid'], created=row['created']) for row in rows})
     elif not witnesses:
         raise ValueError('Cannot signal a leaderless session without verified children')
-    for group in groups:
+    for group in sorted(groups, key=lambda group: (group == record['pid'], group)):
         if not match(record) and not any(
-                row['group'] == group and witnesses and witnesses.get(row['pid'])
+                row['group'] == group and witnesses.get(row['pid'])
                 and match(witnesses[row['pid']]) for row in rows):
             if group in members(record):
                 raise ValueError('Process group no longer has a verified owner')
@@ -125,19 +131,29 @@ if sys.platform == 'darwin':
             return None
         raise OSError(error, 'Cannot verify process identity')
 
-    def _darwin_group(group):
+    def _darwin_session(session):
         capacity = 64
         while True:
             rows = (ctypes.c_int * capacity)()
-            size = _libproc.proc_listpids(2, group, rows, ctypes.sizeof(rows))  # PROC_PGRP_ONLY
+            size = _libproc.proc_listpids(1, 0, rows, ctypes.sizeof(rows))  # PROC_ALL_PIDS
             if size < 0:
-                raise OSError(ctypes.get_errno(), 'Cannot verify process group')
+                raise OSError(ctypes.get_errno(), 'Cannot verify process session')
             if size < ctypes.sizeof(rows):
                 break
             capacity *= 2
         for pid in rows[:size // ctypes.sizeof(ctypes.c_int)]:
-            if pid and _darwin_identity(pid) is not None:
-                yield dict(pid=pid, group=group)
+            if not pid:
+                continue
+            try:
+                if os.getsid(pid) != session:
+                    continue
+                observed = _darwin_identity(pid)
+                if observed is not None:
+                    group = os.getpgid(pid)
+                    if os.getsid(pid) == session:
+                        yield dict(observed, group=group)
+            except ProcessLookupError:
+                continue
 
 if os.name == 'nt':
     import ctypes

@@ -5,6 +5,7 @@ import threading
 import time
 import unittest
 import uuid
+from concurrent.futures import Future
 from unittest.mock import Mock
 from pathlib import Path
 
@@ -20,12 +21,12 @@ from proxy.services import Services
 from proxy.account_evidence import collect
 from proxy import trade_mode
 from proxy.trades import TradeServices
-from qmt.proxy.v1 import accounts_pb2 as acct, orders_pb2 as orders, reports_pb2 as reports
-from shm.channel import SourceError
+from qmt.proxy.v1 import accounts_pb2 as acct, orders_pb2 as orders, reference_pb2 as ref, reports_pb2 as reports
+from shm.channel import Channel, SourceError, TradeDispatchTimeout
 import grpc
 
 agent = {}
-for name in ('market', 'account_currency', 'trade'):
+for name in ('market', 'account_currency', 'trade', 'entry'):
     path = ADAPTER/'agent'/(name+'.py')
     exec(compile(path.read_bytes(), str(path), 'exec'), agent)
 
@@ -55,6 +56,76 @@ class Harness(TradeServices, Services):
 
 
 class TradeTest(unittest.TestCase):
+    def test_trade_transport_reads_expiry_evidence_after_the_send_deadline(self):
+        from shm.channel import SourceNotDispatched
+
+        channel = Channel.__new__(Channel)
+        channel.settings = {'io_seconds': 2, 'profile': {'agent_tick_ms': 100}}
+        session = Mock()
+        deadline = time.monotonic() + 1
+
+        def expired_reply(until):
+            packet, send_deadline = session.send.call_args.args
+            self.assertEqual(send_deadline, deadline)
+            self.assertGreater(until, send_deadline)
+            return agent['_dispatch'](dict(packet, expires_ms=1))
+
+        session.receive.side_effect = expired_reply
+        with self.assertRaisesRegex(SourceNotDispatched, 'DEADLINE_EXCEEDED'):
+            channel._request(session, 'CancelOrder', {}, deadline)
+
+        def in_flight(op, args, until, future):
+            future.set_running_or_notify_cancel()
+
+        channel._enqueue = in_flight
+        with self.assertRaises(TradeDispatchTimeout) as timed_out:
+            channel.call('PlaceLimitOrder', {}, time.monotonic() - 1)
+        self.assertTrue(timed_out.exception.response.running())
+
+    def test_agent_pre_dispatch_expiry_clears_only_the_matching_fence(self):
+        normal_call = self.call
+        self.call = Mock(side_effect=lambda op, args, deadline: Channel._result(agent['_dispatch']({
+            'id': 'expired-wire', 'v': 1, 'op': op, 'args': args, 'expires_ms': 1,
+        }), 'expired-wire', op))
+        request = self.order_req()
+        receipt = self.service.PlaceLimitOrder(request, self.ctx)
+        self.assertEqual((receipt.phase, receipt.reason_code), (orders.COMMAND_PHASE_NOT_CALLED, 'deadline_expired'))
+        self.assertEqual(self.calls, [])
+        self.call = normal_call
+        self.assertEqual(self.service.PlaceLimitOrder(self.order_req(), self.ctx).phase, orders.COMMAND_PHASE_SDK_RETURNED)
+
+    def test_late_trade_expiry_clears_only_a_proven_not_called_command(self):
+        response = Future()
+        response.set_running_or_notify_cancel()
+        normal_call = self.call
+        self.call = Mock(side_effect=TradeDispatchTimeout(response))
+        request = self.order_req()
+        self.assertEqual(self.service.PlaceLimitOrder(request, self.ctx).phase, orders.COMMAND_PHASE_OUTCOME_UNKNOWN)
+        self.call = normal_call
+        self.service.ListOrders(acct.AccountListRequest(binding_id='fixture'), self.ctx)
+        with self.assertRaisesRegex(SourceError, 'FAILED_PRECONDITION'):
+            self.service.PlaceLimitOrder(self.order_req(), self.ctx)
+        try:
+            Channel._result(agent['_dispatch']({
+                'id': 'late-wire', 'v': 1, 'op': 'PlaceLimitOrder', 'args': {}, 'expires_ms': 1,
+            }), 'late-wire', 'PlaceLimitOrder')
+        except SourceError as error:
+            response.set_exception(error)
+        receipt = self.service.GetCommand(request.key, self.ctx)
+        self.assertEqual((receipt.phase, receipt.reason_code), (orders.COMMAND_PHASE_NOT_CALLED, 'deadline_expired'))
+        self.assertEqual(self.service.PlaceLimitOrder(self.order_req(), self.ctx).phase, orders.COMMAND_PHASE_SDK_RETURNED)
+
+    def test_ordinary_deadline_has_no_dispatch_evidence(self):
+        response = Future()
+        response.set_running_or_notify_cancel()
+        self.call = Mock(side_effect=TradeDispatchTimeout(response))
+        request = self.order_req()
+        self.assertEqual(self.service.PlaceLimitOrder(request, self.ctx).phase, orders.COMMAND_PHASE_OUTCOME_UNKNOWN)
+        response.set_exception(SourceError('DEADLINE_EXCEEDED'))
+        self.assertEqual(self.service.GetCommand(request.key, self.ctx).phase, orders.COMMAND_PHASE_OUTCOME_UNKNOWN)
+        with self.assertRaisesRegex(SourceError, 'FAILED_PRECONDITION'):
+            self.service.PlaceLimitOrder(self.order_req(), self.ctx)
+
     def test_local_non_dispatch_receipt_does_not_fence_next_order(self):
         from shm.channel import Channel, _RequestQueue
         req = self.order_req()
@@ -318,10 +389,16 @@ class TradeTest(unittest.TestCase):
         req = self.order_req()
         self.service.client['writes_enabled'] = True
         trade_mode.change(Path(self.tmp.name), 'fake', True, False)
+        disabled = self.service.GetRuntimeInfo(ref.RuntimeInfoRequest(), self.ctx)
+        self.assertFalse(disabled.account.writes_enabled)
+        self.assertNotIn('PlaceLimitOrder', disabled.operations)
         with self.assertRaisesRegex(SourceError,'PERMISSION_DENIED'):
             self.service.PlaceLimitOrder(req,self.ctx)
         trade_mode.change(Path(self.tmp.name), 'fake', False, True)
         self.service.client['writes_enabled'] = False  # 客户端旧写入位不决定实例模式。
+        enabled = self.service.GetRuntimeInfo(ref.RuntimeInfoRequest(), self.ctx)
+        self.assertTrue(enabled.account.writes_enabled)
+        self.assertIn('PlaceLimitOrder', enabled.operations)
         expired = self.order_req()
         expired.expires_at_ms = 1
         self.assertEqual(self.service.PlaceLimitOrder(expired,self.ctx).phase,3)

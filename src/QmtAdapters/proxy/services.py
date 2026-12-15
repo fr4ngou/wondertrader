@@ -182,6 +182,7 @@ class Services:
 
     @rpc
     def GetRuntimeInfo(self, req, ctx, principal):
+        from proxy import trade_mode
         from proxy.paper_config import TRADE_OPS
 
         profile = self.cfg['channel']['profile']
@@ -190,7 +191,13 @@ class Services:
         operations = set(profile.get('operations', ()))
         if not allowed:
             operations -= TRADE_OPS
-        writable = allowed and principal.get('writes_enabled') is True and self.route_managed
+        writable = False
+        if allowed and not trade_mode.unavailable_reason(self.trade_profile):
+            if self.route_managed:
+                writable = principal.get('writes_enabled') is True
+            else:
+                with self.trade_lock:
+                    writable = trade_mode.enabled(self.trade_db, self.cfg['source_id'])
         if not writable:
             operations -= {'PlaceLimitOrder', 'CancelOrder'}
         periods = sorted(self.download_periods) if principal.get('download') is True else []
@@ -465,13 +472,14 @@ class Services:
         now = datetime.now(SH)
         observed_at = int(now.timestamp() * 1000)
         cutoff = min(req.as_of_ms or observed_at, observed_at)
-        if self.collection_symbols is not None:
+        collection = self.collection_symbols is not None
+        if collection:
             check(req.adjustment == hist.ADJUSTMENT_RAW)
             check(now.weekday() >= 5 or now.hour >= 15 or now.hour < 9, 'FAILED_PRECONDITION')
-        check(self.collection_history.acquire(blocking=False), 'RESOURCE_EXHAUSTED')
+            check(self.collection_history.acquire(blocking=False), 'RESOURCE_EXHAUSTED')
         try:
             deadline = self.deadline(ctx)
-            if self.collection_symbols is not None:
+            if collection:
                 self.authorize_collection(set(codes), deadline)
             days = {exchange: self.trading_days(dict(exchange=exchange, first_day=business_day(start),
                     last_day=business_day(end-1)), deadline)['days'] for exchange in sorted({code[-2:] for code in codes})}
@@ -501,7 +509,8 @@ class Services:
             logging.info("SHM QueryBarsBatch %s [%d,%d) symbols=%d", period, start, end, len(codes))
             return response
         finally:
-            self.collection_history.release()
+            if collection:
+                self.collection_history.release()
 
     @rpc
     def QueryBars(self, req, ctx, principal):

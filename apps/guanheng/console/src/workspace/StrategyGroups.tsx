@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { request, type Choice } from './WtRunControls'
 
@@ -9,20 +9,26 @@ type Definition = {
 }
 type Directory = { slots: string[]; groups: Record<string, Definition> }
 
-export function StrategyGroups({ selected, primary, choose, strategies, enabled }: {
-  selected?: string; primary?: string | null; choose: (id: string, strategy?: string) => void
-  strategies: Choice[]; enabled: boolean
-}) {
-  const query = useQuery({ queryKey: ['strategy-groups'], queryFn: ({ signal }) =>
+export function useStrategyGroups() {
+  return useQuery({ queryKey: ['strategy-groups'], queryFn: ({ signal }) =>
     request<Directory>('strategy-control/groups', 'GET', undefined, signal), refetchInterval: 10000, retry: false })
+}
+
+export function StrategyGroups({ directory, selected, primary, choose, strategies, enabled, onDefinitionChange }: {
+  directory: ReturnType<typeof useStrategyGroups>
+  selected?: string; primary?: string | null; choose: (id: string, strategy?: string) => void
+  strategies: Choice[]; enabled: boolean; onDefinitionChange?: () => void
+}) {
   const [draft, setDraft] = useState<{ group: string; original?: Definition }>()
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
   const [removing, setRemoving] = useState(false)
   const [template, setTemplate] = useState('')
   const [members, setMembers] = useState<Member[]>([])
-  const groups = query.data?.groups ?? {}
-  const slots = query.data?.slots ?? []
+  const mounted = useRef(false)
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
+  const groups = directory.data?.groups ?? {}
+  const slots = directory.data?.slots ?? []
   const id = selected || primary || ''
   const current = groups[id]
   const free = slots.filter(g => !Object.hasOwn(groups, g))
@@ -46,24 +52,28 @@ export function StrategyGroups({ selected, primary, choose, strategies, enabled 
         await request(path, 'PUT', { name: data.get('name'), revision: original?.revision ?? '', strategy: template,
           guard: data.has('guard'), start: data.get('start') || null, stop: data.get('stop') || null,
           weekdays: Array.from({ length: 7 }, (_, i) => data.has('day' + i) ? '1' : '0').join(''),
-          members: members.map((_, i) => ({ name: data.get('id' + i), instruments: [data.get('code' + i)],
-            parameters: data.has('cash'+i)
-              ? { ...JSON.parse(String(data.get('params'+i)) || '{}'), initial_cash: Number(data.get('cash'+i)) }
-              : JSON.parse(String(data.get('params'+i)) || '{}') })) })
+          members: members.map((_, i) => {
+            const parameters = JSON.parse(String(data.get('params' + i) ?? '').trim() || '{}')
+            if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) throw new SyntaxError()
+            if (data.has('cash' + i)) parameters.initial_cash = Number(data.get('cash' + i))
+            return { name: data.get('id' + i), instruments: [data.get('code' + i)], parameters }
+          }) })
       } else await request(path + '?revision=' + encodeURIComponent(original!.revision), 'DELETE')
+      onDefinitionChange?.()
       setDraft(undefined)
-      await query.refetch()
-      choose(data ? group : '', data ? template : undefined)
+      await directory.refetch()
+      if (mounted.current) choose(data ? group : '', data ? template : undefined)
     } catch (error) {
       setMessage(error instanceof SyntaxError ? '成员参数须为 JSON 对象' : error instanceof Error ? error.message : '保存失败')
     } finally { setBusy(false) }
   }
-  if (query.isError) return <p role="alert">无法核对组合授权。<button onClick={() => void query.refetch()}>重试</button></p>
+  if (directory.isError) return <p role="alert">无法核对组合授权。<button onClick={() => void directory.refetch()}>重试</button></p>
   if (!slots.length && !Object.keys(groups).length) return null
   return <section className="surface-card run-summary" aria-label="组合管理">
     <div className="run-actions">
       <label>受管组合<select value={id} disabled={busy || !!draft} onChange={e => choose(e.target.value, groups[e.target.value]?.strategy)}>
         {primary && !groups[primary] && <option value={primary}>默认组 · {primary}</option>}
+        {selected && selected !== primary && !groups[selected] && <option value={selected}>{selected}</option>}
         {Object.entries(groups).map(([g, row]) => <option key={g} value={g}>{row.name} · {g}</option>)}
       </select></label>
       {current && <span>{current.strategy} · {1 + current.members.length} 个成员</span>}

@@ -54,11 +54,12 @@ const tradeChannelReasons = {
 }
 
 export function tradeChannelLabel(report: CurrentRun['report']) {
-  const state = report?.trade_channel
-  const reason = report?.trade_channel_reason
-  const detail = (state === 'reduce_only' || state === 'paused') && reason && Object.hasOwn(tradeChannelReasons, reason)
+  const value = report?.trade_channel
+  const state = value && typeof value === 'object' && 'state' in value ? value.state : value
+  const reason = report?.trade_channel_reason ?? (value && typeof value === 'object' && 'reason' in value ? value.reason : undefined)
+  const detail = (state === 'reduce_only' || state === 'paused') && typeof reason === 'string' && Object.hasOwn(tradeChannelReasons, reason)
     ? tradeChannelReasons[reason as keyof typeof tradeChannelReasons] : null
-  return [runEvidence(state), detail].filter(Boolean).join(' · ')
+  return [runEvidence(value), detail].filter(Boolean).join(' · ')
 }
 
 export function runEvidence(value: unknown): string {

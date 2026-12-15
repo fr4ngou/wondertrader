@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, expect, test, vi } from 'vitest'
@@ -72,7 +72,15 @@ test('过滤器保存必须确认目标调至零的风险', async () => {
   const filters = { revision: 'b'.repeat(64), editable: true,
     options: { strategy_filters: ['demo'], code_filters: [], executer_filters: [] },
     selected: { strategy_filters: [], code_filters: [], executer_filters: [] } }
-  const http = vi.fn(async () => Response.json(filters))
+  let rejected = true
+  const http = vi.fn(async (_path: string, options: RequestInit) => {
+    if (options.method !== 'PUT') return Response.json(filters)
+    if (rejected) {
+      rejected = false
+      return new Response('<html>Temporary proxy error</html>', { status: 502 })
+    }
+    return Response.json({ saved: true })
+  })
   vi.stubGlobal('fetch', http)
   const client = new QueryClient()
   try {
@@ -84,8 +92,14 @@ test('过滤器保存必须确认目标调至零的风险', async () => {
     expect(save).toBeDisabled()
     fireEvent.click(screen.getByLabelText(/已核实 alpha/))
     fireEvent.click(save)
-    await screen.findByText(/规则已保存/)
+    expect(await screen.findByRole('alert')).toHaveTextContent('保存结果未知，请重新读取过滤器后核实。')
     expect(http).toHaveBeenNthCalledWith(2, '/v1/ui/strategy-control/filters?group_id=alpha',
       expect.objectContaining({ method: 'PUT', body: expect.stringContaining('"strategy_filters":["demo"]') }))
+    fireEvent.click(screen.getByRole('button', { name: '重新读取过滤器' }))
+    await waitFor(() => expect(screen.getByLabelText('demo')).not.toBeChecked())
+    fireEvent.click(screen.getByLabelText('demo'))
+    fireEvent.click(screen.getByLabelText(/已核实 alpha/))
+    fireEvent.click(screen.getByRole('button', { name: '保存过滤器' }))
+    await screen.findByText(/规则已保存/)
   } finally { client.clear(); vi.unstubAllGlobals() }
 })

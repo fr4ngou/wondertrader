@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 
 import grpc
@@ -19,7 +20,7 @@ from qmt.proxy.v1 import reports_pb2 as reports
 from proxy import trade_mode, trade_route
 from proxy.polling import AdaptivePoll
 from proxy.services import business_day, check, rpc
-from shm.channel import SourceError, SourceNotDispatched
+from shm.channel import SourceError, SourceNotDispatched, TradeDispatchTimeout
 
 
 BASELINE_BITS = {
@@ -299,17 +300,23 @@ class TradeServices:
             if op == 'ListOrders':
                 args['pending'] = self._unresolved(req.binding_id)
             if self.paper:
+                ticks = ()
+                if op == 'GetAccount':
+                    with self.trade_lock:
+                        symbols = sorted(self.paper.marks())
+                    if symbols:
+                        try:
+                            snapshot = self.channel.call('GetSnapshot', {'codes': symbols}, self.deadline(ctx))
+                            ticks = snapshot['ticks']
+                        except SourceError:
+                            pass  # 行情不可用时沿用最近成交估值。
                 with self.trade_lock:
                     if time.time() >= self.paper_expiry:
                         self.expire_paper()
                     data = self.paper.query(op, now_ms())
-                    marks = self.paper.marks() if op == 'GetAccount' else {}
+                    marks = self.paper.marks() if ticks else {}
                 if marks:
-                    try:
-                        snapshot = self.channel.call('GetSnapshot', {'codes': sorted(marks)}, self.deadline(ctx))
-                        self.paper.mark_account(data, marks, snapshot['ticks'])
-                    except SourceError:
-                        pass  # 保留本次账户读取时可核实的最近成交估值。
+                    self.paper.mark_account(data, marks, ticks)
             else:
                 data = self.channel.call(op, args, self.deadline(ctx))
             if args.get('pending'):
@@ -566,17 +573,23 @@ class TradeServices:
             self._paper_changed()
         elif not expired:
             until = min(self.deadline(ctx), time.monotonic() + (req.expires_at_ms-now_ms())/1000)
+            frozen = dict(command, account_id=self.trade_binding['account_id'],
+                          account_type=self.trade_binding['account_type'])
+            late_response = None
             try:
-                reply = self.channel.call(op, payload, until)
-                reply = validate_call_result(reply,dict(command,account_id=self.trade_binding['account_id'],
-                                                       account_type=self.trade_binding['account_type']))
+                reply = validate_call_result(self.channel.call(op, payload, until), frozen)
                 phase = {'sdk_returned': 4, 'definitely_not_called': 3, 'unknown': 5}[reply['stage']]
                 reason, signal = reply.get('error_code'), reply.get('signal_sent')
+            except TradeDispatchTimeout as exc:
+                phase, reason, signal = 5, exc.code, None
+                late_response = exc.response
             except SourceError as exc:
                 # 这些是交易 Agent 明确的派发前拒绝。传输超时/失联则保留未知。
                 known = isinstance(exc, SourceNotDispatched) or exc.code in (
                     'PERMISSION_DENIED', 'FAILED_PRECONDITION', 'INVALID_ARGUMENT')
                 phase, reason, signal = (3 if known else 5), exc.code, None
+                if known and reason == 'DEADLINE_EXCEEDED':
+                    reason = 'deadline_expired'
             except Exception:
                 phase, reason, signal = 5, 'invalid_dispatch_result', None
             with self.trade_lock, self.trade_db:
@@ -584,8 +597,29 @@ class TradeServices:
                                       (phase,reason,signal,now_ms(),binding,key.command_id))
             if phase in (4, 5):
                 self.trade_poll_wake.set()
+            if late_response is not None:
+                late_response.add_done_callback(partial(self._resolve_undispatched, binding, frozen))
         with self.trade_lock:
             return self._receipt(key, self._record(key))
+
+    def _resolve_undispatched(self, binding, command, future):
+        try:
+            result = validate_call_result(future.result(), command)
+        except SourceNotDispatched as exc:
+            reason = 'deadline_expired' if exc.code == 'DEADLINE_EXCEEDED' else exc.code
+        except Exception:
+            return
+        else:
+            if result['stage'] != 'definitely_not_called':
+                return
+            reason = result['error_code']
+        with self.trade_lock:
+            if self.trade_db is not None:
+                with self.trade_db:
+                    self.trade_db.execute(
+                        'UPDATE commands SET phase=3, reason=?, stamp=? '
+                        'WHERE binding=? AND id=? AND phase=5 AND reconciled=0',
+                        (reason, now_ms(), binding, command['command_id']))
 
     def _reports_ready(self):
         # 心跳反映 Agent 已成功交付到来源尾部。有效期使用实例原有的 RPC 超时预算。

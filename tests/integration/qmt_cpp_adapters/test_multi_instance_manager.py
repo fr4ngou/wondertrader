@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from http import cookies
 import ast
 import json
+import os
 from pathlib import Path
 import queue
 import sqlite3
@@ -33,7 +34,7 @@ sys.path.insert(0, _sdk_tmp.name)
 
 from guanheng_qmt_shm_agent.trading_contract import command_digest
 from manager.desktop import Manager
-from manager.service import ManagerController, ManagerHttpServer
+from manager.service import ApiError, ManagerController, ManagerHttpServer
 from manager.setup import Instances
 from proxy import identity, paper_config, trade_route
 from proxy.market import DEFAULTS as MARKET_DEFAULTS, MarketServices
@@ -179,6 +180,23 @@ def test_refresh_pair_reuses_credentials_and_installs_into_existing_model(tmp_pa
     verify_manifest(directory)
     assert (directory / 'strategy.py').read_bytes() == model.read_bytes() == old_strategy
     assert (directory / 'pair.json').read_bytes() == old_manifest
+
+    runtime = ctrl._runtime_for_row(ctrl._require_instance(instance_id))
+    with runtime.maintain_pair() as root:
+        pending = root / 'pair-refresh-pending'
+        previous = pending / 'previous'
+        previous.mkdir(parents=True)
+        (previous / 'strategy.py').write_bytes(old_strategy)
+        (previous / 'pair.json').write_bytes(old_manifest)
+        (directory / 'sdk').rename(previous / 'sdk')
+        (directory / 'sdk').mkdir()
+        (pending / 'next.json').write_text('{}')
+        (pending / 'discarded-sdk').mkdir()
+        (pending / 'discarded-sdk' / 'leftover.py').touch()
+        (directory / 'strategy.py').write_text('# interrupted publication')
+        assert install.recover_pair_refresh(directory, root) is None
+        assert not pending.exists()
+        verify_manifest(directory)
 
     server = ManagerHttpServer(ctrl)
     server.start()
@@ -1331,14 +1349,45 @@ def test_network_revision_roundtrip_and_agent_dict_handshake(tmp_path: Path):
         })
         assert biz['network']['port'] == 18570
         assert isinstance(biz['network_revision'], str) and len(biz['network_revision']) == 64
+        instance_id = biz['instance_id']
+        pair = Path(ctrl._require_instance(instance_id)['pair'])
+        frozen_client = (pair / 'client.json').read_bytes()
+        paired_snippet = json.loads(ctrl.build_snippets(instance_id)['wt_online'])
+        paired_config = Path(paired_snippet['client'])
+        with futures.ThreadPoolExecutor(max_workers=2) as pool:
+            issued = [pool.submit(ctrl.issue_client, instance_id, {'alias': 'simultaneous'}) for _ in range(2)]
+            issued = [item.result() for item in issued]
+        assert len({item['client_id'] for item in issued}) == len({item['bundle_dir'] for item in issued}) == 2
 
-        saved = ctrl.save_network(biz['instance_id'], {
+        change = {
             'listen': '127.0.0.1',
             'server': 'localhost',
             'port': 18571,
             'expected_revision': biz['network_revision'],
-        })
+        }
+        from manager import network
+        real_save = network._save
+
+        def fail_network_commit(path, data, **kwargs):
+            if path.name == 'network.json':
+                raise OSError('network write failed')
+            return real_save(path, data, **kwargs)
+
+        with patch.object(network, '_save', side_effect=fail_network_commit):
+            with pytest.raises(ApiError, match='network write failed'):
+                ctrl.save_network(instance_id, change)
+        configs = [paired_config] + [Path(item['client_json']) for item in issued]
+        assert all(json.loads(path.read_bytes())['endpoint'].endswith(':18570') for path in configs)
+        saved = ctrl.save_network(instance_id, change)
         assert saved['instance']['network']['port'] == 18571
+        assert all(json.loads(path.read_bytes())['endpoint'] == 'localhost:18571' for path in configs)
+        assert (pair / 'client.json').read_bytes() == frozen_client
+
+        runtime = ctrl._runtime_for_row(ctrl._require_instance(instance_id))
+        with patch.object(runtime, '_snapshot', return_value=(True, {})), patch.object(runtime, '_stop') as stop:
+            with pytest.raises(ValueError, match='initial_cash'):
+                runtime.switch_trade_route('local_paper', {'initial_cash': '0'})
+        stop.assert_not_called()
 
         # Dict-shaped component status from PublicStatus must mark Agent handshake step 4 OK
         row = ctrl._require_instance(biz['instance_id'])
@@ -1357,6 +1406,26 @@ def test_network_revision_roundtrip_and_agent_dict_handshake(tmp_path: Path):
             assert chk['steps'][3]['status_label'] == label
     finally:
         ctrl.close()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX creation mode')
+def test_private_manager_token_is_private_before_atomic_publish(tmp_path: Path):
+    from manager import runtime
+
+    destination = tmp_path / 'manager-token.json'
+    original_replace = os.replace
+
+    def check_temp_mode(source, target):
+        assert source.stat().st_mode & 0o077 == 0
+        original_replace(source, target)
+
+    old_umask = os.umask(0)
+    try:
+        with patch.object(runtime.os, 'replace', side_effect=check_temp_mode):
+            runtime._save(destination, {'token': 'fixture'}, private=True)
+    finally:
+        os.umask(old_umask)
+    assert json.loads(destination.read_bytes()) == {'token': 'fixture'}
 
 
 def test_guardian_lock_circuit_breaker_ticket_ttl_and_launch_smoke(tmp_path: Path):
@@ -1659,14 +1728,22 @@ def test_guardian_crash_loop_circuit_breaker_and_route_lock(tmp_path: Path):
 
         # 2. Rotating writable cert via manager without binding_id MUST keep old binding and writes_enabled=True
         rw_res = ctrl.issue_client(biz_id, {'alias': '可写轮换', 'writes_enabled': True})
-        new_pem = Path(rw_res['bundle_dir']) / 'rotated.pem'
-        ctrl.rotate_client(biz_id, {
-            'csr_path': str(Path(rw_res['bundle_dir']) / 'client.csr'),
+        cid = rw_res['client_id']
+        assert json.loads(ctrl.build_snippets(biz_id, cid)['wt_online'])['client'] == rw_res['client_json']
+        new_dir = Path(rw_res['bundle_dir']).with_name('rotation')
+        new_csr = identity.initialize(new_dir, reuse_id=cid)
+        new_pem = new_dir / 'client.pem'
+        rotated = ctrl.rotate_client(biz_id, {
+            'csr_path': str(new_csr),
             'destination': str(new_pem),
         })
-        rot_row = next(c for c in identity.list_clients(biz_pair) if c['client_id'] == rw_res['client_id'])
+        rot_row = next(c for c in rotated['instance']['clients'] if c['client_id'] == cid)
         assert rot_row['bindings'] == ['loop-bind']
         assert rot_row['writes_enabled'] is True
+        assert not rot_row['has_bundle']
+        assert json.loads(ctrl.build_snippets(biz_id, cid)['wt_online'])['client'] == '<path-to-client.json>'
+        new_config = identity.activate(new_dir, new_pem, biz_pair / 'ca.pem', rotated['server'], rotated['port'])
+        assert json.loads(ctrl.build_snippets(biz_id, cid)['wt_online'])['client'] == str(new_config)
 
         # 3. Guardian post-start crash-loop (start succeeds returning 'starting', then crashes back to faulted)
         ctrl._desired_running[biz_id] = True
@@ -2475,7 +2552,9 @@ getEl('hero-menu-dropdown').classList.add('hidden');
 
 const tabBtnDomain = new FakeElement('button');
 tabBtnDomain.dataset = { tab: 'domain' };
-const tabButtons = [tabBtnDomain];
+const tabBtnNetwork = new FakeElement('button');
+tabBtnNetwork.dataset = { tab: 'network' };
+const tabButtons = [tabBtnDomain, tabBtnNetwork];
 
 const switchBtnCounter = new FakeElement('button');
 switchBtnCounter.dataset = { switchRoute: 'qmt_counter' };
@@ -2619,6 +2698,16 @@ const sandbox = {
   await timers[0]();
   assert(!getEl('workspace').classList.contains('hidden'));
   assert(getEl('inst-state-pill').textContent.includes('PID 77'));
+  const paperCash = getEl('pb-initial-cash');
+  const tab = getEl('tab-content');
+  tab.contains = input => input === paperCash;
+  const renderTab = Object.getOwnPropertyDescriptor(FakeElement.prototype, 'innerHTML');
+  Object.defineProperty(tab, 'innerHTML', {
+    get() { return renderTab.get.call(this); },
+    set(value) { renderTab.set.call(this, value); paperCash.value = '100000'; },
+  });
+  paperCash.value = '456000';
+  for (const input of tab.listeners.input) input({target: paperCash});
   getEl('modal-backdrop').classList.remove('hidden');
   sandbox.fetch = async () => { throw new TypeError('Failed to fetch'); };
   await timers[0]();
@@ -2635,6 +2724,7 @@ const sandbox = {
   resolveOld(snapshot(1));
   await old;
   assert(getEl('inst-state-pill').textContent.includes('PID 99'));
+  assert.strictEqual(paperCash.value, '456000');
 
   let stops = 0;
   sandbox.fetch = async (url) => {
@@ -2648,6 +2738,15 @@ const sandbox = {
   await timers[0]();
   assert.strictEqual(stops, 1);
   assert(getEl('inst-state-pill').textContent.includes('PID 101'));
+
+  sandbox.fetch = async (url) => {
+    if (url.endsWith('/snippets')) throw new TypeError('Failed to fetch');
+    return snapshot(101);
+  };
+  await tabBtnNetwork.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert(getEl('snippet-box').textContent.includes('配置片段生成失败'));
+  assert(!getEl('workspace').classList.contains('hidden'));
 
   sandbox.fetch = async () => ({ok:false, status:403, async json() {return {};}});
   await timers[0]();
@@ -2746,7 +2845,7 @@ def test_guanheng_account_direct_query_keeps_routes_separate(tmp_path, monkeypat
                 launch.assert_not_called()
 
                 app = create_app(settings)
-                with TestClient(app) as web:
+                with TestClient(app, base_url='http://localhost') as web:
                     market = app.state.qmt_market
                     account = app.state.qmt_account
                     assert account.market is market

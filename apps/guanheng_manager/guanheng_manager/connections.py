@@ -148,6 +148,10 @@ class Connections:
 class RuntimeUnavailable(RuntimeError):
     """可向本机操作者展示的上游兼容性与可用性提示。"""
 
+    def __init__(self, message, *, retryable=True):
+        super().__init__(message)
+        self.retryable = retryable
+
 
 def runtime(path, stubs):
     """预检仅建立 mTLS 通道调用 GetRuntimeInfo。"""
@@ -164,12 +168,14 @@ def runtime(path, stubs):
             reply = reference_pb2_grpc.ReferenceDataServiceStub(channel).GetRuntimeInfo(
                 reference_pb2.RuntimeInfoRequest(), timeout=1.25)
         except grpc.RpcError as exc:
-            if exc.code() == grpc.StatusCode.UNIMPLEMENTED:
-                raise RuntimeUnavailable('上游未提供 GetRuntimeInfo，请升级 Proxy') from None
-            raise RuntimeUnavailable('无法核实上游代理的运行状态') from None
+            code = exc.code()
+            if code == grpc.StatusCode.UNIMPLEMENTED:
+                raise RuntimeUnavailable('上游未提供 GetRuntimeInfo，请升级 Proxy', retryable=False) from None
+            retryable = code not in (grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.UNAUTHENTICATED)
+            raise RuntimeUnavailable('无法核实上游代理的运行状态', retryable=retryable) from None
     data = MessageToDict(reply, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
     if data.get('api_version', 0) < 2:
-        raise RuntimeUnavailable('上游运行协议版本过低，请升级 Proxy')
+        raise RuntimeUnavailable('上游运行协议版本过低，请升级 Proxy', retryable=False)
     return data
 
 

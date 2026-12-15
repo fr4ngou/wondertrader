@@ -91,7 +91,10 @@ def apply(store, values, previous, *, from_file=False):
         raise ValueError('市场观察参数无效') from exc
     derived = {}
     if writer != before['collection']:
-        derived['collection_config'] = _existing(config['collection_config']) | writer
+        native = _existing(config['collection_config'])
+        if not native.get('binaries') or not native.get('data_helper'):
+            raise ValueError('请先编译并初始化观衡，生成 QuoteFactory 的程序路径，再保存采集设置')
+        derived['collection_config'] = native | writer
     if observer != before['observation']:
         derived['observation_config'] = data
     return store.publish(config, previous, derived=derived, from_file=from_file)

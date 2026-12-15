@@ -107,7 +107,7 @@ def install_feed(app, panels, read):
                 return panels.query(deadline, group_id, 'channel', panel, member)
 
             previous = reads.get(key)
-            if previous is None or stamp - previous[0] >= .9:
+            if previous is None or (previous[1].done() and stamp - previous[0] >= .9):
                 task = asyncio.create_task(read(app.state.status_reader, checked, deadline))
                 task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
                 reads[key] = stamp, task

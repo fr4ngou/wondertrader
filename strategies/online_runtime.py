@@ -13,7 +13,7 @@ from time import sleep
 import traceback
 
 from attribution import changed_days, publish
-from runtime_paths import check_recovery_dir, recovery_id
+from runtime_paths import check_recovery_dir, ledger_digest, recovery_id
 
 FIELDS = ('source_id', 'binding_id', 'active_trade_route', 'route_epoch', 'paper_ledger_generation')
 
@@ -140,7 +140,8 @@ class Launch:
         self.proxy = json.loads(self.client.read_bytes())
         for key in ('ca_file', 'cert_file', 'key_file', 'client_id_file'):
             self.proxy[key] = str((self.client.parent/self.proxy[key]).resolve(strict=True))
-        self.recovery_id = recovery_id(self.identity_digest, self.proxy)
+        scope = ledger_digest(self.expected) if self.allocation else self.identity_digest
+        self.recovery_id = recovery_id(scope, self.proxy)
         self.runtime_dir = Path(expected['runtime_dir'])
         if (self.runtime_dir.parent.name != values['strategy']
                 or settings.get('runtime_dir', expected['runtime_dir']) != expected['runtime_dir']):
@@ -354,8 +355,9 @@ class Heartbeat:
                 try:
                     self.launch.check(self.sdk, timeout=1)
                     ready = not self.stop.is_set() and self._channel_ready()
-                    state, reason = getattr(
-                        self.channel, 'trade_status', ('ready' if ready else 'unverified', None))
+                    status = getattr(self.channel, 'trade_status', None)
+                    state, reason = (status if isinstance(status, tuple) and len(status) == 2
+                                     else ('ready' if ready else 'unverified', None))
                 except Exception:
                     state, reason = 'unverified', None
                 if self.launch.changed.is_set():

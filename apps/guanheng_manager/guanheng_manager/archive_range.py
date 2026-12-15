@@ -6,7 +6,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from .collection import _archive_window, _calendar, _clock, _native, _read_manifest, _today, locations
-from .connections import adapter_imports, runtime, verify_runtime_role
+from .connections import RuntimeUnavailable, adapter_imports, runtime, verify_runtime_role
 from .state import encode, lease, read, write
 
 
@@ -39,6 +39,7 @@ def cancel(cfg, identifier):
         if not identifier or identifier != job.get('id') or job.get('state') not in ACTIVE:
             raise ValueError('任务已结束或已更换，请刷新状态')
         write(work / 'archive-range-stop.json', {'id': identifier})
+        write(work / 'archive-range.json', dict(job, stop_requested=True))
 
 
 def _checkpoint(work, update=None):
@@ -50,13 +51,17 @@ def _checkpoint(work, update=None):
         if marker.is_file():
             matched = job.get('state') in ACTIVE and job['id'] == read(marker)['id']
             if matched:
-                write(path, dict(job, state='cancelled'))
+                cancelled = {k: v for k, v in job.items() if k != 'stop_requested'}
+                cancelled['state'] = 'cancelled'
+                write(path, cancelled)
             marker.unlink(missing_ok=True)
             if matched:
                 return False
         if update is not None:
             if job.get('state') not in ACTIVE or job['id'] != update['id']:
                 return False
+            if job.get('stop_requested') and update.get('state') in ACTIVE:
+                update = dict(update, stop_requested=True)
             write(path, update)
         return True
 
@@ -125,8 +130,9 @@ def submit(cfg, body):
 
 
 def process(cfg, native, stop):
+    import grpc
     from history.bars import HistorySource, archive_batches
-    from proxy.collection_archive import Dsb, publication_lease, sync_batch
+    from proxy.collection_archive import ArchiveLockBusy, Dsb, publication_lease, sync_batch
     from sdk.python_client import Client
 
     work, _, archive = locations(cfg)
@@ -139,6 +145,11 @@ def process(cfg, native, stop):
     def pause():
         return stop() or not _archive_window(_clock(), native) or marker.is_file()
 
+    def defer(reason):
+        job['state'] = 'queued'
+        job['reason'] = reason
+        _checkpoint(work, job)
+
     if check_cancel(work) or pause():
         return
     try:
@@ -146,15 +157,26 @@ def process(cfg, native, stop):
         if not plan_path.is_file():
             raise ValueError('区间补数计划缺失，请重新提交')
         plan = read(plan_path)
-        info = runtime(cfg['client_config'], cfg['client_stubs'])
+        if (not isinstance(plan, dict) or sha256(encode(plan)).hexdigest() != job['plan_hash']
+                or 'windows' not in plan or plan.get('id') != job['id']
+                or plan.get('overwrite') != job['overwrite'] or plan.get('periods') != job['periods']):
+            raise ValueError('区间补数计划已损坏，请重新提交')
+        try:
+            info = runtime(cfg['client_config'], cfg['client_stubs'])
+        except RuntimeUnavailable as error:
+            if error.retryable:
+                defer('全推代理暂时不可用，等待自动重试')
+                return
+            raise ValueError(str(error)) from None
         verify_runtime_role(info, 'fullpush')
+        if info['calendar_version'] != plan['calendar']:
+            raise ValueError('交易日历版本已变化，请重新提交')
+        if job.get('source', info['source_id']) != info['source_id']:
+            raise ValueError('全推配对来源已变化，请重新提交')
         if not info['agent_ready']:
-            raise ValueError('全推 Agent 未就绪')
-        if (sha256(encode(plan)).hexdigest() != job['plan_hash']
-                or 'windows' not in plan or plan['id'] != job['id'] or info['calendar_version'] != plan['calendar']
-                or plan['overwrite'] != job['overwrite'] or plan['periods'] != job['periods']
-                or job.get('source', info['source_id']) != info['source_id']):
-            raise ValueError('任务、全推来源或交易日历已变化，请重新提交')
+            defer('全推 Agent 未就绪，等待恢复')
+            return
+        job.pop('reason', None)
         job.update(source=info['source_id'], state='running')
         archive.mkdir(exist_ok=True, parents=True)
         codec = Dsb(native['data_helper'])
@@ -162,33 +184,45 @@ def process(cfg, native, stop):
             return
         batches = archive_batches(plan['symbols'], plan['days'], plan['periods'],
                                   windows=plan['windows'], checked=job['checked'])
-        with closing(Client(cfg['client_config'])) as sdk, publication_lease(archive):
-            source = HistorySource(sdk)
-            for period, days, symbols in batches:
-                if check_cancel(work):
-                    return
-                if pause() or monotonic() >= deadline:
-                    job['state'] = 'paused' if pause() else 'queued'
-                    break
-                results = list(sync_batch(codec, source, archive, symbols, period, days,
-                                          overwrite=job['overwrite'], should_stop=pause, cancelled=marker.is_file))
-                if len(results) != len(symbols) * len(days):
-                    job['state'] = 'paused'
-                    break
-                for symbol, day, error, _ in results:
-                    if error:
-                        job['failed'] += 1
-                        counts = job.setdefault('error_counts', {})
-                        counts[error] = counts.get(error, 0) + 1
-                        if len(job['failures']) < 20:
-                            job['failures'].append(f'{day} {symbol}/{period} {error}')
-                job['checked'] += len(results)
-                if not _checkpoint(work, job):
-                    return
-            else:
-                if job['checked'] != job['total']:
-                    raise ValueError('区间补数进度与计划不符，请重新提交')
-                job['state'] = 'partial' if job['failed'] else 'completed'
+        try:
+            with closing(Client(cfg['client_config'])) as sdk, publication_lease(archive):
+                source = HistorySource(sdk)
+                for period, days, symbols in batches:
+                    if check_cancel(work):
+                        return
+                    if pause() or monotonic() >= deadline:
+                        job['state'] = 'paused' if pause() else 'queued'
+                        break
+                    results = list(sync_batch(codec, source, archive, symbols, period, days,
+                                              overwrite=job['overwrite'], should_stop=pause,
+                                              cancelled=marker.is_file, interrupt_on_rpc=True))
+                    if len(results) != len(symbols) * len(days):
+                        job['state'] = 'paused'
+                        break
+                    for symbol, day, error, _ in results:
+                        if error:
+                            job['failed'] += 1
+                            counts = job.setdefault('error_counts', {})
+                            counts[error] = counts.get(error, 0) + 1
+                            if len(job['failures']) < 20:
+                                job['failures'].append(f'{day} {symbol}/{period} {error}')
+                    job['checked'] += len(results)
+                    if not _checkpoint(work, job):
+                        return
+                else:
+                    if job['checked'] != job['total']:
+                        raise ValueError('区间补数进度与计划不符，请重新提交')
+                    job.pop('reason', None)
+                    job['state'] = 'partial' if job['failed'] else 'completed'
+        except ArchiveLockBusy:
+            defer('正式历史目录正在归档或核对，等待下一轮调度')
+            return
+        except grpc.RpcError as error:
+            code = error.code()
+            if code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
+                defer(f'全推历史查询暂时中断（{code.name}），等待自动重试')
+                return
+            raise ValueError(f'全推历史访问失败（{code.name}）') from None
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
         job.update(state='failed', reason=str(error) if isinstance(error, ValueError) else type(error).__name__)
     _checkpoint(work, job)

@@ -36,6 +36,19 @@ def cumulative_fee(gross, settings, *, taxable=False):
     return commission + (rate("sell_tax_bps") if taxable else 0)
 
 
+def sell_fee_reserve(price, cumulative, charged, settings, *, taxable=False):
+    """Cover the largest cash debit across prefixes of future fills of a sell order."""
+    def debit(proceeds):
+        return cumulative_fee(cumulative + proceeds, settings, taxable=taxable) - charged - proceeds
+
+    minimum_debit = debit(price)
+    # Each rate is capped at 10%. Cent rounding for commission and tax can add at most
+    # 20 mills to the fee change. At 25 extra mills the proceeds always cover that change.
+    if minimum_debit + 20 <= 0:
+        return 0
+    return max(0, minimum_debit, *(debit(price + extra) for extra in range(1, 25)))
+
+
 @dataclass(frozen=True)
 class Lot:
     day: int

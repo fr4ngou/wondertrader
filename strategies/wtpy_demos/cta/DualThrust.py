@@ -116,12 +116,14 @@ class StraDualThrust(BaseCtaStrategy):
 
         if self.heartbeat:
             self.heartbeat.decision()
-        if self.observe_only or (self.heartbeat and not self.heartbeat.allow_write()):
+        if self.observe_only:
             return
         if getattr(self, "allocation", None):
             self.allocation.signal(self.member_id, context.stra_get_date(), context.stra_get_time(),
                                    context.stra_get_price(code), highpx >= upper_bound, lowpx <= lower_bound, trdUnit,
                                    label=int(np_bars.bartimes[-1]))
+            return
+        if self.heartbeat and not self.heartbeat.allow_write():
             return
         #读取当前仓位
         curPos = context.stra_get_position(code)/trdUnit

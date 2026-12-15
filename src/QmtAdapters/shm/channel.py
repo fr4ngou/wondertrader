@@ -11,6 +11,8 @@ from guanheng_qmt_shm_agent.builtin_shm import READ_WINDOW_OPS, read_window_slot
 from guanheng_qmt_shm_agent.protocol import canonical
 from shm.logon import interactive_session, verify_pinned_session
 
+_TRADE_OPS = ('PlaceLimitOrder', 'CancelOrder')
+
 
 class SourceError(Exception):
     def __init__(self, code):
@@ -19,7 +21,13 @@ class SourceError(Exception):
 
 
 class SourceNotDispatched(SourceError):
-    """通道确认尚未发送到 Agent；该证据仅对本次本地请求有效。"""
+    """本机通道或经认证的 Agent 明确证实本次请求未调用 SDK。"""
+
+
+class TradeDispatchTimeout(SourceError):
+    def __init__(self, response):
+        super().__init__('DEADLINE_EXCEEDED')
+        self.response = response
 
 
 class SourceQueueFull(SourceNotDispatched):
@@ -128,11 +136,16 @@ class Channel:
         future = Future()
         self._enqueue(operation, args, deadline, future)
         try:
-            return future.result(timeout=max(0, deadline - time.monotonic()))
+            result = future.result(timeout=max(0, deadline - time.monotonic()))
         except FutureTimeout:
             if future.cancel():
                 raise SourceNotDispatched("DEADLINE_EXCEEDED")
+            if operation in _TRADE_OPS:
+                raise TradeDispatchTimeout(future) from None
             raise SourceError("DEADLINE_EXCEEDED")
+        if operation in _TRADE_OPS and deadline <= time.monotonic():
+            raise TradeDispatchTimeout(future)
+        return result
 
     def _enqueue(self, operation, args, deadline, future):
         # 同一临界区核验当前代并接纳请求，避免旧代断开清空后才把写命令插入新代。
@@ -251,10 +264,12 @@ class Channel:
                 'expires_ms': int((time.time() + remaining) * 1000)}
 
     @staticmethod
-    def _result(reply, ident):
+    def _result(reply, ident, op=None):
         if not isinstance(reply, dict) or reply.get('v') != 1 or reply.get('id') != ident:
             raise ValueError('QMT source reply identity mismatch')
         if 'error' in reply:
+            if op in _TRADE_OPS and reply['error'] == 'TRADE_EXPIRED_BEFORE_DISPATCH':
+                raise SourceNotDispatched('DEADLINE_EXCEEDED')
             raise SourceError(reply['error'])
         if 'result' not in reply:
             raise ValueError('QMT source reply missing result')
@@ -266,6 +281,12 @@ class Channel:
         packet = self._packet(op, args, until)
         # 隔离回读时仍受原业务 deadline 约束；发出的帧须收完，其他调用才能复用会话。
         wire_until = until if exchange_deadline is None else min(exchange_deadline, time_limit)
+        if op in _TRADE_OPS:
+            session.send(packet, until)
+            # 已发出的交易帧可在业务截止后短暂回收明确未调用的证明，发送和 SDK 准入仍受原截止约束。
+            tick_seconds = self.settings['profile'].get('agent_tick_ms', 100) / 1000
+            wire_until = until + min(2 * tick_seconds, 1.0)
+            return self._result(session.receive(wire_until), packet['id'], op)
         session.send(packet, wire_until)
         return self._result(session.receive(wire_until), packet['id'])
 
@@ -331,7 +352,7 @@ class Channel:
     def _single(self, session, op, args, deadline, future, exchange_deadline=None):
         try:
             result = self._request(session, op, args, deadline, exchange_deadline)
-            if deadline <= time.monotonic():
+            if op not in _TRADE_OPS and deadline <= time.monotonic():
                 raise SourceError('DEADLINE_EXCEEDED')
             if op == 'GetSnapshot':
                 _snapshot_rows(result, set(args['codes']))

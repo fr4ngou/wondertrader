@@ -80,8 +80,10 @@ def run_engine(launch, locate, settings, market):
         generated = launch.bind_generated()
         db = stack.enter_context(closing(sqlite3.connect(private/'state.sqlite', check_same_thread=False)))
         stack.enter_context(heartbeat)
+        from runtime_paths import ledger_identity
         journal = Journal(db)
-        identity = dict(**launch.expected, recovery_id=launch.recovery_id)
+        identity = dict(**(ledger_identity(launch.expected) if launch.allocation else launch.expected),
+                        recovery_id=launch.recovery_id)
         saved = journal.read('identity')
         if saved != identity and (saved or journal.read() or (private/'commands.sqlite').exists()):
             raise ValueError('已有 WT 状态属于其他配对、路由或账本，请使用独立运行目录')

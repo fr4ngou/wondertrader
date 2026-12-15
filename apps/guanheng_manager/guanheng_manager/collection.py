@@ -328,11 +328,16 @@ def _archive_cycle(cfg, native, stop, writer_idle):
     if request.is_file():
         try:
             day = read(request)['day']
-            if type(day) is not int:
+            if type(day) is not int or not 19900101 <= day <= 29991231:
                 raise ValueError('交易日格式错误')
+            datetime.strptime(str(day), '%Y%m%d')
             requested = day
-        except (OSError, ValueError, KeyError, TypeError):
-            print('归档补跑请求无法读取，请检查交易日', flush=True)
+        except (ValueError, KeyError, TypeError):
+            rejected = request.with_name(f'{request.stem}-invalid-{uuid4().hex}.json')
+            os.replace(request, rejected)
+            print(f'归档补跑请求无效，已保留为 {rejected.name}，可以重新提交', flush=True)
+        except OSError:
+            print('归档补跑请求暂时无法读取', flush=True)
     done = archived(cfg, native, requested, stop, writer_idle=writer_idle, automatic=True)
     if requested is not None and done:
         request.unlink(missing_ok=True)

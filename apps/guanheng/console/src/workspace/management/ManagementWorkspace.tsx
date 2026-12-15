@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
 import { RefreshCw, ShieldAlert } from 'lucide-react'
+import { absoluteChinaTime } from '../../components/RelativeTime'
 import { change, message, read, roles, services, SessionRequired, type Activity, type Service, type Settings, type Status } from './api'
 import { ConfigForms, Connections, Logs, Receipts } from './ManagementForms'
 import { State } from './State'
@@ -151,7 +152,7 @@ export default function ManagementWorkspace() {
     <div className="page-heading">
       <h1>系统管理</h1>
       <div className="mgmt-actions">
-        {status.isSuccess && <small>更新于 {new Date(status.dataUpdatedAt).toLocaleTimeString('zh-CN', { hour12: false })}</small>}
+        {status.isSuccess && <small>更新于 {absoluteChinaTime(new Date(status.dataUpdatedAt).toISOString())}</small>}
         <button disabled={busy || status.isFetching} onClick={refresh}><RefreshCw size={14} />刷新</button>
       </div>
     </div>

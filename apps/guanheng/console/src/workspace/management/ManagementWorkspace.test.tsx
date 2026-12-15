@@ -57,6 +57,27 @@ afterEach(() => {
   delete document.documentElement.dataset.observerTheme
 })
 
+test('连接端口与主机同时覆盖，本机接入允许两项同时留空', async () => {
+  const fetch = mount('/management?tab=gateways')
+  const port = await screen.findByLabelText('Proxy 端口')
+  const host = screen.getByLabelText('Proxy 实际访问名称')
+  const local = screen.getByRole('button', { name: '接入本机凭据' })
+  fireEvent.change(port, { target: { value: '18443' } })
+  fireEvent.click(local)
+  expect(await screen.findByText('请填写 Proxy 实际访问名称和有效端口（1–65535）。')).toBeVisible()
+  expect(fetch.mock.calls.some(([path]) => path.endsWith('/connections/business/local'))).toBe(false)
+  fireEvent.change(host, { target: { value: 'localhost' } })
+  fireEvent.click(local)
+  await waitFor(() => expect(fetch).toHaveBeenCalledWith('/admin/api/connections/business/local',
+    expect.objectContaining({ body: JSON.stringify({ directory: '', ca_sha256: '', server: 'localhost', port: 18443 }) })))
+  await waitFor(() => expect(local).toBeEnabled())
+  fireEvent.change(port, { target: { value: '' } })
+  fireEvent.change(host, { target: { value: '' } })
+  fireEvent.click(local)
+  await waitFor(() => expect(fetch).toHaveBeenCalledWith('/admin/api/connections/business/local',
+    expect.objectContaining({ body: JSON.stringify({ directory: '', ca_sha256: '' }) })))
+})
+
 test('点击系统管理只切换右侧工作区，保留搜索、主题和原导航，管理会话只随管理请求传递', async () => {
   const fetch = mount('/account')
   const main = screen.getByRole('navigation', { name: '主要工作区' })
@@ -65,6 +86,7 @@ test('点击系统管理只切换右侧工作区，保留搜索、主题和原�
   fireEvent.click(screen.getByRole('button', { name: '黑色' }))
   fireEvent.click(manage)
   expect(await screen.findByRole('table', { name: '基础服务' })).toBeVisible()
+  expect(screen.getByText(/更新于 .*北京时间/)).toBeVisible()
   expect(screen.getByText('本地仿真')).toBeVisible()
   expect(manage).toHaveAttribute('aria-current', 'page')
   expect(screen.getByRole('navigation', { name: '主要工作区' })).toBe(main)
@@ -87,7 +109,7 @@ test('点击系统管理只切换右侧工作区，保留搜索、主题和原�
     expect(new Headers(init?.headers).get('X-Guanheng-Session')).toBe(url.startsWith('/admin/api/') ? 'mock-admin' : null)
   }
   fireEvent.click(within(main).getByRole('link', { name: '账户' }))
-  expect(screen.queryByRole('navigation', { name: '管理分组' })).toBeNull()
+  await waitFor(() => expect(screen.queryByRole('navigation', { name: '管理分组' })).toBeNull())
 })
 
 test('WT 策略服务读取策略组开关，保存时只更改该权限', async () => {
@@ -182,4 +204,47 @@ test('区间补数按全部失败原因计数，明细仅展示样本', async ()
   })
   expect(await screen.findByText('来源数据不完整 · 50 项')).toBeVisible()
   expect(screen.getByText('UNAVAILABLE · 2 项')).toBeVisible()
+})
+
+test('未选周期时先校验不弹确认框，停止任务后立即刷新为已提交停止状态', async () => {
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+  let current: Record<string, unknown> = {}
+  sessionStorage.setItem(sessionKey, 'mock-admin')
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === '/v1/ui/capabilities') return Response.json({ read_only: true, features: { minute_chart: { available: false } } })
+    if (path === '/admin/api/status') return Response.json(status)
+    if (path === '/admin/api/config') return Response.json(config)
+    if (path === '/v1/ui/archive/status') return Response.json({ enabled: true, status: 'complete', trading_day: '2026-12-14', missing_count: 0, in_progress: false })
+    if (path === '/admin/api/collection/receipts') return Response.json({ receipts: [] })
+    if (path === '/admin/api/collection/range' && (!init || init.method !== 'POST')) return Response.json(current)
+    if (path === '/admin/api/collection/range/stop') {
+      current = { ...current, stop_requested: true }
+      return Response.json({ requested: true })
+    }
+    return Response.json({ ok: true })
+  }))
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/management?tab=collection']}>
+    <ObserverThemeProvider><IndependentApp /></ObserverThemeProvider>
+  </MemoryRouter></QueryClientProvider>)
+
+  const submit = await screen.findByRole('button', { name: '开始补数' })
+  fireEvent.change(screen.getByLabelText('开始交易日'), { target: { value: '2026-10-01' } })
+  fireEvent.change(screen.getByLabelText('结束交易日'), { target: { value: '2026-10-10' } })
+  fireEvent.change(screen.getByLabelText('证券代码'), { target: { value: '510300.SH' } })
+  fireEvent.click(screen.getByLabelText('覆盖已有数据'))
+  for (const label of ['1 分钟', '5 分钟', '日线']) fireEvent.click(screen.getByLabelText(label))
+  await waitFor(() => expect(submit).toBeEnabled())
+  fireEvent.click(submit)
+  expect(confirm).not.toHaveBeenCalled()
+  expect(await screen.findByText('请至少选择一个周期')).toBeVisible()
+
+  current = { id: 'job-1', state: 'running', start: 20261001, end: 20261010, symbol_count: 1, total: 5, checked: 2, failed: 0, failures: [] }
+  await client.invalidateQueries({ queryKey: ['management', 'archive-range'] })
+  const stopBtn = await screen.findByRole('button', { name: '停止区间任务' })
+  fireEvent.click(stopBtn)
+  expect(await screen.findByText(/已提交停止请求，等待当前查询返回/)).toBeVisible()
+  expect(screen.getByRole('button', { name: '停止区间任务' })).toBeDisabled()
+  confirm.mockRestore()
+  client.clear()
 })

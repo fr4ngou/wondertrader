@@ -58,6 +58,17 @@ def source_day(value):
     return datetime(int(stamp[:4]), int(stamp[4:6]), int(stamp[6:]), tzinfo=_SH)
 
 
+def instrument_day(value):
+    """终端的上市、退市日期可能带哨兵，无有效日期时保留证券。"""
+    stamp = str(value)
+    if len(stamp) != 8 or not re.fullmatch('[0-9]{8}', stamp) or not '19901201' <= stamp < '20990101':
+        return None
+    try:
+        return day_number(source_day(stamp))
+    except ValueError:
+        return None
+
+
 def calendar_date(value):
     """归一化行情终端的 YYYYMMDD、日期时间文本及 Unix 毫秒交易日。"""
     if type(value) is datetime:
@@ -204,14 +215,12 @@ class Source:
             item['name'] = src['InstrumentName']
         if src.get('PriceTick') and num(src['PriceTick']) > 0:
             item['price_tick'] = str(src['PriceTick'])
-        if (src.get('OpenDate') and str(src['OpenDate']) not in ('0', '99999999')
-                and not re.fullmatch('1970010[1-6]', str(src['OpenDate']))):
-            item['listing_day'] = day_number(source_day(src['OpenDate']))
-        # 国金的沪市股票会返回 10000991 或 1 开头的八位 0/1 串。后者有些恰好能
-        # 解析成公元 1000 年左右的日期（如 688001.SH 的 10011011），会误删在市证券。
-        expiry = str(src.get('ExpireDate') or '0')
-        if expiry not in ('0', '99999999', '10000991') and not re.fullmatch('1[01]{7}', expiry):
-            item['delisting_day'] = day_number(source_day(expiry))
+        listing = instrument_day(src.get('OpenDate'))
+        expiry = instrument_day(src.get('ExpireDate'))
+        if listing is not None:
+            item['listing_day'] = listing
+        if expiry is not None and (listing is None or expiry >= listing):
+            item['delisting_day'] = expiry
         if src.get('IsTrading') in (0, 1):
             item['is_trading'] = bool(src['IsTrading'])
         if src.get('IsSuspended') in (0, 1):

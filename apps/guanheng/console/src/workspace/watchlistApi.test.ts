@@ -12,6 +12,12 @@ const raw = () => ({ schema_version: WATCHLIST_SCHEMA, watchlist_id: id, version
 const saved = (symbols: string[], version = 2) => ({ schema_version: WATCHLIST_SCHEMA,
   changed: version !== 1, watchlist: { ...raw(), symbols, version } })
 
+it('支持北交所证券的输入与保存后读取', () => {
+  const symbol = normalizePersonalSymbol(' 920006.bj ')
+  expect(symbol).toBe('920006.BJ')
+  expect(decodePersonalWatchlist({ ...raw(), symbols: [symbol] }).symbols).toEqual(['920006.BJ'])
+})
+
 it('有效空保留身份和版本，缺资料不能成为空成功', () => {
   expect(decodePersonalWatchlist({ ...raw(), symbols: [] }).symbols).toEqual([])
   for (const value of [null, [], {}, { ...raw(), watchlist_id: '' }]) {

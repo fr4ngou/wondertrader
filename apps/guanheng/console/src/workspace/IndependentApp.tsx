@@ -68,20 +68,21 @@ export default function IndependentApp() {
   const location = useLocation()
   const navigate = useNavigate()
   const orderParams = new URLSearchParams(location.search)
-  const scope = accountContext.account?.scope_id
-  const day = accountContext.account?.trading_day
-  const previousScope = useRef<{ generation: number; scope?: string | null; day?: string | null }>({ generation: 0 })
+  const { scope_id: scope, trading_day: day } = accountContext.account ?? {}
+  const orderScopes = useRef(new Map<string, { scope: string; day?: string | null }>())
+  const previousOrderScope = orderScopes.current.get(location.key)
+  const staleOrderFilters = Boolean(scope && previousOrderScope && (previousOrderScope.scope !== scope
+    || (previousOrderScope.day && day && previousOrderScope.day !== day)))
+  if (staleOrderFilters) for (const key of ['status', 'run', 'symbol']) orderParams.delete(key)
+  const orderSearch = orderParams.toString()
   useEffect(() => {
-    if (previousScope.current.generation === accountContext.accountGeneration) return
-    const before = previousScope.current
-    previousScope.current = { generation: accountContext.accountGeneration, scope, day }
-    if (!before.scope || (before.scope === scope && (!before.day || before.day === day)) || location.pathname !== '/orders') return
-    const next = new URLSearchParams(location.search)
-    next.delete('status'); next.delete('run'); next.delete('symbol')
-    if (next.toString() !== new URLSearchParams(location.search).toString()) {
-      navigate({ pathname: location.pathname, search: next.toString() }, { replace: true })
+    if (location.pathname !== '/orders' || !scope) return
+    if (staleOrderFilters && orderSearch !== new URLSearchParams(location.search).toString()) {
+      navigate({ pathname: location.pathname, search: orderSearch }, { replace: true })
+    } else {
+      orderScopes.current.set(location.key, { scope, day: day ?? previousOrderScope?.day })
     }
-  }, [accountContext.accountGeneration, scope, day, location.pathname, location.search, navigate])
+  }, [scope, day, previousOrderScope?.day, staleOrderFilters, orderSearch, location.key, location.pathname, location.search, navigate])
   const title = navigation.find(([id]) => location.pathname.startsWith(`/${id}`))?.[1] ?? '工作区'
   if (location.pathname === '/observation' || location.pathname.startsWith('/observation/')) {
     return <WorkspaceAccess.Provider value={context}><ObserverLayout connected={Boolean(capability.data)} failed={capability.isError} currentRun={currentRun}>
@@ -97,9 +98,10 @@ export default function IndependentApp() {
             <Route path="/market" element={<MinuteWorkspace capability={features.minute_chart} capabilityPending={capability.isPending} accountCapability={features.account} watchlistCapability={watchlistCapability} searchCapability={features.security_search} initialSearch={new URLSearchParams(location.search).get('search') ?? ''} />} />
             <Route path="/account" element={<AccountWorkspace key={`account:${accountContext.accountGeneration}`} capability={features.account ?? unknownFeatures.account} />} />
             <Route path="/orders" element={<>
-              <AccountWorkspace key={`trading-records:${accountContext.accountGeneration}:${location.search}`} view="trading-records"
+              <AccountWorkspace key={`trading-records:${accountContext.accountGeneration}:${orderSearch}`} view="trading-records"
                 initialOrderFilter={['working', 'partially_filled', 'cancel_pending', 'rejected'].includes(orderParams.get('status') ?? '') ? orderParams.get('status')! : ''}
-                initialRunFilter={orderParams.get('run') ?? ''} initialRecordKind={orderParams.get('type') === 'deal' ? 'deal' : 'order'}
+                initialRunFilter={orderParams.get('run') ?? ''} initialSymbolFilter={orderParams.get('symbol') ?? ''}
+                initialRecordKind={orderParams.get('type') === 'deal' ? 'deal' : 'order'}
                 capability={features.account ?? unknownFeatures.account} />
               {features.native_wt_monitor?.available ? <NativeStrategyWorkspace tradesOnly /> : null}
             </>} />

@@ -39,6 +39,7 @@ from .security_catalog import SecurityCatalog
 from .security_routes import router as security_router
 from .live_strategy_performance import LiveStrategyPerformanceOwner
 from .live_strategy_routes import router as live_strategy_router
+from .ui_origin import LoopbackHostMiddleware
 from .strategy_target_history_routes import router as strategy_target_history_router
 
 UNMIGRATED_REASON = "该观衡只读功能正在接入WonderTrader公开结果"
@@ -88,7 +89,7 @@ async def _capture_live_observations(application):
 
 
 def create_app(settings=None, market_client_factory=None, static_directory=None, watchlist_owner_factory=None, *,
-               management=None, strategy_preflight=None, deployment_status=None):
+               management=None, strategy_preflight=None, strategy_config_version=None, deployment_status=None):
     """构造只读消费者；生命周期只拥有Web读池、个人自选和独立观察读取。"""
     configured = settings if settings is not None else ConsoleSettings.load()
     securities = SecurityCatalog(configured.security_catalog_file)
@@ -206,6 +207,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
                     raise BaseExceptionGroup("观衡自有读取资源关闭异常",errors)
 
     application = FastAPI(title="观衡量化交易系统", lifespan=lifespan)
+    application.add_middleware(LoopbackHostMiddleware)
     application.add_exception_handler(WatchlistError,watchlist_error)
     if management is not None:
         application.include_router(management)
@@ -213,7 +215,8 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
     application.include_router(workspace_routes.router(configured))
     application.include_router(run_control_router(configured, native_monitor,
         preflight=strategy_preflight or (manager_bridge.preflight if os.environ.get("GUANHENG_MANAGER_URL") else None),
-        internal_authorize=manager_bridge.authorize_internal, runs_root=configured.runs_root))
+        internal_authorize=manager_bridge.authorize_internal, runs_root=configured.runs_root,
+        config_version=strategy_config_version))
     application.include_router(backtest_router(configured.backtest_archive_root))
     application.include_router(status_router(configured, market_client_factory, native_monitor, deployment_status))
     application.include_router(wt_runtime_router(configured))

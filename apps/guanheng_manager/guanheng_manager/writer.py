@@ -5,22 +5,24 @@ import os
 import signal
 import subprocess
 import sys
+from pathlib import Path
+
+
+def _exec_writer(owner, command):
+    # 在独立 Python 进程中设置父进程退出信号，避免在多线程父进程的 fork 后运行 Python。
+    if sys.platform == 'linux':
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), '无法设置 Writer 的父进程退出信号')
+    if os.getppid() != owner:
+        raise RuntimeError('采集进程已退出')
+    os.execvp(command[0], command)
 
 
 class PosixWriter:
     def __init__(self, command, cwd, lock, register):
-        owner = os.getpid()
-
-        def link_parent():
-            if sys.platform == 'linux':
-                libc = ctypes.CDLL(None, use_errno=True)
-                if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
-                    os._exit(1)
-            if os.getppid() != owner:
-                os._exit(1)
-
-        self.child = subprocess.Popen(command, cwd=cwd, start_new_session=True, pass_fds=(lock.fileno(),),
-                                      preexec_fn=link_parent)
+        argv = [sys.executable, '-B', str(Path(__file__).resolve()), str(os.getpid()), *command]
+        self.child = subprocess.Popen(argv, cwd=cwd, start_new_session=True, pass_fds=(lock.fileno(),))
         self.pid = self.child.pid
         try:
             register(self.pid)
@@ -162,3 +164,7 @@ class WindowsWriter:
 
 
 Writer = WindowsWriter if os.name == 'nt' else PosixWriter
+
+
+if __name__ == '__main__':
+    _exec_writer(int(sys.argv[1]), sys.argv[2:])

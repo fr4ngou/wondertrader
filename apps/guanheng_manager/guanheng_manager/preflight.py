@@ -184,7 +184,8 @@ class Preflight:
                 proxy = read(client)
                 absolute = {k: (client.parent / proxy[k]).resolve(strict=True)
                             for k in ('ca_file', 'client_id_file')}
-                key = _paths.recovery_id(identity_digest(identity), absolute)
+                scope = _paths.ledger_digest(identity) if claim.get("allocation") else identity_digest(identity)
+                key = _paths.recovery_id(scope, absolute)
                 runtime_dir = self.store.root.resolve() / 'strategy-runtime'
                 if managed:
                     runtime_dir = runtime_dir / 'groups' / identifier(managed['uid'])

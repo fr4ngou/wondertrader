@@ -6,7 +6,7 @@ import json
 import re
 import subprocess
 import sys
-from threading import Semaphore
+from threading import Lock, Semaphore
 
 import httpx
 
@@ -17,20 +17,50 @@ BSE_URL = 'https://www.bse.cn/nqxxController/nqxxCnzq.do?callback=guanhengBseLis
 BSE_PAGE = 'https://www.bse.cn/nq/listedcompany.html'
 SINA_KLINE = 'https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData'
 _BS_LIMIT = Semaphore(3)
+_BS_LOCK = Lock()
+_BS_CHILDREN = set()
+_BS_STOPPING = False
+
+
+def stop_baostock_workers():
+    """关闭派发，并结束本进程尚未收回的 BaoStock 子进程。"""
+    global _BS_STOPPING
+    with _BS_LOCK:
+        _BS_STOPPING = True
+        for child in _BS_CHILDREN:
+            try:
+                child.kill()
+            except ProcessLookupError:
+                pass
 
 
 def bs_batch(plan, timeout):
     """独立进程拥有 SDK 全局连接，并发数限 3 以免挤爆 BaoStock 远端连接。"""
     with _BS_LIMIT:
-        reply = subprocess.run(
-            [sys.executable, '-B', '-m', __package__ + '.baostock_worker'],
-            input=json.dumps(plan), encoding='utf-8', errors='replace',
-            capture_output=True, timeout=timeout, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-        )
-    if reply.returncode:
-        reason = reply.stderr.strip().splitlines()
-        raise ValueError(f'BaoStock 子进程退出 {reply.returncode} {reason[-1] if reason else ""}')
-    info = json.loads(reply.stdout)
+        with _BS_LOCK:
+            if _BS_STOPPING:
+                raise RuntimeError('市场观察正在停止')
+            child = subprocess.Popen(
+                [sys.executable, '-B', '-m', __package__ + '.baostock_worker'],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                encoding='utf-8', errors='replace', creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+            _BS_CHILDREN.add(child)
+        try:
+            with child:
+                try:
+                    out, err = child.communicate(json.dumps(plan), timeout=timeout)
+                except BaseException:
+                    child.kill()
+                    child.communicate()
+                    raise
+        finally:
+            with _BS_LOCK:
+                _BS_CHILDREN.discard(child)
+    if child.returncode:
+        reason = err.strip().splitlines()
+        raise ValueError(f'BaoStock 子进程退出 {child.returncode} {reason[-1] if reason else ""}')
+    info = json.loads(out)
     return info['results'], info['errors']
 
 

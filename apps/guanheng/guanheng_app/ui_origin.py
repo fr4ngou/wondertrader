@@ -1,8 +1,29 @@
 """本机UI写入口的共同Origin政策；不承担用户认证或交易许可。"""
 
+import re
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
+from starlette.responses import PlainTextResponse
+
+
+_LOOPBACK_HOST = re.compile(rb'(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?', re.IGNORECASE)
+
+
+class LoopbackHostMiddleware:
+    """观衡只监听回环地址，HTTP 请求也必须使用本机主机名。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] == 'http':
+            hosts = [value for key, value in scope['headers'] if key == b'host']
+            host = _LOOPBACK_HOST.fullmatch(hosts[0]) if len(hosts) == 1 else None
+            if host is None or (host[1] and not 1 <= int(host[1]) <= 65535):
+                await PlainTextResponse('仅支持通过本机地址访问观衡', status_code=400)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
 
 
 def require_ui_origin(request, message):

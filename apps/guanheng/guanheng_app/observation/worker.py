@@ -41,6 +41,9 @@ def _serve(store, runner, *, managed=False):
         runner.run_daemon(stopped)
     finally:
         stopped.set()
+        from .tasks.stock_pool import stop_baostock_workers
+
+        stop_baostock_workers()
         beacon.join(timeout=2)
         finished = runner.close(cancel_pending=True, grace=5 if managed else None)
         try:

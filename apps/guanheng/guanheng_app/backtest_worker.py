@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 from time import monotonic, sleep
@@ -18,8 +19,21 @@ def engine_exec(directory, argv):
     identity = processes.identity(os.getpid())
     if not identity or os.getpgrp() != os.getpid() or os.getsid(0) != os.getpid():
         raise RuntimeError('Backtest engine needs its own session')
+    # Keep the session leader alive so cancellation can still verify the tree
+    # after the native engine exits and leaves descendants running.
+    signal.signal(signal.SIGTERM, lambda *_: None)
     atomic(directory/'engine.json', dict(identity, started_at=now()))
-    os.execv(argv[0], argv)
+    if (directory/'cancel.json').exists():
+        return 0
+    code = subprocess.call(argv)
+    while processes.session_has_children(os.getpid()):
+        sleep(.1)
+    if code < 0:
+        reason = -code
+        if reason != signal.SIGKILL and reason != signal.SIGSTOP:
+            signal.signal(reason, signal.SIG_DFL)
+        os.kill(os.getpid(), reason)
+    return code
 
 
 def run(directory, argv):
@@ -75,6 +89,6 @@ def run(directory, argv):
 
 if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == '--engine':
-        engine_exec(Path.cwd(), sys.argv[2:])
+        sys.exit(engine_exec(Path.cwd(), sys.argv[2:]))
     else:
         run(Path.cwd(), sys.argv[1:])

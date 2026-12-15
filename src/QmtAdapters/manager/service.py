@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+from functools import wraps
+from hashlib import sha256
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -63,6 +65,14 @@ class ApiError(Exception):
         super().__init__(message)
         self.message = message
         self.status = status
+
+
+def _serialize_instance_mutation(method):
+    @wraps(method)
+    def serialized(self, instance_id, *args, **kwargs):
+        with self._inst_lock(instance_id):
+            return method(self, instance_id, *args, **kwargs)
+    return serialized
 
 
 class ManagerController:
@@ -501,21 +511,34 @@ class ManagerController:
     def _issued_clients_dir(self, instance_id: str) -> Path:
         return self.state_root / 'issued-clients' / instance_id
 
-    def _find_client_bundle(self, instance_id: str, pair_path: Path, client_id: str) -> dict | None:
+    def _local_bundle_dirs(self, instance_id: str, pair_path: Path):
         roots = [self._issued_clients_dir(instance_id), pair_path / 'issued-clients']
         for root in roots:
-            if not root.is_dir():
+            if not root.is_dir() or root.is_symlink():
                 continue
             for child in sorted(root.iterdir()):
-                cjson = child / 'client.json'
-                cid_file = child / 'client.id'
-                if cjson.is_file() and cid_file.is_file() and cid_file.read_text(encoding='utf-8').strip() == client_id:
-                    return {
-                        'client_json': str(cjson),
-                        'cert_file': str(child / 'client.pem'),
-                        'key_file': str(child / 'client.key'),
-                        'ca_file': str(pair_path / 'ca.pem'),
-                    }
+                if child.is_dir() and child.resolve().parent == root.resolve() and not child.is_symlink():
+                    cjson, cid = child / 'client.json', child / 'client.id'
+                    if cjson.is_file() and cid.is_file() and not (cjson.is_symlink() or cid.is_symlink()):
+                        yield child
+
+    def _find_client_bundle(self, instance_id: str, pair_path: Path, client: dict) -> dict | None:
+        for child in self._local_bundle_dirs(instance_id, pair_path):
+            certificate = child / 'client.pem'
+            key = child / 'client.key'
+            try:
+                if (child / 'client.id').read_text(encoding='utf-8').strip() != client['client_id']:
+                    continue
+                if sha256(certificate.read_bytes().strip()).hexdigest() != client['fingerprint'] or not key.is_file():
+                    continue
+            except FileNotFoundError:
+                continue
+            return {
+                'client_json': str(child / 'client.json'),
+                'cert_file': str(certificate),
+                'key_file': str(key),
+                'ca_file': str(pair_path / 'ca.pem'),
+            }
         return None
 
     def _enrich_clients(self, pair_path: Path, activity_map: dict, instance_id: str = '') -> list[dict]:
@@ -531,7 +554,7 @@ class ManagerController:
             if c.get('local'):
                 entry['has_bundle'] = (pair_path / 'client.json').is_file()
             elif instance_id:
-                entry['has_bundle'] = self._find_client_bundle(instance_id, pair_path, cid) is not None
+                entry['has_bundle'] = self._find_client_bundle(instance_id, pair_path, c) is not None
             else:
                 entry['has_bundle'] = False
             enriched.append(entry)
@@ -1195,7 +1218,11 @@ class ManagerController:
             else:
                 expected_rev = str(expected_rev)
             try:
-                network.save_settings(Path(row['pair']), listen, server, port, expected_rev)
+                pair = Path(row['pair'])
+                ca = (pair / 'ca.pem').read_bytes()
+                bundle_paths = [child / 'client.json' for child in self._local_bundle_dirs(instance_id, pair)
+                                if (child / 'ca.pem').is_file() and (child / 'ca.pem').read_bytes() == ca]
+                network.save_settings(pair, listen, server, port, expected_rev, bundle_paths=bundle_paths)
                 if payload.get('restart'):
                     self._desired_running[instance_id] = True
                     self._runtime_for_row(row).restart()
@@ -1226,6 +1253,7 @@ class ManagerController:
             'server': net['server'], 'port': net['port'], 'instance': self._build_instance_payload(row),
         }
 
+    @_serialize_instance_mutation
     def issue_client(self, instance_id: str, payload: dict) -> dict:
         row = self._require_instance(instance_id)
         pair_path = Path(row['pair'])
@@ -1298,6 +1326,7 @@ class ManagerController:
             'writes_enabled': writes_enabled,
         }
 
+    @_serialize_instance_mutation
     def set_client_writes(self, instance_id: str, payload: dict) -> dict:
         row = self._require_instance(instance_id)
         if row['role'] != 'business':
@@ -1311,6 +1340,7 @@ class ManagerController:
             raise ApiError(str(exc)) from exc
         return {'rights': rights, 'instance': self._build_instance_payload(row)}
 
+    @_serialize_instance_mutation
     def set_client_alias(self, instance_id: str, payload: dict) -> dict:
         row = self._require_instance(instance_id)
         client_id = _safe_str(payload.get('client_id'))
@@ -1321,6 +1351,7 @@ class ManagerController:
             raise ApiError(str(exc)) from exc
         return {'alias': saved, 'instance': self._build_instance_payload(row)}
 
+    @_serialize_instance_mutation
     def rotate_client(self, instance_id: str, payload: dict) -> dict:
         row = self._require_instance(instance_id)
         pair_path = Path(row['pair'])
@@ -1342,6 +1373,7 @@ class ManagerController:
             raise ApiError(str(exc)) from exc
         return self._certificate_result(row, client_id, dest)
 
+    @_serialize_instance_mutation
     def revoke_client(self, instance_id: str, payload: dict) -> dict:
         row = self._require_instance(instance_id)
         pair_path = Path(row['pair'])
@@ -1403,13 +1435,13 @@ class ManagerController:
     def _client_bundle_or_placeholder(self, instance_id: str, pair_path: Path, client_row: dict | None) -> dict:
         if client_row and client_row.get('local'):
             return {
-                'client_json': str(pair_path / 'client.json'),
+                'client_json': str(network.client_config(pair_path)),
                 'ca_file': str(pair_path / 'ca.pem'),
                 'cert_file': str(pair_path / 'client.pem'),
                 'key_file': str(pair_path / 'client.key'),
             }
         if client_row:
-            found = self._find_client_bundle(instance_id, pair_path, client_row['client_id'])
+            found = self._find_client_bundle(instance_id, pair_path, client_row)
             if found:
                 return found
         return {
@@ -1427,6 +1459,7 @@ class ManagerController:
                 return match
         return next((c for c in active_ro if not c.get('local')), active_ro[0] if active_ro else None)
 
+    @_serialize_instance_mutation
     def build_snippets(self, instance_id: str, client_id: str | None = None) -> dict:
         row = self._require_instance(instance_id)
         enriched = self._build_instance_payload(row)

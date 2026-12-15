@@ -124,7 +124,7 @@ class MonitorPanels(NativeWtMonitor):
         result.update(revision=revision, watch=_watch(watch),
                       running=running if type(running) is bool and (running or watch) else None)
         if group.get('info') == OWNER:
-            if group_id == bound and self._pending_registration(group, watch):
+            if self._pending_registration(group, watch):
                 return dict(result, state='pending')
             if not self._registered_snapshot(group, watch):
                 raise ValueError('WT registration incomplete')

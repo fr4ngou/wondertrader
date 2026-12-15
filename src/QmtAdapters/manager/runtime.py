@@ -83,12 +83,16 @@ def _load(path):
         return {}
 
 
-def _save(path, data):
+def _save(path, data, *, private=False):
     _regular(path)
     temp = path.with_name(str(uuid4()) + '.tmp')
     try:
-        with temp.open('x', encoding='utf8') as file:
-            json.dump(data, file, ensure_ascii=True)
+        if private:
+            from proxy.identity import new_file
+            new_file(temp, json.dumps(data, ensure_ascii=True).encode('utf8'))
+        else:
+            with temp.open('x', encoding='utf8') as file:
+                json.dump(data, file, ensure_ascii=True)
         # Windows 普通读者短时持有未授删除共享的句柄；只重试这种替换冲突。
         deadline = time.monotonic() + 2
         while True:
@@ -314,11 +318,22 @@ class ProxyRuntime:
         if cur and cur.get('switch_state', 'committed') != 'committed':
             raise RuntimeError('上次交易路由切换未确认完成，请先重新执行路由切换确认目标模式后再启动 Proxy')
 
-    def start(self):
+    def _verify_start_pair(self):
+        from . import install
         from proxy.manifest import verify_manifest
+        try:
+            (self.root / 'pair-refresh-pending').lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            with self.maintain_pair() as root:
+                install.recover_pair_refresh(self.pair, root)
         verify_manifest(self.pair)
-        self._ensure_route_confirmed()
+
+    def start(self):
         with self._command():
+            self._verify_start_pair()
+            self._ensure_route_confirmed()
             return self._start()
 
     def _start(self, *, generation=None, require_ready=False, expected_route=None, timeout_seconds=None):
@@ -415,10 +430,9 @@ class ProxyRuntime:
 
     def restart(self):
         """只等本次捕获的旧代交还资源；同时从命令行启动的新代不会被停止。"""
-        from proxy.manifest import verify_manifest
-        verify_manifest(self.pair)
-        self._ensure_route_confirmed()
         with self._command():
+            self._verify_start_pair()
+            self._ensure_route_confirmed()
             old = self._stop()
             if old['state'] in ('stopped', 'faulted') and old['pid'] is None:
                 return self._start()
@@ -468,15 +482,24 @@ class ProxyRuntime:
 
     def switch_trade_route(self, mode, paper_broker=None):
         """两阶段切换交易路由（local_paper <-> qmt_counter），失败后不自动切入未确认路由。"""
-        from proxy import trade_route
-        from proxy.manifest import verify_manifest
+        from proxy import paper_config, trade_route
         if mode not in trade_route.ROUTE_MODES:
             raise ValueError(f'不支持的交易路由模式: {mode!r}')
-        verify_manifest(self.pair)
-        profile = _load(self.pair / 'proxy.json')['channel']['profile']
-        if trade_route.is_legacy_paper_only(profile):
-            raise ValueError('旧版纯本地仿真配对不支持切换柜台路由，请新建双模式业务实例')
         with self._command():
+            self._verify_start_pair()
+            profile = _load(self.pair / 'proxy.json')['channel']['profile']
+            if trade_route.is_legacy_paper_only(profile):
+                raise ValueError('旧版纯本地仿真配对不支持切换柜台路由，请新建双模式业务实例')
+            if not (profile.get('trade_binding') or {}).get('binding_id'):
+                raise ValueError('交易路由需要已配置交易绑定')
+            current = trade_route.read_route(self.pair)
+            if paper_broker is None and current is not None:
+                paper_broker = current['paper_broker']
+            if paper_broker is not None and not isinstance(paper_broker, dict):
+                raise ValueError('仿真账户配置必须为对象')
+            paper_broker = trade_route.normalize_paper_broker(paper_broker)
+            if mode == 'local_paper':
+                paper_config.validate_runtime_paper(profile, paper_broker)
             active, _ = self._snapshot()
             if not active:
                 route = trade_route.write_route(

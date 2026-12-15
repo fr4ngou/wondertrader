@@ -41,10 +41,26 @@ def check_recovery_dir(folder: Path, runtime_dir: Path, key: str) -> None:
             raise ValueError('无法核实策略恢复库，请检查后再启动') from error
 
 
-def allocation_file(root, expected):
-    if expected["active_trade_route"] != "local_paper" or not expected["paper_ledger_generation"]:
+LEDGER_IDENTITY_FIELDS = ("source_id", "binding_id", "active_trade_route", "paper_ledger_generation")
+
+
+def ledger_identity(expected):
+    if expected.get("active_trade_route") != "local_paper" or not expected.get("paper_ledger_generation"):
         raise ValueError("策略分账仅开放本地仿真")
-    key = sha256(json.dumps([expected[k] for k in ("source_id", "binding_id", "paper_ledger_generation")],
+    if not expected.get("source_id") or not expected.get("binding_id"):
+        raise ValueError("缺少仿真账本归属身份")
+    return {k: expected[k] for k in LEDGER_IDENTITY_FIELDS}
+
+
+def ledger_digest(expected):
+    identity = ledger_identity(expected)
+    values = [1, "allocation", *(identity[k] for k in LEDGER_IDENTITY_FIELDS)]
+    return sha256(json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def allocation_file(root, expected):
+    identity = ledger_identity(expected)
+    key = sha256(json.dumps([identity[k] for k in ("source_id", "binding_id", "paper_ledger_generation")],
                             ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
     return root / "allocation" / key / "ledger.sqlite"
 

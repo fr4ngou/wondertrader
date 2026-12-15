@@ -1,6 +1,6 @@
 """八 ETF 原生 CTA。WT 分钟回调推进模型，券商快照确认实际持仓。"""
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_FLOOR
 from threading import Lock
 
 from wtpy import BaseCtaStrategy
@@ -14,7 +14,7 @@ class Online(BaseCtaStrategy):
         super().__init__('resonance_v1')
         self.params, self.guard, self.journal = params, guard, journal
         self.clock = clock
-        self.market = self.market_day = self.minute = self.last_error = None
+        self.market = self.market_day = self.minute = self.last_error = self.pending_flushed_minute = None
         self.execution_enabled = False
         self.allocation = None
         self.heartbeat = None
@@ -87,11 +87,15 @@ class Online(BaseCtaStrategy):
         finally:
             lock.release()
 
-    def allocated_proof(self, day):
+    def allocated_proof(self, day, minute=None):
         from online_guard import ExecutionProof
         from account_allocation import mills
         channel = self.allocation
         with channel.lock:
+            if minute is not None and self.pending_flushed_minute != minute and channel.group.pending():
+                self.pending_flushed_minute = minute
+                if hasattr(channel, 'flush_pending'):
+                    channel.flush_pending()
             if channel.state() != day or channel.group.pending():
                 return None
             marks = {s: mills(self.ticks[wt_symbol(s)][0]) for s in SYMBOLS}
@@ -119,7 +123,7 @@ class Online(BaseCtaStrategy):
                for s in map(wt_symbol, SYMBOLS)):
             return
         market = self.daily(ctx, now.date())
-        proof = (self.allocated_proof(ctx.stra_get_date()) if self.allocation
+        proof = (self.allocated_proof(ctx.stra_get_date(), minute) if self.allocation
                  else self.guard.reconcile(ctx, self.journal, self.heartbeat))
         if proof is None:
             return
@@ -165,17 +169,46 @@ class Online(BaseCtaStrategy):
         desired = dict(state.get('desired', {})) if state.get('allocation_key') == allocation_key else {
             s: int(cap*Decimal(str(w)) // (100*prices[s]))*100 for s,w in weights.items()}
 
-        for s, desired_qty in sorted(desired.items()):
-            current, sellable = positions.get(s, 0), proof.sellable.get(s, 0)
-            target = max(desired_qty, current-sellable)
-            if target > current:
-                fee = Decimal(str(self.params['fee_reserve']))
-                lots = max(0, int(cash // (100*prices[s]+fee)))
-                target = min(target, current+100*lots)
+        if self.allocation:
+            from account_allocation import AccountLedger, affordable_buy, mills
+            fee_fn = self.allocation.group.fee
+            extra_reserve = mills(self.params['fee_reserve'])
+            cash_mills = int((cash * 1000).to_integral_value(rounding=ROUND_FLOOR))
+            for s, desired_qty in sorted(desired.items()):
+                current, sellable = positions.get(s, 0), proof.sellable.get(s, 0)
+                price_mills = mills(prices[s])
+                if desired_qty < current:
+                    reduction = min(current - desired_qty, sellable)
+                    if reduction < sellable:
+                        reduction = (reduction // 100) * 100
+                    target = current - reduction
+                elif desired_qty > current:
+                    buy_qty = affordable_buy(
+                        cash_mills, price_mills, desired_qty - current, s, fee_fn,
+                        lot=100, extra_reserve=extra_reserve,
+                    )
+                    target = current + buy_qty
+                    if buy_qty:
+                        cash_mills -= (
+                            AccountLedger.reserve(1, price_mills, buy_qty, fee_fn(price_mills * buy_qty, s, 1))
+                            + extra_reserve
+                        )
+                else:
+                    target = current
+                if target:
+                    targets[s] = target
+        else:
+            for s, desired_qty in sorted(desired.items()):
+                current, sellable = positions.get(s, 0), proof.sellable.get(s, 0)
+                target = max(desired_qty, current-sellable)
                 if target > current:
-                    cash -= (target-current)*prices[s]+((target-current)//100)*fee
-            if target:
-                targets[s] = target
+                    fee = Decimal(str(self.params['fee_reserve']))
+                    lots = max(0, int(cash // (100*prices[s]+fee)))
+                    target = min(target, current+100*lots)
+                    if target > current:
+                        cash -= (target-current)*prices[s]+((target-current)//100)*fee
+                if target:
+                    targets[s] = target
         if self.heartbeat and not self.heartbeat.allow_write():
             self.heartbeat.decision('skipped')
             return
@@ -186,12 +219,17 @@ class Online(BaseCtaStrategy):
                                exits=result['next_exits']))
         if self.allocation:
             from account_allocation import mills
-            # 一个批次先调减再买入，前一笔终结后由下次决策重新核对剩余目标。
+            extra_reserve = mills(self.params['fee_reserve'])
+            # 一个批次先调减再买入，前一笔终结后由下次决策重新核对剩余目标；无法执行的标的记录原因后继续检查后续标的。
             for s in sorted(SYMBOLS, key=lambda s: targets.get(s,0) - positions.get(s,0)):
                 if targets.get(s,0) != positions.get(s,0):
-                    self.allocation.submit(_digest((self.member_id, minute.isoformat(), s)), s,
-                                           ctx.stra_get_date(), mills(prices[s]), {self.member_id: targets.get(s,0)})
-                    break
+                    outcome = self.allocation.submit(
+                        _digest((self.member_id, minute.isoformat(), s)), s,
+                        ctx.stra_get_date(), mills(prices[s]), {self.member_id: targets.get(s,0)},
+                        extra_reserve=extra_reserve,
+                    )
+                    if outcome is not False:
+                        break
             return
         for s in SYMBOLS:
             if targets.get(s,0) != positions.get(s,0):

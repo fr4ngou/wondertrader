@@ -138,9 +138,10 @@ def test_resume_after_web_exit_still_checks_wt(running, monkeypatch):
     monkeypatch.setattr(app.guardian, 'stop', stop)
     assert app.exit('prepare')['state'] == 'prepared'
     assert app.guardian.snapshot()['wt_monitor']['pid']
-    assert app.intent()['state'] == 'stopping' and not app.closing.is_set()
+    assert app.intent()['state'] == 'prepared' and app.intent()['stop_started'] and not app.closing.is_set()
     monkeypatch.setattr(app, 'read_wt', lambda *_: {'running': True})
     assert app.exit('continue')['state'] == 'waiting'
+    assert app.exit_status()['state'] == 'waiting'
     monkeypatch.setattr(app, 'read_wt', lambda *_: {'running': False})
     assert app.exit('continue')['state'] == 'completed'
     assert app.intent()['web_drained']
@@ -341,6 +342,7 @@ def test_tray_exit_rechecks_watchdog_after_web_stops(running, monkeypatch):
     assert not app.closing.is_set()
     assert app.guardian.snapshot()['wt_monitor']['pid']
     assert app.intent()['remaining'] == ['wt_monitor']
+    assert app.exit_status()['state'] == 'waiting'
     monkeypatch.setattr(app, 'read_wt', lambda *_: {'running': False})
     app.tray_exit()
     assert app.closing.is_set()

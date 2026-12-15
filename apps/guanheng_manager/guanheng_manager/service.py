@@ -48,6 +48,7 @@ class Manager:
         self.web_token = token(private, 'manager-to-web.token')
         self.wake_token = token(private, 'wake.token')
         self.port = None
+        self.loaded_web_configuration = None
         self.monitor = None
         self.wake = lambda: None
         self.intent_file = private / 'exit.json'
@@ -212,6 +213,25 @@ class Manager:
         if self.server_version:
             return dict(state='ready', desired=True, pid=os.getpid(), config_version=self.server_version)
         return self.guardian.snapshot()['web']
+
+    def web_configuration(self, version, config):
+        folder = self.store.config / str(version)
+        settings = read(folder / 'guanheng.local.json')
+        monitor = (read(Path(settings['native_wt_monitor_config']))
+                   if settings.get('native_wt_monitor_config') else None)
+        market = read(Path(settings['market_data_config']))
+        market.pop('version', None)
+        # Published filenames include the revision even when their effective settings are unchanged.
+        settings.update(native_wt_monitor_config=monitor, market_data_config=market)
+        return config['web_port'], config['web_python'], config['static_directory'], settings
+
+    def web_restart_required(self, version, config):
+        return (self.loaded_web_configuration is not None
+                and self.web_configuration(version, config) != self.loaded_web_configuration)
+
+    def strategy_config_version(self):
+        version, config = self.store.current()
+        return None if self.web_restart_required(version, config) else version
 
     def web_env(self, version):
         return {'GUANHENG_MANAGER_URL': f'http://127.0.0.1:{self.port}',
@@ -431,7 +451,8 @@ class Manager:
         pause = self.pause_file if intent['state'] == 'single' else self.intent_file
         units = self.guardian.snapshot()
         web = self.web_status()
-        web_stopped = (intent.get('state') == 'stopping' and not web['desired']
+        stopping_started = intent.get('stop_started') or intent['state'] == 'stopping'
+        web_stopped = (stopping_started and not web['desired']
                        and web['pid'] is None and web['state'] == 'stopped')
         result = {'complete': True, 'active_strategies': [], 'backtest_tasks': [],
                   'pending_operations': [], 'active_drain_id': None, 'drain_started_at': None}
@@ -458,7 +479,7 @@ class Manager:
         monitor = units['wt_monitor']
         version = monitor['config_version'] or self.store.current()[0]
         # 已按本次确认停妥的 WtMonSvr 无法再响应查询，避免停机后重新等待一个不存在的进程。
-        wt_stopped = (intent['state'] == 'stopping' and not monitor['desired'] and not monitor['pid']
+        wt_stopped = (stopping_started and not monitor['desired'] and not monitor['pid']
                       and monitor['state'] == 'stopped' and intent.get('wt_stop_requested'))
         # 未启用或已单独停妥的本机 WT，只有原生登记库也为空时才可排除在线任务。
         if (not self.mock and not monitor['pid'] and not monitor['desired'] and monitor['state'] == 'stopped'
@@ -511,7 +532,8 @@ class Manager:
                 reasons.append('无法核实策略状态，请检查 WT 策略服务及登录配置')
             if not activity.get('complete') or activity.get('pending_operations'):
                 reasons.append('观衡 Web 活动清单有待核实项')
-            if previous not in EXIT_PENDING and self.intent().get('state') == 'waiting':
+            current = self.intent()
+            if previous not in EXIT_PENDING and current.get('state') == 'waiting' and not current.get('stop_started'):
                 self.exit('cancel')
             raise Conflict('。'.join(reasons) or '请打开控制台核对退出状态')
 
@@ -544,7 +566,7 @@ class Manager:
                 if state == 'completed' and intent.get('web_drained') and all(
                         not row['pid'] and not row['desired'] for row in self.guardian.snapshot().values()):
                     # 「停止基础服务」后仍可单独确认退出管理器，保留下次开机要解除的暂停编号。
-                    intent = intent | {'state': 'stopping', 'close': close}
+                    intent = intent | {'state': 'stopping', 'stop_started': True, 'close': close}
                     write(self.intent_file, intent, private=True)
                 elif state == 'resuming' or (state == 'completed' and intent.get('web_drained')):
                     raise Conflict('请先恢复观衡 Web 并核对上次退出暂停')
@@ -562,21 +584,23 @@ class Manager:
                                                        ('active_strategies', 'backtest_tasks', 'pending_operations')))
             if blocked or action == 'prepare':
                 result = 'waiting' if blocked else 'prepared'
-                if intent['state'] != 'stopping':
-                    write(self.intent_file, intent | {'state': result}, private=True)
+                if intent['state'] == 'stopping':
+                    intent['stop_started'] = True  # Persist proof when continuing a legacy intent.
+                write(self.intent_file, intent | {'state': result}, private=True)
                 return {'state': result, 'activity': activity, 'close': intent['close']}
 
             # 重启时可能显式唤醒了之前已停的服务，不能漏掉这些新进程。
             units = self.guardian.snapshot()
             remaining = [name for name in reversed(self.services)
                          if name in intent['remaining'] or units[name]['pid'] or units[name]['desired']]
-            intent = intent | {'state': 'stopping', 'remaining': remaining}
+            intent = intent | {'state': 'stopping', 'stop_started': True, 'remaining': remaining}
             write(self.intent_file, intent, private=True)
             for name in tuple(intent['remaining']):
                 if name == 'wt_monitor':
                     # 其他服务可能花了几秒才停止。最后再查一次 WatchDog，避免漏掉期间启动的任务。
                     latest = self.activity(intent)
                     if latest['wt_running'] or latest['wt_unknown']:
+                        write(self.intent_file, intent | {'state': 'waiting'}, private=True)
                         return {'state': 'waiting', 'activity': latest, 'close': intent['close']}
                     intent['wt_stop_requested'] = True
                     write(self.intent_file, intent, private=True)

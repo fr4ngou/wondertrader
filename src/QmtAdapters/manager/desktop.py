@@ -94,12 +94,7 @@ class Manager:
             'port': self.server.port,
             'base_url': self.server.base_url,
             'token': self.server.token,
-        })
-        if os.name != 'nt':
-            try:
-                os.chmod(info_path, 0o600)
-            except OSError:
-                pass
+        }, private=True)
         if not self.no_tray:
             self.tray = SystemTray(
                 tooltip='QMT Proxy 多实例管理器',

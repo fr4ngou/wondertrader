@@ -4,7 +4,7 @@ export const WATCHLIST_SCHEMA = 'guanheng.personal-watchlist.v1' as const
 export const WATCHLIST_MAX_ITEMS = 100
 const endpoint = '/v1/ui/watchlists/default'
 const uuid4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-const symbolPattern = /^[0-9]{6}\.(SH|SZ)$/
+const symbolPattern = /^[0-9]{6}\.(SH|SZ|BJ)$/
 const snapshotKeys = ['schema_version', 'watchlist_id', 'version', 'symbols', 'updated_at',
   'affects_strategy', 'editable', 'reason'] as const
 

@@ -221,7 +221,6 @@ class BacktestJobs:
         finally:
             with self.lock:
                 self.dispatching.discard(key)
-        self.status(key)
 
     def _run_worker(self, directory, manifest, body, environment):
         try:

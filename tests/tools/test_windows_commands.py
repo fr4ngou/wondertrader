@@ -59,10 +59,9 @@ class WindowsCommandsTest(unittest.TestCase):
         self.assertEqual(old.read_text(), 'updated')
         self.assertFalse(win.CONFIG.exists())
         generated = ('--output', win.BUILD / 'qmt-stubs')
-        calendar = ('-B', win.ROOT / 'scripts/qmt_calendar.py')
         self.assertEqual([call.args[-2:] for call in run.call_args_list],
-                         [generated, calendar, ('qmt-proxy', '--no-zip'), (win.MANAGER, '--check'),
-                          generated, calendar, (win.ROOT / 'scripts/guanheng_manager.py', 'initialize'),
+                         [generated, ('qmt-proxy', '--no-zip'), (win.MANAGER, '--check'),
+                          generated, (win.ROOT / 'scripts/guanheng_manager.py', 'initialize'),
                           ('adapters', '--collection')])
 
     def test_proxy_uses_configured_mirror_without_exposing_private_credentials(self):

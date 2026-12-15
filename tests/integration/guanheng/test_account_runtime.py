@@ -305,7 +305,7 @@ def test_slow_account_queries_do_not_block_quotes_or_status(tmp_path):
 
     app = create_app(ConsoleSettings(qmt_market_pair_dir=str(tmp_path), account_source='qmt_proxy',
                                      backtest_archive_root='', wt_instance_catalog=''))
-    with TestClient(app) as web, ThreadPoolExecutor(max_workers=2) as pool:
+    with TestClient(app, base_url='http://localhost') as web, ThreadPoolExecutor(max_workers=2) as pool:
         app.state.qmt_account = SimpleNamespace(observe=observe, close=lambda: None)
         app.state.qmt_market = SimpleNamespace(quote=lambda *args: {'symbol': args[0]}, close=lambda: None,
                                                status=lambda _: {'state': 'responding'})
@@ -344,3 +344,53 @@ def test_slow_query_reports_one_elapsed_interval_for_all_groups(source, monkeypa
     assert view.model_dump(mode='json')['server_elapsed_ms'] == 8000
     assert view.groups['account'].valid_for_ms == 3000 and view.groups['account'].freshness == 'stale'
     assert view.groups['deal'].valid_for_ms == 10000 and view.groups['deal'].freshness == 'fresh'
+
+
+def test_group_expiring_while_another_refreshes_uses_remaining_budget(source, monkeypatch):
+    account, route, calls, _ = source
+    account.observe(monotonic() + 1)
+    from guanheng_app import qmt_account_observation as observation
+
+    clock = [101.]
+    monkeypatch.setattr(observation, 'monotonic', lambda: clock[0])
+    account.batches['account']['received'] = 92.
+    account.batches['deal']['received'] = 88.
+    for kind in ('position', 'order'):
+        account.batches[kind]['received'] = 101.
+    # 账户分项已经有在途刷新。成交先使时钟越过账户的旧有效期。
+    from concurrent.futures import Future
+    pending = Future()
+    account.pending['account'] = pending
+    original = account._batch
+    def batch(kind, *args):
+        result = original(kind, *args)
+        if kind == 'deal':
+            clock[0] = 105.
+        return result
+
+    account._batch = batch
+    real_wait = observation.wait
+    def wait_and_complete(futures, timeout):
+        if pending in futures:
+            account.batches['account']['received'] = clock[0]
+            pending.set_result(None)
+        return real_wait(futures, timeout=timeout)
+
+    monkeypatch.setattr(observation, 'wait', wait_and_complete)
+    view = account.observe(110.)
+    assert pending.done() and view.groups['account'].status == 'complete'
+    assert calls.count('deal') == 2
+
+
+@pytest.mark.parametrize('host, expected', [
+    ('localhost', 200), ('127.0.0.1:18120', 200), ('[::1]:18120', 200),
+    ('example.invalid', 400), ('localhost:70000', 400),
+])
+def test_guanheng_http_accepts_only_loopback_hosts(host, expected):
+    from fastapi.testclient import TestClient
+    from guanheng_app.app import create_app
+    from guanheng_app.settings import ConsoleSettings
+
+    web = TestClient(create_app(ConsoleSettings()), base_url='http://localhost')
+    assert web.get('/health', headers={'Host': host}).status_code == expected
+    assert web.get('/health', headers=[('host', 'localhost'), ('host', '127.0.0.1')]).status_code == 400

@@ -43,9 +43,11 @@ function RunFields({ item, backtest = false, research }: {item:Choice; backtest?
       <label>业绩基准（多个用逗号分隔）<input name="benchmarks" defaultValue={(replay?.benchmarks ?? item.benchmarks)?.join(', ')} /></label>
       {fields.map(([key, field]) => {
         const value = savedValue(field, research?.values[key]) ?? field.default
+        const allocationAmount = !backtest && (key === 'initial_cash' || (key === 'capital' && item.parameters?.use_allocation))
+        const step = field.type === 'integer' ? 1 : allocationAmount ? '0.01' : 'any'
         return <label key={key}>{field.label}
           {field.type === 'boolean' ? <input type="checkbox" name={key} disabled={field.editable === false} defaultChecked={value === true} /> :
-            <input name={key} type={field.type === 'string' ? 'text' : 'number'} step={field.type === 'integer' ? 1 : 'any'}
+            <input name={key} type={field.type === 'string' ? 'text' : 'number'} step={step}
               required min={field.min} max={field.max} disabled={field.editable === false} defaultValue={String(value)} />}
         </label>
       })}
@@ -89,7 +91,7 @@ type Preview = {
   blockers: string[]
 }
 export type ControlAccess = {
-  enabled: boolean; start_enabled?: boolean; stop_enabled?: boolean; group_id?: string | null
+  enabled: boolean; start_enabled?: boolean; start_blocker?: string | null; stop_enabled?: boolean; group_id?: string | null
   strategies?: Choice[]; current_run?: CurrentRun | null
 }
 
@@ -332,17 +334,26 @@ export function BacktestLauncher({ selectedStrategy, research, onClearResearch }
 
 const operationStorageKey = 'guanheng.strategy.operation'
 let tabId: string | undefined
-function readOperation() {
-  try { return sessionStorage.getItem(operationStorageKey) ?? undefined } catch { return undefined }
+function readOperation(groupId: string) {
+  try { return sessionStorage.getItem(`${operationStorageKey}:${groupId}`) ?? sessionStorage.getItem(operationStorageKey) ?? undefined }
+  catch { return undefined }
 }
-function keepOperation(key?: string) {
-  try { if (key) sessionStorage.setItem(operationStorageKey, key); else sessionStorage.removeItem(operationStorageKey) }
+function keepOperation(groupId: string, key: string) {
+  try { sessionStorage.setItem(`${operationStorageKey}:${groupId}`, key) }
+  catch { /* 当前页面仍可按原操作编号核对。 */ }
+}
+function forgetOperation(groupId: string, key: string) {
+  try {
+    for (const storageKey of [`${operationStorageKey}:${groupId}`, operationStorageKey]) {
+      if (sessionStorage.getItem(storageKey) === key) sessionStorage.removeItem(storageKey)
+    }
+  }
   catch { /* 当前页面仍可按原操作编号核对。 */ }
 }
 const operationStates = { accepted: '已接收', running: '执行中', succeeded: '已核实完成', failed: '失败', unknown: '待核实' } as const
 
-export function GroupControl({ group, groupId, currentRun, selectedStrategy, refresh }: {
-  group?: string; groupId?: string; currentRun?: CurrentRun | null; selectedStrategy?: SelectedStrategy; refresh: () => void
+export function GroupControl({ group, groupId, currentRun, selectedStrategy, refresh, definitionVersion = 0 }: {
+  group?: string; groupId?: string; currentRun?: CurrentRun | null; selectedStrategy?: SelectedStrategy; refresh: () => void; definitionVersion?: number
 }) {
   const { permissions, account, accountGeneration, onlineResearch, setOnlineResearch } = useWorkspaceAccess()
   const viewKey = JSON.stringify([accountGeneration, account?.scope_id, account?.trading_day])
@@ -352,56 +363,62 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
   const [busy, setBusy] = useState(false)
   const inFlight = useRef(false)
   const [message, setMessage] = useState('')
-  const [operationId, setOperationId] = useState(readOperation)
-  const [pending, setPending] = useState<{ selection: string | undefined; viewKey: string; preview: Preview; body: object }>()
+  const [tracked, setTracked] = useState<{ groupId: string; id?: string }>()
+  const [pending, setPending] = useState<{ selection: string | undefined; viewKey: string; definitionVersion: number;
+    preview: Preview; inventoryPreview?: Preview; body: object }>()
   const [editingInventory, setEditingInventory] = useState(false)
   const [stoppingRun, setStoppingRun] = useState<string>()
   const [forceRequest, setForceRequest] = useState<string>()
   const [reuse, setReuse] = useState(false)
   const [expired, setExpired] = useState<string>()
   const client = useQueryClient()
+  const bound = groupId || access.data?.group_id || currentRun?.group_id || group
+  const operationId = tracked?.groupId === bound ? tracked?.id : bound ? readOperation(bound) : undefined
+  if (bound && tracked?.groupId !== bound) setTracked({ groupId: bound, id: operationId })
   const operation = useQuery({ queryKey: ['strategy-operation', operationId], enabled: Boolean(operationId),
     queryFn: ({ signal }) => request<Operation>('strategy-control/operations/' + encodeURIComponent(operationId!), 'GET', undefined, signal),
-    refetchInterval: q => q.state.error || !['accepted', 'running'].includes(q.state.data?.state ?? '') ? false : 1000,
+    refetchInterval: q => !q.state.error && q.state.data?.group_id === bound && ['accepted', 'running'].includes(q.state.data?.state ?? '') ? 1000 : false,
     retry: false })
+  const operationData = operation.data?.group_id === bound ? operation.data : undefined
   const operationMissing = operation.error instanceof ActionRequestError && operation.error.status === 404
   const watching = Boolean(operationId) && !operation.isError && (operation.isPending
-    || operation.data?.state === 'accepted' || operation.data?.state === 'running')
+    || operationData?.state === 'accepted' || operationData?.state === 'running')
   useEffect(() => {
-    if (!operationId || watching || (operation.isError && !operationMissing)) return
-    if (readOperation() === operationId && !(operation.data?.stop_timeout && operation.data.state === 'unknown')) keepOperation(undefined)
-    if (operation.data?.state === 'succeeded' || operation.data?.state === 'failed') setMessage('')
+    if (!bound || !operationId || watching || (!operationData && !operationMissing)) return
+    if (!(operationData?.stop_timeout && operationData.state === 'unknown')) forgetOperation(bound, operationId)
+    if (operationData?.state === 'succeeded' || operationData?.state === 'failed') setMessage('')
     void client.invalidateQueries({ queryKey: ['independent-operations'] })
     void client.invalidateQueries({ queryKey: ['strategy-control'] })
-  }, [client, operationId, watching, operation.isError, operationMissing, operation.data?.state])
+  }, [bound, client, operationId, watching, operationMissing, operationData?.state, operationData?.stop_timeout])
   const selection = selectedStrategy && strategyKey(selectedStrategy)
   const research = onlineResearch?.strategy === selection ? onlineResearch : undefined
   const selected = allowedChoice(access.data?.strategies, selectedStrategy)
   const registered = access.data?.current_run
-  const run = registered && (!currentRun?.observed_at || (registered.observed_at ?? '') > currentRun.observed_at)
-    ? registered : currentRun
-  const bound = run?.group_id ?? access.data?.group_id ?? group
+  const scopedRun = currentRun?.group_id === bound ? currentRun : undefined
+  const run = registered?.group_id === bound && (!scopedRun?.observed_at || (registered?.observed_at ?? '') > scopedRun.observed_at)
+    ? registered : scopedRun
   const stopped = run?.state === 'stopped' || run?.state === 'unregistered'
   const runId = run?.run_id
-  const reflected = operation.data?.state === 'unknown' && operation.data.run_id === runId
-    && (operation.data.action === 'stop' ? stopped : run?.state === 'running' || run?.state === 'awaiting_report')
+  const reflected = operationData?.state === 'unknown' && operationData.run_id === runId
+    && (operationData.action === 'stop' ? stopped : run?.state === 'running' || run?.state === 'awaiting_report')
   const recheck = operation.refetch
   useEffect(() => {
     if (reflected) void recheck()
   }, [reflected, recheck])
   const canReuse = run?.state === 'stopped' && Boolean(run.settings)
   const allowed = permissions?.strategy.enabled !== false && access.isSuccess
-  const canStart = allowed && Boolean(access.data?.start_enabled && stopped && bound && !watching)
-  const stopping = watching && operation.data?.action === 'stop' && operation.data.run_id === runId
+  const canStart = allowed && Boolean(access.data?.start_enabled && stopped && bound && access.data.group_id === bound && !watching)
+  const stopping = watching && operationData?.action === 'stop' && operationData.run_id === runId
   const canStop = Boolean(access.data?.stop_enabled && runId && !stopped && !run?.target_conflict
     && bound && access.data?.group_id === bound && !stopping)
-  const timedOut = canStop && operation.data?.action === 'stop' && operation.data.state === 'unknown'
-    && operation.data.run_id === runId && operation.data.group_id === bound && operation.data.stop_timeout
-    ? operation.data.operation_id : undefined
-  const preview = pending?.selection === selection && pending?.viewKey === viewKey && stopped ? pending?.preview : undefined
+  const timedOut = canStop && operationData?.action === 'stop' && operationData.state === 'unknown'
+    && operationData.run_id === runId && operationData.stop_timeout ? operationData.operation_id : undefined
+  const preview = pending?.selection === selection && pending?.viewKey === viewKey && pending.definitionVersion === definitionVersion
+    && pending.preview.group_id === bound && stopped ? pending.preview : undefined
+  function clearPreview() { setPending(undefined); setEditingInventory(false) }
   useEffect(() => {
     if (pending && !preview) {
-      setPending(undefined)
+      clearPreview()
       setMessage(pending.viewKey !== viewKey ? '查看账户已变化，请重新预览并核对执行账户。' : '策略或运行状态已变化，请重新预览。')
     }
   }, [pending, preview, viewKey])
@@ -413,6 +430,8 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
   const startChoice = reuse && canReuse ? undefined : selected
   const expiry = preview && (!Number.isFinite(Date.parse(preview.expires_at)) || expired === preview.preview_id || Date.now() >= Date.parse(preview.expires_at))
   const blockers = preview ? [...new Set([...(preview.blockers ?? []), ...(preview.preflight?.blocking_reasons ?? [])])] : []
+  const inventoryPreview = pending?.inventoryPreview ?? preview
+  const allocation = inventoryPreview?.allocation
   const mode = preview?.preflight?.execution_mode
   const target = preview?.preflight?.target
   const environment = target?.account_environment === 'simulation' ? '仿真' : target?.account_environment === 'live' ? '实盘' : target?.account_environment || undefined
@@ -425,22 +444,24 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
       ...(startChoice ? { strategy: startChoice.id, version: startChoice.strategy_version ?? undefined, ...formOptions(startChoice, data) } : {}) }
     await readPreview(body)
   }
-  async function readPreview(body: object) {
+  async function readPreview(body: object, inventoryDraft?: Preview) {
     if (inFlight.current) return
     setWorking(true)
     setMessage('')
     try {
       const result = await request<Preview>('strategy-control/preview', 'POST', body)
-      setPending({ selection, viewKey, body, preview: result })
-      setEditingInventory(false)
+      if (result.group_id !== bound) throw new Error('策略组已变化')
+      const preserveDraft = inventoryDraft && (!result.allocation?.holdings || result.blockers?.length || result.preflight?.blocking_reasons?.length)
+      setPending({ selection, viewKey, definitionVersion, body, preview: result, inventoryPreview: preserveDraft ? inventoryDraft : undefined })
+      setEditingInventory(Boolean(preserveDraft))
     }
     catch (e) { setMessage(e instanceof ActionRequestError ? e.message : '策略预览暂不可用，请重新预览。') }
     finally { setWorking(false) }
   }
   function refreshInventory(data: FormData) {
-    if (!pending || !preview?.allocation?.baseline || expiry) return
+    if (!pending || !preview || !allocation?.baseline || expiry) return
     const quantities: Record<string, Record<string, number>> = {}
-    for (const row of preview.allocation.holdings ?? []) {
+    for (const row of allocation.holdings ?? []) {
       let total = 0
       for (const { member } of row.parts) {
         const quantity = Number(data.get(member + ':' + row.symbol))
@@ -452,7 +473,7 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
         return
       }
     }
-    void readPreview({ ...pending.body, inventory_baseline: preview.allocation.baseline, inventory_quantities: quantities })
+    void readPreview({ ...pending.body, inventory_baseline: allocation.baseline, inventory_quantities: quantities }, inventoryPreview)
   }
   async function submit(action: 'start' | 'stop') {
     if (!bound || inFlight.current) return
@@ -464,24 +485,25 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
     const body = { operation_id, action, group_id: bound, ...(action === 'start' ? { preview_id: preview!.preview_id, tab_id: tabId } : { run_id: runId, force_after: forceRequest }) }
     setWorking(true)
     setMessage('')
-    keepOperation(operation_id)
+    keepOperation(bound, operation_id)
     try {
       const result = await request<Operation>('strategy-control', 'POST', body)
+      if (result.group_id !== bound) throw new Error('策略组已变化')
       if (action === 'start') setOnlineResearch?.(undefined)
       client.setQueryData(['strategy-operation', operation_id], result)
-      setOperationId(operation_id)
+      setTracked({ groupId: bound, id: operation_id })
     } catch (e) {
       if (e instanceof ActionRequestError && e.status < 500) {
         setMessage(e.message)
-        keepOperation(undefined)
-        setOperationId(undefined)
+        forgetOperation(bound, operation_id)
+        setTracked({ groupId: bound })
       } else {
-        setOperationId(operation_id)
+        setTracked({ groupId: bound, id: operation_id })
         setMessage(e instanceof ActionRequestError ? e.message : '提交结果待核实，请核对原操作。')
       }
     } finally {
       setWorking(false)
-      setPending(undefined)
+      clearPreview()
       setStoppingRun(undefined)
       setForceRequest(undefined)
       void access.refetch()
@@ -495,30 +517,30 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
     {access.isError ? <p role="alert">暂时无法核验策略控制权限。<button onClick={() => void access.refetch()}>重新核实</button></p> : null}
     {!allowed && permissions?.strategy.reason ? <p>{permissions.strategy.reason}</p> : null}
     {access.data?.enabled === false && !canStop ? <p>当前监控配置为只读</p> : null}
-    {stopped && access.data?.enabled && access.data.start_enabled === false ? <p>当前未开放新启动。 <Link to="/operations">查看系统状态</Link></p> : null}
+    {stopped && access.data?.enabled && access.data.start_enabled === false ? <p>{access.data.start_blocker || '当前未开放新启动。'} <Link to="/operations">查看系统状态</Link></p> : null}
     {run && !stopped && (!runId || run.target_conflict) ? <p role="alert">
       {run.target_conflict ? '运行登记与当前目标冲突' : '缺少可核实的运行编号'}，请在 WatchDog 核对策略组及进程后停止。
     </p> : null}
-    {operationId ? <div className="run-operation-status" role="status">
-      {operation.isError ? '原操作结果待核实' : operation.data ? `${operation.data.action === 'start' ? '启动' : '停止'} · ${operationStates[operation.data.state]}` : '正在查询操作状态…'}
-      {operation.data?.message ? <p>{operation.data.message}</p> : null}
+    {operationId && (operationData || operation.isPending || operation.isError) ? <div className="run-operation-status" role="status">
+      {operation.isError ? '原操作结果待核实' : operationData ? `${operationData.action === 'start' ? '启动' : '停止'} · ${operationStates[operationData.state]}` : '正在查询操作状态…'}
+      {operationData?.message ? <p>{operationData.message}</p> : null}
       {operationMissing ? <p>未找到原操作，请核对策略组当前状态。</p> : null}
-      {operation.isError || operation.data?.state === 'unknown' ? <button onClick={() => void operation.refetch()}>核对原操作</button> : null}
+      {operation.isError || operationData?.state === 'unknown' ? <button onClick={() => void operation.refetch()}>核对原操作</button> : null}
     </div> : null}
     {message ? <p role="alert">{message}</p> : null}
     {preview && !watching ? <section className="run-confirmation" aria-label="策略启动预览">
       <h3>确认启动参数</h3>
-      {preview.allocation && <section aria-label="本地仿真分账">
+      {allocation && <section aria-label="本地仿真分账">
         <h4>本地仿真分账</h4>
-        <p>本次新增分配 {preview.allocation.required / 1000} 元 · 可分配 {preview.allocation.available / 1000} 元</p>
+        {!pending?.inventoryPreview && <p>本次新增分配 {allocation.required / 1000} 元 · 可分配 {allocation.available / 1000} 元</p>}
         <p>按成员登记顺序分配成交。已有成员沿用账本，停止策略不会收回本金。</p>
-        {preview.allocation.holdings && <form key={preview.preview_id} className="bt-run-form"
+        {allocation.holdings && <form key={inventoryPreview?.preview_id} className="bt-run-form"
           onChange={() => setEditingInventory(true)}
           onSubmit={e => { e.preventDefault(); refreshInventory(new FormData(e.currentTarget)) }}>
           <fieldset disabled={busy || !!expiry}>
             <legend>首次接管持仓（股 / 份）</legend>
             <p>初始资金只分现金。接管市值另计入期初权益，可卖量按成员顺序分配。未选的份额留在账户。</p>
-            {preview.allocation.holdings.map(row => <div key={row.symbol}>
+            {allocation.holdings.map(row => <div key={row.symbol}>
               <strong>{row.symbol} · 持有 {row.quantity} · 可卖 {row.sellable}</strong>
               {!row.parts.length ? <span> · 范围外，全部留在账户</span> : row.quantity === 0
                 ? <span> · 已确认无持仓</span> : <>
@@ -556,7 +578,7 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
       {blockers.length ? <ul role="alert">{blockers.map(blocker => <li key={blocker}>{blocker}</li>)}</ul> : null}
       <p>{expiry ? '预览已过期，请重新预览。' : `确认有效至 ${absoluteChinaTime(preview.expires_at)}`}</p>
       <div className="run-actions"><button disabled={busy || editingInventory || !canStart || !!expiry || !!blockers.length || !mode} onClick={() => void submit('start')}>确认启动策略组</button>
-        <button disabled={busy} onClick={() => { setPending(undefined); setOnlineResearch?.(undefined) }}>取消预览</button></div>
+        <button disabled={busy} onClick={clearPreview}>取消预览</button></div>
     </section> : stoppingRun && stoppingRun === runId ? <section className="run-confirmation" aria-label="确认停止策略组">
       <h3>停止本次运行</h3><p>{runId}</p><p>进程退出后请核对账户未完成委托。 <Link to="/orders?status=working">查看在挂委托</Link></p>
       {forceRequest && <p role="alert">强制结束可能中断成交记录保存和对账，在挂委托仍可能成交。</p>}

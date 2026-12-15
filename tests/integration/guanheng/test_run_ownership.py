@@ -126,6 +126,31 @@ def test_no_signal_to_unverified_group(monkeypatch):
         process_evidence.signal_engine(dict(pid=11, created='boot:1'), force=True)
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX group ownership')
+def test_force_recovery_keeps_evidence_if_the_leader_exits_between_group_signals(monkeypatch):
+    processes = {
+        11: dict(pid=11, group=11, created='boot:1'),
+        12: dict(pid=12, group=11, created='boot:2'),
+        99: dict(pid=99, group=99, created='boot:3'),
+        100: dict(pid=100, group=100, created='boot:4'),
+    }
+    monkeypatch.setattr(process_evidence, '_linux_boot', lambda: 'boot')
+    monkeypatch.setattr(process_evidence, '_process_rows', lambda _: iter(processes.values()))
+    monkeypatch.setattr(process_evidence, 'identity', lambda pid: (
+        dict(pid=pid, created=processes[pid]['created']) if pid in processes else None))
+    signals = []
+
+    def signal_group(group, reason):
+        signals.append(group)
+        # A concurrent native exit can withdraw the leader's authority while the Web is recovering the job.
+        if len(signals) == 1:
+            del processes[11]
+
+    monkeypatch.setattr(os, 'killpg', signal_group)
+    process_evidence.signal_engine(dict(pid=11, created='boot:1'), force=True)
+    assert signals == [99, 100, 11]
+
+
 def test_watchdog_restart_during_initialization_needs_process_evidence(tmp_path, monkeypatch):
     c, reg, op, status = setup_run(tmp_path)
     reg.update(running=False, pid=123)
