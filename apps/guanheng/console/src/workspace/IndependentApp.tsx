@@ -4,6 +4,7 @@ import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-
 import { EmptyState } from '../components/EmptyState'
 import { fetchReadJson } from '../api'
 import './independent.css'
+import './pro-surfaces.css'
 import { ObserverLayout, readWorkspaceHomepage } from './ObserverLayout'
 import { WorkspaceAccess, type Permissions, type ResearchParameters, useAccountContext } from './workspaceAccess'
 import { useOperationsStatus } from './useOperationsStatus'
@@ -90,7 +91,7 @@ export default function IndependentApp() {
     </ObserverLayout></WorkspaceAccess.Provider>
   }
   return <WorkspaceAccess.Provider value={context}><ObserverLayout connected={Boolean(capability.data)} failed={capability.isError} currentRun={currentRun}>
-      {capability.isError ? <section className="workspace-page" role="alert"><h2>连接信息暂时无法更新</h2><p>{capability.error.message}</p>{capability.data ? <p>当前保留已读取的页面及连接信息，可继续查看数据和各自的查询时间。</p> : null}<button onClick={() => void capability.refetch()}>重新读取连接信息</button></section> : null}
+      {capability.isError ? <section className="capability-alert-banner" role="alert"><div><h2>连接信息暂时无法更新</h2><p>{capability.error.message}</p>{capability.data ? <p>当前保留已读取的页面及连接信息，可继续查看数据和各自的查询时间。</p> : null}</div><button onClick={() => void capability.refetch()}>重新读取连接信息</button></section> : null}
       {capability.isPending ? <p role="status">正在读取连接信息…</p> : null}
       <Suspense fallback={<p role="status">正在加载工作区…</p>}><Routes>
             <Route path="/" element={<Navigate to={readWorkspaceHomepage()} replace />} />

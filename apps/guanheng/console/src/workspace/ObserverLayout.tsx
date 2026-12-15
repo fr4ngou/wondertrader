@@ -67,7 +67,8 @@ export function ObserverLayout({ children, connected, failed = false, currentRun
     <a className="skip-link" href="#workspace-content">跳到主要内容</a>
     <aside className="sidebar" aria-label="工作区侧边栏">
       <NavLink className="brand-lockup" to="/dashboard" aria-label={brand.display_name}>
-        <strong>{brand.short_name}</strong><span>量化观察平台</span>
+        <span className="observer-brand-emblem" aria-hidden="true"><BarChart3 size={18} strokeWidth={2.1} /></span>
+        <span className="observer-brand-text"><strong>{brand.short_name}</strong><span>量化观察平台</span></span>
       </NavLink>
       <nav aria-label="主要工作区">{navigationGroups.map(group => <div key={group.label} className="observer-nav-group">
         <span className="observer-nav-label">{group.label}</span>
