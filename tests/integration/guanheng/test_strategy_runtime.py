@@ -11,6 +11,15 @@ from unittest.mock import Mock
 
 import pytest
 
+from guanheng_app.published_json import CollectionStatusPending, read_status_snapshot
+
+
+def heartbeat_report(path):
+    try:
+        return read_status_snapshot(path).value
+    except CollectionStatusPending:
+        return {}
+
 
 @pytest.fixture
 def runtime(monkeypatch):
@@ -114,8 +123,6 @@ def test_page_generation_rejected(runtime, launch):
 
 
 def test_atomic_heartbeat_survives_attribution_failure(runtime, launch, tmp_path, monkeypatch):
-    from guanheng_app.published_json import CollectionStatusPending, read_status_snapshot
-
     verified = launch.start()
     state_db = tmp_path/'commands.sqlite'
     with sqlite3.connect(state_db) as db:
@@ -128,12 +135,8 @@ def test_atomic_heartbeat_survives_attribution_failure(runtime, launch, tmp_path
         status.market()
         status.decision('skipped')
         deadline = monotonic()+2
-        report = {}
         while monotonic() < deadline:
-            try:
-                report = read_status_snapshot(status.target).value
-            except CollectionStatusPending:
-                pass
+            report = heartbeat_report(status.target)
             if report.get('attribution_sequence') == 2:
                 break
             sleep(.01)
@@ -288,8 +291,8 @@ def test_heartbeat_needs_trader_baseline_and_caught_up_reports(runtime, launch, 
             sequence = status.report['sequence']
             until = monotonic() + 2
             while monotonic() < until:
-                report = json.loads(status.target.read_bytes())
-                if report['sequence'] > sequence and report['trade_channel'] == expected:
+                report = heartbeat_report(status.target)
+                if report and report['sequence'] > sequence and report['trade_channel'] == expected:
                     return
                 sleep(.01)
             pytest.fail(f'未收到交易通道状态 {expected}')
