@@ -1,11 +1,14 @@
 """原版 WT 的 CTA 实时与回测共用的沪深历史 K 线查询。"""
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 import re
 
 SHANGHAI = timezone(timedelta(hours=8), 'Asia/Shanghai')
 MAX_CLOSED_BATCH = 16
-MAX_BATCH_DAYS = {'1d': 240, '1m': 1, '5m': 5}
+MAX_BATCH_ROWS = 10_000
+MAX_BATCH_DAYS = {'1d': 731, '1m': 90, '5m': 366}
+ROWS_PER_DAY = {'1m': 240, '5m': 48, '1d': 1}  # 估算传输量，不作为完整性校验。
 PERIODS = {
     'd1': ('BAR_PERIOD_DAY', None),
     'm1': ('BAR_PERIOD_MINUTE', timedelta(minutes=1)),
@@ -54,6 +57,38 @@ def day_number(day):
 
 def from_day(number):
     return datetime.strptime(str(number), '%Y%m%d').date()
+
+
+def archive_windows(days, periods):
+    """每段只保存日期下标和批宽，不为每只证券重复存日期。"""
+    for period in periods:
+        wire = {'m1': '1m', 'm5': '5m', 'd1': '1d'}[period]
+        capacity = MAX_BATCH_ROWS // ROWS_PER_DAY[wire]
+        offset = 0
+        while offset < len(days):
+            limit = from_day(days[offset]) + timedelta(days=MAX_BATCH_DAYS[wire])
+            end = bisect_left(days, day_number(limit), offset, min(len(days), offset + capacity))
+            yield period, offset, end, min(MAX_CLOSED_BATCH, capacity // (end - offset))
+            offset = end
+
+
+def archive_batches(symbols, days, periods, *, windows=None, checked=0):
+    """从已检查的完整批次后续跑。"""
+    if windows is None:
+        windows = archive_windows(days, periods)
+    for period, start, end, width in windows:
+        size = (end - start) * len(symbols)
+        if checked >= size:
+            checked -= size
+            continue
+        if checked < 0 or checked % ((end - start) * width):
+            raise ValueError('区间补数进度与批次不符，请重新提交')
+        window = days[start:end]
+        for i in range(checked // len(window), len(symbols), width):
+            yield period, window, symbols[i:i + width]
+        checked = 0
+    if checked:
+        raise ValueError('区间补数进度超出计划，请重新提交')
 
 
 def shanghai(value):

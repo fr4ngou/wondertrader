@@ -26,6 +26,7 @@ export type CurrentRun = {
   report?: {
     execution_mode?: ExecutionMode | null
     initialization?: unknown; market?: unknown; decision?: unknown; trade_channel?: unknown
+    trade_channel_reason?: string | null
     last_market_at?: string | null; last_decision_at?: string | null; heartbeat_at?: string | null
   } | null
   last_report_at?: string | null
@@ -42,6 +43,22 @@ const evidenceLabels = {
   pending: '等待初始化', waiting: '等待中', ready: '已就绪', received: '已收到',
   evaluated: '已计算', skipped: '已跳过本轮', unverified: '待核实', lost: '连接已断开',
   identity_changed: '交易身份或进程已变化，需重新启动', failed: '失败',
+  reduce_only: '只减仓', paused: '暂停发单',
+}
+
+const tradeChannelReasons = {
+  cash_mismatch: '账户可用资金与分账不符',
+  cash_unknown: '账户可用资金未知',
+  pending_order: '有未结委托或命令结果待核对',
+  reconciliation_failed: '账户或成交回报尚未核对通过',
+}
+
+export function tradeChannelLabel(report: CurrentRun['report']) {
+  const state = report?.trade_channel
+  const reason = report?.trade_channel_reason
+  const detail = (state === 'reduce_only' || state === 'paused') && reason && Object.hasOwn(tradeChannelReasons, reason)
+    ? tradeChannelReasons[reason as keyof typeof tradeChannelReasons] : null
+  return [runEvidence(state), detail].filter(Boolean).join(' · ')
 }
 
 export function runEvidence(value: unknown): string {

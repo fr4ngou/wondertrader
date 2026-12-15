@@ -6,7 +6,7 @@ import { automaticUpdateLabel } from '../observation/presentation'
 import { repairActive, useObservationUpdates } from '../observation/useObservationUpdates'
 import { ArchiveProgress } from './ArchiveProgress'
 import { taskStates, useBacktestTasks } from './backtestTasks'
-import { executionModeNames, runEvidence, runLabel, runStateNames } from './currentRun'
+import { executionModeNames, runEvidence, runLabel, runStateNames, tradeChannelLabel } from './currentRun'
 import type { OperationsStatus } from './operationsApi'
 import { StatusBadge } from './StatusBadge'
 import { fetchRunningStrategies } from './strategyCatalogApi'
@@ -83,7 +83,7 @@ function StrategySummary({ managed, data, failed }: {
         {current && <div className="overview-detail">
           {mode && <span>{executionModeNames[mode]}</span>}
           {current.strategy_id && !native?.strategies.includes(current.strategy_id) && <span>{current.strategy_id}</span>}
-          {report && <span>行情 {runEvidence(report.market)} · 通道 {runEvidence(report.trade_channel)} · 决策 {runEvidence(report.decision)}
+          {report && <span>行情 {runEvidence(report.market)} · 通道 {tradeChannelLabel(report)} · 决策 {runEvidence(report.decision)}
             {report.last_decision_at && <> · <ObservedTime at={report.last_decision_at} /></>}</span>}
           {current.last_report_at && <span>上报 <ObservedTime at={current.last_report_at} /></span>}
         </div>}
@@ -148,7 +148,7 @@ export function OverviewDashboard({ account, orders, observationAvailable }: {
   const run = data?.current_run
   const evidenceNeedsAttention = [run?.report?.initialization, run?.report?.trade_channel].some(value => {
     const state = value && typeof value === 'object' && 'state' in value ? value.state : value
-    return state === 'failed' || state === 'lost' || state === 'identity_changed'
+    return ['failed', 'lost', 'identity_changed', 'reduce_only', 'paused'].includes(String(state))
   })
   const archiveLabel = !receipt ? (archive.isPending ? '正在读取回执' : '归档状态暂不可用')
     : !receipt.enabled ? '未启用' : receipt.in_progress ? '正在归档'

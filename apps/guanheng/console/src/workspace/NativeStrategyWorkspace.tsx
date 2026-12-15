@@ -9,7 +9,7 @@ import { useOperationsStatus } from './useOperationsStatus'
 import { StrategyPicker, strategyKey, useStrategySelection } from './StrategyPicker'
 import { useBacktestArchiveSummaries } from './useBacktestReports'
 import { absoluteChinaTime } from '../components/RelativeTime'
-import { runEvidence } from './currentRun'
+import { runEvidence, tradeChannelLabel } from './currentRun'
 
 type StrategyTrade = {
   code: string // 原版 WT 的合约代码。
@@ -56,7 +56,7 @@ function NativeStrategyPage() {
         <div><dt>初始化</dt><dd>{runEvidence(report?.initialization)}</dd></div>
         <div><dt>最近行情</dt><dd>{report?.last_market_at ? absoluteChinaTime(report.last_market_at) : runEvidence(report?.market)}</dd></div>
         <div><dt>最近决策</dt><dd>{report?.last_decision_at ? absoluteChinaTime(report.last_decision_at) : runEvidence(report?.decision)}</dd></div>
-        <div><dt>交易通道</dt><dd>{runEvidence(report?.trade_channel)}</dd></div>
+        <div><dt>交易通道</dt><dd>{tradeChannelLabel(report)}</dd></div>
         <div><dt>最近心跳</dt><dd>{report?.heartbeat_at || currentRun.last_report_at ? absoluteChinaTime((report?.heartbeat_at ?? currentRun.last_report_at)!) : '待核实'}</dd></div>
       </dl>
     </section> : null}

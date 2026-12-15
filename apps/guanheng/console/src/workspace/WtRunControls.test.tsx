@@ -322,3 +322,38 @@ test('任务默认限于当前策略版本，切换全部后按任务所属策�
   expect(screen.getByRole('link', { name: /dual_thrust_etf/ })).toHaveAttribute('href', '/backtests?job=other&strategy=dual_thrust_etf%402.0')
   client.clear()
 })
+
+test('首次接管只允许分配范围内持仓，修改后必须重新核对才能启动', async () => {
+  const requests = vi.fn()
+  const strategy = { ...hft, strategy_id: 'dual_thrust_etf' }
+  const member = 'demo/dual_thrust_etf'
+  const baseline = 'b'.repeat(64)
+  vi.stubGlobal('fetch', vi.fn(async (path, options) => {
+    if (!path.endsWith('/preview')) return Response.json({ ...baseControl,
+      strategies: [{ ...runner, id: strategy.strategy_id, engine: 'cta', instruments: ['SSE.ETF.510300'] }] })
+    const body = JSON.parse(options.body)
+    requests(body)
+    const quantity = body.inventory_quantities?.[member]?.['510300.SH'] ?? 0
+    return Response.json({ ...preview(), preview_id: String(quantity), strategy: strategy.strategy_id,
+      preflight: { execution_mode: 'local_paper' }, parameters: { initial_cash: 1000 },
+      allocation: { required: 1000000, available: 2000000, baseline, holdings: [
+        { symbol: '510300.SH', quantity: 300, sellable: 100, remaining: 300 - quantity,
+          remaining_sellable: quantity ? 0 : 100, parts: [{ member, quantity, sellable: quantity ? 100 : 0 }] },
+        { symbol: '000001.SZ', quantity: 200, sellable: 200, remaining: 200, parts: [] },
+      ] } })
+  }))
+  const cache = show(<GroupControl selectedStrategy={strategy} refresh={() => {}} />)
+  const start = await screen.findByRole('button', { name: '预览启动' })
+  await waitFor(() => expect(start).toBeEnabled())
+  fireEvent.click(start)
+  const input = await screen.findByLabelText('510300.SH dual_thrust_etf 接管数量')
+  expect(screen.getByText(/范围外，全部留在账户/)).toBeVisible()
+  fireEvent.change(input, { target: { value: '200' } })
+  expect(screen.getByRole('button', { name: '确认启动策略组' })).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: '重新核对持仓分配' }))
+  expect(await screen.findByText('账户留存 100 · 其中可卖 0')).toBeVisible()
+  expect(requests.mock.calls[1][0]).toMatchObject({ inventory_baseline: baseline,
+    inventory_quantities: { [member]: { '510300.SH': 200 } } })
+  expect(screen.getByRole('button', { name: '确认启动策略组' })).toBeEnabled()
+  cache.clear()
+})

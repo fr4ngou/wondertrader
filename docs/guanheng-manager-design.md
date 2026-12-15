@@ -22,7 +22,7 @@ Windows 启动器使用 Win32 窗口和系统控件。按部署目录加锁，�
 启动器没有 HTTP 监听端口。点击「打开观衡 Web」时，启动器向本机 Server 申请一次性票据，交给默认浏览器。Server 停止时仍可打开启动器、查日志和修改端口。
 
 - 启动器只有一个守护目标。关闭窗口后保留托盘，重复启动激活已有窗口。托盘退出确认只停止 Guanheng Server，明确提示其他进程仍会运行。启动器不调度策略、采集或监控。
-- Server 进程内运行 FastAPI 和服务守护模块。Web 在同一端口提供系统管理，沿用本机一次性票据和管理员会话。直接打开业务页不授予管理权限。QMT 的证书签发、配对和交易写入开关仍在 QMT Proxy 管理器。
+- Server 进程内运行 FastAPI 和服务守护模块。Web 在同一端口提供系统管理，沿用本机一次性票据和管理员会话。直接打开业务页不授予管理权限。QMT 的配对管理、交易路由切换（`local_paper` / `qmt_counter`）和客户端证书签发与写权限（`writes_enabled`）仍在 QMT Proxy 管理器。
 - 单停 WtMonSvr 和批量停服执行活动核对。批量仅停采集、观察和监控，Server 继续响应，核对结束恢复任务准入。完整停机的顺序是先在 Web 停止这三项，再退出启动器。
 - Server 重启或异常退出时保留子服务。新进程按同一部署的独占锁、PID、创建时间和配置版本接管，身份不明时不发信号、不另起副本。Server 离线期间没有服务守护和调度干预。重开浏览器不会启动策略。
 
@@ -176,8 +176,8 @@ rpc GetRuntimeInfo(RuntimeInfoRequest) returns (RuntimeInfo);
 | 视图节点 | 返回条件 | 包含字段 |
 |---|---|---|
 | **公共** | 所有有效 mTLS 客户端 | `api_version`、`proxy_build`、`capabilities`、`role`、`source_id`、`process_generation`、`server_time_ms`、`agent_ready` |
-| **行情** | 所有有效 mTLS 客户端 | 客户端有效 `operations`、`download_enabled`、允许 `download_periods`、实际 `calendar_coverage`、证券资料版本 |
-| **账户** | **仅当客户端证书具备账户绑定授权时返回**（纯行情或全推证书整块省略） | `binding_id`、`active_trade_route`、`account_environment`、`route_epoch`、`route_committed`、`writes_enabled`、适用时的 `paper_ledger_generation` |
+| **行情** | 所有有效 mTLS 客户端 | 客户端有效 `operations`、`download_enabled`、允许 `download_periods`、实际 `calendar_coverage`、`calendar_version`、证券资料版本 `instrument_version` |
+| **账户** | **仅当客户端证书具备账户绑定授权时返回**（纯行情或全推证书整块省略） | `binding_id`、`active_trade_route`、`account_environment`、`route_epoch`、`route_committed`、`writes_enabled`、当前已观测的 `trading_day`，以及本地仿真路由下的 `paper_ledger_generation` 与 `paper_rules` |
 
 明确区分：**`route_committed`（路由已提交）、`writes_enabled`（证书可写）、通道已对账** 为三个独立条件；Proxy 可达但路由未提交时返回未确认，连接断开时客户端只显示「不可达」，绝不能凭断连推断切换成功或失败。
 
@@ -222,7 +222,7 @@ Web 与策略发布端按同一版本、固定字段顺序编码第 2.1 节五�
 
 ### 2.5 公共协议桩解耦与一次性 Agent 升级
 
-- [server.py](../src/QmtAdapters/proxy/server.py) 从随包 proto 生成运行期桩，保留旧配对的完整性核验。 [manifest.py](../src/QmtAdapters/proxy/manifest.py#L10) 将生成源码纳入 `pair.json` 完整性校验。由 `QMT Proxy`、`Guanheng Manager`、观衡及客户端分别随程序发行版本加载匹配的公共协议桩（`qmt/proxy/v1`），**禁止原地替换受 `pair.json` 校验的旧配对文件**。
+- [server.py](../src/QmtAdapters/proxy/server.py) 从随包 proto 生成运行期桩，保留旧配对的完整性核验。[manifest.py](../src/QmtAdapters/proxy/manifest.py#L10) 将生成源码纳入 `pair.json` 完整性校验。由 `QMT Proxy`、`Guanheng Manager`、观衡及客户端分别随程序发行版本加载匹配的公共协议桩（`qmt/proxy/v1`）；升级已有配对的 Agent 脚本和 `sdk/` 协议桩时，须通过 QMT Proxy 管理器在停机排他锁下执行受控的「原地更新配对」（[install.py](../src/QmtAdapters/manager/install.py#L135) `refresh_pair`，备份旧产物并原子重签 `pair.json`），禁止手工绕过清单私自替换配对文件。
 - 新版增加跨版本兼容性检查（RPC 不存在、字段缺失、能力不足时的明确提示），且**旧静态 Agent 模型须完成一次性的模型生成与升级重装**（按全新部署验收）；完成此轮升级后，后续新增股票/ETF 上市与跨年度交易日历更新均无需再重装 QMT 中的 Agent。
 
 ---
@@ -316,7 +316,7 @@ Web 通过公共协议桩与业务只读连接取得运行身份，不再依赖�
   3. 立即将其加入包装进程独占的 **Job Object**（配置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，显式关闭句柄继承防止被泄漏或意外继承导致最后一个 Job 句柄未关闭，参见 Microsoft Job Objects 生命周期规范），同时在锁内记录 `(PID, 进程创建时间, capture_generation)` 后再执行 `ResumeThread` 恢复子进程；
   4. 停止时写 `quotefactory.stop` 并发送 `CTRL_BREAK_EVENT` 等待写盘，超时关闭 Job / 强杀进程树；目录锁释放后仍须结合 PID 与创建时间核认旧 Writer 确已退出，才允许重新启动。
 - **Linux（跨 `exec` 继承锁 + 身份复核）**：由启动器打开工作区锁文件并允许跨 `exec` 继承给原生 `QuoteFactory` 进程持续持有，配合 `start_new_session` 进程组、父进程身份复核与 `prctl(PR_SET_PDEATHSIG)` 作为补充；异常强杀后标记当期捕获缺口并触发校验恢复。
-- 上海时间 09:00 起准备当日证券清单，15:00 后首次启动不再新开实时 Writer。盘中无 Tick 的计时分别从 09:30、13:00 开始。盘后已到归档时间、确认无活动 Writer 时，即使 `marker.ini` 没有推进，也可按当天清单从全推 Proxy 补核 K 线。不能用 K 线还原缺失的 Tick。
+- 上海时间 08:00 起冻结当日证券清单并同步复权因子，09:00 起启动 Writer，15:00 后首次启动不再新开实时 Writer。盘中无 Tick 的计时分别从 09:30、13:00 开始。盘后已到归档时间、确认无活动 Writer 时，即使 `marker.ini` 没有推进，也可按当天清单从全推 Proxy 补核 K 线。不能用 K 线还原缺失的 Tick。
 - 手动重试在可归档时段执行。重试进行中保留原回执，失败或未满足条件的日期不能阻塞其他日期。管理器与 Web 同时查看正式回执、重试进度和以往待补项。
 - **全局归档锁与故障覆盖**：保留覆盖整个 `market-data/history` 根目录的全局归档锁（[collection_archive.py](../src/QmtAdapters/proxy/collection_archive.py#L161)），防止不同日期的 `publish_day` 并发改写同一只证券的跨日/日线 DSB。测试须覆盖包装进程在「创建前 / 挂起绑定前 / 登记前 / 恢复后 / 盘中写盘」五个故障点崩溃的场景。交易时段上游正常而长时间无数据时仅告警并标记缺口，排查订阅与心跳，严禁仅因无 Tick 强杀重启。
 

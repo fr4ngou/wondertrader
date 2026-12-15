@@ -40,7 +40,7 @@ def release_sources(root):
     paths.extend(ADAPTER/'manager'/name for name in MANAGER_MODULES)
     paths.extend(ADAPTER/'manager/web'/name for name in ('index.html', 'styles.css', 'app.js', 'favicon.svg', 'favicon.ico'))
     paths.extend((ADAPTER/'proxy/activity.py', ADAPTER/'proxy/trade_mode.py', ADAPTER/'proxy/trade_route.py',
-                  ADAPTER/'proxy/paper.py', ADAPTER/'proxy/paper_config.py', ADAPTER/'proxy/paper_ledger.py',
+                  ADAPTER/'account_ledger.py', ADAPTER/'proxy/paper.py', ADAPTER/'proxy/paper_config.py', ADAPTER/'proxy/paper_ledger.py',
                   ADAPTER/'shm/logon.py', ADAPTER/'proxy/collection_profile.py',
                   ADAPTER/'proxy/exchange_calendar.py', ADAPTER/'history/bars.py'))
     names = subprocess.check_output(['git', 'ls-files', '-z', '--', 'proto/qmt/proxy/v1',

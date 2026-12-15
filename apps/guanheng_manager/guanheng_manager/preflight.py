@@ -192,6 +192,9 @@ class Preflight:
                 _paths.check_recovery_dir(folder, runtime_dir, key)
             except (TypeError, KeyError, OSError, ValueError):
                 blocks.append('恢复目录或连接身份无法核实，请检查旧 generated、.online 和当前恢复库，核对后再启动')
+        if enabled and identity.get("active_trade_route") == "local_paper" and not claim.get("allocation"):
+            if _paths.has_allocation(self.store.root, identity):
+                blocks.append("此仿真账户已有分账，请按原分账设置启动")
         evidence = LaunchEvidence(
             sha256(path.read_bytes()).hexdigest(), sha256(deploy_raw).hexdigest(),
             sha256(entry.read_bytes()).hexdigest(), str(client or ''), enabled, identity,
@@ -199,10 +202,41 @@ class Preflight:
             info.get('process_generation') if identity else '')
         return target, blocks, evidence
 
+    def check_allocation(self, claim, evidence):
+        if not claim.get("allocation"):
+            return None
+        if not evidence.enabled or evidence.identity.get("active_trade_route") != "local_paper" or evidence.environment != "simulation":
+            raise Conflict("分账需要已启用的本地仿真账户")
+        from contextlib import closing
+        from .connections import adapter_imports
+        import sys
+        adapter_imports(self.store.current()[1]["client_stubs"])
+        if str(ROOT / "strategies") not in sys.path:
+            sys.path.append(str(ROOT / "strategies"))
+        from paper_allocation import preview
+        from sdk.python_client import Client
+        try:
+            with closing(Client(evidence.client)) as client:
+                result = preview(self.store.root, client, evidence.identity, evidence.process_generation, dict(claim["allocation"]),
+                                 inventory=claim.get("inventory"))
+        except ValueError as exc:
+            raise Conflict(str(exc)) from None
+        except Exception:
+            raise Conflict("无法核实仿真账户资金和持仓") from None
+        return result
+
     def submit(self, claim):
-        if not isinstance(claim, dict) or set(claim) not in (BASE_FIELDS, BASE_FIELDS | CONFIRM_FIELDS):
+        if not isinstance(claim, dict) or set(claim) - {"allocation", "inventory"} not in (BASE_FIELDS, BASE_FIELDS | CONFIRM_FIELDS):
             raise ValueError('策略预检字段不完整')
-        for field in set(claim) - {'parameters_digest', 'config_version'}:
+        if "inventory" in claim and ("allocation" not in claim or not isinstance(claim["inventory"], dict)):
+            raise Conflict("持仓接管需要分账成员")
+        if "allocation" in claim:
+            rows = claim["allocation"]
+            if (claim["strategy_id"] not in ("dual_thrust_etf", "resonance_v1") or not isinstance(rows, list) or not 1 <= len(rows) <= 16
+                    or any(not isinstance(r, list) or len(r) != 2 or not all(isinstance(v, str) for v in r) for r in rows)
+                    or len(dict(rows)) != len(rows)):
+                raise Conflict("分账成员清单无效")
+        for field in set(claim) - {'parameters_digest', 'config_version', 'allocation', 'inventory'}:
             identifier(claim[field])
         if (type(claim['config_version']) is not int or not isinstance(claim['parameters_digest'], str)
                 or not re.fullmatch(r'[a-f0-9]{64}', claim['parameters_digest'])):
@@ -211,19 +245,29 @@ class Preflight:
             if CONFIRM_FIELDS <= claim.keys():
                 return self.confirm(claim)
             target, blocks, evidence = self.inspect(claim)
+            allocation = None
+            if not blocks and "allocation" in claim:
+                try:
+                    allocation = self.check_allocation(claim, evidence)
+                    if allocation["required"] > allocation["available"]:
+                        blocks.append("可分配资金不足，请调低初始资金")
+                except Conflict as exc:
+                    blocks.append(str(exc))
             while self.pending and next(iter(self.pending.values()))[0] < monotonic():
                 self.pending.popitem(last=False)
             if len(self.pending) >= 512:
                 self.pending.popitem(last=False)
             preflight = uuid4().hex
             lifetime = 60
-            self.pending[preflight] = (monotonic() + lifetime, claim, evidence, blocks)
+            self.pending[preflight] = (monotonic() + lifetime, claim, evidence, blocks, (allocation or {}).get("baseline"))
+            # 定时重启只恢复成员账本，不再提交首次接管选择。
+            pin_claim = {k: v for k, v in claim.items() if k != "inventory"}
             return {'preflight_id': preflight, 'expires_at': int(time()) + lifetime,
                     'target': target, 'execution_mode': target['active_trade_route'] if evidence.enabled else 'read_only',
-                    'automation_pin': sha256(encode([claim, evidence.identity, evidence.enabled, evidence.client,
+                    'automation_pin': sha256(encode([pin_claim, evidence.identity, evidence.enabled, evidence.client,
                                                        evidence.manifest_digest, evidence.entry_digest,
                                                        evidence.deployment_digest])).hexdigest(),
-                    'blocking_reasons': blocks}
+                    **({"allocation": allocation} if allocation else {}), 'blocking_reasons': blocks}
 
     def confirm(self, claim):
         operation, run = claim['operation_id'], claim['run_id']
@@ -235,7 +279,7 @@ class Preflight:
                 payload = existing[1]
             else:
                 pending = self.pending.get(claim['preflight_id'])
-                base = {key: claim[key] for key in BASE_FIELDS}
+                base = {key: claim[key] for key in claim.keys() - CONFIRM_FIELDS}
                 if pending is None or pending[0] < monotonic() or pending[1] != base:
                     raise Conflict('预检已失效，请重新预览')
                 if pending[3]:
@@ -243,12 +287,18 @@ class Preflight:
                 _target, blocks, current = self.inspect(base)
                 if blocks or pending[2] != current:
                     raise Conflict('交易身份或策略部署已变化，请重新预览')
+                allocation = self.check_allocation(base, current)
+                if pending[4] != (allocation or {}).get("baseline"):
+                    raise Conflict("账户持仓或资金变化，请重新预览")
+                if allocation and allocation["required"] > allocation["available"]:
+                    raise Conflict("仿真账户可分配资金不足")
                 recorded = db.execute('SELECT 1 FROM confirmed_runs WHERE run_id=? OR preflight_id=?',
                                       (run, claim['preflight_id'])).fetchone()
                 if recorded:
                     raise Conflict('运行编号已经使用')
                 identity = current.identity
                 descriptor = {
+                    **({"opening_baseline": pending[4]} if pending[4] else {}),
                     **base, 'run_id': run, 'operation_id': operation, **identity,
                     'runtime_dir': current.runtime_dir, 'process_generation': current.process_generation,
                     'enable_execution': current.enabled, 'client_config': current.client,

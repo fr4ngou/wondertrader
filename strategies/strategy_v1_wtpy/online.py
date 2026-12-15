@@ -16,6 +16,7 @@ class Online(BaseCtaStrategy):
         self.clock = clock
         self.market = self.market_day = self.minute = self.last_error = None
         self.execution_enabled = False
+        self.allocation = None
         self.heartbeat = None
         self.factor_check = None
         self.config = RetainedConfig('wtpy-online-v1', params['budget_fraction'])
@@ -86,21 +87,43 @@ class Online(BaseCtaStrategy):
         finally:
             lock.release()
 
+    def allocated_proof(self, day):
+        from online_guard import ExecutionProof
+        from account_allocation import mills
+        channel = self.allocation
+        with channel.lock:
+            if channel.state() != day or channel.group.pending():
+                return None
+            marks = {s: mills(self.ticks[wt_symbol(s)][0]) for s in SYMBOLS}
+            view = channel.group.view(self.member_id, day, marks)
+            positions = {s: p['quantity'] for s,p in view['positions'].items()}
+            sellable = {s: p['sellable_quantity'] for s,p in view['positions'].items()}
+            opened = {s: datetime.fromtimestamp(stamp/1000, SHANGHAI).isoformat()
+                      for s, stamp in channel.group.db.execute(
+                          "SELECT symbol,stamp FROM opened WHERE member=?", (self.member_id,))}
+            if opened.keys() != positions.keys():
+                raise ValueError('缺少分账持仓的开仓时间')
+            captured = self.clock()
+            return ExecutionProof(self.journal.read(), positions, opened, captured,
+                                  captured + timedelta(seconds=self.guard.freshness),
+                                  Decimal(view['equity'])/1000, Decimal(view['available'])/1000, sellable)
+
     def calculate(self, ctx):
         now = self.clock()
         minute = now.replace(second=0, microsecond=0)
         hhmm = now.hour*100 + now.minute
         if (self.minute == minute or ctx.stra_get_date() != int(now.strftime('%Y%m%d'))
-                or not (930 <= hhmm < 1130 or 1300 <= hhmm < 1500)):
+                or not (930 <= hhmm < 1130 or 1300 <= hhmm < (1457 if self.allocation else 1500))):
             return
         if any(s not in self.ticks or not 0 <= (now-self.ticks[s][1]).total_seconds() <= self.guard.freshness
                for s in map(wt_symbol, SYMBOLS)):
             return
-        self.minute = minute
         market = self.daily(ctx, now.date())
-        proof = self.guard.reconcile(ctx, self.journal, self.heartbeat)
+        proof = (self.allocated_proof(ctx.stra_get_date()) if self.allocation
+                 else self.guard.reconcile(ctx, self.journal, self.heartbeat))
         if proof is None:
             return
+        self.minute = minute
         state, positions, opened, captured, valid = proof.state, proof.positions, proof.opened, proof.captured, proof.valid
         cutoff = self.clock()
         cycles = []
@@ -130,10 +153,10 @@ class Online(BaseCtaStrategy):
                 return
             prices[s] = price
         capital = Decimal(str(self.params['capital']))
-        equity = capital + Decimal(str(ctx.stra_get_fund_data(0)))
+        equity = proof.asset_limit if self.allocation else capital + Decimal(str(ctx.stra_get_fund_data(0)))
         if not equity.is_finite() or equity <= 0:
             raise ValueError('WT 策略权益无效')
-        cap = min(capital, equity, proof.asset_limit)
+        cap = equity if self.allocation else min(capital, equity, proof.asset_limit)
         invested = sum(prices[s] * q for s, q in positions.items())
         cash = max(Decimal(0), min(equity - invested, proof.cash_limit))
         targets = {}
@@ -161,6 +184,15 @@ class Online(BaseCtaStrategy):
         # 先登记绝对目标，掉电后只有持仓与 WT 缓存均已对齐才重新接管。
         self.journal.save(dict(targets=targets, desired=desired, allocation_key=allocation_key, submitted_at=at.isoformat(), opened={s: opened[s] for s in targets if s in opened},
                                exits=result['next_exits']))
+        if self.allocation:
+            from account_allocation import mills
+            # 一个批次先调减再买入，前一笔终结后由下次决策重新核对剩余目标。
+            for s in sorted(SYMBOLS, key=lambda s: targets.get(s,0) - positions.get(s,0)):
+                if targets.get(s,0) != positions.get(s,0):
+                    self.allocation.submit(_digest((self.member_id, minute.isoformat(), s)), s,
+                                           ctx.stra_get_date(), mills(prices[s]), {self.member_id: targets.get(s,0)})
+                    break
+            return
         for s in SYMBOLS:
             if targets.get(s,0) != positions.get(s,0):
                 ctx.stra_set_position(wt_symbol(s), targets.get(s,0), 'resonance_v1')

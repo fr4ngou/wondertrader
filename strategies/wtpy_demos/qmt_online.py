@@ -80,6 +80,15 @@ def run(folder, *, runtime_assets=None, read_only=False):
         normalized.write_text(json.dumps(launch.proxy), encoding='utf-8')
         client = stack.enter_context(closing(Client(normalized)))
         launch.check(client)
+        launch.claim_account(stack)
+        channel = batch = None
+        if launch.allocation:
+            from paper_allocation import PaperChannel, DualBatch
+            seeds = dict(launch.allocation)
+            if not writable or len(seeds) != len(members) or lot != 100:
+                raise ValueError("分账要求本地仿真写入和百股申报单位")
+            channel = stack.enter_context(closing(PaperChannel(launch, client, seeds)))
+            batch = DualBatch(channel, list(seeds), values["instruments"][0], heartbeat)
         generated = launch.bind_generated()
         stack.enter_context(heartbeat)
         os.chdir(private)
@@ -107,7 +116,9 @@ def run(folder, *, runtime_assets=None, read_only=False):
                 raise ValueError('在线 CTA 股票和 ETF 需要启用 isForStk')
             executors = yaml.safe_load((assets/'executers.yaml').read_text(encoding='utf-8'))['executers']
             executors[0]['policy']['default']['lots'] = lot
-            config['executers'] = executors if writable else []
+            config['executers'] = executors if writable and not batch else []
+            if batch:
+                config['traders'] = []
         if cta:
             config['env']['filters'] = cta_filters(private)
         native = private/'wt.json'
@@ -119,8 +130,11 @@ def run(folder, *, runtime_assets=None, read_only=False):
             history_days = cfg.get('history_days', 30)
             if type(history_days) is not int or not 1 <= history_days <= 3660:
                 raise ValueError('须指定有效的预热天数')
-            for member in members:
+            for index, member in enumerate(members):
                 strategy = create_strategy(member, lot=lot)
+                if batch:
+                    strategy.allocation = batch
+                    strategy.member_id = batch.names[index]
                 strategy.history = lambda ctx, code, period, count: online_bars(
                     market, ctx, code, period, count, history_days)
                 strategy.heartbeat = heartbeat
@@ -135,4 +149,4 @@ def run(folder, *, runtime_assets=None, read_only=False):
                 engine.add_hft_strategy(strategy, trader='qmt')
 
         heartbeat.run(client, engine, private/'traders'/locate('trader_library').name,
-                      before_run=None if cta else bind_hft_strategies)
+                      before_run=None if cta else bind_hft_strategies, channel=channel)

@@ -42,8 +42,20 @@ class StraDualThrust(BaseCtaStrategy):
     
     def on_calculate(self, context:CtaContext):
         if self.heartbeat:
-            return self.heartbeat.callback(self._calculate, context)
+            try:
+                return self.heartbeat.callback(self._calculate, context)
+            except Exception as exc:
+                self.heartbeat.decision("skipped")
+                print("DualThrust 本轮计算失败", type(exc).__name__, flush=True)
+                return
         self._calculate(context)
+
+    def _skip_member(self, context):
+        if self.heartbeat:
+            self.heartbeat.decision("skipped")
+        if getattr(self, "allocation", None):
+            self.allocation.signal(self.member_id, context.stra_get_date(), context.stra_get_time(),
+                                   None, False, False, self.__lot__)
 
     def _calculate(self, context:CtaContext):
         code = self.__code__    #品种代码
@@ -57,7 +69,7 @@ class StraDualThrust(BaseCtaStrategy):
             try:
                 np_bars = self.history(context, code, self.__period__, self.__bar_cnt__)
             except Exception as exc:
-                self.heartbeat.decision('skipped')
+                self._skip_member(context)
                 context.stra_log_text(f'暂停本轮计算，历史数据不完整 {exc if isinstance(exc, ValueError) else type(exc).__name__}')
                 return
         else:
@@ -73,6 +85,7 @@ class StraDualThrust(BaseCtaStrategy):
             self.replay.bar(context, code, int(np_bars.bartimes[-1]),
                             [float(series[-1]) for series in (np_bars.opens, np_bars.highs, np_bars.lows, np_bars.closes)])
         if np_bars is None or len(np_bars.closes) < days:
+            self._skip_member(context)
             return
         closes = np_bars.closes
         highs = np_bars.highs
@@ -104,6 +117,11 @@ class StraDualThrust(BaseCtaStrategy):
         if self.heartbeat:
             self.heartbeat.decision()
         if self.observe_only or (self.heartbeat and not self.heartbeat.allow_write()):
+            return
+        if getattr(self, "allocation", None):
+            self.allocation.signal(self.member_id, context.stra_get_date(), context.stra_get_time(),
+                                   context.stra_get_price(code), highpx >= upper_bound, lowpx <= lower_bound, trdUnit,
+                                   label=int(np_bars.bartimes[-1]))
             return
         #读取当前仓位
         curPos = context.stra_get_position(code)/trdUnit

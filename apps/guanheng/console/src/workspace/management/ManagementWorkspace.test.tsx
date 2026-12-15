@@ -21,7 +21,7 @@ const config = {
     strategy_root: 'strategies', backtest_archive_root: 'backtests',
   },
 }
-function mount(path: string, authorized = true, interrupted = false) {
+function mount(path: string, authorized = true, interrupted = false, range = {}) {
   if (authorized) sessionStorage.setItem(sessionKey, 'mock-admin')
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/v1/ui/capabilities') return Response.json({ read_only: true, features: { minute_chart: { available: false } } })
@@ -32,6 +32,7 @@ function mount(path: string, authorized = true, interrupted = false) {
       progress: { trading_day: '2026-12-14', updated_at: '2026-12-14T14:37:53Z',
         in_progress: !interrupted, interrupted, retry: false, history_only: true, total_count: 300, completed_count: 150, pending_count: 30 },
     })
+    if (path === '/admin/api/collection/range') return Response.json(range)
     if (path === '/admin/api/collection/receipts') return Response.json({ receipts: [
       { day: '20261214', state: 'pending', in_progress: !interrupted, interrupted, failures: { '510300.SH/m1': 'source_incomplete' },
         completed_count: 150, total_count: 300, auto_retry_count: 2, auto_retry_limit: 3 },
@@ -155,4 +156,30 @@ test('策略监控跳转日志页只预选 WT 服务，不自动读取日志', a
   const fetch = mount('/management?tab=logs&service=wt_monitor')
   expect(await screen.findByLabelText('日志服务')).toHaveValue('wt_monitor')
   expect(fetch.mock.calls.some(([path]) => path.startsWith('/admin/api/logs/'))).toBe(false)
+})
+
+test('区间补数默认只补缺失，三个周期共用日期与证券清单', async () => {
+  const fetch = mount('/management?tab=collection')
+  const submit = await screen.findByRole('button', { name: '开始补数' })
+  fireEvent.change(screen.getByLabelText('开始交易日'), { target: { value: '2026-10-01' } })
+  fireEvent.change(screen.getByLabelText('结束交易日'), { target: { value: '2026-11-30' } })
+  fireEvent.change(screen.getByLabelText('证券代码'), { target: { value: '510300.sh， 000001.SZ' } })
+  expect(screen.getByLabelText('覆盖已有数据')).not.toBeChecked()
+  await waitFor(() => expect(submit).toBeEnabled())
+  fireEvent.click(submit)
+  expect(await screen.findByText('区间补数已登记。')).toBeVisible()
+  const request = fetch.mock.calls.find(([url, req]) => url.endsWith('/collection/range') && req?.method === 'POST')
+  expect(JSON.parse(String(request?.[1]?.body))).toEqual({
+    start: 20261001, end: 20261130, periods: ['m1', 'm5', 'd1'], symbols: ['510300.SH', '000001.SZ'],
+    overwrite: false, latest_manifest: false,
+  })
+})
+
+test('区间补数按全部失败原因计数，明细仅展示样本', async () => {
+  mount('/management?tab=collection', true, false, {
+    state: 'partial', failed: 52, failures: ['510300.SH/d1 source_incomplete'],
+    error_counts: { source_incomplete: 50, UNAVAILABLE: 2 },
+  })
+  expect(await screen.findByText('来源数据不完整 · 50 项')).toBeVisible()
+  expect(screen.getByText('UNAVAILABLE · 2 项')).toBeVisible()
 })

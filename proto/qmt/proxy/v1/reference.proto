@@ -51,6 +51,13 @@ message CalendarCoverage {
   uint32 first_day = 1;
   uint32 last_day = 2;
 }
+// 本地仿真委托的实际计费与当日回转规则，仅返回给授权账户客户端。
+message PaperRules {
+  string minimum_fee = 1;
+  string commission_bps = 2;
+  string sell_tax_bps = 3;
+  repeated string t0_etfs = 4;
+}
 message RuntimeAccount {
   string binding_id = 1;
   string active_trade_route = 2;
@@ -61,6 +68,7 @@ message RuntimeAccount {
   bool writes_enabled = 7;
   // 仅当前上海自然日内实际读到的账户交易日。零表示尚未观测。
   uint32 trading_day = 8;
+  PaperRules paper_rules = 9;
 }
 message RuntimeInfo {
   uint32 api_version = 1;

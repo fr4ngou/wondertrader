@@ -78,7 +78,7 @@ Windows 新部署的行情根目录默认为 `D:\market-data`，可在「行情�
 
 遇到「清单待重试」或怀疑漏采，在工程根目录执行 `build\wtpy\Scripts\python.exe scripts\check-catalog.py <全推只读客户端的client.json路径>`。命令查询当前目录，显示沪深股票和 ETF 数量、排除日期及样例，不会改写已冻结的清单。对比当天 `work/manifests/YYYYMMDD.json` 的 `symbols` 和 `excluded` 时，注意自选范围和当天后续的证券目录变化。若报 `DATA_LOSS`，可在全推 Proxy 日志按 `ListInstruments` 查找失败批次。握手成功仅表示通道已连接，实际增量 Tick 计数见行情根目录下 `work/capture-status/YYYYMMDD.log` 的 `data` 行，计数在原生采集进程重启后重新开始。
 
-交易日按上海时间 09:00 开始准备 Writer。若 15:00 后才启动采集，服务会等到 `archive_time`，在核实没有活动 Writer 后按当天清单从全推 Proxy 核对 K 线。此方式无法恢复 Tick。工作日 09:00 到归档时间提交的补跑请求排队等候。已发布日期的复核进度单独记录在 `history/qmt-retry-YYYYMMDD.json`，全部成功才更新原回执。
+交易日按上海时间 08:00 开始冻结当日证券清单并同步复权因子，09:00 起启动 Writer。若 15:00 后才启动采集，服务会等到 `archive_time`，在核实没有活动 Writer 后按当天清单从全推 Proxy 核对 K 线。此方式无法恢复 Tick。工作日 09:00 到归档时间提交的补跑请求或手工「区间补数」任务排队等候（跨过 09:00 早盘边界时自动保存批次断点暂停）。已发布日期的单日复核进度单独记录在 `history/qmt-retry-YYYYMMDD.json`，全部成功才更新原回执；手工区间任务进度与失败统计单独记录在 `work/archive-range.json`。
 
 “统一交易日历”使用包含 `source`、`version`、`calendar_coverage` 和 `calendar_weekday_closures` 的版本文件。沪深各自列出覆盖区间 `[首日, 末日]` 与工作日休市清单，使用整数 `YYYYMMDD`。在新版本日历上线前保留现有版本，以便核验历史采集。初始化在行情数据根下创建 `calendar/calendar.json` 与 `factors` 目录。更新、发布和回滚见[全推运行说明](../../docs/qmt-market-collection.md)。
 

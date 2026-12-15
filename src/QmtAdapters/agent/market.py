@@ -11,7 +11,7 @@ _SH = timezone(timedelta(hours=8))
 _BAR = ('time', 'open', 'high', 'low', 'close', 'volume', 'amount')
 _BAR_REPLY_COLUMNS = ('time_ms',) + _BAR[1:]
 _PERIOD = {'1d': 86400000, '1m': 60000, '5m': 300000}
-_BATCH_DAYS = {'1d': 240, '1m': 1, '5m': 5}
+_BATCH_DAYS = {'1d': 731, '1m': 90, '5m': 366}
 
 
 class SourceFault(Exception):

@@ -96,7 +96,8 @@ test('总览汇总策略组、通道、行情归档、市场观察和回测并�
         watchlist: granted, backtest: granted } },
     '/v1/ui/operations/status': {
       ...operationsFixture, current_run: { group_id: 'main', state: 'running', observed_at: at, strategy_id: 'etf',
-        execution_mode: 'local_paper', report: { market: 'received', trade_channel: 'ready' } },
+        execution_mode: 'local_paper', report: { market: 'received', trade_channel: 'reduce_only',
+          trade_channel_reason: 'cash_mismatch' } },
       native_wt_monitor: { state: 'available', group_id: 'main', running: true, strategies: ['etf'], channels: ['paper'],
         portfolios: [{ id: 'main', name: '仿真组合', running: true }, { id: 'other', name: '其他组合', running: null }] },
       deployment: { services: { web: { state: 'ready' }, collection: { state: 'idle' } },
@@ -121,6 +122,7 @@ test('总览汇总策略组、通道、行情归档、市场观察和回测并�
   mount()
   const strategies = within(await screen.findByRole('region', { name: '在线策略' }))
   expect(await strategies.findByText(/本地仿真执行/)).toBeVisible()
+  expect(strategies.getByText(/只减仓 · 账户可用资金与分账不符/)).toBeVisible()
   expect(strategies.getByText('交易通道 paper')).toBeVisible()
   expect(strategies.getByRole('link', { name: /其他组合\s*待核实/ })).toHaveAttribute('href', '/strategies?monitor_group=other')
   const attention = within(screen.getByRole('region', { name: '待处理事项' }))

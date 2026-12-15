@@ -1,6 +1,6 @@
 # QMT 接入、观衡部署与验证
 
-组件关系见[系统设计](system-design.md)，源码入口见[二次开发模块与文件](extension-modules.md)。
+组件关系见[系统设计](system-design.md)，源码入口见[系统模块与源码索引](extension-modules.md)。
 
 ## Windows 快速部署
 

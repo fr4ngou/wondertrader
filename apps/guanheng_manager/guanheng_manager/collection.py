@@ -336,6 +336,9 @@ def _archive_cycle(cfg, native, stop, writer_idle):
     done = archived(cfg, native, requested, stop, writer_idle=writer_idle, automatic=True)
     if requested is not None and done:
         request.unlink(missing_ok=True)
+    if (locations(cfg)[0] / 'archive-range.json').is_file():
+        from .archive_range import process
+        process(cfg, native, stop)
 
 
 def collection_status(cfg):
@@ -489,12 +492,18 @@ def run(cfg):
                 elif flagged_day != day and collection_status(cfg)[0] == 'degraded':
                     _gap(capture_dir, day)
                     flagged_day = day
+                if (work / 'archive-range-stop.json').is_file():
+                    from .archive_range import check_cancel
+                    try:
+                        check_cancel(work)
+                    except (OSError, ValueError, KeyError, TypeError) as error:
+                        print(f'区间任务停止请求异常 ({type(error).__name__})', flush=True)
                 if _archive_window(now, native) and monotonic() >= next_archive:
+                    next_archive = monotonic() + 30
                     try:
                         _archive_cycle(cfg, native, stop, writer_idle=writer is None)
-                    except (OSError, ValueError, RuntimeError, IniError) as error:
+                    except (OSError, ValueError, RuntimeError, IniError, KeyError, TypeError, grpc.RpcError) as error:
                         print(f'归档待重试 ({type(error).__name__})', flush=True)
-                    next_archive = monotonic() + 30
                 stopped.wait(1)
         finally:
             stopped.set()

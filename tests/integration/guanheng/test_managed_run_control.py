@@ -614,3 +614,32 @@ def test_secondary_controller_dispatch_and_activity(tmp_path, monkeypatch):
         assert client.get(CONTROL+'?group_id=second').json()['current_run']['state'] == 'awaiting_report'
         assert [s['group_id'] for s in client.get('/internal/activity', headers=AUTH).json()['active_strategies']] == ['second']
         assert client.delete(group_url+'?revision='+preview['group_revision'], headers=ORIGIN).status_code == 409
+
+
+def test_allocation_preview_binds_group_and_blocks_wrong_route(tmp_path):
+    settings = workspace(tmp_path)
+    mode = ["local_paper"]
+    claims = []
+
+    def preflight(payload, _deadline):
+        claims.append(payload)
+        return dict(preflight_id="test", expires_at=int(time())+30, execution_mode=mode[0],
+                    allocation=dict(required=200000000, available=300000000, new=["A"]),
+                    blocking_reasons=[])
+
+    with browser(settings, tmp_path, WatchDog(), preflight) as client:
+        client.get(CONTROL)
+        body = dict(group_id=GROUP, tab_id=uuid4().hex, strategy="dual_thrust_etf",
+                    version="v1", parameters={"initial_cash":200000})
+        result = client.post(CONTROL+"/preview", json=body, headers=ORIGIN).json()
+        assert result["blockers"] == []
+        assert claims[-1]["allocation"] == [[GROUP+"/dual_thrust_etf", "200000"]]
+        assert result["allocation"]["required"] == 200000000
+        choices = {GROUP + "/dual_thrust_etf": {"510300.SH": 200}}
+        body.update(inventory_baseline="b"*64, inventory_quantities=choices)
+        assert not client.post(CONTROL+"/preview", json=body, headers=ORIGIN).json()["blockers"]
+        assert claims[-1]["inventory"] == dict(instruments=result["instruments"], baseline="b"*64, quantities=choices)
+        bad = dict(body, inventory_quantities={"A":{"510300.SH":True}})
+        assert client.post(CONTROL+"/preview", json=bad, headers=ORIGIN).status_code == 422
+        mode[0] = "qmt_counter"
+        assert client.post(CONTROL+"/preview", json=body, headers=ORIGIN).json()["blockers"]

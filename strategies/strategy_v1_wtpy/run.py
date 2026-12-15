@@ -76,6 +76,7 @@ def run_engine(launch, locate, settings, market):
         client.write_text(json.dumps(proxy), encoding='utf8')
         sdk = stack.enter_context(closing(Client(client)))
         launch.check(sdk)
+        launch.claim_account(stack)
         generated = launch.bind_generated()
         db = stack.enter_context(closing(sqlite3.connect(private/'state.sqlite', check_same_thread=False)))
         stack.enter_context(heartbeat)
@@ -104,7 +105,12 @@ def run_engine(launch, locate, settings, market):
         def verify_positions():
             check_recovery(private, journal.read(), account.snapshot(int(clock().strftime('%Y%m%d'))))
 
-        verify_positions()
+        channel = None
+        if launch.allocation:
+            from paper_allocation import PaperChannel
+            channel = stack.enter_context(closing(PaperChannel(launch, sdk, dict(launch.allocation))))
+        else:
+            verify_positions()
         os.chdir(private)
         for key, sub in [('parser_library', 'parsers'), ('trader_library','traders')]:
             lib = locate(key)
@@ -125,6 +131,8 @@ def run_engine(launch, locate, settings, market):
                       parsers=[dict(active=True,id='qmt',module='ParserQmtProxy',proxy=proxy)],
                       traders=[dict(active=True,id='qmt',module='TraderQmtProxy', **launch.trader())],
                       executers=[executor] if writable else [])
+        if channel:
+            native.update(traders=[], executers=[])
         config = private/'wt.json'
         config.write_text(json.dumps(native), encoding='ascii')
         shutil.copy2(HERE.parents[1]/'dist/WtRunnerCta/logcfg.yaml', private/'logcfg.yaml')
@@ -141,13 +149,16 @@ def run_engine(launch, locate, settings, market):
 
         loader = EtfLoader(source, clock(), clock(), as_of=clock, document=factors.document)
         strategy = Online(settings['parameters'], ExecutionGuard(account, calendar=calendar), journal, clock)
+        if channel:
+            strategy.allocation = channel
+            strategy.member_id = launch.allocation[0][0]
         strategy.factor_check = factors.check_session
         strategy.execution_enabled = writable
         strategy.heartbeat = heartbeat
         engine.set_extended_data_loader(loader)
         engine.add_cta_strategy(strategy)
         # WT 在 run 时恢复旧目标。提交配置后再用最新券商快照核验一次。
-        heartbeat.run(sdk, engine, private/'traders'/locate('trader_library').name, verify_positions)
+        heartbeat.run(sdk, engine, private/'traders'/locate('trader_library').name, None if channel else verify_positions, channel=channel)
 
 
 if __name__ == '__main__':

@@ -100,6 +100,23 @@ class Launch:
                 or sha256(manifest).hexdigest() != expected['manifest_digest']
                 or sha256(entry.read_bytes()).hexdigest() != expected['entry_digest']):
             raise ValueError('策略部署、清单或入口已变化，请重新预览')
+        self.allocation = expected.get("allocation")
+        self.inventory = expected.get("inventory")
+        self.opening_baseline = expected.get("opening_baseline")
+        rows = [values, *values.get("members", [])]
+        requested = None
+        scope = values.get("portfolio_uid") or expected.get("group_id")
+        if values["strategy"] == "dual_thrust_etf" and any(r["parameters"].get("initial_cash") for r in rows):
+            requested = [[scope + "/" + row.get("instance_name", values["strategy"]),
+                          str(row["parameters"]["initial_cash"])] for row in rows]
+        elif values["strategy"] == "resonance_v1" and values["parameters"].get("use_allocation"):
+            requested = [[scope + "/resonance_v1", str(values["parameters"]["capital"])]]
+        if self.allocation and (not self.inventory or any(
+                row["instruments"] != self.inventory["instruments"] for row in rows)):
+            raise ValueError("持仓接管范围与实际成员不符")
+        if (self.allocation != requested or self.allocation and
+                (expected["active_trade_route"] != "local_paper" or expected["enable_execution"] is not True)):
+            raise ValueError("分账成员或仿真路由与预检不符")
         self.manifest = json.loads(manifest)
         self.cfg = json.loads(raw)
         self.client = (folder/self.cfg['client']).resolve(strict=True)
@@ -155,6 +172,19 @@ class Launch:
         if not info.agent_ready or not account.route_committed or self.enabled and not account.writes_enabled:
             raise ValueError('执行权限或交易路由未确认就绪')
         return info.process_generation
+
+    def claim_account(self, stack):
+        if not self.enabled or self.expected["active_trade_route"] != "local_paper":
+            return
+        from contextlib import closing
+        import sqlite3
+        from runtime_paths import allocation_file, has_allocation
+        path = allocation_file(self.root.parent, self.expected)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        owner = stack.enter_context(closing(sqlite3.connect(path.with_name("writer.sqlite"), timeout=0)))
+        owner.execute("BEGIN IMMEDIATE")
+        if not self.allocation and has_allocation(self.root.parent, self.expected):
+            raise ValueError("此仿真账户已有分账，不能切回原生可写执行")
 
     def bind_generated(self):
         check_recovery_dir(self.folder, self.runtime_dir, self.recovery_id)
@@ -262,7 +292,7 @@ class Heartbeat:
         try:
             self.launch.check(self.sdk)
         except Exception:
-            self.update(trade_channel='unverified')
+            self.update(trade_channel='unverified', trade_channel_reason=None)
             return False
         self._request()
         return not self.stop.is_set() and not self.launch.changed.is_set() and self._channel_ready()
@@ -324,9 +354,13 @@ class Heartbeat:
                 try:
                     self.launch.check(self.sdk, timeout=1)
                     ready = not self.stop.is_set() and self._channel_ready()
+                    state, reason = getattr(
+                        self.channel, 'trade_status', ('ready' if ready else 'unverified', None))
                 except Exception:
-                    ready = False
-                self.update(trade_channel='ready' if ready else 'unverified')
+                    state, reason = 'unverified', None
+                if self.launch.changed.is_set():
+                    state, reason = 'identity_changed', None
+                self.update(trade_channel=state, trade_channel_reason=reason)
             if self.stop.is_set():
                 return
             try:
@@ -354,7 +388,8 @@ class Heartbeat:
         self._publish()
         failure = bool(kind) or not self.drained or self.launch.changed.is_set() or self.channel_failed
         self.update(runtime_state='failed' if failure else 'stopping',
-                    trade_channel='identity_changed' if self.launch.changed.is_set() else 'lost')
+                    trade_channel='identity_changed' if self.launch.changed.is_set() else 'lost',
+                    trade_channel_reason=None)
         self._write()
 
     def exit_after_cleanup(self, kind, error, tb):
@@ -374,12 +409,12 @@ class Heartbeat:
             if self.native_started:
                 exit_host(int(failed))
 
-    def run(self, sdk, engine, library, before_run=None):
+    def run(self, sdk, engine, library, before_run=None, *, channel=None):
         self._request()
         if self.stop.is_set():
             return
         self.launch.check(sdk)
-        self.channel = TraderChannel(library, self.launch.run_id)
+        self.channel = channel if channel is not None else TraderChannel(library, self.launch.run_id)
         self.native_started = True  # commitConfig 已可能创建 Trader 的读线程。
         engine.commitConfig()
         if self.channel.state() < 0:

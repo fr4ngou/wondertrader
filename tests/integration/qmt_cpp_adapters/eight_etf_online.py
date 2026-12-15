@@ -173,6 +173,61 @@ def main():
             resumed.on_tick(ctx, wt_symbol(s), dict(price=12, action_date=ctx.stra_get_date(),
                             action_time=int(now.strftime('%H%M%S'))*1000))
         assert len(ctx.sent) == 1 and not resumed.last_error
+        # 成员已实现利润 10 万元。应按 60 万元权益计算，不使用原生 WT 理论资金。
+        from account_allocation import Allocation
+        from threading import RLock
+        with sqlite3.connect(':memory:') as private:
+            member = strategy()
+            member.journal = Journal(private)
+            group = Allocation(':memory:', {'id':'mock'}, lambda *_: 0, ['510500.SH'])
+            def observe():
+                return dict(identity={'id':'mock'}, available=500000000, positions={}, working=False,
+                            frozen=0, day=ctx.stra_get_date(), sellable={})
+            group.start({'test':'500000'}, observe)
+            day = ctx.stra_get_date()
+            buy = group.prepare('buy', '510500.SH', day, 10000, {'test':10000}, observe)
+            group.apply(buy['command_id'], day, '510500.SH', 1, execution='b', quantity=10000, price=10000, executed_ms=int(now.timestamp()*1000))
+            group.apply(buy['command_id'], day, '510500.SH', 1, terminal=10000)
+            sell = group.prepare('sell', '510500.SH', day, 20000, {'test':0},
+                lambda: dict(observe(), available=400000000, positions={'510500.SH':10000}, sellable={'510500.SH':10000}))
+            group.apply(sell['command_id'], day, '510500.SH', 2, execution='s', quantity=10000, price=20000)
+            group.apply(sell['command_id'], day, '510500.SH', 2, terminal=10000)
+            member.allocation = SimpleNamespace(group=group, state=lambda: day, lock=RLock(), submit=Mock())
+            member.member_id = 'test'
+            member.execution_enabled = True
+            with patch.object(member, 'allocated_proof', return_value=None):
+                tick(member)
+                assert member.minute is None and not member.allocation.submit.called
+            tick(member)
+            assert not member.last_error, member.last_error
+            assert member.allocation.submit.call_args.args[-1] == {'test':13300}
+            with patch.object(member, 'clock', return_value=now.replace(hour=14, minute=57)), \
+                    patch.object(member, 'daily') as daily:
+                tick(member)
+                daily.assert_not_called()
+            assert len(ctx.sent) == 1
+            group.close()
+        # 只接管一部分，另外的账户留存不能计入成员权益或生成卖单。
+        with sqlite3.connect(':memory:') as private:
+            member = strategy()
+            member.journal = Journal(private)
+            group = Allocation(':memory:', {'id':'mock'}, lambda *_: 0)
+            seeds = {'test':'410000'}
+            obs = dict(observe(), positions={'510500.SH':12000, '000001.SZ':500},
+                       sellable={'510500.SH':12000, '000001.SZ':500})
+            scope = dict(instruments=instruments)
+            baseline = group.inventory(obs, seeds, scope)['baseline']
+            choice = dict(scope, baseline=baseline, quantities={'test':{'510500.SH':10000}})
+            group.start(seeds, lambda: obs, inventory=choice, baseline=baseline,
+                        marks={'510500.SH':9000}, stamp=int(now.timestamp()*1000)-5000)
+            member.allocation = SimpleNamespace(group=group, state=lambda: day, lock=RLock(), submit=Mock())
+            member.member_id = 'test'
+            member.execution_enabled = True
+            tick(member)
+            assert not member.last_error, member.last_error
+            assert member.allocation.submit.call_args.args[-1] == {'test':11100}
+            assert len(ctx.sent) == 1
+            group.close()
         print('PASS 八 ETF 在线 CTA：只读、实算目标、未结冻结、券商成交、持仓和重启')
 
 if __name__ == '__main__':

@@ -1,17 +1,7 @@
-# 独立QMT SHM Host
+# 独立 QMT SHM Host
 
-内部私有终端外Host，Python3.10+。Host/Agent及HTTP/DTO依赖按实际制品和冻结清单配对。签名bound-read接口保存原请求去重、三绑定与原终态字节；嵌入SQLite只拥有通信事实。Host/Agent共用封闭read_capabilities准入。full_tick-only保留v1完整profile；历史显式选择v2 profile、history policy及各操作预算，账户读取显式使用v3完整profile；旧客户端对新profile继续严格拒绝。
+内部私有终端外 Host 支持包，运行于 Python 3.10+（正式发行统一使用 Python 3.12）。Host / Agent 按冻结清单与会话配置配对，提供 Windows 命名共享内存传输、配对模板渲染（`pair.py` / `memory_runtime.py`）与 Windows 私有目录 ACL 工具（`private_files.py`）。
 
-历史小窗口验证、真实源单位/覆盖和生产加载分别登记；多能力现场并用需要同版client/profile组合另验。Journal终态不释放原逻辑预留，满额停止准入；本版本不自动删除、归档或透明轮换通信记录。
-
-上述保留规则适用于默认未配置`read_retention`的连接。显式后继通过票据内容身份及消费者持久确认，回收确定完成且票据失效的只读/HPR责任；未知、执行中、金融交易与bulk保留原责任。新客户端只将明确受理前拒绝保存为独立失败，原生结果与网络未知分别表达。接口及边界见 [执行与容错规格](../../../docs/specs/execution-fault-recovery.md)，该能力需要同版消费者显式接线。
-
-显式v3账户与v4混合通道复用同一回收协议：Native在进程内完整验证并持有本轮结果后确认，无账户结果文件要求。v4仍使用原金融Journal；金融命令、事件、未知及当前订单查询proof保留，新的查询按原规则更新引用后，旧的已消费读取才可回收。旧无票据责任计入`legacy_records`，当前金融引用计入`held_financial_proof`；两者都占原容量。
-
-包内`_provenance.py`保存固定来源摘要。原版权头保留，用户授权内部迁入，不推断公开再分发许可。实际安装及完整部署命令见上级连接包README及QSW规格；生成配对与校验不授真实终端/交易资格。
-
-交易开发切片：trading_journal.HostTradingJournal扩展同一通信SQLite及独占owner（见 [私有持久化规格](../../../docs/specs/wt-private-persistence.md)），保存原命令bytes、派发、SDK回执和unknown。它不保存持仓/资金账本，订单执行和消费仍由WT负责；无Docker或新增数据库服务。命令终态占用显式交易额度，重启不重发未明调用；旧只读owner拒绝含交易表的存储。当前runtime/profile尚未装配该类，模块存在不授写能力。
-
-共用Agent包已提供control2语法和read-profile.v4的开发接口，详见 [执行模块](../../../docs/modules/execution.md)。完整交易配置与控制联合额度已有纯验证，公开build_runtime仍沿旧只读配置；Journal派发与事件持久ACK待接通。低层可解析新描述与正式部署已装配分别核实，实际order_ready=false保持。
-
-后继配置接口：`trade_bootstrap.validate_trade_launch(config, credentials=...)`和`trade_agent_settings(config,policies,secret)`实现纯部署准入（见 [执行与容错规格](../../../docs/specs/execution-fault-recovery.md)）；完整交易配置及联合额度已有验证，Journal派发/事件ACK与运行工厂继续接通。共用旧凭证快照、policy和预算owner，真实存储与配置校验沿同一交易身份函数。新validator只读取终端外policy文件，不创建Journal/SHM/SDK；旧build_runtime仍拒新字段。验证说明见 [测试与验证](../../../docs/runbooks/testing.md)。
+- **读取与回收模型**：共用封闭 `read_capabilities` 准入。`full_tick-only` 使用 v1 profile，历史查询显式选择 v2 profile 与各操作预算，账户读取使用 v3，混合交易通道使用 v4。启用 `read_retention` 时通过票据身份与消费确认回收已完成的只读责任；未知、执行中及金融命令状态保留原责任。
+- **交易日志与配对准入**：`trading_journal.HostTradingJournal` 与 `trade_bootstrap.py` 提供基于独占 SQLite owner 的底层命令状态机与交易配置准入校验；在正式网关中，QMT Proxy 通过 [shm/channel.py](../../../src/QmtAdapters/shm/channel.py) 复用本包的共享内存传输、会话握手与私有文件保护，并在 [proxy/trades.py](../../../src/QmtAdapters/proxy/trades.py) 之上实现双账本路由（`trade_paper.sqlite3` / `trade_qmt.sqlite3`）、五元组交易身份校验与可重放事件流。
+- **来源与验证**：包内 `_provenance.py` 保存固定来源摘要并保留原版权头；内部迁入不推断公开再分发许可。架构边界、部署步骤与离线回归测试见 [系统设计](../../../docs/system-design.md)、[部署与验证](../../../docs/qmt-setup.md) 及 [QMT 离线接口回归](../../../tests/integration/qmt_cpp_adapters/mock_qmt/README.md)。

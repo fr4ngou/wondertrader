@@ -52,7 +52,7 @@ Web 从受管配置的 `archive_receipts_dir` 读取归档回执，按任务实�
 
 | 场景 | 显示方式 |
 | --- | --- |
-| 行情直查、使用 `qmt_proxy` 的八 ETF 或 `sample_csv` 示例 | 按实际查询结果显示。本地 DSB 缺口不影响该任务，未开全推也不提醒 |
+| 行情直查、自定义 `qmt_proxy` 直查策略或 `sample_csv` 示例 | 按实际查询结果显示。本地 DSB 缺口不影响该任务，未开全推也不提醒 |
 | 已启用采集，缺口未影响使用中的任务 | 在系统状态显示归档进度和缺口。证券恰在自选中不足以判定行情异常 |
 | `wt_local` 需要这段数据 | 核实 WT 本地覆盖。归档任务负责补数。策略发现覆盖不足时记录标的、周期与缺口，在线跳过受影响决策，回测明确失败 |
 
@@ -94,8 +94,8 @@ flowchart TD
 | --- | --- | --- |
 | 应用与状态 | 应用生命周期、能力、连接、状态汇总 | [app.py](../apps/guanheng/guanheng_app/app.py)、[runtime_status_routes.py](../apps/guanheng/guanheng_app/runtime_status_routes.py) |
 | 账户与成交 | 分项观测、缓存、委托状态、成交核对 | [qmt_account_observation.py](../apps/guanheng/guanheng_app/qmt_account_observation.py)、[account_projection.py](../apps/guanheng/guanheng_app/account_projection.py) |
-| 策略目录与运行 | 清单、有效配置、预览、操作记录、监控适配 | [strategy_manifest.py](../apps/guanheng/guanheng_app/strategy_manifest.py)、[native_wt_monitor.py](../apps/guanheng/guanheng_app/native_wt_monitor.py) |
-| 回测任务与归档 | 任务状态、工作进程、结果检索和分析 | [wt_run_control.py](../apps/guanheng/guanheng_app/wt_run_control.py)、[backtest_worker.py](../apps/guanheng/guanheng_app/backtest_worker.py)、[wtpy_native_results.py](../apps/guanheng/guanheng_app/wtpy_native_results.py) |
+| 策略目录与运行 | 清单、有效配置、组合管理、预览、操作记录、监控适配 | [strategy_manifest.py](../apps/guanheng/guanheng_app/strategy_manifest.py)、[strategy_control.py](../apps/guanheng/guanheng_app/strategy_control.py)、[strategy_groups.py](../apps/guanheng/guanheng_app/strategy_groups.py)、[native_wt_monitor.py](../apps/guanheng/guanheng_app/native_wt_monitor.py) |
+| 回测任务与归档 | 任务状态、工作进程、回放进度、结果检索和归档整理 | [wt_run_control.py](../apps/guanheng/guanheng_app/wt_run_control.py)、[backtest_jobs.py](../apps/guanheng/guanheng_app/backtest_jobs.py)、[backtest_worker.py](../apps/guanheng/guanheng_app/backtest_worker.py)、[backtest_shelf.py](../apps/guanheng/guanheng_app/backtest_shelf.py)、[wtpy_native_results.py](../apps/guanheng/guanheng_app/wtpy_native_results.py) |
 | 行情与市场观察 | 报价、K 线、独立观察指标及其时点 | [qmt_market.py](../apps/guanheng/guanheng_app/qmt_market.py)、[observation](../apps/guanheng/guanheng_app/observation) |
 
 入口文件只组装依赖和路由。将策略控制与回测作业从同一处理器中拆开。历史查询、账户刷新、监控状态、回测读盘分别限定并发和等待时间。慢查询不能占用停止请求所需的全部线程或长期持有控制锁。读操作可在预算内重试，启停超时先查执行结果。
@@ -125,6 +125,7 @@ flowchart TD
 | `POST /admin/api/system/ticket` | 系统管理页面 | 一次性票据换取当前标签页的管理会话 |
 | `GET /admin/api/status`、`GET` / `PUT /admin/api/config` | 系统管理页面 | 读取三项服务和上游状态，按版本读写用户配置 |
 | `POST /admin/api/services/{name}/start`、`POST /admin/api/services/{name}/stop` | 系统管理页面 | 单独操作 `collection`、`observation` 或 `wt_monitor`。一键启动用 `all/start`，批量停机走 `/admin/api/system/exit/{action}` 核对流程 |
+| `GET /admin/api/collection/receipts`、`POST /admin/api/collection/retry`、`GET` / `POST /admin/api/collection/range`、`POST /admin/api/collection/range/stop` | 系统管理页面 | 查看按日归档回执与自动重试状态、登记单日补跑，以及提交、查询或停止手工跨日区间补数任务 |
 | `strategy_preflight` 回调 | Server 进程内 | 核验已登记的策略目标与配置版本，返回脱敏摘要、预检编号、期限与阻断原因 |
 | `GET /internal/activity` | 服务守护模块调用 | 返回活动策略、回测、未决操作、核验时间、完整性、`active_drain_id` 与 `drain_started_at`。未暂停时最后两项为空 |
 | `PUT /internal/drain/{id}`、`DELETE /internal/drain/{id}` | 服务守护模块调用 | 以本次退出编号暂停接收新启动和回测并返回清单，取消退出时按相同编号恢复。状态查询、停止、取消任务保持可用 |
@@ -169,7 +170,7 @@ CTA 过滤器使用 WtMonSvr 的 `qryportfilters`，与本次运行的 `marker.j
 
 ### 在线策略读取边界
 
-策略从 WT 上下文取得持仓、盈亏、Tick 和 K 线。历史加载器负责从上游补数。八 ETF 只消费共同交易日的原价与前复权闭合日线。资金预算来自运行参数，不能把整个柜台余额分配给每个策略。账户归属、实际可卖、未结委托、成交确认与恢复检查由运行框架负责。核验过期或不一致时停止提交目标。策略监控支持多成员不代表已有共享账户的资金和成交分摊机制，八 ETF 当前执行仍要求专用账户。
+策略从 WT 上下文取得持仓、盈亏、Tick 和 K 线。八 ETF 只消费共同交易日的本地原价与前复权闭合日线。资金预算来自运行参数，不能把整个柜台余额分配给每个策略。账户归属、实际可卖、未结委托、成交确认与恢复检查由运行框架负责。核验过期或不一致时停止提交目标。原生执行模式下策略监控支持多成员不代表共享账户分摊，八 ETF 原生执行要求独占账户；本地仿真路由下，已适配的 CTA 策略（Dual Thrust 单/多成员及八 ETF `use_allocation`）可通过独立分账协调器按成员核算资金、持仓与成交，详见[策略资金与持仓分账设计](strategy-allocation-design.md)。
 
 ### 状态怎么判断
 
@@ -242,7 +243,7 @@ CTA 过滤器使用 WtMonSvr 的 `qryportfilters`，与本次运行的 `marker.j
 
 ### 取消和恢复
 
-[Web](../apps/guanheng/guanheng_app/wt_run_control.py) 拉起 [worker](../apps/guanheng/guanheng_app/backtest_worker.py)，worker 再拉起引擎。任务目录记录两层 PID、进程创建时间、进程组或 Job 标识及本次输出目录。Windows 由独立 worker 持有该任务的 Job Object，绑定引擎后再恢复执行，覆盖其后代。Linux 由 worker 管理独立引擎进程组。Web 重启不应使正在运行的回测失去管理。
+[Web](../apps/guanheng/guanheng_app/backtest_jobs.py) 拉起 [worker](../apps/guanheng/guanheng_app/backtest_worker.py)，worker 再拉起引擎。任务目录记录两层 PID、进程创建时间、进程组或 Job 标识及本次输出目录。Windows 由独立 worker 持有该任务的 Job Object，绑定引擎后再恢复执行，覆盖其后代。Linux 由 worker 管理独立引擎进程组。Web 重启不应使正在运行的回测失去管理。
 
 1. 先持久化取消请求，通知 worker 停止引擎并等待退出。超时仅终止已核实归属的任务进程树。worker 异常时复核残余进程。确认 worker、引擎及后代全部退出后才标记已取消，身份不明保留待核实。
 2. [回测入口](../strategies/backtest_paths.py) 创建目录时即记录与任务的关联。扫描器跳过含 `.wtpy-running` 的目录。确认退出后，仅将根目录内归属唯一、仍带标志且未完成的本次目录隔离到 `.jobs/<任务编号>/incomplete/`，保留日志。没有归属证据时不清理，禁止单独删除标志来发布结果。

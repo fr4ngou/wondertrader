@@ -15,7 +15,7 @@ from cryptography import x509
 from google.protobuf.json_format import ParseDict, ParseError
 from qmt.proxy.v1 import history_pb2 as hist
 from qmt.proxy.v1 import reference_pb2 as ref
-from history.bars import MAX_BATCH_DAYS, MAX_CLOSED_BATCH
+from history.bars import MAX_BATCH_DAYS, MAX_BATCH_ROWS, MAX_CLOSED_BATCH, ROWS_PER_DAY
 from proxy.activity import Activity
 from proxy.collection_profile import STOCK_OR_ETF, collection_symbols
 from proxy.identity import registered
@@ -222,6 +222,11 @@ class Services:
             view.paper_ledger_generation = self.ledger_generation
             view.route_committed = self._route_write_committed()
             view.writes_enabled = writable
+            if self.effective_trade_mode == "local_paper" and getattr(self, "paper", None):
+                rules = self.paper.config
+                view.paper_rules.CopyFrom(ref.PaperRules(
+                    minimum_fee=rules["minimum_fee"], commission_bps=rules["commission_bps"],
+                    sell_tax_bps=rules["sell_tax_bps"], t0_etfs=rules["t0_etfs"]))
             day = self.observed_day
             if day and day[0] == business_day(now):
                 view.trading_day = day[1]
@@ -423,8 +428,18 @@ class Services:
         try:
             rows = self.channel.call('QueryBars', dict(args, code=codes[0], codes=codes), deadline)
         except SourceError as error:
-            if isinstance(error, SourceQueueFull) or error.code != 'RESOURCE_EXHAUSTED' or len(codes) == 1:
+            if isinstance(error, SourceQueueFull) or error.code != 'RESOURCE_EXHAUSTED':
                 raise
+            if len(codes) == 1:
+                first = datetime.fromtimestamp(args['start_ms'] / 1000, SH).date()
+                last = datetime.fromtimestamp((args['end_ms'] - 1) / 1000, SH).date()
+                if first >= last:
+                    raise
+                split = first + timedelta(days=((last - first).days + 1) // 2)
+                mid = int(datetime(split.year, split.month, split.day, tzinfo=SH).timestamp()) * 1000
+                left = self._batch_bars(codes, dict(args, end_ms=mid), deadline)[codes[0]]
+                right = self._batch_bars(codes, dict(args, start_ms=mid), deadline)[codes[0]]
+                return {codes[0]: None if left is None or right is None else left + right}
             middle = len(codes) // 2
             return (self._batch_bars(codes[:middle], args, deadline)
                     | self._batch_bars(codes[middle:], args, deadline))
@@ -460,6 +475,7 @@ class Services:
                 self.authorize_collection(set(codes), deadline)
             days = {exchange: self.trading_days(dict(exchange=exchange, first_day=business_day(start),
                     last_day=business_day(end-1)), deadline)['days'] for exchange in sorted({code[-2:] for code in codes})}
+            check(sum(len(days[code[-2:]]) for code in codes) * ROWS_PER_DAY[period] <= MAX_BATCH_ROWS)
             args = dict(period=period, adjustment=ADJUST[req.adjustment], start_ms=start, end_ms=end)
             rows = self._batch_bars(codes, dict(args, as_of_ms=cutoff), deadline)
             response = hist.QueryBarsBatchResponse()

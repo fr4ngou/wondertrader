@@ -1,6 +1,6 @@
-# WonderTrader 基线与二次开发全局概览
+# 观衡与 WonderTrader 系统架构全局概览
 
-本文作为工程总览入口，先概述 WonderTrader 原生内核与运行机制，再梳理基于官方基线 `08b230dd`（`08b230dd05facf6d650d949bfe51054115a2ecb1`）的二次开发边界与五大核心模块，便于快速建立全局认知并按主题跳转至既有专题文档。
+本文作为工程总览入口，先概述 WonderTrader 原生内核与运行机制，再梳理围绕 QMT 跨环境接入、全市场行情采集、观衡 Web 管控与策略执行的整体架构和五大核心模块，便于快速建立全局认知并跳转至各专题文档。
 
 ## 一、WonderTrader 原生框架核心机制
 
@@ -27,9 +27,9 @@ WonderTrader 是以 **C++ 为高性能内核、Python（`wtpy`）为应用层外
 - **本地存储与分发**：`QuoteFactory` 连接 Parser，通过 `WtDataStorage` 将盘中实时行情写入 `mmap` 映射文件（`.dmb`）并广播给多个组合盘，收盘后归档为高压缩二进制历史文件（`.dsb`）。
 - **监控与守护**：`wtpy` 内置 `WtMonSvr`（含 WatchDog 进程守护），负责策略组启停、状态登记与事件推送。
 
-## 二、二次开发总体原则与全局架构
+## 二、架构设计原则与全局拓扑
 
-本次二次开发遵循 **“零侵入上游核心”** 的工程边界：`src/WtCore`、`src/WtPorter` 和 `src/WtBtPorter` 均保持 WonderTrader 官方基线不变，策略进程直接加载官方 `wtpy` 动态库（上游 C++ 仅在 [WTSCfgLoader.cpp](../src/WTSUtils/WTSCfgLoader.cpp) 调整了一处 RapidJSON 对象成员遍历写法，以规避 Windows 下 `GetObject` 宏冲突）。所有新增能力均通过标准插件接口、独立代理服务与解耦的观测控制面挂载。
+系统整体遵循 **“C++ 高性能内核与外部接入、观测控制面解耦”** 的架构原则：`src/WtCore`、`src/WtPorter` 和 `src/WtBtPorter` 专注于引擎计算与回放，策略进程直接加载 `wtpy` 原生动态库；所有券商终端桥接、双账本仿真/柜台路由、全市场行情归档及 Web 监控控制面均通过标准插件接口与独立受管服务分层构建。
 
 ```mermaid
 flowchart TB
@@ -68,7 +68,7 @@ flowchart TB
     end
 ```
 
-## 三、二次开发五大核心板块
+## 三、系统五大核心板块
 
 ### 1. QMT 跨环境 / 跨机器接入链路（Agent ↔ SHM ↔ Proxy ↔ WT 插件）
 
@@ -76,20 +76,20 @@ flowchart TB
 
 - **终端内 Agent 与共享内存通道**：在 QMT「模型研究」中运行的 [entry.py](../src/QmtAdapters/agent/entry.py)（含行情 [market.py](../src/QmtAdapters/agent/market.py) 与交易 [trade.py](../src/QmtAdapters/agent/trade.py)），通过 [connectors/qmt_shm/](../connectors/qmt_shm) 及 [channel.py](../src/QmtAdapters/shm/channel.py)、[logon.py](../src/QmtAdapters/shm/logon.py) 建立带 Windows 登录会话核验与配对鉴权的共享内存通道。
 - **QMT Proxy 网关（Python 3.12）**：[qmt_proxy.py](../src/QmtAdapters/qmt_proxy.py) 与 [server.py](../src/QmtAdapters/proxy/server.py) 暴露 [proto/qmt/proxy/v1/](../proto/qmt/proxy/v1) 定义的六组 mTLS gRPC 接口（`market`、`history`、`reference`、`accounts`、`orders`、`reports`）：
-  - **多客户端治理与安全**：[identity.py](../src/QmtAdapters/proxy/identity.py) 按客户端证书核验身份与账户绑定；[market.py](../src/QmtAdapters/proxy/market.py) 汇总多客户端行情订阅引用计数；[trades.py](../src/QmtAdapters/proxy/trades.py) 与全局交易写入开关控制下单授权。
-  - **智能历史补数**：[services.py](../src/QmtAdapters/proxy/services.py) 处理 `QueryBars` 时优先读终端缓存，仅当闭合 K 线存在缺口、配对支持该周期且客户端具备下载权限时，由 Proxy 驱动 Agent 按缺口区间下载并回读。
-  - **内置本地仿真券商**：[paper.py](../src/QmtAdapters/proxy/paper.py)、[paper_config.py](../src/QmtAdapters/proxy/paper_config.py) 与 [paper_ledger.py](../src/QmtAdapters/proxy/paper_ledger.py) 复用真实 QMT 实时盘口做沪深主板 A 股 / ETF 限价撮合（支持 T+1/T+0、资金与份额冻结、万分比佣金及印花税），以 SQLite 单事务记录账本与回报游标，策略侧无需改代码即可切换仿真与实盘配对。
-- **WT 原生插件与 Python 历史加载器**：
-  - **C++ SDK 与插件**：[Connection.cpp](../src/QmtAdapters/sdk/Connection.cpp) 提供 `QmtProxySdk`；[LiveParser.cpp](../src/QmtAdapters/parser/LiveParser.cpp) 实现 `ParserQmtProxy`；[LiveTrader.cpp](../src/QmtAdapters/trader/LiveTrader.cpp) 实现 `TraderQmtProxy`，本地维护 SQLite 命令去重与回报游标，遇到回报断档或跨交易日主动退出就绪状态以防重复累计持仓。
-  - **历史加载器**：[wtpy_loader.py](../src/QmtAdapters/history/wtpy_loader.py) 与 [bars.py](../src/QmtAdapters/history/bars.py) 一方面响应 WT 引擎预加载回调（支持普通原价与 `-` 后缀映射的等比前复权），另一方面提供按交易日历校验完整窗口的 `history.get_bars()`，解决 WT 内存短缓存（如先要 20 根再要 60 根时不触发外部回调）的问题。
-- **多实例 Web/托盘管理器与自动化打包**：[qmt_manager.py](../src/QmtAdapters/qmt_manager.py) 通过本地环回 HTTP 服务（[service.py](../src/QmtAdapters/manager/service.py) + 离线 [Web UI](../src/QmtAdapters/manager/web/index.html)）与 Win32 系统托盘 / Edge `--app`（[tray.py](../src/QmtAdapters/manager/tray.py)、[desktop.py](../src/QmtAdapters/manager/desktop.py)）统一纳管多个业务网关（各自拥有 QMT 目录与 **本地仿真 / 柜台直连** 双账本路由切换，参见 [trade_route.py](../src/QmtAdapters/proxy/trade_route.py)）和全推采集网关（支持统一 `storage_root` 与可配置盘后归档时间），内置 Guardian 崩溃自动拉起与客户端证书别名治理；[qmt_build.py](../scripts/qmt_build.py) 负责准备依赖、编译插件及生成离线运行包。
+  - **多客户端治理与安全**：[identity.py](../src/QmtAdapters/proxy/identity.py) 按客户端证书核验身份、账户绑定与证书级 `writes_enabled` 写授权（新签发默认只读）；[market.py](../src/QmtAdapters/proxy/market.py) 汇总多客户端自选证券或全推市场（`SH`/`SZ`）订阅；[trades.py](../src/QmtAdapters/proxy/trades.py) 校验五元组交易身份、四项基线对账与证书写权限。
+  - **智能历史补数与批量列式传输**：[services.py](../src/QmtAdapters/proxy/services.py) 提供单标的 `QueryBars`（按客户端权限缺口补数回读）与多标的 `QueryBarsBatch`（批量读取终端缓存），SHM 采用 `columns + bars` 列式回包，对外 `Bar.time` 统一使用 Unix 秒。
+  - **双账本路由与本地仿真券商**：[trade_route.py](../src/QmtAdapters/proxy/trade_route.py)、[account_ledger.py](../src/QmtAdapters/account_ledger.py)、[paper.py](../src/QmtAdapters/proxy/paper.py)、[paper_config.py](../src/QmtAdapters/proxy/paper_config.py) 与 [paper_ledger.py](../src/QmtAdapters/proxy/paper_ledger.py) 支持业务网关在 `local_paper`（`trade_paper.sqlite3`）与 `qmt_counter`（`trade_qmt.sqlite3`）之间运行时切换；本地仿真复用真实 QMT 实时盘口做沪深主板 A 股 / ETF 限价撮合（整数厘记账、T+1/T+0 批次、资金与份额冻结、累计佣金及印花税），并可配合 [account_allocation.py](../strategies/account_allocation.py) 与 [paper_allocation.py](../strategies/paper_allocation.py) 实现多 CTA 策略资金与持仓分账。
+- **WT 原生插件与历史加载器**：
+  - **C++ SDK 与插件**：[Connection.cpp](../src/QmtAdapters/sdk/Connection.cpp) 提供 `QmtProxySdk`；[LiveParser.cpp](../src/QmtAdapters/parser/LiveParser.cpp) 实现 `ParserQmtProxy`（支持按代码表与 `full_market` 按市场动态全推）；[LiveTrader.cpp](../src/QmtAdapters/trader/LiveTrader.cpp) 实现 `TraderQmtProxy`，本地维护 SQLite 命令去重、五元组身份绑定与回报游标，遇到回报断档、路由代次变化或跨交易日主动退出就绪状态以防重复累计持仓。
+  - **历史与复权加载器**：正式策略默认通过 `wt_local` 读取本地盘中 `.dmb` 与归档 `.dsb`，八 ETF 由 [native_history.py](../strategies/strategy_v1_wtpy/native_history.py) 基于盘前同步的 WT 累计复权因子（`factors/adjfactors.json`）提供 `-` 后缀前复权日线；[wtpy_loader.py](../src/QmtAdapters/history/wtpy_loader.py) 与 [bars.py](../src/QmtAdapters/history/bars.py) 同时提供直查 Proxy 的区间查询、批量拉取与完整窗口校验能力。
+- **多实例 QMT Proxy 管理器与自动化打包**：[qmt_manager.py](../src/QmtAdapters/qmt_manager.py) 通过本地环回 HTTP 服务（[service.py](../src/QmtAdapters/manager/service.py) + 离线 [Web UI](../src/QmtAdapters/manager/web/index.html)）与 Win32 系统托盘 / Edge `--app`（[tray.py](../src/QmtAdapters/manager/tray.py)、[desktop.py](../src/QmtAdapters/manager/desktop.py)）统一纳管多个业务主通道（双账本路由切换、仿真账本重置、原地更新配对）和只读全推行情网关，内置 Guardian 崩溃自动拉起与客户端证书读写权限/别名治理；[qmt_build.py](../scripts/qmt_build.py) 负责准备依赖、编译插件及生成离线运行包。
 
 ### 2. 独立全市场行情采集与盘后 DSB 归档通道
 
-为防止全市场行情订阅冲击实盘交易链路，工程在采集侧使用第二个 QMT 模型与第二个只读 Proxy 进程，通过独立共享内存、端口与客户端凭据隔离流量（详见 [全推采集与盘后归档](qmt-market-collection.md)）：
+为防止全市场行情订阅冲击实盘交易链路，前置机使用独立的只读全推 QMT 模型与全推 Proxy 进程隔离流量，观衡宿主由 `Guanheng Server` 统一托管 `QuoteFactory` 与归档调度（详见 [全推采集与盘后归档](qmt-market-collection.md)）：
 
-- **盘中落盘**：采用同 ABI 编译的原生 `QuoteFactory` 与 `WtDataStorage` 接收全推增量，按交易时段实时写入 `.dmb` 映射文件。
-- **收盘核对与原子发布**：[collection.py](../src/QmtAdapters/manager/collection.py)、[collection_profile.py](../src/QmtAdapters/proxy/collection_profile.py) 与 [collection_archive.py](../src/QmtAdapters/proxy/collection_archive.py) 在收盘后逐标的核对连续竞价闭合 K 线（并将 QMT 集合竞价 Bar 排除在连续竞价归档之外）；如遇断流或分钟缺口，自动通过采集 Proxy 的 `QueryBars` 补数，经 `WtDtHelper` 原生回读校验无误后原子替换发布为标准 `.dsb` 历史文件。
+- **盘前清单与复权因子、盘中落盘**：[guanheng_manager/collection.py](../apps/guanheng_manager/guanheng_manager/collection.py) 在交易日 `08:00` 通过 `ListInstruments` 冻结当日沪深股票与 ETF 清单并增量同步复权因子，`09:00` 以 OS 级单 Writer 进程保护启动原生 `QuoteFactory` + `WtDataStorage` 接收全市场增量并写入 `.dmb` 映射文件。
+- **收盘核对、自动补跑与手工区间补数**：[collection_profile.py](../src/QmtAdapters/proxy/collection_profile.py)、[collection_archive.py](../src/QmtAdapters/proxy/collection_archive.py) 与 [archive_range.py](../apps/guanheng_manager/guanheng_manager/archive_range.py) 在收盘后逐标的核对连续竞价闭合 K 线（排除集合竞价 Bar），对缺口优先走 `QueryBarsBatch` 批查并按需单查补数，经 `WtDtHelper` 原生回读校验后原子发布 `.dsb`；支持单日最多 3 次自动补跑以及基于 `history/.coverage` 摘要校验的手工跨日区间补数。
 
 ### 3. 「观衡（Guanheng）」Web 监控、投研与行情终端
 
@@ -97,7 +97,7 @@ flowchart TB
 
 观衡在 [apps/guanheng/](../apps/guanheng) 下提供生命周期独立于策略进程的 Web 服务（FastAPI 后端 [app.py](../apps/guanheng/guanheng_app/app.py) + React/TS 前端 [App.tsx](../apps/guanheng/console/src/App.tsx)），并由 [guanheng_market_client](../integrations/guanheng_market_client) 与 [observer-read-side](../packages/observer-read-side) 提供行情与策略数据解读能力：
 
-- **策略组观测与运行控制**：[native_wt_monitor.py](../apps/guanheng/guanheng_app/native_wt_monitor.py) 对接 `WtMonSvr` 展示策略组进程、通道就绪状态与策略成交，并在开启控制开关后支持本机同源启停 WatchDog 策略组；[wt_run_control.py](../apps/guanheng/guanheng_app/wt_run_control.py) 支持从页面按清单发起回测任务。
+- **策略组观测、组合调度与回测控制**：[native_wt_monitor.py](../apps/guanheng/guanheng_app/native_wt_monitor.py)、[strategy_control.py](../apps/guanheng/guanheng_app/strategy_control.py) 与 [strategy_groups.py](../apps/guanheng/guanheng_app/strategy_groups.py) 对接 `WtMonSvr` 管理组合定义、启动预检、幂等启停、定时调度与运行心跳/成交归属；[backtest_jobs.py](../apps/guanheng/guanheng_app/backtest_jobs.py) 与 [wt_run_control.py](../apps/guanheng/guanheng_app/wt_run_control.py) 支持从页面发起隔离回测、实时回放采样及报告归档整理。
 - **只读账户查询**：[qmt_account_observation.py](../apps/guanheng/guanheng_app/qmt_account_observation.py) 复用行情连接，按需向业务 Proxy 查询资金、持仓、委托与成交。策略停机后仍可查询。页面分别展示账户成交与策略自身发布的成交。
 - **原生回测直读**：[wtpy_native_results.py](../apps/guanheng/guanheng_app/wtpy_native_results.py) 直接扫描 `build/backtests/<策略名>/<运行编号>/` 下 `WtBtEngine` 产出的原始 CSV（依据表头自动区分 CTA 与 HFT），呈现资金曲线与逐笔明细。
 - **证券行情、自选与市场观察**：配套 [build_security_catalog.py](../scripts/build_security_catalog.py) 生成带拼音的沪深股票/ETF/指数本地搜索目录，支持自选股维护、经 [qmt_market.py](../apps/guanheng/guanheng_app/qmt_market.py) 直连 Proxy 的分时及多交易日滚轮缩放 K 线图表，以及独立采集运行的市场观察指标看板（`guanheng-observation`）。
@@ -106,8 +106,8 @@ flowchart TB
 
 工程在 `strategies/` 下通过 `strategy.json` 统一描述策略模式、入口脚本、参数模型与标的，使命令行脚本与观衡页面共用同一份清单：
 
-- **八 ETF 共振策略**：[strategy_v1_wtpy](../strategies/strategy_v1_wtpy/README.md) 将核心信号与份额规划（`guanheng_strategy_v1` / `guanheng_strategy_core` / `guanheng_strategy_native`）迁移至原生 `wtpy` CTA 引擎，使用沪深双市场对齐日历及原价 / 等比前复权（`-` 后缀）双日线窗口求值，完整支持按日期 QMT 日线回测与在线实盘/仿真调仓。
-- **标准化 `wtpy` 示例**：[wtpy_demos](../strategies/wtpy_demos/README.md) 改造上游 CTA（510300 五分钟 DualThrust）与 HFT 盘口示例，实现在线（走 `ParserQmtProxy` + `TraderQmtProxy`）与离线回测共用同一份 `strategy.py`。
+- **八 ETF 共振策略**：[strategy_v1_wtpy](../strategies/strategy_v1_wtpy/README.md) 将核心信号与份额规划（`guanheng_strategy_v1` / `guanheng_strategy_core` / `guanheng_strategy_native`）迁移至原生 `wtpy` CTA 引擎，使用沪深双市场对齐日历及本地原价 DSB / 等比前复权（`-` 后缀，基于盘前同步因子）双日线窗口求值，支持离线日期回测、在线实盘/仿真调仓以及本地仿真分账模式。
+- **标准化 `wtpy` 示例**：[wtpy_demos](../strategies/wtpy_demos/README.md) 改造上游 CTA（510300 五分钟 DualThrust、ETF 均线与区间突破只读组合）与 HFT 盘口示例，实现受管在线运行与离线回测共用同一份 `strategy.py`，其中 DualThrust 支持单成员及多实例本地仿真分账。
 
 ### 5. 离线替身（Mock）与全链路集成验收体系
 
@@ -122,7 +122,7 @@ flowchart TB
 | 想深入了解什么 | 阅读入口 |
 | --- | --- |
 | 策略、QMT Proxy、历史加载与观衡之间的数据流与边界 | [系统设计](system-design.md) |
-| 相对 WonderTrader 官方基线的完整目录索引与源码定位 | [二次开发模块与文件](extension-modules.md) |
+| 工程目录结构、功能源码定位与对应验证入口 | [系统模块与源码索引](extension-modules.md) |
 | 构建插件、安装 QMT Agent、本地仿真券商、配置观衡与运行回归 | [部署与验证](qmt-setup.md) |
 | 独立全推采集通道、QuoteFactory 落盘与收盘 DSB 归档 | [全推采集与盘后归档](qmt-market-collection.md) |
-| 八 ETF 共振与 CTA / HFT 策略示例的具体参数与运行入口 | [八 ETF 共振回测](../strategies/strategy_v1_wtpy/README.md) · [wtpy 策略示例](../strategies/wtpy_demos/README.md) |
+| 八 ETF 共振、CTA / HFT 策略示例与本地仿真分账设计 | [策略分账设计](strategy-allocation-design.md) · [八 ETF 共振](../strategies/strategy_v1_wtpy/README.md) · [wtpy 策略示例](../strategies/wtpy_demos/README.md) |

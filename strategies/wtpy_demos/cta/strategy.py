@@ -11,4 +11,4 @@ def create_strategy(settings=None, *, lot=100):
         "parameters": {key: field["default"] for key, field in manifest["parameters"].items()},
     }
     code, = values["instruments"]
-    return StraDualThrust(name=values.get("instance_name", manifest["id"]), code=code, lot=lot, **values["parameters"])
+    return StraDualThrust(name=values.get("instance_name", manifest["id"]), code=code, lot=lot, **{k:v for k,v in values["parameters"].items() if k != "initial_cash"})

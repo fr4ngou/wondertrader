@@ -1,3 +1,4 @@
+import { ArchiveRange } from './ArchiveRange'
 import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
@@ -208,7 +209,7 @@ export default function ManagementWorkspace() {
         reload={config.refetch} control={name => control(name, true)} /> :
         config.isError ? <p role="alert">{message(config.error)} <button onClick={refresh}>重新读取设置</button></p> :
           <p role="status">正在读取设置…</p>}
-      {page === 'collection' && <Receipts act={act} disabled={disabled} />}
+      {page === 'collection' && <><Receipts act={act} disabled={disabled} /><ArchiveRange act={act} disabled={disabled} /></>}
       {page === 'logs' && <Logs key={params.get('service')} initialUnit={params.get('service')} act={act} disabled={busy} />}
       {stopping && <StopDialog service={stopping} busy={busy} close={() => { setStopping(undefined); setNotice(undefined) }}
         result={review} error={notice?.error ? notice.text : undefined} proceed={reviewStop} />}

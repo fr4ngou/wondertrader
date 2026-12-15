@@ -68,6 +68,39 @@ def _replace_private(target, content):
         stage.unlink(missing_ok=True)
 
 
+def _prune_backups(current):
+    """只轮换已提交且旧文件仍与清单一致的备份，保留本次及最近两份。"""
+    others = []
+    for candidate in current.parent.glob('pair-backup-*'):
+        if candidate == current or not re.fullmatch(r'pair-backup-[0-9a-f]{32}', candidate.name):
+            continue
+        try:
+            stamp = _regular(candidate, directory=True).st_mtime_ns
+            if {p.name for p in candidate.iterdir()} - {'previous', 'next.json', 'no-previous-sdk'}:
+                continue
+            previous = candidate / 'previous'
+            _regular(previous, directory=True)
+            _regular(candidate / 'next.json')
+            _regular(previous / 'pair.json')
+            files = json.loads((previous / 'pair.json').read_bytes())['files']
+            known = {'strategy.py'} | {name for name in files if name.startswith('sdk/')}
+            for path in previous.rglob('*'):
+                name = path.relative_to(previous).as_posix()
+                if path.is_dir():
+                    _regular(path, directory=True)
+                    if not any(item.startswith(name + '/') for item in known):
+                        raise ValueError
+                elif name != 'pair.json':
+                    _regular(path)
+                    if name not in known or digest(path.read_bytes()) != files[name]:
+                        raise ValueError
+            others.append((stamp, candidate))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    for _, path in sorted(others, reverse=True)[2:]:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def _finish_pair_refresh(pair, pending):
     """清单最后提交。进程中断后再次更新时，完成备份或恢复上次的有效配对。"""
     manifest = pair / 'pair.json'
@@ -90,6 +123,10 @@ def _finish_pair_refresh(pair, pending):
     backup = pending.with_name('pair-backup-' + uuid4().hex if committed else 'pair-rollback-' + uuid4().hex)
     os.replace(pending, backup)
     if committed:
+        try:
+            _prune_backups(backup)
+        except OSError:
+            pass  # 已完成提交，轮换失败不影响当前配对。
         return backup / 'previous'
     shutil.rmtree(backup, ignore_errors=True)
     return None

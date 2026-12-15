@@ -30,7 +30,7 @@ from proxy.server import create_server
 from proxy.services import Services
 from proxy.trades import TradeServices
 from qmt.proxy.v1 import accounts_pb2 as acct, accounts_pb2_grpc, orders_pb2 as order, orders_pb2_grpc
-from qmt.proxy.v1 import market_pb2_grpc, reports_pb2 as report, reports_pb2_grpc
+from qmt.proxy.v1 import market_pb2_grpc, reports_pb2 as report, reports_pb2_grpc, reference_pb2_grpc
 from sdk.python_client import Client
 from shm.channel import SourceError
 
@@ -148,6 +148,7 @@ class Fixture:
         self.svc.pair_directory = self.path
         self.server = create_server(self.cfg)
         for register in (
+            reference_pb2_grpc.add_ReferenceDataServiceServicer_to_server,
             market_pb2_grpc.add_MarketDataServiceServicer_to_server,
             accounts_pb2_grpc.add_AccountQueryServiceServicer_to_server,
             orders_pb2_grpc.add_OrderServiceServicer_to_server,
@@ -575,3 +576,243 @@ def test_reset_unopened_paper_account_only(tmp_path):
     with sqlite3.connect(tmp_path / "trade.sqlite3") as db:
         broker = PaperBroker(db, initial, lambda _: None)
         assert broker.balance() == 15000000
+
+
+def test_member_books_with_real_paper_sdk(tmp_path):
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(ROOT / "strategies"))
+    from paper_allocation import DualBatch, PaperChannel, preview
+
+    host = Fixture(tmp_path)
+    host.start()
+    try:
+        trade_mode.change(tmp_path, host.cfg["source_id"], False, True)
+        launch = SimpleNamespace(root=tmp_path / "runs", expected=TARGET, enabled=True,
+                                 generation=host.svc.runtime_generation, check=lambda sdk: None)
+        seeds = {"A":"4000", "B":"5000"}
+        assert preview(tmp_path, host.client, TARGET, launch.generation, seeds,
+                       lambda: host.stamp/1000)["required"] == 9000000
+        with closing(PaperChannel(launch, host.client, seeds, lambda: host.stamp/1000)) as channel:
+            batch = DualBatch(channel, list(seeds), "SSE.ETF.510300", SimpleNamespace(allow_write=lambda: True))
+            for name in seeds:
+                batch.signal(name, DAY, 931, 10.0, True, False, 100)
+            until(lambda: {ETF} in host.source.selected)
+            host.tick(100)
+            channel.poll()
+            assert channel.group.books()["A"].cash == 2995000
+            assert channel.group.books()["B"].cash == 5000000
+            assert channel.group.pending()
+            (row,) = host.client.accounts.ListOrders(acct.AccountListRequest(binding_id="paper-stock")).orders
+            assert row.ordered_quantity == 200
+            host.client.orders.CancelOrder(order.CancelOrderRequest(
+                key=order.CommandKey(expected=TARGET, binding_id="paper-stock", command_id=str(uuid.uuid4())),
+                original_command_id=channel.group.pending()[0]["command"], broker_order_id=row.broker_order_id,
+                expires_at_ms=STAMP+30000))
+            assert channel.drain()
+        with closing(PaperChannel(launch, host.client, seeds, lambda: host.stamp/1000)) as channel:
+            assert channel.group.books()["A"].position(ETF, DAY)["quantity"] == 100
+            assert channel.group.books()["B"].positions == {}
+            assert channel.group.reserves() == ({}, {})
+        assert not host.source.unexpected
+    finally:
+        host.stop()
+        host.clock.stop()
+
+
+def test_adopt_prior_simulated_fill_once(tmp_path):
+    from contextlib import closing
+    from types import SimpleNamespace
+    sys.path.insert(0, str(ROOT / "strategies"))
+    from paper_allocation import PaperChannel, preview
+
+    host = Fixture(tmp_path)
+    host.start()
+    try:
+        trade_mode.change(tmp_path, host.cfg["source_id"], False, True)
+        client = host.client
+        client.orders.PlaceLimitOrder(request(qty=300))
+        until(lambda: {ETF} in host.source.selected)
+        host.tick(300)
+        clock = lambda: host.stamp / 1000
+        seeds = {"A": "1000", "B": "2000"}
+        gen = host.svc.runtime_generation
+        scope = dict(instruments=["SSE.ETF.510300"])
+        first = preview(tmp_path, client, TARGET, gen, seeds, clock, inventory=scope)
+        assert first["holdings"][0]["remaining"] == 300
+        choice = dict(scope, baseline=first["baseline"], quantities={"B": {ETF: 200}})
+        plan = preview(tmp_path, client, TARGET, gen, seeds, clock, inventory=choice)
+        assert plan["holdings"][0]["remaining"] == 100
+        launch = SimpleNamespace(root=tmp_path/"runs", expected=TARGET, enabled=True,
+                                 generation=gen, check=lambda sdk: None, inventory=choice,
+                                 opening_baseline=plan["baseline"])
+        with closing(PaperChannel(launch, client, seeds, clock)) as channel:
+            assert channel.ready == DAY
+            assert channel.group.account()["cursor"]
+            assert channel.group.view("B", DAY, {ETF: 10000})["pnl"] == 0
+            assert not channel.group.books()["A"].positions
+        launch.inventory, launch.opening_baseline = scope, None
+        with closing(PaperChannel(launch, client, seeds, clock)) as channel:
+            assert channel.group.books()["B"].position(ETF, DAY)["quantity"] == 200
+            assert not channel.group.db.execute("SELECT * FROM fills").fetchall()
+            client.orders.PlaceLimitOrder(request())
+            with pytest.raises(ValueError, match="未归属"):
+                channel.poll()
+        assert not host.source.unexpected
+    finally:
+        host.stop()
+        host.clock.stop()
+
+
+def test_reduce_only_submits_verified_sale_and_blocks_unknown_old_sale(tmp_path, monkeypatch):
+    from contextlib import closing
+    from types import SimpleNamespace
+    sys.path.insert(0, str(ROOT / "strategies"))
+    from paper_allocation import PaperChannel, preview
+
+    host = Fixture(tmp_path)
+    host.cfg["channel"]["profile"] = profile(t0_etfs=[ETF])
+    host.start()
+    try:
+        trade_mode.change(tmp_path, host.cfg["source_id"], False, True)
+        client = host.client
+        client.orders.PlaceLimitOrder(request(qty=300))
+        until(lambda: {ETF} in host.source.selected)
+        host.tick(300)
+        clock = lambda: host.stamp / 1000
+        seeds = {"A": "1000", "B": "2000"}
+        scope = dict(instruments=["SSE.ETF.510300"])
+        gen = host.svc.runtime_generation
+        initial = preview(tmp_path, client, TARGET, gen, seeds, clock, inventory=scope)
+        choice = dict(scope, baseline=initial["baseline"], quantities={"A": {ETF: 200}})
+        launch = SimpleNamespace(root=tmp_path/"runs", expected=TARGET, enabled=True,
+                                 generation=gen, check=lambda sdk: None, inventory=choice,
+                                 opening_baseline=initial["baseline"])
+        with closing(PaperChannel(launch, client, seeds, clock)) as channel:
+            observe = channel.observe
+            initial_orders = client.accounts.ListOrders(acct.AccountListRequest(binding_id="paper-stock"))
+            assert len(initial_orders.orders) == 1
+            monkeypatch.setattr(channel, "observe", lambda: dict(observe(), available=None))
+            channel.poll()
+            assert channel.trade_status == ("reduce_only", "cash_unknown")
+            monkeypatch.setattr(channel, "observe", lambda: dict(observe(), sellable={ETF: 299}, available=0))
+            with pytest.raises(ValueError, match="可卖"):
+                channel.poll()
+            assert channel.trade_status == ("paused", "reconciliation_failed")
+            monkeypatch.setattr(channel, "observe", observe)
+            channel.poll()
+            assert channel.trade_status == ("ready", None)
+
+            def mismatch():
+                row = observe()
+                return dict(row, available=row["available"] + 1000)
+
+            monkeypatch.setattr(channel, "observe", mismatch)
+            channel.submit("block-buy", ETF, DAY, 10000, {"B": 100})
+            assert channel.trade_status == ("reduce_only", "cash_mismatch")
+            assert not channel.group.pending()
+
+            place = client.orders.PlaceLimitOrder
+            calls = []
+            def drop_reply_after_send(req, **options):
+                calls.append(req)
+                place(req, **options)
+                raise TimeoutError
+
+            def unknown_command(*args, **kwargs):
+                raise TimeoutError
+
+            monkeypatch.setattr(client.orders, "PlaceLimitOrder", drop_reply_after_send)
+            monkeypatch.setattr(client.orders, "GetCommand", unknown_command)
+            with pytest.raises(TimeoutError):
+                channel.submit("mixed", ETF, DAY, 10000, {"A": 100, "B": 100})
+            assert len(calls) == 1 and calls[0].side == 2 and calls[0].quantity == 100
+            assert channel.trade_status == ("paused", "pending_order")
+            channel.submit("block-second-sale", ETF, DAY, 10000, {"A": 0})
+            assert len(calls) == 1
+            channel.poll()
+            assert channel.trade_status == ("paused", "pending_order")
+            orders = client.accounts.ListOrders(acct.AccountListRequest(binding_id="paper-stock")).orders
+            assert sorted((r.side, r.ordered_quantity) for r in orders) == [(1, 300), (2, 100)]
+        assert not host.source.unexpected
+    finally:
+        host.stop()
+        host.clock.stop()
+
+
+@pytest.mark.parametrize("case", ["prepared", "unknown", "partial", "warmup", "cash", "lost_reply"])
+def test_member_recovery_without_resending(tmp_path, monkeypatch, case):
+    from contextlib import closing
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    sys.path.insert(0, str(ROOT / "strategies"))
+    from paper_allocation import DualBatch, PaperChannel, preview
+
+    host = Fixture(tmp_path)
+    host.start()
+    try:
+        trade_mode.change(tmp_path, host.cfg["source_id"], False, True)
+        launch = SimpleNamespace(root=tmp_path / "runs", expected=TARGET, enabled=True,
+                                 generation=host.svc.runtime_generation, check=lambda sdk: None)
+        seeds = {"A": "4000", "B": "5000"}
+        def opened():
+            return closing(PaperChannel(launch, host.client, seeds, lambda: host.stamp/1000))
+
+        with opened() as channel:
+            if case == "prepared":
+                channel.group.prepare("lost", ETF, DAY, 10000, {"A": 100}, channel.observe,
+                                      dispatch=(host.client.identity, host.stamp+5000))
+            elif case == "unknown":
+                monkeypatch.setattr(host.client.orders, "PlaceLimitOrder", Mock(side_effect=TimeoutError))
+                with pytest.raises(grpc.RpcError):
+                    channel.submit("lost", ETF, DAY, 10000, {"A": 100})
+            elif case == "lost_reply":
+                place = host.client.orders.PlaceLimitOrder
+                def delivered(req, **kwargs):
+                    place(req, **kwargs)
+                    raise TimeoutError
+                with monkeypatch.context() as scoped:
+                    scoped.setattr(host.client.orders, "PlaceLimitOrder", delivered)
+                    scoped.setattr(host.client.orders, "GetCommand", Mock(side_effect=TimeoutError))
+                    with pytest.raises(TimeoutError):
+                        channel.submit("lost", ETF, DAY, 10000, {"A": 100})
+            elif case == "partial":
+                channel.submit("active", ETF, DAY, 10000, {"A": 200})
+                until(lambda: {ETF} in host.source.selected)
+                host.tick(100)
+            else:
+                batch = DualBatch(channel, list(seeds), "SSE.ETF.510300", Mock())
+                batch.signal("A", DAY, 931, None, case == "cash", False, 1000)
+                batch.signal("B", DAY, 931, 10.0, True, False, 100)
+            assert channel.group.pending()
+        if case == "lost_reply":
+            def preflight(members, **options):
+                return preview(tmp_path, host.client, TARGET, launch.generation, members,
+                               lambda: host.stamp/1000, inventory=dict(instruments=["SSE.ETF.510300"], **options))
+
+            assert preflight(seeds)["new"] == []
+            with pytest.raises(ValueError, match="原委托成员"):
+                preflight({"B": "5000"})
+            with pytest.raises(ValueError, match="不能增加成员"):
+                preflight(dict(seeds, C="1000"))
+            with pytest.raises(ValueError, match="不能重新接管"):
+                preflight(seeds, quantities={"A": {ETF: 100}})
+            with pytest.raises(ValueError, match="原委托成员"):
+                PaperChannel(launch, host.client, {"B": "5000"}, lambda: host.stamp/1000)
+        with opened() as channel:
+            if case != "prepared":
+                assert channel.group.pending()
+                host.stamp += 31000
+                channel.poll()
+            assert channel.trade_status == ("ready", None)
+            assert channel.group.reserves() == ({}, {})
+            rows = host.client.accounts.ListOrders(acct.AccountListRequest(binding_id="paper-stock")).orders
+            assert len(rows) == int(case in ("partial", "cash", "warmup", "lost_reply"))
+            if case == "partial":
+                assert channel.group.books()["A"].position(ETF, DAY)["quantity"] == 100
+            elif rows:
+                assert rows[0].ordered_quantity == 100
+    finally:
+        host.stop()
+        host.clock.stop()

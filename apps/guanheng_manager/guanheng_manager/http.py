@@ -275,6 +275,11 @@ def admin_action(app, method, route, body):
         if route == '/api/system/autostart':
             from .desktop import autostart_status
             return autostart_status(app)
+        if route == '/api/collection/range':
+            from .archive_range import status
+            active = app.guardian.snapshot()['collection']
+            version = active['config_version'] or store.current()[0]
+            return status(read(store.config / str(version) / 'collection.json'))
         if route == '/api/collection/receipts':
             from guanheng_app.workspace_routes import active_archive_run
 
@@ -375,6 +380,16 @@ def admin_action(app, method, route, body):
                 return app.start_services(name)
             if action == 'stop' and name in app.services:
                 return {'stopped': app.stop_service(name)}
+        if method == 'POST' and route in ('/api/collection/range', '/api/collection/range/stop'):
+            from .archive_range import cancel, submit
+            active = app.guardian.snapshot()['collection']
+            if not active['pid']:
+                raise Conflict('请先启动采集服务')
+            collected = read(store.config / str(active['config_version']) / 'collection.json')
+            if route.endswith('/stop'):
+                cancel(collected, body().get('id'))
+                return {'requested': True}
+            return submit(collected, body())
         if method == 'POST' and route == '/api/collection/retry':
             day = body()['day']
             if type(day) is not int or not 19900101 <= day <= 29991231:

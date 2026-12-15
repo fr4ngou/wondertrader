@@ -2888,3 +2888,20 @@ def test_full_push_remote_csr_issue_never_creates_private_key_on_gateway(tmp_pat
         assert not next(c for c in issued['instance']['clients'] if c['client_id'] == issued['client_id'])['bindings']
     finally:
         ctrl.close()
+
+
+def test_rotate_only_generated_pair_backups(tmp_path):
+    from manager.install import _prune_backups, digest
+    backups = []
+    for i in range(6):
+        folder = tmp_path / ('pair-backup-' + str(i)*32)
+        previous = folder / 'previous'
+        previous.mkdir(parents=True)
+        (folder/'next.json').write_text('{}')
+        (previous/'strategy.py').write_bytes(b'model')
+        (previous/'pair.json').write_text(json.dumps({'files': {'strategy.py': digest(b'model')}}))
+        backups.append(folder)
+    (backups[0]/'previous'/'mine.txt').touch()
+    _prune_backups(backups[-1])
+    assert backups[-1].exists() and (backups[0]/'previous'/'mine.txt').exists()
+    assert len(list(tmp_path.iterdir())) == 4

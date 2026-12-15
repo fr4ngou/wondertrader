@@ -1,11 +1,12 @@
 """人民币现货限价仿真。调用方持有 trade_lock，命令、账本和回报共用一个事务。"""
 
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 import json
 import re
 import uuid
 
+from account_ledger import AccountLedger, Lot, continuous, cumulative_fee, initial_mills
 from proxy.paper_config import is_etf
 from proxy.paper_ledger import ledger_state
 from proxy.services import check
@@ -22,11 +23,6 @@ def yuan(mills):
 
 def supported(symbol):
     return is_etf(symbol) or bool(re.fullmatch(r"(?:60[0135][0-9]{3}\.SH|00[0123][0-9]{3}\.SZ)", symbol))
-
-
-def continuous(local):
-    minute = local.hour * 60 + local.minute
-    return 570 <= minute < 690 or 780 <= minute < 897
 
 
 def available_depth(levels, previous):
@@ -60,6 +56,7 @@ class PaperBroker:
             CREATE TABLE IF NOT EXISTS paper_cash(id INTEGER PRIMARY KEY CHECK(id=1), balance INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS paper_positions(symbol TEXT PRIMARY KEY, qty INTEGER NOT NULL,
                 today INTEGER NOT NULL, day INTEGER NOT NULL, mark INTEGER NOT NULL, marked_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS paper_costs(symbol TEXT PRIMARY KEY, lots TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS paper_orders(id TEXT PRIMARY KEY, broker TEXT NOT NULL UNIQUE, label TEXT NOT NULL, symbol TEXT NOT NULL,
                 day INTEGER NOT NULL, created INTEGER NOT NULL, side INTEGER NOT NULL, price INTEGER NOT NULL,
                 qty INTEGER NOT NULL, filled INTEGER NOT NULL DEFAULT 0, gross INTEGER NOT NULL DEFAULT 0,
@@ -71,7 +68,7 @@ class PaperBroker:
         """)
         self.db.execute(
             "INSERT OR IGNORE INTO paper_cash VALUES(1,?)",
-            (int(Decimal(self.config["initial_cash"]) * MILL),),
+            (initial_mills(self.config["initial_cash"]),),
         )
 
     def day(self, stamp):
@@ -87,18 +84,25 @@ class PaperBroker:
             date -= timedelta(days=1)
 
     def fees(self, gross, symbol, side):
-        if not gross:
-            return 0
+        return cumulative_fee(gross, self.config, taxable=side == 2 and not is_etf(symbol))
 
-        def rate(key):
-            # 以累计成交额计算并四舍五入到分，避免每次部分成交重复收费。
-            cents = Decimal(gross) * Decimal(self.config[key]) / 100000
-            return int(cents.to_integral_value(rounding=ROUND_HALF_UP)) * 10
-
-        minimum = int(Decimal(self.config["minimum_fee"]) * MILL)
-        return max(minimum, rate("commission_bps")) + (
-            rate("sell_tax_bps") if side == 2 and not is_etf(symbol) else 0
+    def ledger(self, symbol=None):
+        book = AccountLedger(initial_mills(self.config["initial_cash"]), self.balance())
+        rows = self.db.execute(
+            "SELECT p.*, c.lots FROM paper_positions p LEFT JOIN paper_costs c USING(symbol) "
+            "WHERE p.qty>0" + (" AND p.symbol=?" if symbol else ""), (symbol,) if symbol else (),
         )
+        for row in rows:
+            if row["lots"] is None:
+                # 升级前只有数量，保留原来的日切信息，不能用市价推算历史成本。
+                lots = [Lot(day, qty, None) for day, qty in
+                        ((0, row["qty"]-row["today"]), (row["day"], row["today"])) if qty]
+            else:
+                lots = [Lot(*entry) for entry in json.loads(row["lots"])]
+            if sum(lot.quantity for lot in lots) != row["qty"]:
+                raise ValueError("仿真持仓批次与余额不符")
+            book.positions[row["symbol"]] = lots
+        return book
 
     def open_orders(self):
         return self.db.execute("SELECT * FROM paper_orders WHERE status IN (2,3) ORDER BY rowid").fetchall()
@@ -112,29 +116,22 @@ class PaperBroker:
                 )
             else:
                 left = (order["qty"] - order["filled"]) * order["price"]
-                total += left + self.fees(order["gross"] + left, order["symbol"], 1) - order["fee"]
+                total += AccountLedger.reserve(1, order["price"], order["qty"] - order["filled"],
+                                               self.fees(order["gross"] + left, order["symbol"], 1) - order["fee"])
         return total
 
     def sell_fee_reserve(self, price, symbol, cumulative, charged):
         # 首次可能只成交一股，预留成交额无法支付的最低佣金。
-        return max(0, self.fees(cumulative + price, symbol, 2) - charged - price)
+        return AccountLedger.reserve(2, price, 1, self.fees(cumulative + price, symbol, 2) - charged)
 
     def position(self, symbol, day):
-        row = self.db.execute("SELECT * FROM paper_positions WHERE symbol=?", (symbol,)).fetchone()
-        qty = row["qty"] if row else 0
-        today = row["today"] if row and row["day"] == day else 0
         frozen = self.db.execute(
             "SELECT coalesce(sum(qty-filled),0) FROM paper_orders "
             "WHERE symbol=? AND side=2 AND status IN (2,3)",
             (symbol,),
         ).fetchone()[0]
-        return dict(
-            instrument={"stock_code": symbol},
-            quantity=qty,
-            yesterday_quantity=qty - today,
-            sellable_quantity=qty - frozen - (0 if symbol in self.config["t0_etfs"] else today),
-            frozen_quantity=frozen,
-        )
+        return dict(instrument={"stock_code": symbol},
+                    **self.ledger(symbol).position(symbol, day, symbol in self.config["t0_etfs"], frozen))
 
     def balance(self):
         return self.db.execute("SELECT balance FROM paper_cash").fetchone()[0]
@@ -235,19 +232,18 @@ class PaperBroker:
         value = quantity * price
         gross = row["gross"] + value
         fee = self.fees(gross, symbol, side)
-        self.db.execute(
-            "UPDATE paper_cash SET balance=balance+?",
-            ((-value if side == 1 else value) - fee + row["fee"],),
-        )
+        book = self.ledger(symbol)
+        book.apply_fill(symbol, day, side, quantity, price, fee - row["fee"],
+                        t0=symbol in self.config["t0_etfs"])
+        self.db.execute("UPDATE paper_cash SET balance=?", (book.cash,))
+        lots = [(lot.day, lot.quantity, lot.cost) for lot in book.positions.get(symbol, [])]
+        self.db.execute("INSERT OR REPLACE INTO paper_costs VALUES(?,?)", (symbol, json.dumps(lots)))
         self.db.execute(
             "UPDATE paper_orders SET filled=?,gross=?,fee=?,status=? WHERE id=?",
             (volume, gross, fee, 4 if volume == row["qty"] else 3, row["id"]),
         )
-        pos = self.db.execute("SELECT * FROM paper_positions WHERE symbol=?", (symbol,)).fetchone()
-        old = pos["qty"] if pos else 0
-        today = pos["today"] if pos and pos["day"] == day else 0
-        new = old + (quantity if side == 1 else -quantity)
-        today = today + quantity if side == 1 else min(today, new)
+        new = sum(qty for _, qty, _ in lots)
+        today = sum(qty for opened, qty, _ in lots if opened == day)
         self.db.execute(
             "INSERT OR REPLACE INTO paper_positions VALUES(?,?,?,?,?,?)",
             (symbol, new, today, day, price, stamp),
@@ -360,17 +356,14 @@ class PaperBroker:
             ]
         elif op == "GetAccount":
             frozen = self.frozen_cash()
-            cash = self.balance()
-            marks = list(
-                self.db.execute("SELECT symbol,qty,mark,marked_at FROM paper_positions WHERE qty>0")
-            )
-            value = sum(r["qty"] * r["mark"] for r in marks)
+            book = self.ledger()
+            totals = book.valuation({s: mark for s, (_, mark, _) in self.marks().items()})
             rows = [
                 dict(
-                    total_assets=yuan(cash + value),
-                    available_cash=yuan(cash - frozen),
+                    total_assets=yuan(totals["equity"]),
+                    available_cash=yuan(book.available(frozen)),
                     frozen_cash=yuan(frozen),
-                    market_value=yuan(value),
+                    market_value=yuan(totals["market_value"]),
                     currency_source=2,
                 )
             ]

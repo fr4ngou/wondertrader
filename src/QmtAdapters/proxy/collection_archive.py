@@ -1,8 +1,10 @@
 """核验 WT 采集工作区，发布标准历史 DSB。每次处理一个已归档交易日。"""
 import ctypes as C
+from collections import defaultdict
 from configparser import ConfigParser
 from contextlib import contextmanager
 from datetime import datetime, time, timedelta
+from hashlib import sha256
 import math
 import os
 from pathlib import Path
@@ -11,7 +13,8 @@ from uuid import uuid4
 
 import grpc
 
-from history.bars import MAX_CLOSED_BATCH, SHANGHAI, day_number, expected_recent, from_day
+from history.bars import (MAX_CLOSED_BATCH, SHANGHAI, HistoryResult, archive_batches, day_number,
+                          expected_recent, from_day, milliseconds)
 from proxy.collection_profile import STOCK_OR_ETF
 from manager.runtime import _lease, _load, _save
 
@@ -182,47 +185,177 @@ def verified_bars(result, period, day):
     return corrected
 
 
-def publish_bars(codec, path, day, period, have, *, complete=True):
+def _coverage(path, evidence):
+    if not evidence.is_file() or not path.is_file():
+        return set()
+    try:
+        data = _load(evidence)
+        if (isinstance(data, dict) and isinstance(data.get('days'), list)
+                and all(type(day) is int for day in data['days'])
+                and data.get('sha256') == sha256(path.read_bytes()).hexdigest()):
+            return set(data['days'])
+    except (OSError, ValueError):
+        pass
+    return set()
+
+
+def publish_window(codec, path, period, updates, replace_days, *, evidence=None, verified=None):
+    covered = _coverage(path, evidence) if evidence else set()
     before = index(codec.read(path), period)
-    if complete:
-        merged = {key: row for key, row in before.items() if key[0] != day}
-        merged.update(have)
-    else:
-        # 单查补数后仍有缺口，只追加新时间点，保留已发布 K 线。
-        merged = have | before
+    merged = {key: row for key, row in before.items() if key[0] not in replace_days}
+    for rows in updates:
+        for key, row in rows.items():
+            merged.setdefault(key, row)
     labels = sorted(merged)
     if labels != list(before) or any(bytes(merged[key]) != bytes(before[key]) for key in labels):
         codec.publish(path, [merged[key] for key in labels], PERIODS[period][1])
+    if evidence:
+        # 非覆盖合并可能保留与来源不同的旧值或多余标签，这些日期不能标为已核实。
+        actual = defaultdict(dict)
+        for key, row in merged.items():
+            if key[0] in verified:
+                actual[key[0]][key] = row
+        covered.difference_update(verified)
+        for day, (rows, _, complete) in verified.items():
+            if (complete and actual[day].keys() == rows.keys()
+                    and all(bytes(actual[day][k]) == bytes(v) for k, v in rows.items())):
+                covered.add(day)
+        if covered:
+            evidence.parent.mkdir(parents=True, exist_ok=True)
+            _save(evidence, dict(days=sorted(covered), sha256=sha256(path.read_bytes()).hexdigest()))
+        else:
+            evidence.unlink(missing_ok=True)
 
 
-def query_day(source, code, period, day, start, end, cached=None):
-    if cached is not None and cached.complete and not cached.gaps:
-        have = verified_bars(cached, period, day)
-        if have is not None:
-            return have, cached.source_version, True
-    # 批读有缺口、为空或数据无效时，通过单证券入口按权限下载并回读。
-    result = source.query(code, period, start, end, as_of=end, adjustment='none')
-    return verified_bars(result, period, day), result.source_version, result.complete and not result.gaps
+def publish_bars(codec, path, day, period, have, *, complete=True):
+    publish_window(codec, path, period, [have], {day} if complete else set())
+
+
+def split_result(result, period, days):
+    """分页覆盖按自然日拆分。某一天停牌不影响相邻交易日的发布。"""
+    if result is None:
+        return {}
+
+    grouped = defaultdict(list)
+    for bar in result.bars:
+        grouped[day_number(bar.time.date())].append(bar)
+    values = {}
+    for day in days:
+        if day not in grouped:
+            continue
+        start = milliseconds(datetime.combine(from_day(day), time(), SHANGHAI))
+        gap = any(left < start + 86400000 and right > start for left, right in result.gaps)
+        complete = not gap and (result.complete or bool(result.gaps))
+        rows = verified_bars(HistoryResult(tuple(grouped[day]), 'qmt', complete), period, day)
+        if rows:
+            values[day] = (rows, result.source_version, complete)
+    return values
+
+
+def sync_batch(codec, source, published, symbols, period, days, *, overwrite, should_stop=None, cancelled=None):
+    """按证券合并同一批次的多个交易日。返回每个交易日的失败原因或来源版本。"""
+    if overwrite:
+        yield from _sync_missing(codec, source, published, symbols, period, days, overwrite, should_stop, cancelled)
+        return
+    covered = {}
+    for symbol in symbols:
+        relative = bar_path(symbol, period)
+        covered[symbol] = _coverage(published / relative, published / '.coverage' / relative.with_suffix('.json'))
+    pending, window = [], []
+    for day in days:
+        missing = [s for s in symbols if day not in covered[s]]
+        if pending and pending != missing:
+            yield from _sync_missing(codec, source, published, pending, period, window, False, should_stop, cancelled)
+            window = []
+        if should_stop and should_stop():
+            return
+        for symbol in symbols:
+            if day in covered[symbol]:
+                yield symbol, day, None, None
+        pending = missing
+        if missing:
+            window.append(day)
+    if pending:
+        yield from _sync_missing(codec, source, published, pending, period, window, False, should_stop, cancelled)
+
+
+def _sync_missing(codec, source, published, symbols, period, days, overwrite, should_stop, cancelled):
+    start = datetime.combine(from_day(days[0]), time(), SHANGHAI)
+    end = datetime.combine(from_day(days[-1]), time(), SHANGHAI) + timedelta(days=1)
+    codes = {symbol: f'{EXCHANGE[symbol[-2:]]}.{symbol[:6]}' for symbol in symbols}
+    batch = {}
+    errors = (OSError, ValueError, grpc.RpcError)
+    if should_stop and should_stop():
+        return
+    if (len(symbols) > 1 or len(days) > 1) and hasattr(type(source), 'query_batch'):
+        try:
+            batch = source.query_batch(list(codes.values()), period, start, end, as_of=end) or {}
+        except errors as error:
+            status = getattr(error, 'code', lambda: None)()
+            # 目录跨日变化时隔离已移出的证券，保留其余证券的归档机会。
+            if status == grpc.StatusCode.PERMISSION_DENIED and len(symbols) > 1:
+                mid = len(symbols) // 2
+                for part in (symbols[:mid], symbols[mid:]):
+                    yield from sync_batch(codec, source, published, part, period, days,
+                                          overwrite=overwrite, should_stop=should_stop, cancelled=cancelled)
+                return
+            for symbol in symbols:
+                for day in days:
+                    yield symbol, day, status.name if status else type(error).__name__, None
+            return
+    for symbol, code in codes.items():
+        if should_stop and should_stop():
+            return
+        values = split_result(batch.get(code), period, days)
+        missing = [day for day in days if day not in values or not values[day][2]]
+        reason = 'source_incomplete'
+        if missing:
+            if should_stop and should_stop():
+                return
+            lower = datetime.combine(from_day(missing[0]), time(), SHANGHAI)
+            upper = datetime.combine(from_day(missing[-1]), time(), SHANGHAI) + timedelta(days=1)
+            try:
+                fresh = source.query(code, period, lower, upper, as_of=upper, adjustment='none')
+            except errors as error:
+                status = getattr(error, 'code', lambda: None)()
+                reason = status.name if status else type(error).__name__
+                fresh = None
+            for day in missing:
+                values.pop(day, None)
+            values.update(split_result(fresh, period, missing))
+        if cancelled and cancelled():
+            return
+        if values:
+            replace = {d for d, (_, _, ok) in values.items() if ok and overwrite}
+            try:
+                publish_window(codec, published / bar_path(symbol, period), period,
+                               (v[0] for v in values.values()), replace,
+                               evidence=published / '.coverage' / bar_path(symbol, period).with_suffix('.json'),
+                               verified=values)
+            except errors as error:
+                reason = type(error).__name__
+                values.clear()
+        for day in days:
+            _, version, complete = values.get(day, (None, None, False))
+            yield symbol, day, None if complete else reason, version
 
 
 def take_day(codec, source, staging, published, day, symbol, period, *, reconcile=False):
     relative = bar_path(symbol, period)
-    start, end, expected = day_window(day, period)
+    _, _, expected = day_window(day, period)
     have = {} if reconcile else staged_day(codec, staging / relative, day, period, expected)
     version, complete = None, True
     if len(have) != len(expected):
-        code = f'{EXCHANGE[symbol[-2:]]}.{symbol[:6]}'
-        have, version, complete = query_day(source, code, period, day, start, end)
-        if have is None:
-            return False, None
+        _, _, error, version = next(sync_batch(codec, source, published, [symbol], period, [day], overwrite=True))
+        return not error, version
     publish_bars(codec, published / relative, day, period, have, complete=complete)
     return complete, version
 
 
 def publish_period(codec, source, staging, published, day, symbols, period, *, reconcile, state, should_stop):
     failures, finished, versions = state
-    start, end, expected = day_window(day, period)
-    pending = {}
+    _, _, expected = day_window(day, period)
+    pending = []
     for symbol in symbols:
         key = f'{symbol}/{period}'
         relative = bar_path(symbol, period)
@@ -235,7 +368,7 @@ def publish_period(codec, source, staging, published, day, symbols, period, *, r
         versions.pop(key, None)
         have = {} if reconcile else staged_day(codec, staging / relative, day, period, expected)
         if len(have) != len(expected):
-            pending[f'{EXCHANGE[symbol[-2:]]}.{symbol[:6]}'] = (key, path)
+            pending.append(symbol)
             continue
         try:
             publish_bars(codec, path, day, period, have)
@@ -244,35 +377,19 @@ def publish_period(codec, source, staging, published, day, symbols, period, *, r
         else:
             finished.add(key)
 
-    batch = {}
-    batch_read = getattr(type(source), 'query_closed_batch', None)
-    if batch_read and len(pending) > 1:
-        if should_stop and should_stop():
-            return False
-        try:
-            batch = batch_read(source, list(pending), period, day) or {}
-        except (OSError, ValueError, grpc.RpcError) as error:
-            failures.update({key: type(error).__name__ for key, _ in pending.values()})
-            return True
-    for code, (key, path) in pending.items():
-        if should_stop and should_stop():
-            return False
-        try:
-            have, version, complete = query_day(source, code, period, day, start, end, batch.get(code))
-            if have is None:
-                failures[key] = 'source_incomplete'
-                continue
-            publish_bars(codec, path, day, period, have, complete=complete)
-        except (OSError, ValueError, grpc.RpcError) as error:
-            failures[key] = type(error).__name__
-        else:
-            if complete:
+    processed = 0
+    for _, days, group in archive_batches(pending, [day], [period]):
+        for symbol, _, error, version in sync_batch(codec, source, published, group, period, days,
+                                                     overwrite=True, should_stop=should_stop):
+            key = f'{symbol}/{period}'
+            processed += 1
+            if error:
+                failures[key] = error
+            else:
                 finished.add(key)
                 if version is not None:
                     versions[key] = version
-            else:
-                failures[key] = 'source_incomplete'
-    return True
+    return processed == len(pending)
 
 
 @contextmanager

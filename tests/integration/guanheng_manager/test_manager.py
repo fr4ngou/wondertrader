@@ -801,3 +801,43 @@ def test_stopped_local_monitor_requires_empty_native_registry(tmp_path, monkeypa
         db.execute("INSERT INTO schedules VALUES ('external')")
         db.commit()
         assert app.activity(intent)['wt_unknown']
+
+
+def test_allocation_confirmation_rechecks_cash_and_identity(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    engine = Preflight(Store(tmp_path))
+    claim = dict(group_id="demo", strategy_id="dual_thrust_etf", strategy_version="v1",
+                 config_version=1, parameters_digest="a"*64, allocation=[["demo/A", "1000"]])
+    evidence = SimpleNamespace(identity=dict(active_trade_route="local_paper"), enabled=True,
+                               client="test", manifest_digest="m", entry_digest="e", deployment_digest="d")
+    monkeypatch.setattr(engine, "inspect", lambda _: (dict(active_trade_route="local_paper"), [], evidence))
+    balances = iter([1000000, 999999])
+    monkeypatch.setattr(engine, "check_allocation", lambda *_: dict(required=1000000, available=next(balances)))
+    reply = engine.submit(claim)
+    assert not reply["blocking_reasons"]
+    submit = dict(claim, preflight_id=reply["preflight_id"], operation_id="start", run_id="one")
+    with pytest.raises(Conflict, match="失效"):
+        engine.submit(dict(submit, allocation=[["demo/A","1"]]))
+    with pytest.raises(Conflict, match="不足"):
+        engine.submit(submit)
+    assert not (tmp_path/"runs/one/expected.json").exists()
+
+
+def test_inventory_confirmation_binds_plan_and_rechecks_baseline(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    engine = Preflight(Store(tmp_path))
+    inventory = dict(instruments=["SSE.ETF.510300"], baseline="b"*64, quantities={"demo/A":{"510300.SH":200}})
+    claim = dict(group_id="demo", strategy_id="dual_thrust_etf", strategy_version="v1",
+                 config_version=1, parameters_digest="a"*64, allocation=[["demo/A","1000"]], inventory=inventory)
+    evidence = SimpleNamespace(identity=dict(active_trade_route="local_paper"), enabled=True,
+                               client="test", manifest_digest="m", entry_digest="e", deployment_digest="d")
+    monkeypatch.setattr(engine, "inspect", lambda _: (dict(active_trade_route="local_paper"), [], evidence))
+    versions = iter(["b"*64, "c"*64])
+    monkeypatch.setattr(engine, "check_allocation", lambda *_: dict(required=1, available=2, baseline=next(versions)))
+    reply = engine.submit(claim)
+    submit = dict(claim, preflight_id=reply["preflight_id"], operation_id="start", run_id="one")
+    with pytest.raises(Conflict, match="失效"):
+        engine.submit(dict(submit, inventory=dict(inventory, quantities={})))
+    with pytest.raises(Conflict, match="变化"):
+        engine.submit(submit)
+    assert not (tmp_path/"runs/one/expected.json").exists()

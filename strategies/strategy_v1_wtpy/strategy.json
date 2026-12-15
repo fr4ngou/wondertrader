@@ -29,6 +29,7 @@
     }
   },
   "online": {
+    "use_allocation": {"label": "本地仿真分账（以策略资金为初始本金，盈利可再投入）", "type": "boolean", "default": false},
     "market_data": {
       "mode": "wt_local",
       "adjustment": "none",

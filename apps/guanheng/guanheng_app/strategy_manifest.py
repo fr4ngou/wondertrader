@@ -62,6 +62,10 @@ class Manifest:
             if kind not in ('integer', 'number', 'boolean', 'string'):
                 raise ValueError(f'{name} 需要声明有效类型')
             self.fields[name] = dict(field, type=kind)
+        if mode == "online" and expected_id == "dual_thrust_etf" and "initial_cash" in section:
+            self.fields["initial_cash"] = section["initial_cash"]
+        if mode == "online" and expected_id == "resonance_v1" and "use_allocation" in section:
+            self.fields["use_allocation"] = section["use_allocation"]
         self.settings(RunOptions())
 
     def describe(self):

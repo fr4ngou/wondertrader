@@ -4,10 +4,10 @@
 
 从工程根目录执行 `scripts/setup.cmd`，下表中的 `python` 使用 `build/wtpy/Scripts/python.exe`。Windows 和 Linux x64 均使用 Python 3.12，依赖见[部署手册](../../docs/qmt-setup.md)。以下命令从工程根目录执行，每个入口单独运行。
 
-| 示例 | 在线引擎（QMT Proxy） | 离线回测 |
+| 示例 | 在线引擎（经观衡预检由 WatchDog 启动） | 离线回测 |
 | --- | --- | --- |
-| CTA · 510300 ETF 五分钟 DualThrust | `python strategies/wtpy_demos/cta/run.py` | `python strategies/wtpy_demos/cta/runBT.py` |
-| HFT · 盘口策略 | `python strategies/wtpy_demos/hft/run.py` | `python strategies/wtpy_demos/hft/runBT.py` |
+| CTA · 510300 ETF 五分钟 DualThrust | 观衡「策略」预览并启动（调用 `cta/run.py --settings ...`） | `python strategies/wtpy_demos/cta/runBT.py` |
+| HFT · 盘口策略 | 观衡「策略」预览并启动（调用 `hft/run.py --settings ...`） | `python strategies/wtpy_demos/hft/runBT.py` |
 | CTA · ETF 均线与区间突破 | 观衡「策略 → 组合管理」 | 观衡「回测 → 新建回测」 |
 
 ### ETF 组合联调
@@ -24,7 +24,7 @@
 
 复制[部署模板](../strategy_v1_wtpy/online.example.json)到 `cta/online.local.json` 或 `hft/online.local.json`。填写本机客户端配置、交易绑定、三个原生插件库路径和当期交易日历。在线运行使用 Python 协议目录 `stubs` 核验账户与连接。CTA 的 K 线预热从观衡配置的 WT 本地盘中与历史目录读取。也可在命令行用 `--deployment` 指定文件。相对路径以部署文件所在目录为准。观衡使用策略目录内的文件。
 
-两个示例都使用 ParserQmtProxy 和 TraderQmtProxy，默认只读。Proxy 决定对接本地仿真账本还是 QMT 柜台。运行交易需要部署文件中明确设置 `enable_execution: true` 并取得对应 Proxy 的写入权限。各示例目录的 `.online` 保存历史缓存和插件委托记录，`generated` 继续供观衡读取。首次从旧模拟通道切换、或更换账户时，如有旧的 `generated`，请停策略后将它改名归档。Ctrl+C 退出。
+在线入口要求通过 Guanheng Server 预检签发本次运行描述（`runs/<run_id>/expected.json`）后由 WatchDog 传入 `--settings` 启动，默认只读。业务 Proxy 决定当前路由对接本地仿真账本（`local_paper`）还是 QMT 柜台（`qmt_counter`）。执行委托需要部署文件中明确设置 `enable_execution: true` 并使用已授予 `writes_enabled` 写权限的策略客户端证书。在本地仿真路由下，DualThrust 支持在策略页为单成员或同标的、同周期的多实例组合填写 `initial_cash` 启用分账执行（此时不加载原生 Trader/Executer，改由 Python `PaperChannel` 合单并按成员分账，详见[策略资金与持仓分账设计](../../docs/strategy-allocation-design.md)）。受管运行的 `commands.sqlite` 与 `generated/` 按交易身份隔离在 `strategy-runtime/` 对应恢复目录下；若示例源码目录内仍残留旧版非空的 `.online` 或 `generated` 目录，启动检查会阻止运行，请先停策略后将其归档移出。
 
 默认在线标的是 `SSE.ETF.510300`。随包合约资料还包括 `SZSE.ETF.159915`、`SSE.STK.600000` 和 `SZSE.STK.000001`。可在观衡选择交易标的；其他股票或 ETF 请通过部署文件的 `contracts`、`commodities` 指定 UTF-8 编码的 WT 合约及品种资料，覆盖账户中需要同步的持仓。CTA 用 `stra_get_bars` 取数据。HFT 使用实时盘口，按最小交易单位买入，只卖已有可卖数量，通道恢复时保留外部挂单。HFT 的 IF 逐笔样本继续用于回测。[QMT 接入](../../docs/qmt-setup.md)
 

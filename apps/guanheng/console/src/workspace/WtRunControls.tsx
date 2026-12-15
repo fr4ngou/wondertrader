@@ -75,7 +75,12 @@ type Operation = {
   operation_id: string; action: 'start' | 'stop'; group_id: string; run_id?: string | null
   state: 'accepted' | 'running' | 'succeeded' | 'failed' | 'unknown'; message?: string
 }
+type Holding = {
+  symbol: string; quantity: number; sellable: number; remaining: number; remaining_sellable: number
+  parts: { member: string; quantity: number; sellable: number }[]
+}
 type Preview = {
+  allocation?: { required: number; available: number; new: string[]; baseline?: string; holdings?: Holding[] }
   portfolio_name?: string; members?: { instance_name: string; instruments: string[]; parameters: Record<string, unknown> }[]
   preview_id: string; expires_at: string; group_id: string; strategy: string; version: string | null
   configuration_version: number | string | null; entry: string; instruments: string[]; benchmarks: string[]
@@ -348,7 +353,8 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
   const inFlight = useRef(false)
   const [message, setMessage] = useState('')
   const [operationId, setOperationId] = useState(readOperation)
-  const [pending, setPending] = useState<{ selection: string | undefined; viewKey: string; preview: Preview }>()
+  const [pending, setPending] = useState<{ selection: string | undefined; viewKey: string; preview: Preview; body: object }>()
+  const [editingInventory, setEditingInventory] = useState(false)
   const [stoppingRun, setStoppingRun] = useState<string>()
   const [forceRequest, setForceRequest] = useState<string>()
   const [reuse, setReuse] = useState(false)
@@ -417,15 +423,40 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
     tabId ??= crypto.randomUUID()
     const body = { group_id: bound, tab_id: tabId,
       ...(startChoice ? { strategy: startChoice.id, version: startChoice.strategy_version ?? undefined, ...formOptions(startChoice, data) } : {}) }
+    await readPreview(body)
+  }
+  async function readPreview(body: object) {
+    if (inFlight.current) return
     setWorking(true)
     setMessage('')
-    try { setPending({ selection, viewKey, preview: await request<Preview>('strategy-control/preview', 'POST', body) }) }
+    try {
+      const result = await request<Preview>('strategy-control/preview', 'POST', body)
+      setPending({ selection, viewKey, body, preview: result })
+      setEditingInventory(false)
+    }
     catch (e) { setMessage(e instanceof ActionRequestError ? e.message : '策略预览暂不可用，请重新预览。') }
     finally { setWorking(false) }
   }
+  function refreshInventory(data: FormData) {
+    if (!pending || !preview?.allocation?.baseline || expiry) return
+    const quantities: Record<string, Record<string, number>> = {}
+    for (const row of preview.allocation.holdings ?? []) {
+      let total = 0
+      for (const { member } of row.parts) {
+        const quantity = Number(data.get(member + ':' + row.symbol))
+        total += quantity
+        if (quantity > 0) (quantities[member] ??= {})[row.symbol] = quantity
+      }
+      if (total > row.quantity) {
+        setMessage(row.symbol + ' 接管合计超过账户持仓，请修改数量。')
+        return
+      }
+    }
+    void readPreview({ ...pending.body, inventory_baseline: preview.allocation.baseline, inventory_quantities: quantities })
+  }
   async function submit(action: 'start' | 'stop') {
     if (!bound || inFlight.current) return
-    if (action === 'start' && (!canStart || !preview || preview.group_id !== bound || expiry || Date.now() >= Date.parse(preview.expires_at)
+    if (action === 'start' && (editingInventory || !canStart || !preview || preview.group_id !== bound || expiry || Date.now() >= Date.parse(preview.expires_at)
       || blockers.length || !mode || !tabId)) return
     if (action === 'stop' && (!canStop || !runId || stoppingRun !== runId)) return
     if (action === 'stop' && forceRequest && forceRequest !== timedOut) return
@@ -477,6 +508,36 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
     {message ? <p role="alert">{message}</p> : null}
     {preview && !watching ? <section className="run-confirmation" aria-label="策略启动预览">
       <h3>确认启动参数</h3>
+      {preview.allocation && <section aria-label="本地仿真分账">
+        <h4>本地仿真分账</h4>
+        <p>本次新增分配 {preview.allocation.required / 1000} 元 · 可分配 {preview.allocation.available / 1000} 元</p>
+        <p>按成员登记顺序分配成交。已有成员沿用账本，停止策略不会收回本金。</p>
+        {preview.allocation.holdings && <form key={preview.preview_id} className="bt-run-form"
+          onChange={() => setEditingInventory(true)}
+          onSubmit={e => { e.preventDefault(); refreshInventory(new FormData(e.currentTarget)) }}>
+          <fieldset disabled={busy || !!expiry}>
+            <legend>首次接管持仓（股 / 份）</legend>
+            <p>初始资金只分现金。接管市值另计入期初权益，可卖量按成员顺序分配。未选的份额留在账户。</p>
+            {preview.allocation.holdings.map(row => <div key={row.symbol}>
+              <strong>{row.symbol} · 持有 {row.quantity} · 可卖 {row.sellable}</strong>
+              {!row.parts.length ? <span> · 范围外，全部留在账户</span> : row.quantity === 0
+                ? <span> · 已确认无持仓</span> : <>
+                  {row.parts.map(part => <label key={part.member}>
+                    {part.member.split('/').pop()} 接管
+                    <input type="number" min={0} max={row.quantity} step={1} required
+                      name={part.member + ':' + row.symbol} defaultValue={part.quantity}
+                      aria-label={row.symbol + ' ' + part.member.split('/').pop() + ' 接管数量'} />
+                    {!editingInventory && <span>其中可卖 {part.sellable}</span>}
+                  </label>)}
+                  {!editingInventory && <p>账户留存 {row.remaining} · 其中可卖 {row.remaining_sellable}</p>}
+                </>}
+            </div>)}
+            {editingInventory && <button type="submit">重新核对持仓分配</button>}
+          </fieldset>
+        </form>}
+        <ParameterList values={Object.fromEntries([{ instance_name: preview.strategy, parameters: preview.parameters },
+          ...(preview.members ?? [])].map(m => [m.instance_name, String(m.parameters.initial_cash ?? m.parameters.capital) + ' 元']))} />
+      </section>}
       {preview.members?.map(member => <details key={member.instance_name}>
         <summary>{member.instance_name} {member.instruments.join(', ')}</summary>
         <ParameterList values={member.parameters} /></details>)}
@@ -494,7 +555,7 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
           [selected?.parameters?.[key]?.label ?? key, `原值 ${backtestValue(key, change.previous)} → 本次 ${backtestValue(key, change.value)}`]))} /></details> : null}
       {blockers.length ? <ul role="alert">{blockers.map(blocker => <li key={blocker}>{blocker}</li>)}</ul> : null}
       <p>{expiry ? '预览已过期，请重新预览。' : `确认有效至 ${absoluteChinaTime(preview.expires_at)}`}</p>
-      <div className="run-actions"><button disabled={busy || !canStart || !!expiry || !!blockers.length || !mode} onClick={() => void submit('start')}>确认启动策略组</button>
+      <div className="run-actions"><button disabled={busy || editingInventory || !canStart || !!expiry || !!blockers.length || !mode} onClick={() => void submit('start')}>确认启动策略组</button>
         <button disabled={busy} onClick={() => { setPending(undefined); setOnlineResearch?.(undefined) }}>取消预览</button></div>
     </section> : stoppingRun && stoppingRun === runId ? <section className="run-confirmation" aria-label="确认停止策略组">
       <h3>停止本次运行</h3><p>{runId}</p><p>进程退出后请核对账户未完成委托。 <Link to="/orders?status=working">查看在挂委托</Link></p>

@@ -19,7 +19,7 @@ $client = '<本实例的私有目录>'
 & python $tool client-init --directory $client
 ```
 
-将客户端的 `client.csr` 交给 Proxy 管理员。在 Proxy 机上核实请求所属的客户端后签发，并把证书与实例 ID、权限一同登记。示例仅授予行情和历史读取。需要补历史时，可在源配对具备该能力的条件下加 `--download`。授权访问账户时指定 `--binding <当前配对的 binding_id>`。该客户端可以查询此账户并订阅回报。支持交易的配对一旦开启全局「交易写入」，所有绑定该账户的 SDK 客户端也可以请求下单和撤单。开启写入前请核对已登记的账户绑定。行情研究机只需要行情时，签发时留空账户绑定。私钥和账户绑定均留在生成材料的那台机器。配对目录内 `ca.key` 属于签发方，读权限与服务器私钥同级。
+将客户端的 `client.csr` 交给 Proxy 管理员。日常推荐在 QMT Proxy 管理器的「对外接入与证书」中粘贴 CSR 签发，也可在 Proxy 机命令行签发并登记实例 ID 与权限。示例仅授予行情和历史读取。需要补历史时，可在源配对具备该能力的条件下加 `--download`。授权访问账户时指定 `--binding <当前配对的 binding_id>`，该客户端可以查询此账户并订阅回报。新签发证书默认只读（`writes_enabled=false`）；需要下单或撤单的策略客户端须在 QMT Proxy 管理器中显式授予该证书的交易写入权限。观衡、采集与行情研究客户端只需只读权限，纯行情客户端签发时留空账户绑定。私钥和账户绑定均留在生成材料的那台机器。配对目录内 `ca.key` 属于签发方，读权限与服务器私钥同级。
 
 ```powershell
 & python .\src\QmtAdapters\qmt_proxy.py client-issue --pair '<私有配对目录>' --csr '<收到的client.csr>' --out '<颁发证书.pem>'
@@ -74,7 +74,7 @@ finally:
 
 ### 批量查询历史 K 线
 
-业务 Proxy 和全推 Proxy 都提供 `client.history.QueryBarsBatch(request, timeout=client.timeout)`。可用 `history.bars.HistorySource(client).query_batch(codes, period, start, end)` 传入 WT 标准证券代码和带时区的起止时间。每批最多 16 只证券，共用周期、时间窗口与复权口径。1 分钟、5 分钟和日线每批分别最多跨 1、5 和 240 个上海自然日。业务端支持原有复权选项。全推端仅提供原价，沿用原有证券范围和查询时段限制。
+业务 Proxy 和全推 Proxy 都提供 `client.history.QueryBarsBatch(request, timeout=client.timeout)`。可用 `history.bars.HistorySource(client).query_batch(codes, period, start, end)` 传入 WT 标准证券代码和带时区的起止时间。每批最多 16 只证券，共用周期、时间窗口与复权口径。1 分钟、5 分钟和日线每批分别最多跨 90、366 和 731 个上海自然日（日线约两年）。每批按交易日估算最多 10,000 根，单个交易日按 240、48、1 根估算。更新 Proxy 和全推 Agent 后再使用扩大后的窗口。业务端支持原有复权选项。全推端仅提供原价，沿用原有证券范围和查询时段限制。
 
 批量接口只读 QMT 本地缓存，每只证券单独返回覆盖缺口。需要下载历史时使用单标的 `QueryBars`。Agent 将整批代码传给同一次 `ContextInfo.get_market_data_ex()`。
 

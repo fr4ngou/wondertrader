@@ -1,6 +1,15 @@
-# 版本演进与修改历史
+# 架构演进与修改历史
 
-本文记录基于 WonderTrader 官方基线 `08b230dd`（`08b230dd05facf6d650d949bfe51054115a2ecb1`）进行二次开发以来，关键架构重构与功能演进的修改历史，便于追溯设计决策、模块变更与兼容性边界。
+本文记录观衡与 WonderTrader 量化交易系统的关键架构设计与功能演进里程碑，便于追溯设计决策、模块职责与协议边界。
+
+---
+
+## 2026-12-15 · 全市场动态采集、列式历史协议、配对原地刷新与本地仿真分账
+
+- **QMT 历史协议与批量查询**：新增多标的 `QueryBarsBatch`，Agent → Proxy 共享内存回包统一改为 `columns + bars` 列式结构，对外 `Bar.time` 统一收敛为单个 Unix 秒时间戳，`09:30` 连续竞价过滤收口至 Proxy；正式 CTA 策略（八 ETF 与示例）统一收敛至 `wt_local` 本地行情与盘前 `QueryAdjustmentFactors` 复权因子链路。[SDK 说明](../src/QmtAdapters/sdk/README.md) · [全推采集与盘后归档](qmt-market-collection.md)
+- **按市场动态全推、重试上限与手工区间补数**：全推 `SetSubscription` 支持 `markets=["SH", "SZ"]`，`ParserQmtProxy` 自动跳过盘中新出现而未入静态合约表的证券；按日归档自动补跑限制为最多 3 次（间隔 1 小时）并在管理台展示历史回执；新增手工跨日「区间补数」（[archive_range.py](../apps/guanheng_manager/guanheng_manager/archive_range.py)）与 `history/.coverage` DSB 摘要核验免重查机制。
+- **配对原地无感更新**：QMT Proxy 管理器新增「原地更新配对」（[install.py](../src/QmtAdapters/manager/install.py) `refresh_pair`），在停机排他锁下备份旧产物（自动保留最近 3 份有效备份）、更新 `strategy.py` 与 `sdk/` 协议桩并重签 `pair.json`，保留既有证书、权限、路由和账本。
+- **WT 组合管理、回测回放与本地仿真策略分账**：观衡接入 WT 组合管理、受管调度、委托成交监控以及回测实时回放进度与归档整理；抽离公共整数厘账本 [account_ledger.py](../src/QmtAdapters/account_ledger.py)，落地本地仿真首版策略资金与持仓分账（[account_allocation.py](../strategies/account_allocation.py)、[paper_allocation.py](../strategies/paper_allocation.py)），支持首次存量持仓接管、异常只减仓、30 秒挂单超时自动撤单与未结委托跨重启恢复。[策略资金与持仓分账设计](strategy-allocation-design.md)
 
 ---
 

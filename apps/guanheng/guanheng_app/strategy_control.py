@@ -12,7 +12,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from .backtest_jobs import STRATEGY_ID, discover, demo_manifest, strategy_version
 from .job_publication import atomic, digest, now, read
@@ -29,6 +29,8 @@ GROUP_PATTERN = r'^[A-Za-z0-9_.+@-]{1,64}$'
 
 
 class PreviewRequest(RunOptions):
+    inventory_baseline: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    inventory_quantities: dict[str, dict[str, StrictInt]] = Field(default_factory=dict, max_length=16)
     group_id: str = Field(pattern=GROUP_PATTERN)
     tab_id: UUID
     strategy: str | None = Field(default=None, pattern=STRATEGY_ID)
@@ -227,7 +229,8 @@ class StrategyControl:
             observed = previous[1] if previous and previous[0] == sequence else monotonic() - max(0, time()-heartbeat)
             self.heartbeats = {identifier: (sequence, observed, (pid, report['process_created']))}
         summary = {key: report[key] for key in ('runtime_state', 'execution_mode', 'initialization', 'market',
-                                                'decision', 'trade_channel', 'last_market_at', 'last_decision_at',
+                                                'decision', 'trade_channel', 'trade_channel_reason',
+                                                'last_market_at', 'last_decision_at',
                                                 'heartbeat_at', 'sequence') if key in report}
         return summary, matches, monotonic() - observed < 15
 
@@ -362,6 +365,24 @@ class StrategyControl:
         manifest, version, values = self._resolve(body, current)
         claim = dict(group_id=body.group_id, strategy_id=manifest.data['id'], strategy_version=version,
                      config_version=self.version(), parameters_digest=digest(values))
+        if values["strategy"] == "dual_thrust_etf":
+            rows = [values, *values.get("members", [])]
+            if any(row["parameters"].get("initial_cash") for row in rows):
+                if any(not row["parameters"].get("initial_cash") for row in rows):
+                    raise problem(422, "missing_amount", "启用分账时每位成员都须填写初始资金")
+                if len({(tuple(r["instruments"]), r["parameters"]["period"]) for r in rows}) != 1:
+                    raise problem(422, "invalid_batch", "本地仿真分账示例要求成员使用相同标的与周期")
+                scope = values.get("portfolio_uid", body.group_id)
+                claim["allocation"] = [[scope + "/" + row.get("instance_name", values["strategy"]),
+                                        str(row["parameters"]["initial_cash"])] for row in rows]
+        if values["strategy"] == "resonance_v1" and values["parameters"].get("use_allocation"):
+            scope = values.get("portfolio_uid", body.group_id)
+            claim["allocation"] = [[scope + "/resonance_v1", str(values["parameters"]["capital"])]]
+        if "allocation" in claim:
+            claim["inventory"] = dict(instruments=values["instruments"], baseline=body.inventory_baseline,
+                                      quantities=body.inventory_quantities)
+        elif body.inventory_quantities or body.inventory_baseline:
+            raise problem(422, "invalid_inventory", "接管持仓需要启用分账")
         blockers = []
         if current['state'] not in ('unregistered', 'stopped'):
             blockers.append('当前策略组状态须确认为未登记或已停止')
@@ -404,6 +425,12 @@ class StrategyControl:
                        expires_at=datetime.fromtimestamp(time()+lifetime, timezone.utc).isoformat(), blockers=blockers,
                        parameter_differences=differences,
                        preflight=dict(target=target, execution_mode=manager.get('execution_mode')), **values)
+        if "allocation" in claim:
+            summary["allocation"] = manager.get("allocation")
+            if session == "scheduler" and (summary["allocation"] or {}).get("baseline"):
+                blockers.append("请手动确认首次分账")
+            if not summary["allocation"] or manager.get("execution_mode") != "local_paper":
+                blockers.append("分账仅支持已核实资金的本地仿真执行")
         with self.memory_lock:
             while self.previews and next(iter(self.previews.values()))['expires'] < monotonic():
                 self.previews.popitem(last=False)

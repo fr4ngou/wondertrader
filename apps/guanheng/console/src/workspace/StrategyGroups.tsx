@@ -47,7 +47,9 @@ export function StrategyGroups({ selected, primary, choose, strategies, enabled 
           guard: data.has('guard'), start: data.get('start') || null, stop: data.get('stop') || null,
           weekdays: Array.from({ length: 7 }, (_, i) => data.has('day' + i) ? '1' : '0').join(''),
           members: members.map((_, i) => ({ name: data.get('id' + i), instruments: [data.get('code' + i)],
-            parameters: JSON.parse(String(data.get('params' + i)) || '{}') })) })
+            parameters: data.has('cash'+i)
+              ? { ...JSON.parse(String(data.get('params'+i)) || '{}'), initial_cash: Number(data.get('cash'+i)) }
+              : JSON.parse(String(data.get('params'+i)) || '{}') })) })
       } else await request(path + '?revision=' + encodeURIComponent(original!.revision), 'DELETE')
       setDraft(undefined)
       await query.refetch()
@@ -83,7 +85,10 @@ export function StrategyGroups({ selected, primary, choose, strategies, enabled 
       {members.map((m, i) => <fieldset key={i} disabled={busy}><legend>成员 {i+2} · 共用账户，未填参数沿用模板默认值</legend>
         <label>成员编号<input name={'id'+i} required defaultValue={m.name} pattern="[a-zA-Z][a-zA-Z0-9_]{0,39}" /></label>
         <label>WT 标的<input name={'code'+i} required defaultValue={m.instruments?.[0]} /></label>
-        <label>参数覆盖（JSON）<input name={'params'+i} defaultValue={JSON.stringify(m.parameters ?? {})} /></label>
+        {item?.parameters?.initial_cash && <label>本地仿真分账初始资金（元）<input type="number" name={'cash'+i}
+          min="0" step="0.01" required defaultValue={Number(m.parameters?.initial_cash ?? 0)} /></label>}
+        <label>参数覆盖（JSON）<input name={'params'+i} defaultValue={JSON.stringify(item?.parameters?.initial_cash
+          ? { ...m.parameters, initial_cash: undefined } : m.parameters ?? {})} /></label>
         {i === members.length-1 && <button type="button" onClick={() => setMembers(members.slice(0, -1))}>移除成员</button>}
       </fieldset>)}
       <fieldset disabled={busy}><legend>定时与守护 · 北京时间</legend>

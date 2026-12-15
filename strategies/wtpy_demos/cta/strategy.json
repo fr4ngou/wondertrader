@@ -20,6 +20,7 @@
   },
   "online": {
     "multi_instance": true,
+    "initial_cash": {"label": "本地仿真分账初始资金（元，0 沿用原生执行）", "type": "number", "default": 0, "min": 0, "max": 1000000000000},
     "entry": "run.py",
     "market_data": {
       "mode": "wt_local",

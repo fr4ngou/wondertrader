@@ -1,12 +1,12 @@
 """仿真账本的当前参数、旧账归档和离线重置。配对材料不参与账本事务。"""
 from contextlib import closing
 from datetime import datetime, timezone
-from decimal import Decimal
 import json
 from pathlib import Path
 import sqlite3
 import uuid
 
+from account_ledger import initial_mills
 from proxy import paper_config, trade_route
 
 
@@ -91,7 +91,9 @@ def reset_offline(pair, profile, requested, expected_generation, archive_dir):
             if 'paper_cash' in tables:
                 for table in ('paper_positions','paper_orders','paper_fills','paper_book'):
                     db.execute('DELETE FROM ' + table)
-                cash = int(Decimal(requested['initial_cash']) * 1000)
+                if 'paper_costs' in tables:
+                    db.execute('DELETE FROM paper_costs')
+                cash = initial_mills(requested['initial_cash'])
                 db.execute('INSERT OR REPLACE INTO paper_cash VALUES(1,?)', (cash,))
             binding = profile['trade_binding']['binding_id']
             for table in ('events','checkpoints'):

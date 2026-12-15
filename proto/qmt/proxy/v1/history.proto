@@ -47,7 +47,7 @@ message QueryBarsRequest {
 
 message QueryBarsBatchRequest {
   repeated Instrument instruments = 1; // 1 至 16 个互异且获授权的证券。
-  TimeRange range = 2; // 按 QMT 时间标签筛选，UTC Unix 毫秒半开区间。1m、5m、1d 分别最多跨 1、5、240 个上海自然日。
+  TimeRange range = 2; // 按 QMT 时间标签筛选，UTC Unix 毫秒半开区间。1m、5m、1d 分别最多跨 90、366、731 个上海自然日，按交易日估算每批最多一万根。
   BarPeriod period = 3;
   Adjustment adjustment = 4; // 全推网关仅允许原价。
   int64 as_of_ms = 5; // 只包括截至此时已闭合的 K 线；零使用 Proxy 的本轮观察时间。

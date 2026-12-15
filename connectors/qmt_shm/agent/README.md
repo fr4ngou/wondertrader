@@ -1,19 +1,12 @@
-# 独立QMT SHM Agent
+# 独立 QMT SHM Agent
 
-内部私有标准库包，Python3.6.8+。受管入口在原策略线程执行显式准入的market.full_tick、market.history_1m和account.trade_detail；原认证Session/SHM/base-control及有界关闭保持。full_tick-only使用v1 profile，历史使用v2，账户使用v3完整descriptor，能力组合必须与Host/客户端同版配对。
+内部私有标准库包，运行于 QMT 终端内置 Python 3.6.8+。受管入口在原策略线程执行显式准入的 `market.full_tick`、`market.history_1m` 和 `account.trade_detail`，保持原认证 Session / SHM / base-control 及有界关闭语义。`full_tick-only` 使用 v1 profile，历史使用 v2，账户使用 v3 完整 descriptor，混合读写使用 v4，能力组合必须与 Host / Proxy 同版配对。
 
-内存模式使用已冻结依赖闭包与builtin-shm；终端内不读取外部包、配置或数据库，不建立网络。外部Host拥有通信Journal、认证HTTP及持久回执。来源时间、单位、覆盖、真实终端与正式发行分别取得证据；Journal容量满拒绝新工作，原终态保留，不自动删除。
+内存模式使用已冻结依赖闭包与 `builtin-shm`（由 [pair.py](../../../src/QmtAdapters/proxy/pair.py) 渲染生成并可通过「原地更新配对」升级）；终端内不读取外部包、配置或数据库，不建立网络连接。外部 Host / Proxy 拥有通信日志、mTLS gRPC 服务及持久回执。队列或容量满时拒绝新工作并标记缺口，原终态保留，不自动静默丢弃。
 
-省略`read_retention`保持以上默认保留语义。独立只读/HPR显式启用后，源Book按原真实ControlPeer ACK交接确定完成责任，ACK缺失时原D结束可释放确定结果；未知和运行中继续保留。SDK仍在原策略线程/单timer，纯内存retention_status提供计数。完整要求见 [执行与容错规格](../../../docs/specs/execution-fault-recovery.md)。
+省略 `read_retention` 保持默认保留语义。显式启用后，源端按 `ControlPeer` ACK 交接确定完成责任；未知和运行中状态继续保留。SDK 调用仍在 QMT 策略主线程单定时器内串行执行，`retention_status` 提供纯内存计数。
 
-v3账户/control1和v4混合/control2可显式附加同一`read_retention`能力，进入完整认证profile；固定账户查询及交易权限保持原来源所有者。该字段只选择外部Host的读取结果消费生命周期，金融命令、事件与源端SDK调用规则继续沿原路径。
-
-trading_kernel.py提供原线程交易开发接口（见 [执行与容错规格](../../../docs/specs/execution-fault-recovery.md)）：显式注入SDK与固定账户/合约规则，默认禁写，有限同会话重复抑制和unknown隔离；不拥有金融账本或跨重启保证。当前生成入口/Host尚未注册它，模块存在不代表配对具有下单撤单能力，实际部署order_ready仍为false。完整SDK与WT交易链、回报、恢复和退出必须分别验证。
-
-_provenance.py保存固定来源摘要，原版权头保留；用户授权内部迁入不推断公开再分发许可。完整部署、预算和来源边界见上级连接包README及QSW规格。
-
-开发切片补充：trading_contract.py为Host/Agent共用的绑定、命令与SDK调用结果准入；trade_events.py按有界回报缓冲规范保留有限白名单bytes，处理并发完成、连续发布、交付后确认及sticky gap。它们尚未在正式回调/共享内存写协议注册；已通过替身验证的源码模块与实际部署能力分别登记。
-
-交易协议开发接口见 [执行与容错规格](../../../docs/specs/execution-fault-recovery.md)：trade_clock提供受检查的同次Windows启动毫秒时钟，control2显式扩展交易消息，read_capabilities提供v4组合描述。旧builder保持control1及原v1/v2/v3字节；新描述不自动启用运行工厂、SDK或真实写。ControlPeer两个CALL领取入口共用唯一lease，完整构造后才确认交付，失败保留原值与原截止。
-
-完整私有配置使用显式`trading_configuration.validate_trade_configuration`（见 [执行模块](../../../docs/modules/execution.md)）。它共用原读预算/运输准入，核账户关系和交易联合额度；旧只读validator继续拒v4。返回的公开value排除secret/trade_binding/writes_enabled，私有binding属性每次返回副本。四Host槽覆盖一次事件页到业务ACK的进展，连续gap继续占额；配置不授无限轮询或SDK权限。实际策略注册及运行接线仍待验。
+- `trading_kernel.py`：提供策略主线程交易执行内核，显式注入终端 SDK 与固定账户规则，默认禁写（仅 `writes_enabled=true` 的业务配对注入 `passorder` / `cancel`），提供同会话重复抑制和 `unknown` 结果隔离；不持有金融账本，跨重启对账由 Proxy 与客户端负责。已由 [agent/trade.py](../../../src/QmtAdapters/agent/trade.py) 正式接入。
+- `trading_contract.py` 与 `trade_events.py`：Host / Agent 共用的账户绑定、命令参数与 SDK 调用结果校验契约，以及有界交易回报缓冲（处理并发完成、连续发布、交付确认与 sticky gap）。已由 [agent/trade.py](../../../src/QmtAdapters/agent/trade.py) 与 [proxy/trades.py](../../../src/QmtAdapters/proxy/trades.py) 正式装配。
+- `trade_clock.py`、`control2` 与 `trading_configuration.py`：提供同次 Windows 启动单调毫秒时钟、交易控制消息扩展与 `read-profile.v4` 联合额度校验；公开视图排除 `secret`、`trade_binding` 与 `writes_enabled`。整体链路设计与部署验收见 [系统设计](../../../docs/system-design.md) 与 [部署与验证](../../../docs/qmt-setup.md)。
+- `_provenance.py`：保存固定来源摘要并保留原版权头；内部迁入不推断公开再分发许可。

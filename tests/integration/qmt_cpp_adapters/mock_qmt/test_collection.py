@@ -946,3 +946,345 @@ def test_market_scope_requires_agent_ack_and_replays_after_reconnect(tmp_path):
         callback = terminal.subscribe_whole_quote.call_args.args[1]
         callback({CODE: terminal.tick, '510500.SH': terminal.tick, '000001.SZ': terminal.tick})
         assert {t.instrument.stock_code for t in next_ticks(resumed).ticks} == {'510500.SH', '000001.SZ'}
+
+
+def test_range_budget_splits_time_then_symbols_without_dropping_tail():
+    from history.bars import archive_batches, day_number
+    start = date(2026, 1, 1)
+    dates = [start + timedelta(days=i) for i in range(365)]
+    days = [day_number(d) for d in dates if d.weekday() < 5][:240]
+    for period, cost, count in [('m1', 240, 6), ('m5', 48, 2), ('d1', 1, 1)]:
+        assert len(list(archive_batches([CODE], days, [period]))) == count
+        symbols = list(range(33))
+        for window in (days[:1], days[:20], days):
+            batches = list(archive_batches(symbols, window, [period]))
+            assert all(len(group) <= 16 and len(group)*len(chunk)*cost <= 10000
+                       for _, chunk, group in batches)
+            assert sorted((day, code) for _, chunk, group in batches for day in chunk for code in group) == [
+                (day, code) for day in window for code in symbols]
+
+
+def test_shm_batch_overflow_bisects_symbols_then_midnight_without_retrying_queue():
+    from proxy.services import Services, BAR_COLUMNS
+    from shm.channel import SourceError, SourceQueueFull
+    svc = object.__new__(Services)
+    calls = []
+
+    def reply(op, args, deadline):
+        calls.append(args)
+        if len(args['codes']) > 1 or args['end_ms'] - args['start_ms'] > 86400000:
+            raise SourceError('RESOURCE_EXHAUSTED')
+        return dict(columns=BAR_COLUMNS, bars={args['code']: [[args['start_ms'], 1, 1, 1, 1, 1, 1]]})
+
+    svc.channel = SimpleNamespace(call=reply)
+    start = OPEN - 570 * 60000
+    args = dict(start_ms=start, end_ms=start+172800000)
+    result = svc._batch_bars([CODE, '000001.SZ'], args, None)
+    assert len(calls) == 7
+    for series in result.values():
+        assert [row['time_ms'] for row in series] == [start, start + 86400000]
+    svc.channel.call = Mock(side_effect=SourceQueueFull())
+    with pytest.raises(SourceQueueFull):
+        svc._batch_bars([CODE, '000001.SZ'], args, None)
+    svc.channel.call.assert_called_once()
+
+
+@pytest.mark.parametrize('period', ['m1', 'm5', 'd1'])
+def test_range_sdk_proxy_agent_and_dsb(tmp_path, period):
+    from proxy.collection_archive import bar_path, sync_batch
+    codes = [CODE, '000001.SZ']
+    profile = collection_profile(json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes()), codes)
+    midnight = datetime(2024, 1, 4, tzinfo=SHANGHAI)
+    days = [DAY, DAY+1]
+    stamps = expected_recent(days, period, midnight, midnight + timedelta(days=2))
+
+    def quotes(**query):
+        assert query['dividend_type'] == 'none' and not query['subscribe']
+        assert query['start_time'] == '20240104000000' and query['end_time'] == '20240106000000'
+        rows = [dict(time=milliseconds(t), open=2, high=3, low=1, close=2.1, volume=2, amount=420) for t in stamps]
+        return {code: Frame(rows) for code in query['stock_code']}
+
+    with ExitStack() as stack, patch('proxy.services.datetime', wraps=datetime) as clock:
+        clock.now.return_value = midnight.replace(day=5, hour=16)
+        sdk, agent = start(stack, tmp_path/'proxy', profile)
+        reads = agent.terminal.get_market_data_ex = Mock(side_effect=quotes)
+        codec = Files()
+        codec.publish = Mock(wraps=codec.publish)
+        results = list(sync_batch(codec, HistorySource(sdk), tmp_path, codes, period, days, overwrite=False))
+        assert len(results) == 4 and all(not error for _, _, error, _ in results)
+        assert reads.call_count == 1 and codec.publish.call_count == 2
+        for code in codes:
+            assert len(codec.read(tmp_path/bar_path(code, period))) == len(stamps)
+
+
+@pytest.mark.parametrize('overwrite', [True, False])
+def test_range_rechecks_gap_and_protects_existing_days(tmp_path, overwrite):
+    from proxy.collection_archive import bar_path, sync_batch
+    codec = Files()
+    path = tmp_path/bar_path(CODE, 'd1')
+    days = [20261208, 20261209]
+    codec.publish(path, [Bar(date=d, open=1, high=1, low=1, close=1) for d in [20261207, *days]], 'd')
+    start = datetime(2026, 12, 8, tzinfo=SHANGHAI)
+    second = start + timedelta(days=1)
+    end = second + timedelta(days=1)
+    rows = [SourceBar(t, 2, 2, 2, 2, 10, 20) for t in (start, second)]
+    gaps = ((milliseconds(second), milliseconds(end)),)
+
+    class Source:
+        def query_batch(self, *args, **kwargs):
+            return {'SSE.510300': HistoryResult(tuple(rows), 'qmt', False, 'v', gaps)}
+
+        query = Mock(return_value=HistoryResult(tuple(rows[1:]), 'qmt', False, 'v', gaps))
+
+    source = Source()
+    result = list(sync_batch(codec, source, tmp_path, [CODE], 'd1', days, overwrite=overwrite))
+    source.query.assert_called_once_with('SSE.510300', 'd1', second, end, as_of=end, adjustment='none')
+    assert [r[2] for r in result] == [None, 'source_incomplete']
+    assert [row.close for row in codec.read(path)] == [1, 2 if overwrite else 1, 1]
+
+
+def test_range_queued_after_midnight_resumes_and_keeps_daily_receipts(collector):
+    from guanheng_manager import archive_range as ar
+    c = collector
+    c.api._manifest(c.cfg, c.native, 20261209, c.calendar)
+    c.clock.return_value = datetime(2026, 12, 10, 8, 59, tzinfo=SHANGHAI)
+    payload = dict(start=20261209, end=20261209, symbols=[], latest_manifest=True, periods=['m1', 'm5', 'd1'])
+    with patch.object(ar, '_calendar', return_value=c.calendar), patch.object(ar, '_clock', c.clock), \
+            patch.object(ar, '_native', return_value=c.native), patch.object(ar, 'runtime', return_value=dict(
+                source_id='mock', role='fullpush', agent_ready=True, calendar_version='v1')):
+        for invalid in [dict(end=20261210), dict(start=20261205, end=20261206), dict(periods=[]),
+                        dict(symbols=['../510300.SH'], latest_manifest=False), dict(overwrite='true')]:
+            with pytest.raises(ValueError):
+                ar.submit(c.cfg, payload | invalid)
+        job = ar.submit(c.cfg, payload)
+        assert job['total'] == 3
+        with pytest.raises(ValueError):
+            ar.submit(c.cfg, payload)
+        history = c.query.side_effect
+
+        def cross_open(*args, **kwargs):
+            c.clock.return_value += timedelta(minutes=1)
+            return history(*args, **kwargs)
+
+        c.query.side_effect = cross_open
+        ar.process(c.cfg, c.native, lambda: False)
+        assert ar.status(c.cfg)['state'] == 'paused' and ar.status(c.cfg)['checked'] == 1
+        c.clock.return_value = c.clock.return_value.replace(hour=16)
+        ar.process(c.cfg, c.native, lambda: False)
+        assert ar.status(c.cfg)['state'] == 'completed' and ar.status(c.cfg)['checked'] == 3
+        assert [call.args[1] for call in c.query.call_args_list] == ['m1', 'm5', 'd1']
+        assert not list(c.archive.glob('qmt-archive-*.json'))
+
+
+def test_range_stop_is_bound_to_job_and_does_not_cancel_daily_archive(collector):
+    from guanheng_manager import archive_range as ar
+    c = collector
+    with patch.object(ar, '_calendar', return_value=c.calendar), patch.object(ar, '_clock', c.clock):
+        payload = dict(start=20261204, end=20261207, symbols=[CODE, CODE], periods=['d1'])
+        job = ar.submit(c.cfg, payload)
+        assert job['total'] == 2
+        ar.cancel(c.cfg, job['id'])
+        ar.check_cancel(c.work)
+        assert ar.status(c.cfg)['state'] == 'cancelled'
+        ar.submit(c.cfg, payload)
+        with pytest.raises(ValueError):
+            ar.cancel(c.cfg, job['id'])
+        assert ar.status(c.cfg)['state'] == 'queued'
+        assert not c.api.archive_request_path(c.cfg).exists()
+
+
+def test_daily_retry_after_midnight_keeps_previous_trade_date(collector):
+    c = collector
+    c.clock.return_value = datetime(2026, 12, 9, 23, 35, tzinfo=SHANGHAI)
+    history = c.query.side_effect
+    c.query.side_effect = lambda *args, **kwargs: HistoryResult((), 'qmt', False)
+    c.api.run(c.cfg)
+    c.query.reset_mock()
+    c.query.side_effect = history
+    c.clock.return_value += timedelta(minutes=59)
+    c.api._archive_cycle(c.cfg, c.native, lambda: False, writer_idle=True)
+    c.query.assert_not_called()
+    c.clock.return_value += timedelta(minutes=1)
+    c.api._archive_cycle(c.cfg, c.native, lambda: False, writer_idle=True)
+    assert [call.args[2].day for call in c.query.call_args_list] == [9, 9, 9]
+    receipt = c.api.read(c.archive / 'qmt-archive-20261209.json')
+    assert receipt['auto_retry_count'] == 1 and receipt['state'] == 'published'
+    assert not (c.archive / 'qmt-archive-20261210.json').exists()
+
+
+def test_range_listing_change_isolates_one_denied_symbol(tmp_path):
+    from proxy.collection_archive import sync_batch
+
+    class Denied(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.PERMISSION_DENIED
+
+    class Source:
+        def query_batch(self, *args, **kwargs):
+            raise Denied()
+
+        def query(self, code, period, start, end, **kwargs):
+            if code != 'SSE.510300':
+                raise Denied()
+            return HistoryResult((SourceBar(start, 2, 2, 2, 2, 1, 2),), 'qmt', True)
+
+    result = list(sync_batch(Files(), Source(), tmp_path, [CODE, '000001.SZ'], 'd1', [DAY], overwrite=False))
+    assert [item[2] for item in result] == [None, 'PERMISSION_DENIED']
+
+
+def test_one_minute_budget_real_grpc_boundary(tmp_path):
+    from history.bars import day_number
+    first = datetime(2024, 1, 4, tzinfo=SHANGHAI)
+    dates = [first + timedelta(days=i) for i in range(70)]
+    sessions = [stamp for stamp in dates if stamp.weekday() < 5][:42]
+    days = [day_number(stamp) for stamp in sessions]
+    end = sessions[40] + timedelta(days=1)
+    profile = collection_profile(json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes()), [CODE])
+    with ExitStack() as stack, patch('proxy.services.datetime', wraps=datetime) as clock:
+        clock.now.return_value = datetime(2024, 4, 1, 16, tzinfo=SHANGHAI)
+        sdk, agent = start(stack, tmp_path/'proxy', profile, rpc_timeout_seconds=10)
+        sdk.timeout = 10
+        agent.terminal.get_trading_calendar = lambda exchange, lo, hi: [d for d in days if int(lo) <= d <= int(hi)]
+        rows = [dict(time=milliseconds(stamp), open=2, high=3, low=1, close=2, volume=1, amount=2)
+                for stamp in expected_recent(days[:41], 'm1', first, end)]
+        reads = agent.terminal.get_market_data_ex = Mock(return_value={CODE: Frame(rows)})
+        source = HistorySource(sdk)
+        result = source.query_batch(['SSE.510300'], 'm1', first, end)
+        assert len(result['SSE.510300'].bars) == 9840
+        with pytest.raises(grpc.RpcError) as denied:
+            source.query_batch(['SSE.510300'], 'm1', first, sessions[41] + timedelta(days=1))
+        assert denied.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+        reads.assert_called_once()
+
+
+def test_management_range_endpoint_runs_on_collection_cycle(collector):
+    from guanheng_manager import archive_range as ar
+    from guanheng_manager.http import admin_action
+    c = collector
+    folder = c.job / '1'
+    folder.mkdir()
+    c.api.write(folder/'collection.json', c.cfg)
+    active = {'collection': dict(config_version=1, pid=123)}
+    app = SimpleNamespace(mutation=threading.Lock(), closing=threading.Event(), intent=lambda: {},
+                          store=SimpleNamespace(config=c.job, current=lambda: (1, {})),
+                          guardian=SimpleNamespace(snapshot=lambda: active))
+    route = '/api/collection/range'
+    payload = dict(start=20261208, end=20261208, periods=['d1'], symbols=[CODE])
+    with patch.object(ar, '_calendar', return_value=c.calendar), patch.object(ar, '_clock', c.clock), \
+            patch.object(ar, 'runtime', return_value=dict(source_id='mock', role='fullpush',
+                                                         agent_ready=True, calendar_version='v1')):
+        job = admin_action(app, 'POST', route, lambda: payload)
+        assert job['state'] == 'queued'
+        c.api._archive_cycle(c.cfg, c.native, lambda: False, writer_idle=True)
+        result = admin_action(app, 'GET', route, None)
+        assert result['state'] == 'completed' and result['checked'] == result['total'] == 1
+        assert (c.archive / 'his/day/SSE/510300.dsb').is_file()
+        assert not list(c.archive.glob('qmt-archive-*.json'))
+
+
+@pytest.mark.parametrize('first', [date(2024, 1, 1), date(2025, 1, 1), date(2024, 2, 29)])
+def test_daily_batch_fixed_731_days(first):
+    from history.bars import archive_batches, day_number
+
+    days = [day_number(first + timedelta(days=i)) for i in [0, 730, 731]]
+    batches = list(archive_batches([CODE], days, ['d1']))
+    assert [window for _, window, _ in batches] == [days[:2], days[2:]]
+
+
+def test_resume_uses_frozen_batches_across_short_tail(monkeypatch):
+    from history import bars
+
+    days = [20240102, 20250102, 20260102]
+    symbols = list(range(17))
+    periods = ['d1', 'm1']
+    windows = list(bars.archive_windows(days, periods))
+    original = list(bars.archive_batches(symbols, days, periods))
+    monkeypatch.setitem(bars.MAX_BATCH_DAYS, '1d', 366)
+    checked = 0
+    for i, (_, chunk, group) in enumerate(original):
+        assert list(bars.archive_batches(symbols, days, periods, windows=windows, checked=checked)) == original[i:]
+        checked += len(chunk) * len(group)
+    for bad in (1, checked + 1):
+        with pytest.raises(ValueError):
+            list(bars.archive_batches(symbols, days, periods, windows=windows, checked=bad))
+
+
+def test_daily_range_grpc_splits_after_731_days(tmp_path):
+    from history.bars import archive_batches, day_number
+    from proxy.collection_archive import bar_path, sync_batch
+
+    first = datetime(2024, 1, 2, tzinfo=SHANGHAI)
+    stamps = [first + timedelta(days=i) for i in range(733) if (first + timedelta(days=i)).weekday() < 5]
+    days = [day_number(t) for t in stamps]
+    codes = [CODE, '000001.SZ']
+    profile = collection_profile(json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes()), codes)
+    with ExitStack() as stack, patch('proxy.services.datetime', wraps=datetime) as clock:
+        clock.now.return_value = datetime(2026, 1, 10, 16, tzinfo=SHANGHAI)
+        sdk, agent = start(stack, tmp_path/'proxy', profile)
+        agent.terminal.get_trading_calendar = lambda exchange, lo, hi: [d for d in days if int(lo) <= d <= int(hi)]
+        rows = [dict(time=milliseconds(t), open=2, high=3, low=1, close=2, volume=1, amount=2) for t in stamps]
+        reads = agent.terminal.get_market_data_ex = Mock(return_value={code: Frame(rows) for code in codes})
+        source = HistorySource(sdk)
+        with pytest.raises(grpc.RpcError) as denied:
+            source.query_batch(['SSE.510300'], 'd1', first, first + timedelta(days=732))
+        assert denied.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+        reads.assert_not_called()
+        codec = Files()
+        for period, window, group in archive_batches(codes, days, ['d1']):
+            results = list(sync_batch(codec, source, tmp_path, group, period, window, overwrite=False))
+            assert all(not error for _, _, error, _ in results)
+        assert reads.call_count == 2
+        assert reads.call_args_list[0].kwargs['end_time'] == '20260102000000'
+        for code in codes:
+            assert [bar.date for bar in codec.read(tmp_path/bar_path(code, 'd1'))] == days
+
+
+def test_range_only_skips_verified_unchanged_history(tmp_path):
+    from proxy.collection_archive import bar_path, sync_batch
+    codec = Files()
+    path = tmp_path/bar_path(CODE, 'd1')
+    start = datetime(2026, 12, 8, tzinfo=SHANGHAI)
+    def history(code, period, lower, upper, **kw):
+        return HistoryResult((SourceBar(lower, 2, 2, 2, 2, 10, 20),), 'qmt', True)
+    source = Mock()
+    source.query.side_effect = history
+    def run(days, overwrite=False):
+        result = list(sync_batch(codec, source, tmp_path, [CODE], 'd1', days, overwrite=overwrite))
+        assert len(result) == len(days) and not any(r[2] for r in result)
+    run([20261208])
+    run([20261208, 20261209])
+    assert source.query.call_args.args[2] == start + timedelta(days=1)
+    run([20261208, 20261209])
+    assert source.query.call_count == 2
+    run([20261208], True)
+    assert source.query.call_count == 3
+    path.unlink()
+    run([20261208])
+    assert source.query.call_count == 4
+
+
+def test_range_stop_during_final_query(collector):
+    from guanheng_manager import archive_range as ar
+    from proxy.collection_archive import bar_path
+    c = collector
+    c.clock.return_value = datetime(2026, 12, 10, 8, 30, tzinfo=SHANGHAI)
+    payload = dict(start=20261209, end=20261209, symbols=[CODE], periods=['d1'])
+    with patch.object(ar, '_calendar', return_value=c.calendar), patch.object(ar, '_clock', c.clock), \
+            patch.object(ar, 'runtime', return_value=dict(source_id='mock', role='fullpush',
+                                                           agent_ready=True, calendar_version='v1')):
+        job = ar.submit(c.cfg, payload)
+        history = c.query.side_effect
+        def cancel(*args, **kwargs):
+            ar.cancel(c.cfg, job['id'])
+            return history(*args, **kwargs)
+        c.query.side_effect = cancel
+        ar.process(c.cfg, c.native, lambda: False)
+        assert ar.status(c.cfg)['state'] == 'cancelled'
+        assert not (c.archive/bar_path(CODE, 'd1')).exists()
+        assert not (c.work/'archive-range-stop.json').exists()
+        new = ar.submit(c.cfg, payload)
+        assert not ar._checkpoint(c.work, dict(job, state='completed'))
+        assert ar.status(c.cfg)['id'] == new['id']
+        c.query.side_effect = OSError
+        ar.process(c.cfg, c.native, lambda: False)
+        assert ar.status(c.cfg)['error_counts'] == {'OSError': 1}

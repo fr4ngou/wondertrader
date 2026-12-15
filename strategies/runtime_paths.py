@@ -39,3 +39,23 @@ def check_recovery_dir(folder: Path, runtime_dir: Path, key: str) -> None:
                     raise ValueError('策略恢复库与当前身份不一致')
         except (sqlite3.Error, AttributeError) as error:
             raise ValueError('无法核实策略恢复库，请检查后再启动') from error
+
+
+def allocation_file(root, expected):
+    if expected["active_trade_route"] != "local_paper" or not expected["paper_ledger_generation"]:
+        raise ValueError("策略分账仅开放本地仿真")
+    key = sha256(json.dumps([expected[k] for k in ("source_id", "binding_id", "paper_ledger_generation")],
+                            ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    return root / "allocation" / key / "ledger.sqlite"
+
+
+def has_allocation(root, expected):
+    """失败的首次启动可能只留下空表，只有已确认建账才排斥原生可写执行。"""
+    path = allocation_file(root, expected)
+    if not path.exists():
+        return False
+    try:
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=.5)) as db:
+            return db.execute('SELECT 1 FROM account WHERE id=1').fetchone() is not None
+    except sqlite3.Error as exc:
+        raise ValueError('无法核实仿真分账，请先核对账本') from exc
