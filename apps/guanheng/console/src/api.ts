@@ -1,3 +1,4 @@
+import { consoleFetch } from './sessionApi'
 import { CAPITAL_HISTORY_DEFAULT_DAYS, CAPITAL_HISTORY_MAX_DAYS, capitalDisplayNumber } from './strategyReturnPresentation'
 import type {
   AccountExecutionProjection,
@@ -244,7 +245,7 @@ async function fetchWithDeadline(
   }, timeoutMs)
 
   try {
-    const response = await fetch(input, { ...init, signal: controller.signal })
+    const response = await consoleFetch(input, { ...init, signal: controller.signal })
     if (typeof response.arrayBuffer !== 'function') return response
     const body = await response.arrayBuffer()
     return new Response(body.byteLength === 0 ? null : body, {
@@ -782,7 +783,7 @@ export async function fetchMarketSymbolSuggestions(
 export async function updateDefaultWatchlist(
   payload: WatchlistMutationRequest,
 ): Promise<WatchlistMutationResult> {
-  const response = await fetch('/v1/ui/watchlists/default', {
+  const response = await consoleFetch('/v1/ui/watchlists/default', {
     method: 'PUT',
     credentials: 'same-origin',
     headers: { Accept: 'application/json', 'Content-Type': 'application/json' },

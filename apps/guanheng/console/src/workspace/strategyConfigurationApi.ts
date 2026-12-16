@@ -1,3 +1,4 @@
+import { consoleFetch } from '../sessionApi'
 import { fetchReadJson } from '../api'
 
 export const CONFIGURATION_ENDPOINT = '/v1/ui/strategy-configurations'
@@ -119,7 +120,7 @@ async function write(path: string, method: 'POST' | 'PUT', value: unknown): Prom
   const timer = setTimeout(() => controller.abort(), 6500)
   let status: number | undefined
   try {
-    const response = await fetch(path, { method, credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body, signal: controller.signal })
+    const response = await consoleFetch(path, { method, credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body, signal: controller.signal })
     status = response.status
     if (!response.ok) throw new Error()
     return await response.json()

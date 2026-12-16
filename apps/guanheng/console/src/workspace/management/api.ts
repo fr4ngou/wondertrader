@@ -1,3 +1,5 @@
+import { consoleFetch } from '../../sessionApi'
+
 export const services = { wt_monitor: 'WtMonSvr', observation: '市场观察', collection: 'QuoteFactory' }
 export const roles = { business: '业务只读', fullpush: '全推只读', strategy: '策略交易' }
 export type Service = keyof typeof services
@@ -33,7 +35,7 @@ export type Receipt = {
   failures?: Record<string, string>; completed_count?: number; suspended_count?: number; total_count?: number; updated_at?: string
   auto_retry_count?: number | null; auto_retry_limit?: number | null; next_auto_retry_at_ms?: number | null
 }
-export const loginHint = '请从本机观衡启动器点击「打开观衡 Web」，在打开的标签页中进入系统管理。'
+export const loginHint = '请重新登录观衡。'
 export class SessionRequired extends Error {}
 
 export function message(error: unknown) {
@@ -41,16 +43,13 @@ export function message(error: unknown) {
 }
 
 async function request(path: string, method: string, data?: unknown, signal?: AbortSignal) {
-  let session
-  try { session = sessionStorage.getItem('guanheng.manager.session') } catch { /* 按无会话处理 */ }
-  if (!session) throw new SessionRequired(loginHint)
-  const headers: Record<string, string> = { 'X-Guanheng-Session': session }
+  const headers: Record<string, string> = {}
   if (data !== undefined) headers['Content-Type'] = 'application/json'
-  const response = await fetch('/admin/api/' + path, {
-    method, headers, body: JSON.stringify(data), mode: 'same-origin', credentials: 'omit', cache: 'no-store',
+  const response = await consoleFetch('/admin/api/' + path, {
+    method, headers, body: JSON.stringify(data), mode: 'same-origin', credentials: 'same-origin', cache: 'no-store',
     redirect: 'error', signal,
   }).catch(() => { throw new Error('无法连接观衡服务端，请检查启动器中的运行状态。') })
-  if (response.status === 403) throw new SessionRequired(loginHint)
+  if (response.status === 401) throw new SessionRequired(loginHint)
   if (!response.ok) {
     const result = await response.json().catch(() => null)
     throw new Error(result?.detail || '管理请求失败，请检查服务状态。')

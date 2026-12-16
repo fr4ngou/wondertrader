@@ -1,3 +1,4 @@
+import { consoleFetch } from '../sessionApi'
 import { fetchReadJson } from '../api'
 
 export const WATCHLIST_SCHEMA = 'guanheng.personal-watchlist.v1' as const
@@ -116,7 +117,7 @@ export async function savePersonalWatchlist(previous: PersonalWatchlist, target:
   const timer = setTimeout(() => controller.abort(), 6500)
   let status: number | undefined
   try {
-    const response = await fetch(endpoint, { method: 'PUT', credentials: 'same-origin',
+    const response = await consoleFetch(endpoint, { method: 'PUT', credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' }, signal: controller.signal, body })
     status = response.status
     if (!response.ok) throw new Error()

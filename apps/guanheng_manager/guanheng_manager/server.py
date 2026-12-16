@@ -2,19 +2,21 @@
 
 import os
 import signal
+import socket
 from time import monotonic
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from .configuration import apply, document, initialize_settings
 from .connections import RuntimeUnavailable
 from .guardian import RequestError
-from .http import ASSETS, SESSION_HEADER, STATIC, Tickets, admin_action, diagnostics
+from .http import admin_action, diagnostics
 from .preflight import Conflict
 from .service import EXIT_PENDING, Manager
-from .state import ROOT, Store, lease, private_root
+from .state import ROOT, Store, lease, private_root, write
+from .user_auth import UserAccessMiddleware, UserAuth, auth_routes
 
 HEADERS = {
     'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
@@ -53,36 +55,22 @@ def admin_router(app):
     from guanheng_app.manager_bridge import authorize_internal
 
     router = APIRouter(include_in_schema=False)
-    tickets = Tickets()
-    host = f'127.0.0.1:{app.port}'
-
     @router.get('/internal/server-ready')
-    def ready():
-        return dict(version=app.server_version, pid=os.getpid(), launcher=os.getppid())
-
-    @router.post('/internal/launcher/ticket')
-    def issue(request: Request):
+    def ready(request: Request):
         authorize_internal(request)
-        return JSONResponse({'ticket': tickets.mint()}, headers=HEADERS)
+        return dict(version=app.server_version, pid=os.getpid(), launcher=os.getppid(), user_port=app.port)
 
-    @router.api_route('/admin/{path:path}', methods=['GET', 'POST', 'PUT', 'DELETE'])
+    @router.get('/admin/')
+    def old_bookmark():
+        return RedirectResponse('/management#')
+
+    @router.api_route('/admin/api/{path:path}', methods=['GET', 'POST', 'PUT', 'DELETE'])
     async def manage(path: str, request: Request):
-        headers, method, route = request.headers, request.method, '/' + path
-        origin = headers.getlist('origin')
-        # 从另一个环回端口打开管理首页属于 same-site 导航。只放行静态页面，接口仍要求同源。
-        public_asset = method == 'GET' and route in STATIC
-        if (not request.client or request.client.host != '127.0.0.1' or headers.getlist('host') != [host]
-                or (origin and origin != ['http://' + host]) or (method != 'GET' and not origin)
-                or (not public_asset and headers.get('sec-fetch-site') in ('same-site', 'cross-site'))
-                or request.url.query):
-            raise HTTPException(403, '仅限本机同源访问')
-        if method == 'GET' and route in STATIC:
-            filename, mime = STATIC[route]
-            return Response((ASSETS / filename).read_bytes(), media_type=mime, headers=HEADERS)
-        exchange = method == 'POST' and route == '/api/system/ticket'
-        sessions = headers.getlist(SESSION_HEADER)
-        if not exchange and (len(sessions) != 1 or not tickets.allowed(sessions[0])):
-            raise HTTPException(403, '请从观衡启动器重新打开系统管理')
+        headers, method, route = request.headers, request.method, '/api/' + path
+        if path == 'system/ticket':
+            raise HTTPException(404)
+        if request.url.query:
+            raise HTTPException(400, '管理接口不接受查询参数')
         try:
             data = {}
             if method != 'GET':
@@ -92,12 +80,10 @@ def admin_router(app):
                 data = await request.json()
                 if not isinstance(data, dict):
                     raise ValueError('需要 JSON 对象')
-            if exchange:
-                return JSONResponse({'session': tickets.exchange(data.get('ticket'))}, headers=HEADERS)
             result = await run_in_threadpool(control, app, method, route, data)
             return result if isinstance(result, Response) else JSONResponse(result, headers=HEADERS)
         except PermissionError:
-            raise HTTPException(403, '本机授权无效，请从启动器重新进入') from None
+            raise HTTPException(403, '当前操作的服务授权未通过') from None
         except Conflict as exc:
             raise HTTPException(409, str(exc)) from None
         except (ValueError, TypeError, KeyError) as exc:
@@ -108,16 +94,17 @@ def admin_router(app):
     return router
 
 
-def application(app):
+def application(app, *, configuration=None):
     from guanheng_app.app import create_app
     from guanheng_app.settings import ConsoleSettings
     from guanheng_app.strategy_control import WEB_RESTART_REQUIRED
 
-    version, config = app.store.current()
+    version, config = configuration or app.store.current()
     folder = app.store.config / str(version)
     app.port = config['web_port']
     app.loaded_web_configuration = app.web_configuration(version, config)
     os.environ.update(app.web_env(version))
+    auth = UserAuth(app.private / 'operator.json', f'http://127.0.0.1:{app.port}')
 
     def preflight(payload, deadline):
         with app.mutation:
@@ -137,11 +124,27 @@ def application(app):
 
     return create_app(settings=ConsoleSettings.load(str(folder / 'guanheng.local.json')),
                       static_directory=config['static_directory'], management=admin_router(app),
+                      authentication=auth_routes(auth),
+                      access_middleware=(UserAccessMiddleware, {'auth': auth, 'internal_port': app.internal_port}),
                       strategy_preflight=preflight, deployment_status=app.deployment_status,
                       strategy_config_version=app.strategy_config_version)
 
 
-def run(root, mock):
+def bind_loopback(port):
+    listener = socket.socket()
+    try:
+        if os.name == 'nt':
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(('127.0.0.1', port))
+        return listener
+    except BaseException:
+        listener.close()
+        raise
+
+
+def run(root, mock, expected_version=None):
     import uvicorn
     from guanheng_app.__main__ import HTTP_LOOP
     if mock and root == (ROOT / 'build/guanheng-manager').resolve():
@@ -151,22 +154,32 @@ def run(root, mock):
         if hold is None:
             raise RuntimeError('此部署的 Guanheng Server 已在运行')
         store = Store(root)
-        version = initialize_settings(store)
+        version = initialize_settings(store) if expected_version is None else expected_version
+        configuration = store.current()
+        if configuration[0] != version:
+            raise RuntimeError('启动期间服务端配置已修改，请重试')
         app = Manager(store, private, mock, server_version=version)
-        api = application(app)
-        class GuanhengServer(uvicorn.Server):
-            async def startup(self, sockets=None):
-                await super().startup(sockets)
-                if self.started:
-                    app.start()
+        ready_file = private / 'server-ready.json'
+        ready_file.unlink(missing_ok=True)
+        with bind_loopback(configuration[1]['web_port']) as web, bind_loopback(0) as internal:
+            app.internal_port = internal.getsockname()[1]
+            api = application(app, configuration=configuration)
 
-        server = GuanhengServer(uvicorn.Config(api, host='127.0.0.1', port=app.port,
-                                              loop=HTTP_LOOP, access_log=False, proxy_headers=False))
-        if os.name == 'nt':
-            signal.signal(signal.SIGBREAK, lambda *_: setattr(server, 'should_exit', True))
-        try:
-            server.run()
-        finally:
-            if app.guardian.thread.ident is not None:
-                app.close()
+            class GuanhengServer(uvicorn.Server):
+                async def startup(self, sockets=None):
+                    await super().startup(sockets)
+                    if self.started:
+                        app.start()
+                        write(ready_file, dict(port=app.internal_port, pid=os.getpid(), launcher=os.getppid(),
+                                               version=version, user_port=app.port), private=True)
+
+            server = GuanhengServer(uvicorn.Config(api, loop=HTTP_LOOP, access_log=False, proxy_headers=False))
+            if os.name == 'nt':
+                signal.signal(signal.SIGBREAK, lambda *_: setattr(server, 'should_exit', True))
+            try:
+                server.run(sockets=[web, internal])
+            finally:
+                ready_file.unlink(missing_ok=True)
+                if app.guardian.thread.ident is not None:
+                    app.close()
     return 0

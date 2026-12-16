@@ -12,7 +12,7 @@ from .connections import adapter_imports
 from .state import ROOT, Store, lease, private_root
 
 
-def headless(app, show_ticket):
+def headless(app):
     """终端模式也只启动 Server，不另开管理监听。"""
     stop = Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
@@ -23,7 +23,7 @@ def headless(app, show_ticket):
             info = app.status()
             if info['server']['state'] == 'ready':
                 if sys.stdout:
-                    print(app.web_url() if show_ticket else f"http://127.0.0.1:{info['active_port']}", flush=True)
+                    print(app.web_url(), flush=True)
                 announced = True
             elif info['server']['state'] in ('circuit_open', 'unconfigured'):
                 raise RuntimeError(info['server']['reason'] or '服务端启动失败')
@@ -61,9 +61,35 @@ def serve(args):
         else:
             app.start()
             try:
-                headless(app, args.show_ticket)
+                headless(app)
             finally:
                 app.close()
+    return 0
+
+
+def set_login(args):
+    from getpass import GetPassWarning, getpass
+    from warnings import catch_warnings, simplefilter
+    from .user_auth import set_account
+
+    root = args.root.resolve()
+    if args.mock and root == (ROOT / 'build/guanheng-manager').resolve():
+        raise ValueError('mock 须使用独立的 --root')
+    private = private_root(root, args.mock)
+    with lease(private / 'server.lock') as hold:
+        if hold is None:
+            raise RuntimeError('请先停止 Guanheng Server，再在本机设置登录凭据')
+        with catch_warnings():
+            simplefilter('error', GetPassWarning)
+            try:
+                password = getpass('观衡新密码（至少 15 个字符） ')
+                confirmation = getpass('再次输入观衡新密码 ')
+            except (GetPassWarning, EOFError, KeyboardInterrupt):
+                raise ValueError('需要能隐藏输入的交互式终端') from None
+        if password != confirmation:
+            raise ValueError('两次输入的密码不同')
+        set_account(private / 'operator.json', args.username, password)
+    print('观衡登录凭据已保存')
     return 0
 
 
@@ -76,10 +102,14 @@ def main(argv=None):
     server.add_argument('--web-port', type=int)
     backend = commands.add_parser('server', help='启动 Guanheng Server')
     backend.add_argument('--root', type=Path, required=True)
+    backend.add_argument('--config-version', type=int, help=argparse.SUPPRESS)
     backend.add_argument('--mock', action='store_true')
     server.add_argument('--headless', action='store_true')
     server.add_argument('--minimized', action='store_true')
-    server.add_argument('--show-ticket', action='store_true', help='在本机终端打印一次性票据')
+    login = commands.add_parser('set-login', help='在服务器本机设置或重置观衡登录凭据')
+    login.add_argument('--root', type=Path, default=ROOT / 'build/guanheng-manager')
+    login.add_argument('--username', required=True)
+    login.add_argument('--mock', action='store_true')
     server.add_argument('--mock', action='store_true', help='只运行隔离的模拟服务')
     commands.add_parser('initialize', help='补齐基础服务配置')
     commands.add_parser('check', help='验证本机配置发布与管理器启动条件')
@@ -92,9 +122,11 @@ def main(argv=None):
     try:
         if args.action == 'serve':
             return serve(args)
+        if args.action == 'set-login':
+            return set_login(args)
         if args.action == 'server':
             from .server import run
-            return run(args.root.resolve(), args.mock)
+            return run(args.root.resolve(), args.mock, args.config_version)
         if args.action == 'initialize':
             from .initialize import initialize
             initialize((ROOT / 'build/guanheng-manager').resolve())

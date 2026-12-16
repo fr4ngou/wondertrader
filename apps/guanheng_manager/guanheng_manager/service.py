@@ -48,6 +48,7 @@ class Manager:
         self.web_token = token(private, 'manager-to-web.token')
         self.wake_token = token(private, 'wake.token')
         self.port = None
+        self.internal_port = None
         self.loaded_web_configuration = None
         self.monitor = None
         self.wake = lambda: None
@@ -377,7 +378,10 @@ class Manager:
         web = self.web_status()
         if not web['pid']:
             raise Conflict('观衡 Web 活动清单暂不可达')
-        value = loopback_http(self.port_for('web', web['config_version']), method, route, self.web_token)
+        port = self.internal_port if self.server_version else self.port_for('web', web['config_version'])
+        if port is None:
+            raise Conflict('观衡进程通道尚未就绪')
+        value = loopback_http(port, method, route, self.web_token)
         if (not isinstance(value, dict) or type(value.get('complete')) is not bool
                 or 'active_drain_id' not in value or 'drain_started_at' not in value or any(
                     not isinstance(value.get(key), list)

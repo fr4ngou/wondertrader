@@ -5,6 +5,8 @@
 - [策略资金与持仓分账设计](strategy-allocation-design.md) · 初始资金、策略组合单、成交分配与重启对账（本地仿真首版）
 - [观衡启动器与 Guanheng Server](guanheng-manager-design.md) · 启动器守护、Web 服务管理、单文件配置与进程接管（附[合并评审记录](guanheng-manager-review.md)）
 - [观衡 Web 客户端与服务端设计](guanheng-web-design.md) · 业务工作区、系统管理、策略预检与活动核对（附[前后端评审记录](guanheng-web-review.md)）
+- [观衡电脑端与移动端设计方案（评审稿）](guanheng-mobile-design.md) · 统一登录、全权限、监听配置、手机交互与共用 API
+- [观衡移动端开发与验收](guanheng-mobile-delivery.md) · 功能交付顺序、验收边界和实现进度
 - [观衡操作手册](../apps/guanheng_manager/README.md) · 启动、单项与批量启停、配置及排查
 - [联合交付记录](guanheng-joint-delivery.md) · 本地与无影验证范围
 - [版本演进与修改历史](changelog.md) · 记录各阶段架构重构、模块变更与兼容性说明

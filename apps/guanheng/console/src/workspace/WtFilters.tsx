@@ -1,3 +1,4 @@
+import { consoleFetch } from '../sessionApi'
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 
@@ -9,7 +10,7 @@ const readError = '暂无法核实过滤规则，请在观衡所在机器查看�
 const writeError = '保存结果未知，请重新读取过滤器后核实。'
 
 async function request(group: string, body?: Filters & { revision: string }) {
-  const response = await fetch('/v1/ui/strategy-control/filters?' + new URLSearchParams({ group_id: group }), {
+  const response = await consoleFetch('/v1/ui/strategy-control/filters?' + new URLSearchParams({ group_id: group }), {
     method: body ? 'PUT' : 'GET', cache: 'no-store', signal: AbortSignal.timeout(6000),
     headers: body ? { 'Content-Type': 'application/json' } : undefined, body: body ? JSON.stringify(body) : undefined,
   }).catch(() => { throw new Error(body ? writeError : readError) })

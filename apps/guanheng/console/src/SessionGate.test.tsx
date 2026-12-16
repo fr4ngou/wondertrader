@@ -1,0 +1,49 @@
+import { afterEach, expect, test, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import SessionGate from './SessionGate'
+import { consoleFetch, setSessionProof } from './sessionApi'
+
+afterEach(() => {
+  cleanup()
+  setSessionProof()
+  vi.unstubAllGlobals()
+})
+
+test('先登录再挂载业务，写入携带防伪令牌，401 清掉业务缓存和页面', async () => {
+  const fetch = vi.fn(async (path: string, _init?: RequestInit) => {
+    if (path === '/v1/auth/challenge') return Response.json({ configured: true, csrf: 'pre-login-proof' })
+    if (path === '/v1/auth/login') return Response.json({ username: 'operator', csrf: 'user-proof', expires_in_seconds: 1800 })
+    return Response.json({}, { status: 401 })
+  })
+  vi.stubGlobal('fetch', fetch)
+  const client = new QueryClient()
+  render(<QueryClientProvider client={client}>
+    <SessionGate><p>业务内容</p></SessionGate>
+  </QueryClientProvider>)
+
+  expect(await screen.findByRole('heading', { name: '登录观衡' })).toBeVisible()
+  expect(screen.queryByText('业务内容')).toBeNull()
+  fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'operator' } })
+  fireEvent.change(screen.getByLabelText('密码', { exact: true }), { target: { value: 'test fixture only' } })
+  fireEvent.click(screen.getByRole('button', { name: '登录' }))
+  expect(await screen.findByText('业务内容')).toBeVisible()
+  const submitted = fetch.mock.calls.find(([path]) => path === '/v1/auth/login')?.[1]
+  expect(new Headers(submitted?.headers).get('X-Guanheng-CSRF')).toBe('pre-login-proof')
+  client.setQueryData(['test-business-data'], 'value')
+  await consoleFetch('/admin/api/config', { method: 'PUT' })
+  const write = fetch.mock.calls.find(([path]) => path === '/admin/api/config')?.[1]
+  expect(new Headers(write?.headers).get('X-Guanheng-CSRF')).toBe('user-proof')
+  await waitFor(() => expect(screen.queryByText('业务内容')).toBeNull())
+  expect(client.getQueryData(['test-business-data'])).toBeUndefined()
+  expect(await screen.findByText('会话已失效，请重新登录。')).toBeVisible()
+})
+
+test('旧服务或服务不可达时保留登录拦截', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('<html>', { status: 200 })))
+  render(<QueryClientProvider client={new QueryClient()}>
+    <SessionGate><p>业务内容</p></SessionGate>
+  </QueryClientProvider>)
+  expect(await screen.findByRole('heading', { name: '无法连接观衡' })).toBeVisible()
+  expect(screen.queryByText('业务内容')).toBeNull()
+})

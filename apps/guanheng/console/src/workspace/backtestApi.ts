@@ -1,3 +1,4 @@
+import { consoleFetch } from '../sessionApi'
 import { fetchReadJson as fetchBoundedJson } from '../api'
 import { boundedBacktestTree, V2_REPORT_SCHEMA, validateV2Summary, type V2Summary } from './backtestV2'
 import { HISTORICAL_REPORT_SCHEMA, validateHistoricalSummary } from './backtestHistorical'
@@ -83,7 +84,7 @@ export async function commandBacktest(ownerId: string, requestId: string, cancel
   const timer = setTimeout(() => controller.abort(), 6500)
   let httpStatus: number | undefined
   try {
-    const response = await fetch(archive ? `/v1/ui/backtest/runs/${requestId}/archive` : cancel ? `/v1/ui/backtest/runs/${requestId}/cancel` : '/v1/ui/backtest/runs', {
+    const response = await consoleFetch(archive ? `/v1/ui/backtest/runs/${requestId}/archive` : cancel ? `/v1/ui/backtest/runs/${requestId}/cancel` : '/v1/ui/backtest/runs', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
       body: JSON.stringify({ owner_id: ownerId, request_id: requestId }),
     })

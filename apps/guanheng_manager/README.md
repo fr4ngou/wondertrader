@@ -1,6 +1,15 @@
 # 观衡启动器和 Guanheng Server
 
-在工程目录执行 `scripts\start-guanheng.cmd`。启动器守护一个 Guanheng Server。等状态变为「运行中」，点击「打开观衡 Web」，在左侧「运维 → 系统管理」管理服务、连接和策略登记。只打开普通业务地址不会取得管理权限。管理会话仅在当前标签页有效，过期或 Server 重启后请从启动器重新进入。
+观衡业务和系统管理共用一套登录。首次安装或从票据版升级时，先完成工程部署并关闭 Guanheng Server，在服务器本机从 PowerShell 执行以下命令。自定义部署时，将 `--root` 后的值替换成实际部署目录。
+
+```powershell
+& .\build\guanheng\.venv\Scripts\python.exe -B .\scripts\guanheng_manager.py set-login --root .\build\guanheng-manager --username operator
+& .\scripts\start-guanheng.cmd
+```
+
+将 `operator` 换成观衡用户名。命令会要求输入两次观衡密码，最少 15 个字符。密码和 WtMonSvr、QMT 各自的登录凭据独立。忘记密码时，停止 Guanheng Server 后在本机重新执行 `set-login`。
+
+等启动器显示「运行中」，点击「打开观衡 Web」。也可以打开 `http://127.0.0.1:18120`，使用启动器显示的实际端口。登录后在左侧「运维 → 系统管理」管理服务、连接和策略登记。「登录与安全」提供改密和退出操作。会话过期或 Server 重启后，在原网址重新登录。本阶段用户入口仅绑定本机回环。
 
 系统管理和业务页共用左侧导航、顶部栏和浏览器主题。右侧标签可切换运行总览、上游网关连接、市场观察、行情采集、WT 策略服务、日志与诊断和系统设置。修改这些页面后需重新构建观衡前端。
 
@@ -102,7 +111,8 @@ Windows 新部署的行情根目录默认为 `D:\market-data`，可在「行情�
 
 ```sh
 build/test-accounts-venv/bin/python -B scripts/guanheng_manager.py check
-build/test-accounts-venv/bin/python -B scripts/guanheng_manager.py serve --root /tmp/guanheng-mock --mock --headless --web-port 19120 --show-ticket
+build/test-accounts-venv/bin/python -B scripts/guanheng_manager.py set-login --root /tmp/guanheng-mock --mock --username operator
+build/test-accounts-venv/bin/python -B scripts/guanheng_manager.py serve --root /tmp/guanheng-mock --mock --headless --web-port 19120
 ```
 
 仅在自己的浏览器打开打印的一次性入口。mock 使用独立部署目录和本机端口。Linux 后端可使用 `--headless`，由目标系统服务账户和 systemd 管理生命周期。原生 Linux 采集上线需先验证原生插件 ABI、动态库加载和落盘行为。

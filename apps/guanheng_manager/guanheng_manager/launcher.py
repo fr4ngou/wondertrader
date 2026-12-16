@@ -10,7 +10,7 @@ from .guardian import Guardian, loopback_http
 from .http import log_tail
 from .preflight import Conflict
 from .service import token
-from .state import ROOT
+from .state import ROOT, read
 
 
 class Launcher:
@@ -34,7 +34,7 @@ class Launcher:
         if not Path(python).is_file():
             return 'unconfigured', '请先执行 scripts/setup.cmd'
         command = [python, '-I', '-B', str(ROOT / 'scripts/guanheng_manager.py'), 'server',
-                   '--root', str(self.store.root)]
+                   '--root', str(self.store.root), '--config-version', str(version)]
         if self.mock:
             command.append('--mock')
         return version, command, self.store.root, dict(os.environ, TZ='CST-8' if os.name == 'nt' else 'Asia/Shanghai')
@@ -46,8 +46,15 @@ class Launcher:
         return row[0]
 
     def probe(self, _, version, pid):
-        info = loopback_http(self.running_port(version), 'GET', '/internal/server-ready', timeout=1)
-        if info.get('version') != version or pid not in (info.get('pid'), info.get('launcher')):
+        record = read(self.private / 'server-ready.json')
+        port = record.get('port')
+        user_port = self.running_port(version)
+        if (record.get('version') != version or record.get('user_port') != user_port
+                or pid not in (record.get('pid'), record.get('launcher'))
+                or type(port) is not int or not 1 <= port <= 65535 or port == user_port):
+            return 'unknown', '没有找到本次启动的进程通道'
+        info = loopback_http(port, 'GET', '/internal/server-ready', self.web_token, timeout=1)
+        if any(info.get(name) != record.get(name) for name in ('version', 'pid', 'launcher', 'user_port')):
             return 'unknown', '端口上的进程与本次启动不符'
         return 'ready', ''
 
@@ -101,6 +108,4 @@ class Launcher:
             unit = self.guardian.snapshot()['web']
             if self.closing.is_set() or unit['state'] != 'ready':
                 raise Conflict('服务端尚未就绪')
-            port = self.running_port(unit['config_version'])
-            ticket = loopback_http(port, 'POST', '/internal/launcher/ticket', self.web_token)['ticket']
-            return f'http://127.0.0.1:{port}/admin/#ticket={ticket}&home'
+            return f"http://127.0.0.1:{self.running_port(unit['config_version'])}/"

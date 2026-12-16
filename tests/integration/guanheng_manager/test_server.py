@@ -7,7 +7,6 @@ import socket
 import sys
 from time import monotonic, sleep
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -17,6 +16,10 @@ from guanheng_manager.connections import adapter_imports
 from guanheng_manager.guardian import Guardian
 from guanheng_manager.launcher import Launcher
 from guanheng_manager.state import Store, private_root, write, read
+from guanheng_manager.user_auth import IDLE, UserAuth, key, set_account
+
+OPERATOR = 'integration-test'
+PASSWORD = 'dummy test credential one'
 
 
 def port():
@@ -25,20 +28,59 @@ def port():
         return sock.getsockname()[1]
 
 
-def call(port, path, data=None, session=None, method=None, origin=None, expect=200):
+def call(port, path, data=None, session=None, method=None, origin=None, expect=200,
+         *, extra=None, return_headers=False):
     conn = HTTPConnection('127.0.0.1', port, timeout=32)
     try:
         headers = {'Content-Type': 'application/json', 'Origin': origin or f'http://127.0.0.1:{port}'}
         if session:
-            headers['X-Guanheng-Session'] = session
+            cookie, csrf = session
+            headers.update(Cookie=cookie, **{'X-Guanheng-CSRF': csrf})
+        headers.update(extra or {})
         conn.request(method or ('POST' if data is not None else 'GET'), path,
                      json.dumps(data).encode() if data is not None else None, headers)
         reply = conn.getresponse()
         body = reply.read()
         assert reply.status == expect, (path, reply.status, body[:320])
-        return json.loads(body) if 'application/json' in reply.getheader('Content-Type', '') else body
+        result = json.loads(body) if 'application/json' in reply.getheader('Content-Type', '') else body
+        return (result, reply.headers) if return_headers else result
     finally:
         conn.close()
+
+
+def sign_in(port, password=PASSWORD):
+    challenge, headers = call(port, '/v1/auth/challenge', return_headers=True)
+    pending = headers['Set-Cookie'].split(';', 1)[0], challenge['csrf']
+    assert challenge['configured']
+    result, headers = call(port, '/v1/auth/login', {'username': OPERATOR, 'password': password},
+                           pending, return_headers=True)
+    cookie = next(value for value in headers.get_all('Set-Cookie') if value.startswith('guanheng_user='))
+    assert 'HttpOnly' in cookie and 'SameSite=strict' in cookie
+    return cookie.split(';', 1)[0], result['csrf']
+
+
+def test_auth_challenge_and_idle_expiry(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+    from guanheng_manager import user_auth
+
+    clock = SimpleNamespace(now=10)
+    monkeypatch.setattr(user_auth, 'monotonic', lambda: clock.now)
+    account = tmp_path / 'operator.json'
+    auth = UserAuth(account, 'http://127.0.0.1:19120')
+    cookie, proof = auth.challenge()
+    with pytest.raises(HTTPException) as unconfigured:
+        auth.login(cookie, proof, OPERATOR, PASSWORD, '')
+    assert unconfigured.value.status_code == 503
+    set_account(account, OPERATOR, PASSWORD)
+    assert PASSWORD not in account.read_text()
+    with pytest.raises(HTTPException) as replay:
+        auth.login(cookie, proof, OPERATOR, PASSWORD, '')
+    assert replay.value.status_code == 403
+    token, _ = auth.login(*auth.challenge(), OPERATOR, PASSWORD, '')
+    clock.now += IDLE - 1
+    assert auth.get(key(token)) is not None
+    clock.now += 1
+    assert auth.get(key(token), touch=True) is None
 
 
 def test_gateway_observation_uses_elapsed_time_when_wall_clock_changes(monkeypatch):
@@ -135,7 +177,12 @@ def test_server_restart_and_services(tmp_path):
     store, private = Store(tmp_path), private_root(tmp_path, True)
     v, config = store.current()
     backend = port()
-    store.publish(config | dict(collection_enabled=True, web_port=backend, wt_monitor_port=port()), v)
+    assets = tmp_path / 'frontend'
+    assets.mkdir()
+    (assets / 'index.html').write_text('<title>Guanheng login</title>')
+    store.publish(config | dict(collection_enabled=True, web_port=backend, wt_monitor_port=port(),
+                                static_directory=str(assets)), v)
+    set_account(private / 'operator.json', OPERATOR, PASSWORD)
     app = Launcher(store, private, True)
     assert set(app.guardian.units) == {'web'}
     app.start()
@@ -146,20 +193,28 @@ def test_server_restart_and_services(tmp_path):
                 if monotonic() > limit:
                     pytest.fail(app.log()[-1400:])
                 sleep(.15)
-            link = app.web_url()
-            payload = {'ticket': parse_qs(urlsplit(link).fragment)['ticket'][0]}
-            result = call(backend, '/admin/api/system/ticket', payload)
-            call(backend, '/admin/api/system/ticket', payload, expect=403)
-            return result['session']
+            assert app.web_url() == f'http://127.0.0.1:{backend}/'
+            return sign_in(backend)
         session = connect()
-        html = call(backend, '/admin/').decode()
-        for path in ('/admin/manager.js', '/admin/manager.css'):
-            assert path in html and call(backend, path)
-        assert '系统管理' in html
+        assert b'Guanheng login' in call(backend, '/management')
+        call(backend, '/admin/', session=session, expect=307)
         def admin(path, data=None, **kwargs):
             return call(backend, '/admin/api/' + path, data, session, **kwargs)
-        assert call(backend, '/health')['status'] == 'ok'
-        call(backend, '/admin/api/services/all/start', {}, expect=403)
+        assert call(backend, '/health', session=session)['status'] == 'ok'
+        for path in ('/v1/ui/capabilities', '/v1/ui/market-observation/status',
+                     '/v1/market-observation/status', '/v1/ui/native-wt/channel-stream',
+                     '/admin/api/status', '/admin/api/diagnostics'):
+            call(backend, path, expect=401, extra={'X-Guanheng-Session': 'obsolete-ticket'})
+        call(backend, '/admin/api/system/ticket', {}, session, expect=404)
+        call(backend, '/internal/server-ready', session=session, expect=404)
+        internal = read(private / 'server-ready.json')['port']
+        assert internal != backend
+        call(internal, '/internal/server-ready', session=session, expect=403)
+        call(internal, '/management', session=session, expect=404)
+        call(internal, '/v1/ui/capabilities', session=session, expect=404)
+        call(backend, '/v1/ui/capabilities', session=session, extra={'Host': 'other.invalid'}, expect=400)
+        call(backend, '/admin/api/services/all/start', {}, session, extra={'X-Guanheng-CSRF': ''}, expect=403)
+        call(backend, '/admin/api/services/all/start', {}, expect=401)
         admin('services/all/start', {}, origin='http://other.invalid', expect=403)
         admin('services/web/stop', {}, expect=400)
         admin('services/all/start', {})
@@ -172,7 +227,7 @@ def test_server_restart_and_services(tmp_path):
                 sleep(.2)
             pytest.fail(str(rows))
         pids = ready()
-        overview = call(backend, '/v1/ui/operations/status')
+        overview = call(backend, '/v1/ui/operations/status', session=session)
         assert overview['read_only'] is True
         assert overview['deployment']['services'] == {
             name: {'state': 'ready'} for name in ('web', 'collection', 'wt_monitor', 'observation')}
@@ -184,7 +239,7 @@ def test_server_restart_and_services(tmp_path):
         app.stop_server()
         app.start_server()
         new_session = connect()
-        admin('status', expect=403)
+        admin('status', expect=401)
         session = new_session
         assert ready() == pids
         if os.name != 'nt':
@@ -213,6 +268,20 @@ def test_server_restart_and_services(tmp_path):
         assert all(r['state'] == 'stopped' for r in admin('status')['services'].values())
         assert admin('status')['exit']['state'] == 'resumed'
         assert app.status()['server']['state'] == 'ready'
+        second_browser = sign_in(backend)
+        call(backend, '/v1/auth/logout', {}, session)
+        admin('status', expect=401)
+        assert call(backend, '/admin/api/status', session=second_browser)['mock']
+        call(backend, '/v1/auth/password', {'current_password': 'wrong', 'new_password': PASSWORD + '2'},
+             second_browser, expect=403)
+        call(backend, '/v1/auth/password', {'current_password': PASSWORD, 'new_password': PASSWORD + '2'},
+             second_browser)
+        call(backend, '/v1/auth/session', session=second_browser, expect=401)
+        latest = sign_in(backend, PASSWORD + '2')
+        concurrent = sign_in(backend, PASSWORD + '2')
+        call(backend, '/v1/auth/logout-all', {}, latest)
+        call(backend, '/v1/auth/session', session=latest, expect=401)
+        call(backend, '/v1/auth/session', session=concurrent, expect=401)
     finally:
         app.tray_exit()
         app.close()

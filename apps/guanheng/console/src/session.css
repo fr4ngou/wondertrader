@@ -1,0 +1,24 @@
+.gh-login {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.gh-login-card, .gh-session-settings {
+  display: grid;
+  gap: 16px;
+  width: min(100%, 420px);
+  padding: 24px;
+  border: 1px solid #80808055;
+  border-radius: 12px;
+}
+
+.gh-login-card h1, .gh-login-card p { margin: 0; }
+.gh-login-origin { overflow-wrap: anywhere; opacity: .8; }
+.gh-login-card label, .gh-session-settings label, .gh-session-settings form { display: grid; gap: 8px; }
+.gh-login-card .gh-password-toggle { display: flex; align-items: center; }
+.gh-login-card input:not([type="checkbox"]), .gh-session-settings input { min-height: 44px; width: 100%; padding: 6px 10px; }
+.gh-login-card button, .gh-session-bar button { min-height: 44px; padding: 6px 12px; }
+.gh-session-bar { display: flex; justify-content: flex-end; padding-inline: 12px; position: relative; z-index: 20; }
+.gh-session-settings { position: absolute; inset: 100% 12px auto auto; width: min(420px, calc(100vw - 24px)); background: Canvas; color: CanvasText; }

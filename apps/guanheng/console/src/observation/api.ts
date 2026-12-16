@@ -1,3 +1,4 @@
+import { consoleFetch } from '../sessionApi'
 import type { Catalog, DataRepair, Definition, History, Series } from './types'
 import { observationBase } from './deploymentBase'
 
@@ -48,7 +49,7 @@ async function request<T>(path: string, params: Record<string, string | number |
     release = await acquire(controller.signal)
     if (Date.now() >= deadline) cancel()
     if (controller.signal.aborted) throw new Error('观察读取已取消。')
-    const response = await fetch(apiURL(path, params), { signal: controller.signal, credentials: 'same-origin', cache: 'no-store' })
+    const response = await consoleFetch(apiURL(path, params), { signal: controller.signal, credentials: 'same-origin', cache: 'no-store' })
     if (!response.ok) {
       const failure=await response.json().catch(()=>null)
       if(failure?.code==='observation_runtime_unavailable')throw new Error('市场观察读取组件加载失败，请检查本次安装；账户、策略和报告可继续读取。')
@@ -101,7 +102,7 @@ export function downloadObservation(params: Record<string, string | number | und
 }
 export const getCatalog = (signal?: AbortSignal, snapshot?: string) => read<Catalog>('catalog', {snapshot_id:snapshot}, signal)
 export async function requestDataRepair(): Promise<DataRepair> {
-  const response = await fetch(apiURL('data-repair'), { method: 'POST', credentials: 'same-origin',
+  const response = await consoleFetch(apiURL('data-repair'), { method: 'POST', credentials: 'same-origin',
     signal: AbortSignal.timeout(requestMilliseconds), cache: 'no-store' })
   if (!response.ok) throw new Error('暂未确认补齐请求，请查看当前进度后重试。')
   return response.json()

@@ -119,6 +119,11 @@ class StrategyControl:
         return bool(self.monitor and self.monitor.control_enabled() and self.monitor.bound_group() == group)
 
     def session(self, request, response=None):
+        managed_session = getattr(request.state, 'user_session_id', None)
+        if managed_session is not None:
+            if not request.state.user_session_valid():
+                raise problem(401, 'session_required', '观衡会话已失效，请重新登录')
+            return managed_session
         value = request.cookies.get(SESSION)
         with self.memory_lock:
             expired = [key for key, expiry in self.sessions.items() if expiry < monotonic()]

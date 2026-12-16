@@ -89,7 +89,8 @@ async def _capture_live_observations(application):
 
 
 def create_app(settings=None, market_client_factory=None, static_directory=None, watchlist_owner_factory=None, *,
-               management=None, strategy_preflight=None, strategy_config_version=None, deployment_status=None):
+               management=None, strategy_preflight=None, strategy_config_version=None, deployment_status=None,
+               authentication=None, access_middleware=None):
     """构造只读消费者；生命周期只拥有Web读池、个人自选和独立观察读取。"""
     configured = settings if settings is not None else ConsoleSettings.load()
     securities = SecurityCatalog(configured.security_catalog_file)
@@ -206,15 +207,28 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
                 else:
                     raise BaseExceptionGroup("观衡自有读取资源关闭异常",errors)
 
-    application = FastAPI(title="观衡量化交易系统", lifespan=lifespan)
-    application.add_middleware(LoopbackHostMiddleware)
+    production = {'openapi_url': None} if access_middleware is not None else {}
+    application = FastAPI(title="观衡量化交易系统", lifespan=lifespan, **production)
+    if access_middleware is None:
+        application.add_middleware(LoopbackHostMiddleware)
+
+        @application.get('/v1/auth/session', include_in_schema=False)
+        def local_development():
+            return JSONResponse({'mode': 'local-development'}, headers={'Cache-Control': 'no-store'})
+    else:
+        middleware, options = access_middleware
+        application.add_middleware(middleware, **options)
+        application.include_router(authentication)
     application.add_exception_handler(WatchlistError,watchlist_error)
     if management is not None:
         application.include_router(management)
     application.include_router(watchlist_router())
     application.include_router(workspace_routes.router(configured))
+    preflight = strategy_preflight
+    if preflight is None and os.environ.get("GUANHENG_MANAGER_URL"):
+        preflight = manager_bridge.preflight
     application.include_router(run_control_router(configured, native_monitor,
-        preflight=strategy_preflight or (manager_bridge.preflight if os.environ.get("GUANHENG_MANAGER_URL") else None),
+        preflight=preflight,
         internal_authorize=manager_bridge.authorize_internal, runs_root=configured.runs_root,
         config_version=strategy_config_version))
     application.include_router(backtest_router(configured.backtest_archive_root))
@@ -336,7 +350,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
             account=dict(ability(account, "尚未接入账户"), direct=application.state.qmt_account is not None),
             watchlist=ability(application.state.watchlist_owner and application.state.watchlist_owner.capability().get('editable'), "自选不可编辑"),
             backtest=ability(configured.backtest_archive_root and configured.strategy_root, "尚未配置回测"),
-            strategy=ability(native_monitor and native_monitor.control_enabled() and os.environ.get('GUANHENG_MANAGER_URL'),
+            strategy=ability(native_monitor and native_monitor.control_enabled() and preflight is not None,
                              "需要观衡管理器与已授权的 WT 监控服务"))
         access['strategy']['managed'] = native_monitor is not None
         return {"read_only":True,"permissions":access,"features":{
@@ -522,6 +536,8 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
 
         @application.get("/{path:path}", include_in_schema=False)
         async def frontend(path: str):
+            if access_middleware is not None and path.split('/', 1)[0] in {'admin', 'internal', 'v1'}:
+                raise HTTPException(404)
             return FileResponse(directory / "index.html")
     else:
         @application.get("/", include_in_schema=False)

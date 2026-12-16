@@ -1,3 +1,4 @@
+import { consoleFetch } from '../sessionApi'
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
@@ -101,7 +102,7 @@ class ActionRequestError extends Error {
 
 export async function request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   const timeout = AbortSignal.timeout(method === 'GET' ? 8000 : 15_000)
-  const response = await fetch('/v1/ui/' + path, {
+  const response = await consoleFetch('/v1/ui/' + path, {
     method, cache: 'no-store', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     headers: body ? { 'Content-Type': 'application/json' } : undefined,
     body: body ? JSON.stringify(body) : undefined,

@@ -117,6 +117,20 @@ def test_channel_tail_and_sse_reset_on_registration_change(tmp_path, monkeypatch
     assert 'L5' in frames[0] and frames[1].startswith(':') and 'L6' in frames[2]
     assert frames[-1].startswith('event: reset') and 'L7' not in frames[-1]
 
+    async def revoke_during_read():
+        valid = True
+
+        async def query():
+            nonlocal valid
+            valid = False
+            return dict(group_id='alpha', member='mock', revision='a', local_channel=True,
+                        state='ready', rows=data[:1])
+
+        return [frame async for frame in events(Request(), query, 'alpha', 'mock', 'a',
+                                                session_valid=lambda: valid)]
+
+    assert asyncio.run(revoke_during_read()) == []
+
 
 def test_native_filters_safe_update_and_conflicts(tmp_path):
     from hashlib import sha256

@@ -65,11 +65,15 @@ def runner_lines(content):
     return lines
 
 
-async def events(request, query, group, channel, revision):
+async def events(request, query, group, channel, revision, *, session_valid=None):
     last = None
     while not await request.is_disconnected():
+        if session_valid is not None and not session_valid():
+            return
         try:
             snapshot = await query()
+            if session_valid is not None and not session_valid():
+                return
             if (not snapshot or snapshot.get('revision') != revision or snapshot.get('group_id') != group
                     or snapshot.get('member') != channel or snapshot.get('state') != 'ready'
                     or not snapshot.get('local_channel')):
@@ -116,6 +120,7 @@ def install_feed(app, panels, read):
                     reads.popitem(last=False)
             return await asyncio.shield(reads[key][1])
 
-        return StreamingResponse(events(request, query, group_id, member, revision),
+        return StreamingResponse(events(request, query, group_id, member, revision,
+                                        session_valid=getattr(request.state, 'user_session_valid', None)),
                                  media_type='text/event-stream',
                                  headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})

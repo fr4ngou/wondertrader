@@ -1,3 +1,4 @@
+import { consoleFetch } from '../sessionApi'
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { ArchiveEntry } from './backtestApi'
@@ -12,7 +13,7 @@ type Inventory = { items: RecordRow[]; skipped: number }
 
 const endpoint = '/v1/ui/backtest-shelf'
 async function inventory(signal: AbortSignal): Promise<Inventory> {
-  const response = await fetch(endpoint, { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]), cache: 'no-store' })
+  const response = await consoleFetch(endpoint, { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]), cache: 'no-store' })
   const data = await response.json()
   if (!response.ok || !Array.isArray(data?.items)) throw new Error('归档目录读取失败')
   return data
@@ -39,7 +40,7 @@ export default function BacktestShelf({ entries }: { entries: ArchiveEntry[] }) 
     setMessage('')
     const { key, run_id, receipt_sha256, revision, archived } = item
     try {
-      const response = await fetch(endpoint + '/' + encodeURIComponent(key), {
+      const response = await consoleFetch(endpoint + '/' + encodeURIComponent(key), {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(15000),
         body: JSON.stringify({ run_id, receipt_sha256, revision, action: archived ? 'restore' : 'archive' }),
       })

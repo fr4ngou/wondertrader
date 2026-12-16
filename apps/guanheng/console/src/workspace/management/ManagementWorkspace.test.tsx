@@ -5,8 +5,8 @@ import { MemoryRouter } from 'react-router-dom'
 import IndependentApp from '../IndependentApp'
 import { ObserverThemeProvider } from '../ObserverTheme'
 import { observerThemeKey } from '../observerAppearance'
+import { setSessionProof } from '../../sessionApi'
 
-const sessionKey = 'guanheng.manager.session'
 const unit = { state: 'stopped', desired: false }
 const status = {
   services: { collection: unit, observation: unit, wt_monitor: unit },
@@ -22,10 +22,10 @@ const config = {
   },
 }
 function mount(path: string, authorized = true, interrupted = false, range = {}) {
-  if (authorized) sessionStorage.setItem(sessionKey, 'mock-admin')
+  if (authorized) setSessionProof('mock-csrf')
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/v1/ui/capabilities') return Response.json({ read_only: true, features: { minute_chart: { available: false } } })
-    if (path === '/admin/api/status') return Response.json(status)
+    if (path === '/admin/api/status') return authorized ? Response.json(status) : Response.json({}, { status: 401 })
     if (path === '/admin/api/config') return Response.json(config)
     if (path === '/v1/ui/archive/status') return Response.json({
       enabled: true, status: 'unknown', trading_day: '2026-12-14', missing_count: null, in_progress: !interrupted,
@@ -52,7 +52,7 @@ function mount(path: string, authorized = true, interrupted = false, range = {})
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
-  sessionStorage.removeItem(sessionKey)
+  setSessionProof()
   localStorage.removeItem(observerThemeKey)
   delete document.documentElement.dataset.observerTheme
 })
@@ -78,7 +78,7 @@ test('连接端口与主机同时覆盖，本机接入允许两项同时留空',
     expect.objectContaining({ body: JSON.stringify({ directory: '', ca_sha256: '' }) })))
 })
 
-test('点击系统管理只切换右侧工作区，保留搜索、主题和原导航，管理会话只随管理请求传递', async () => {
+test('点击系统管理保留搜索、主题和导航，写入使用统一会话的防伪令牌', async () => {
   const fetch = mount('/account')
   const main = screen.getByRole('navigation', { name: '主要工作区' })
   const search = screen.getByRole('combobox', { name: '全局证券搜索' })
@@ -105,8 +105,10 @@ test('点击系统管理只切换右侧工作区，保留搜索、主题和原�
   await waitFor(() => expect(fetch.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(true))
   const payload = fetch.mock.calls.find(([, init]) => init?.method === 'PUT')![1]!.body
   expect(JSON.parse(String(payload))).toEqual({ version: 5, config: { ...config.config, observation: { ...config.config.observation, max_workers: 6 } } })
-  for (const [url, init] of fetch.mock.calls) {
-    expect(new Headers(init?.headers).get('X-Guanheng-Session')).toBe(url.startsWith('/admin/api/') ? 'mock-admin' : null)
+  for (const [, init] of fetch.mock.calls) {
+    const headers = new Headers(init?.headers)
+    expect(headers.get('X-Guanheng-CSRF')).toBe(init?.method === 'PUT' ? 'mock-csrf' : null)
+    expect(headers.has('X-Guanheng-Session')).toBe(false)
   }
   fireEvent.click(within(main).getByRole('link', { name: '账户' }))
   await waitFor(() => expect(screen.queryByRole('navigation', { name: '管理分组' })).toBeNull())
@@ -154,10 +156,10 @@ test('归档中断时保留上次进度，回执不显示正在归档', async ()
   expect(screen.queryByText('正在归档')).toBeNull()
 })
 
-test('普通访问只显示权限提示，仍可从左侧切换到其他业务页', async () => {
+test('管理请求遇到会话失效时撤下管理操作', async () => {
   const fetch = mount('/management', false)
   expect(await screen.findByText('需要管理权限')).toBeVisible()
-  expect(fetch.mock.calls.some(([url]) => url.startsWith('/admin/'))).toBe(false)
+  expect(fetch.mock.calls.some(([url]) => url === '/admin/api/config')).toBe(false)
   expect(screen.queryByText('启动基础服务')).toBeNull()
   fireEvent.click(screen.getByRole('link', { name: '账户' }))
   expect(await screen.findByRole('heading', { level: 1, name: '账户' })).toBeVisible()
@@ -166,7 +168,7 @@ test('普通访问只显示权限提示，仍可从左侧切换到其他业务�
 test('会话过期后撤下管理操作，不保留上次的服务状态', async () => {
   const fetch = mount('/management')
   expect(await screen.findByRole('table', { name: '基础服务' })).toBeVisible()
-  fetch.mockResolvedValueOnce(Response.json({ detail: '会话已过期' }, { status: 403 }))
+  fetch.mockResolvedValueOnce(Response.json({ detail: '会话已过期' }, { status: 401 }))
   fireEvent.click(screen.getByRole('button', { name: '刷新' }))
   expect(await screen.findByText('需要管理权限')).toBeVisible()
   expect(screen.queryByRole('table', { name: '基础服务' })).toBeNull()
@@ -210,7 +212,7 @@ test('区间补数按全部失败原因计数，明细仅展示样本', async ()
 test('未选周期时先校验不弹确认框，停止任务后立即刷新为已提交停止状态', async () => {
   const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
   let current: Record<string, unknown> = {}
-  sessionStorage.setItem(sessionKey, 'mock-admin')
+  setSessionProof('mock-csrf')
   vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/v1/ui/capabilities') return Response.json({ read_only: true, features: { minute_chart: { available: false } } })
     if (path === '/admin/api/status') return Response.json(status)
