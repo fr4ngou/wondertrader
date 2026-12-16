@@ -3,7 +3,7 @@
 import math
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 
 class AccountModel(BaseModel):
@@ -145,6 +145,7 @@ class AccountGroupV3(AccountGroup):
 
 
 class AccountOverviewV3(AccountOverview):
+    _history_scope: tuple[str, ...] | None = PrivateAttr(default=None)
     schema_version: Literal['3.0'] = '3.0'
     # 仅直查提供，从 HTTP 入队至各项剩余有效期的共同计时点。
     server_elapsed_ms: int | None = Field(default=None, ge=0, strict=True, exclude_if=lambda value: value is None)

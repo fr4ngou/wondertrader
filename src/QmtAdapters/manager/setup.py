@@ -413,6 +413,9 @@ class Instances:
                 if 'paper_broker' not in profile and trade_db_path.is_file():
                     with __import__('contextlib').closing(sqlite3.connect(trade_db_path)) as tdb:
                         if trade_mode.enabled(tdb, cfg.get('source_id', '')):
+                            if (tdb.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='commands'").fetchone()
+                                    and tdb.execute('SELECT 1 FROM commands WHERE phase IN (2, 5) AND reconciled=0 LIMIT 1').fetchone()):
+                                raise RuntimeError('旧库仍有未核清的交易命令，请先在旧版核对后再升级')
                             initial_mode = 'qmt_counter'
                 paper_seed = profile.get('paper_broker') if 'paper_broker' in profile else None
                 trade_route.write_route(pair_path, initial_mode, paper_broker=paper_seed)

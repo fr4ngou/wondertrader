@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from configparser import Error as IniError
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime, time as Time
 from hashlib import sha256
 import os
@@ -354,6 +354,8 @@ def collection_status(cfg):
     if not path.is_file():
         return 'waiting', '等待 Writer 启动'
     status = read(path)
+    if not isinstance(status, dict):
+        return 'unknown', 'Writer 进程待核实'
     state = status.get('state')
     if state == 'closed':
         return 'ready', '采集调度已就绪，等待交易时段'
@@ -498,9 +500,15 @@ def run(cfg):
                     if current_idle != last_idle:
                         write(status, current_idle)
                         last_idle = current_idle
-                elif flagged_day != day and collection_status(cfg)[0] == 'degraded':
-                    _gap(capture_dir, day)
-                    flagged_day = day
+                elif flagged_day != day:
+                    try:
+                        state, _ = collection_status(cfg)
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                        print(f'Writer 状态待重读 ({type(error).__name__})', flush=True)
+                    else:
+                        if state == 'degraded':
+                            _gap(capture_dir, day)
+                            flagged_day = day
                 if (work / 'archive-range-stop.json').is_file():
                     from .archive_range import check_cancel
                     try:
@@ -511,16 +519,19 @@ def run(cfg):
                     next_archive = monotonic() + 30
                     try:
                         _archive_cycle(cfg, native, stop, writer_idle=writer is None)
-                    except (OSError, ValueError, RuntimeError, IniError, KeyError, TypeError, grpc.RpcError) as error:
+                    except (OSError, ValueError, RuntimeError, IniError, KeyError, TypeError, AttributeError, grpc.RpcError) as error:
                         print(f'归档待重试 ({type(error).__name__})', flush=True)
                 stopped.wait(1)
         finally:
             stopped.set()
             if writer is not None:
-                stop_file.touch()
+                with suppress(OSError):
+                    stop_file.touch()
                 writer.stop()
-            write(status, {'state': 'stopped'})
-            stop_file.unlink(missing_ok=True)
+            with suppress(OSError):
+                write(status, {'state': 'stopped'})
+            with suppress(OSError):
+                stop_file.unlink(missing_ok=True)
 
 
 def _gap(capture, day):

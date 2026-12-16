@@ -22,7 +22,7 @@ std::string readPem(const std::string& path)
 }
 }
 
-std::shared_ptr<grpc::Channel> openChannel(const ConnectionConfig& config)
+std::shared_ptr<grpc::Channel> openChannel(const ConnectionConfig& config, bool waitConnected)
 {
     if (config.endpoint.empty() || config.timeout.count() <= 0)
         throw std::invalid_argument("QMT Proxy requires endpoint and positive timeout_ms");
@@ -31,7 +31,7 @@ std::shared_ptr<grpc::Channel> openChannel(const ConnectionConfig& config)
     tls.pem_cert_chain = readPem(config.cert_file);
     tls.pem_private_key = readPem(config.key_file);
     auto channel = grpc::CreateChannel(config.endpoint, grpc::SslCredentials(tls));
-    if (!channel->WaitForConnected(std::chrono::system_clock::now() + config.timeout))
+    if (waitConnected && !channel->WaitForConnected(std::chrono::system_clock::now() + config.timeout))
         throw std::runtime_error("QMT Proxy mTLS connection timed out");
     return channel;
 }

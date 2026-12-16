@@ -82,7 +82,7 @@ Trader 首次登录时先读取资金、持仓、委托和成交。四项数据�
 
 ## 观衡如何启动和接管服务
 
-启动器守护 Guanheng Server，后者在同一个 FastAPI 应用中提供业务页面、管理接口和服务守护。进入「系统管理」需要从启动器打开 Web 取得本机会话。日常配置见 [`guanheng.json` 字段说明](../apps/guanheng_manager/README.md)。
+启动器守护 Guanheng Server，后者在同一个 FastAPI 应用中提供业务页面、管理接口和服务守护。在服务器本机通过启动器或回环地址打开 Web，使用观衡用户名和密码登录后即可进入「系统管理」。日常配置见 [`guanheng.json` 字段说明](../apps/guanheng_manager/README.md)。
 
 | 操作 | 影响范围 |
 | --- | --- |

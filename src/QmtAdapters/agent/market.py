@@ -7,6 +7,8 @@ import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
 
+_PRODUCT_CODES = {'STOCK': re.compile(r'6[08][0-9]{4}\.SH|[03]0[0-9]{4}\.SZ'),
+                  'ETF': re.compile(r'5[123568][0-9]{4}\.SH|15[0-9]{4}\.SZ')}
 _SH = timezone(timedelta(hours=8))
 _BAR = ('time', 'open', 'high', 'low', 'close', 'volume', 'amount')
 _BAR_REPLY_COLUMNS = ('time_ms',) + _BAR[1:]
@@ -245,16 +247,17 @@ class Source:
             require(isinstance(rows, (list, tuple)) and rows, 'FAILED_PRECONDITION')
             for code in rows:
                 require(isinstance(code, str), 'DATA_LOSS')
-                if code.endswith('.BJ'):
+                if not _PRODUCT_CODES[product].fullmatch(code):
                     continue
-                require(members.setdefault(symbol(code), product) == product, 'DATA_LOSS')
+                members[code] = product
         require(len(members) <= 20000, 'RESOURCE_EXHAUSTED')
         return members
 
     def _listed(self, code, product):
         row = self.instrument({'stock_code': code})
         # 内置接口的非缺省 ProductType 用于期权、期货等合约，不能按外盘枚举推断沪深品种。
-        require('source_product_type' not in row, 'DATA_LOSS')
+        if 'source_product_type' in row:
+            return None
         row['product_type'] = product
         suspension = getattr(self.context, 'is_suspended_stock', None)
         if callable(suspension) and 'is_suspended' not in row:
@@ -275,22 +278,27 @@ class Source:
         if not offset:
             self.catalog_day = None
             self.catalog_scan = None
-            self.catalog_scan = (today, sorted(self._members().items()), 0)
+            self.catalog_scan = (today, sorted(self._members().items()), 0, set())
         require(self.catalog_scan is not None, 'OUT_OF_RANGE')
-        day, members, expected = self.catalog_scan
+        day, members, expected, accepted = self.catalog_scan
         require(day == today and offset == expected, 'OUT_OF_RANGE')
-        rows = [self._listed(code, product) for code, product in members[offset:offset + 256]]
-        end = offset + len(rows)
+        end = min(offset + 256, len(members))
+        rows = []
+        for code, product in members[offset:end]:
+            row = self._listed(code, product)
+            if row is not None:
+                accepted.add(code)
+                rows.append(row)
         if end == len(members):
             self.catalog_day = day
-            self.catalog_codes = frozenset(code for code, _ in members)
+            self.catalog_codes = frozenset(accepted)
             with self.lock:
                 if self.collection_markets:
                     self._update_filter(self.explicit_symbols, self.collection_markets, self.catalog_codes)
             self.catalog_scan = None
         else:
-            self.catalog_scan = (day, members, end)
-        return {'instruments': rows, 'total': len(members)}
+            self.catalog_scan = (day, members, end, accepted)
+        return {'instruments': rows, 'total': len(members), 'next_offset': end}
 
     def _authorize_collection(self, wanted):
         if 'symbols' in self.collection:
@@ -302,7 +310,7 @@ class Source:
         members = self._members()
         require(wanted <= members.keys(), 'PERMISSION_DENIED')
         for code in wanted:
-            self._listed(code, members[code])
+            require(self._listed(code, members[code]) is not None, 'PERMISSION_DENIED')
 
     def market_data(self, codes, period, adjustment, fields, start, end, *, fill_data=False):
         require(end > start >= 0)
@@ -441,9 +449,10 @@ class Source:
                 require(len(prices) == len(sizes), 'DATA_LOSS')
                 levels = []
                 for price, quantity in zip(prices, sizes):
-                    if price or quantity:
-                        require(num(price) > 0, 'DATA_LOSS')
-                        levels.append({'price': float(price), 'quantity': qty(quantity, scale)})
+                    price = float(price)
+                    if price <= 0:
+                        break
+                    levels.append({'price': num(price), 'quantity': qty(quantity, scale)})
                 item[side] = {'levels': levels}
         return item
 
@@ -464,18 +473,18 @@ class Source:
         with self.lock:
             if self.quote_tokens.get(code) is not token:
                 return
-            try:
-                rows = data.get(code, ())
-                self._queue_quotes(code, rows)
-            except Exception:
-                self.lost = True
+            self._queue_quotes(code, data.get(code, ()))
 
     def _queue_quotes(self, code, rows):
         for row in rows if isinstance(rows, (list, tuple)) else [rows]:
+            try:
+                tick = self.tick(code, row, self.cfg['tick_volume_scale'])
+            except (SourceFault, KeyError, TypeError, ValueError, OverflowError, OSError):
+                continue
             if len(self.events) >= self.cfg['max_quote_events']:
                 self.events.clear()
                 self.lost = True
-            self.events.append(self.tick(code, row, self.cfg['tick_volume_scale']))
+            self.events.append(tick)
 
     def _update_filter(self, explicit, markets, members):
         # 调用方持锁。按市场的订阅随终端目录刷新，自选仍限于明确请求的代码。
@@ -491,7 +500,7 @@ class Source:
         if markets:
             require('symbols' not in self.collection and markets <= set(self.collection['markets']),
                     'PERMISSION_DENIED')
-            members = self._members()
+            members = self.catalog_codes if self.catalog_day == day_number(datetime.now(_SH)) else self._members()
         active = bool(wanted or markets)
         if wanted:
             if 'symbols' in self.collection:
@@ -515,12 +524,9 @@ class Source:
                 with self.lock:
                     if self.collection_token is not token:
                         return
-                    try:
-                        for code, rows in data.items():
-                            if code in self.collection_symbols:
-                                self._queue_quotes(code, rows)
-                    except Exception:
-                        self.lost = True
+                    for code, rows in data.items():
+                        if code in self.collection_symbols:
+                            self._queue_quotes(code, rows)
 
             try:
                 handle = self.context.subscribe_whole_quote(['SH', 'SZ'], collect)

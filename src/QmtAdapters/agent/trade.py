@@ -137,27 +137,29 @@ class TradingSource(Source):
         self.bind(args)
         values = self.rows(kind)
         date_key = {'order': 'm_strInsertDate', 'deal': 'm_strTradeDate'}.get(kind)
-        days = {trade_day(row, date_key) for row in values}
-        days.discard(None)
-        if not days and kind != 'account':
-            days.add(trade_day(self.rows('account')[0]))
-        require(len(days) == 1 and None not in days, 'FAILED_PRECONDITION')
+        account_day = trade_day(values[0] if kind == 'account' else self.rows('account')[0])
+        paired = [(row, trade_day(row, date_key)) for row in values]
+        require(account_day is not None and all(day is None or day <= account_day for _, day in paired),
+                'FAILED_PRECONDITION')
         converters = {'account': lambda row: account_amounts(row, self.account_currency), 'position': position_row,
                       'order': lambda row: trade_row('order', snapshot_order(row)),
                       'deal': lambda row: trade_row('fill', snapshot_deal(row))}
-        answer = dict(rows=[converters[kind](row) for row in values], trading_day=days.pop(),
+        answer = dict(rows=[converters[kind](row) for row, day in paired if day in (None, account_day)],
+                      trading_day=account_day,
                       observed_at_ms=int(time.time()*1000))
         if kind == 'order' and args.get('pending'):
             raw = [snapshot_order(row) for row in values]
             checked = []
             for item in args['pending']:
                 cmd = dict(item['insert'], account_id=self.binding['account_id'], account_type='stock')
+                if not item.get('broker') and item['id'] != cmd['command_id']:
+                    continue
                 if terminal_insert_observed(cmd, raw):
                     matched = next(row for row in raw if row.get('m_strRemark') == cmd['sdk_user_order_id'])
                     if item.get('broker') in (None, matched['m_strOrderSysID']):
                         checked.append(item['id'])
-                if self.kernel and item['id'] == cmd['command_id']:
-                    self.kernel.observe_order_query([cmd], raw)
+                        if self.kernel:
+                            self.kernel.observe_order_query([cmd], raw, cancel_id=item['id'] if item.get('broker') else None)
             answer['reconciled'] = checked
         return answer
 

@@ -46,7 +46,8 @@ def run(argv):
     for signum in (signal.SIGINT, signal.SIGTERM, *([signal.SIGBREAK] if os.name == 'nt' else [])):
         signal.signal(signum, stop)
     if name not in {'web', 'wt_monitor'}:
-        stopped.wait()
+        while not stopped.wait(0.2):
+            pass
         return 0
 
     class MockHandler(BaseHTTPRequestHandler):

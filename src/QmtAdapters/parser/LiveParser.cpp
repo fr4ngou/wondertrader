@@ -37,7 +37,7 @@ public:
             capture_status_ = std::filesystem::u8path(settings->getString("capture_status_dir"));
             full_market_ = settings->getBoolean("full_market");
             requireSource(!full_market_ || !capture_status_.empty(), "market scope requires a capture directory");
-            channel_ = openChannel(config_);
+            channel_ = openChannel(config_, false);
             quotes_ = wire::MarketDataService::NewStub(channel_);
             return true;
         }
@@ -238,8 +238,12 @@ private:
                     auto& previous = counters_[quote.instrument().stock_code()];
                     if (baseline && previous.day == tick.trading_date)
                     {
-                        requireSource(tick.total_volume >= previous.volume && tick.total_turnover >= previous.amount,
-                                      "QMT intraday quote counters regressed");
+                        if (tick.total_volume < previous.volume || tick.total_turnover < previous.amount)
+                        {
+                            spi_->handleParserLog(wtp::LL_WARN, "QMT intraday quote counters regressed");
+                            if (!capture_status_.empty()) markCaptureGap(tick.trading_date);
+                            continue;
+                        }
                         tick.volume = tick.total_volume - previous.volume;
                         tick.turn_over = tick.total_turnover - previous.amount;
                     }
@@ -253,8 +257,7 @@ private:
                 }
                 catch (const std::invalid_argument& ex)
                 {
-                    if (capture_status_.empty()) throw;
-                    markCaptureGap(quote.trading_day());
+                    if (!capture_status_.empty()) markCaptureGap(quote.trading_day());
                     log(ex.what());
                     continue;
                 }
@@ -340,8 +343,7 @@ private:
                 }
                 if (status.error_code() == grpc::StatusCode::PERMISSION_DENIED ||
                     status.error_code() == grpc::StatusCode::UNAUTHENTICATED ||
-                    status.error_code() == grpc::StatusCode::INVALID_ARGUMENT ||
-                    status.error_code() == grpc::StatusCode::FAILED_PRECONDITION)
+                    status.error_code() == grpc::StatusCode::INVALID_ARGUMENT)
                     throw std::runtime_error(status.error_message());
                 if (status.error_code() == grpc::StatusCode::OUT_OF_RANGE)
                 {
@@ -351,8 +353,10 @@ private:
                     counters_.clear();
                     log("QMT quote cursor expired; resetting the quote baseline");
                 }
-                else if (status.error_code() == grpc::StatusCode::NOT_FOUND)
+                else if (status.error_code() == grpc::StatusCode::NOT_FOUND ||
+                         status.error_code() == grpc::StatusCode::FAILED_PRECONDITION)
                 {
+                    log(status.error_message().c_str());
                     captureGap();
                     key.clear_subscription_id();
                     key.set_revision(0);

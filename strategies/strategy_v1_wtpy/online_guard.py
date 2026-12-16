@@ -15,13 +15,13 @@ def actual(snapshot):
     return positions
 
 
-def check_recovery(folder, state, snapshot):
+def check_recovery(folder, state, snapshot, *, check_pending=True):
     positions = actual(snapshot)
     expected = state.get('targets', {})
     if positions != expected:
         raise ValueError('券商实际持仓与上次目标不一致，请核对原委托')
     commands = folder/'commands.sqlite'
-    if commands.is_file():
+    if check_pending and commands.is_file():
         from contextlib import closing
         import sqlite3
         with closing(sqlite3.connect(commands.as_uri()+'?mode=ro', uri=True)) as db:

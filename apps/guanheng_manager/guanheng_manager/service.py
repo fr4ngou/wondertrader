@@ -21,7 +21,7 @@ from .state import ROOT, ROLES, SERVICES, _write, read, write
 
 
 EXIT_PENDING = {'prepared', 'waiting', 'stopping'}
-UNAVAILABLE = (OSError, HTTPException, ValueError, RuntimeError, KeyError, TypeError, ImportError)
+UNAVAILABLE = (OSError, HTTPException, ValueError, RuntimeError, KeyError, TypeError, ImportError, sqlite3.Error)
 
 
 def token(private, name):
@@ -362,7 +362,7 @@ class Manager:
                 empty = db.execute('SELECT NOT EXISTS(SELECT groupid FROM groups) '
                                    'AND NOT EXISTS(SELECT appid FROM schedules)').fetchone()
             return empty == (1,)
-        except (sqlite3.Error, *UNAVAILABLE):
+        except UNAVAILABLE:
             return False
 
     def read_wt(self, version, timeout):

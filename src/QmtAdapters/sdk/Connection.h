@@ -24,5 +24,5 @@ struct ConnectionConfig
 };
 
 // mTLS 始终验证服务端名称。初次握手须在配置预算内完成。
-QMT_SDK_API std::shared_ptr<grpc::Channel> openChannel(const ConnectionConfig& config);
+QMT_SDK_API std::shared_ptr<grpc::Channel> openChannel(const ConnectionConfig& config, bool waitConnected = true);
 }

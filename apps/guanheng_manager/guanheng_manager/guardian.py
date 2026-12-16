@@ -298,7 +298,10 @@ class Guardian:
                 _, job, _ = locations(config)
                 marker = job / 'quotefactory.stop'
                 if marker.parent.is_dir():
-                    marker.touch()
+                    try:
+                        marker.touch()
+                    except OSError:
+                        pass
             signal_failed = False
             try:
                 self._signal(pid, birth)

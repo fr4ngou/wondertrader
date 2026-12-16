@@ -137,7 +137,7 @@ def process(cfg, native, stop):
 
     work, _, archive = locations(cfg)
     job = status(cfg)
-    if job.get('state') not in ACTIVE:
+    if not isinstance(job, dict) or job.get('state') not in ACTIVE:
         return
     marker = work / 'archive-range-stop.json'
     deadline = monotonic() + 25

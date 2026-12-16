@@ -56,6 +56,7 @@ public final class NativeActivity extends Activity {
     private long lastActivity;
     private boolean resumed;
     private boolean signedIn;
+    boolean managementAvailable;
     private boolean loginInterrupted;
     private boolean loginPending;
     private boolean needsRecheck;
@@ -195,6 +196,7 @@ public final class NativeActivity extends Activity {
 
     private void onSession(JSONObject data) {
         username = data.optString("username");
+        managementAvailable = data.optBoolean("management_available", false);
         timer.removeCallbacks(expiry);
         long delay = Math.max(500L, (long) (data.optDouble("expires_in_seconds", 30) * 1000) + 1000L);
         if (resumed) timer.postDelayed(expiry, delay);

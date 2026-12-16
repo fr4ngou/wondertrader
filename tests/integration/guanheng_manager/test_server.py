@@ -22,6 +22,19 @@ OPERATOR = 'integration-test'
 PASSWORD = 'dummy test credential one'
 
 
+def test_refresh_retries_after_database_lock():
+    import sqlite3
+    from threading import Lock
+    from unittest.mock import Mock
+    from guanheng_manager.service import Manager
+
+    manager = Mock(mutation=Lock())
+    manager.stop_refresh.is_set.side_effect = [False, False, True]
+    manager.refresh_runtime.side_effect = [sqlite3.OperationalError('locked'), None]
+    Manager._refresh(manager)
+    assert manager.refresh_runtime.call_count == 2
+
+
 def port():
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))

@@ -30,6 +30,7 @@ final class NativeSettingsScreen {
     NativeSettingsScreen(NativeActivity app) { this.app = app; }
 
     void header(LinearLayout root) {
+        if (!app.managementAvailable && page != Page.SECURITY) page = Page.HOME;
         LinearLayout bar = toolbar(root, page.title, page == Page.HOME ? null : this::back);
         if (page == Page.HOME) {
             NativeIcon brand = new NativeIcon(app, NativeIcon.Kind.BRAND, ACCENT, 23);
@@ -56,7 +57,7 @@ final class NativeSettingsScreen {
         }
     }
 
-    private void home(LinearLayout body) {
+    private void management(LinearLayout body) {
         LinearLayout surface = panel(body);
         LinearLayout line = row(app);
         line.addView(new NativeIcon(app, NativeIcon.Kind.PULSE, DOWN, 20), dp(app, 29), dp(app, 42));
@@ -86,6 +87,10 @@ final class NativeSettingsScreen {
         menu(management, "配置文件", "", NativeIcon.Kind.FILE, () -> open(Page.CONFIG));
         menu(management, "归档回执", "", NativeIcon.Kind.HISTORY, () -> open(Page.RECEIPTS));
         menu(management, "服务日志", "", NativeIcon.Kind.FILE, () -> open(Page.LOGS));
+    }
+
+    private void home(LinearLayout body) {
+        if (app.managementAvailable) management(body);
         section(body, "偏好设置");
         LinearLayout preferences = panel(body);
         menu(preferences, "默认首页", app.defaultTab().title, NativeIcon.Kind.MARKET, this::chooseHome);

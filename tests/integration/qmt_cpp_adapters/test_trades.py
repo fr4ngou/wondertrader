@@ -230,6 +230,32 @@ class TradeTest(unittest.TestCase):
         with self.assertRaisesRegex(SourceError,'PERMISSION_DENIED'):
             self.service.ListOrders(r,self.ctx)
 
+    def test_multiday_historical_orders_and_fills_filtered_to_account_day(self):
+        self.rows['order'].insert(0, dict(self.order, m_strInsertDate='20240103', m_strOrderSysID='prior'))
+        self.rows['deal'].insert(0, dict(self.fill, m_strTradeDate='20240103', m_strTradeID='prior'))
+        request = acct.AccountListRequest(binding_id='fixture')
+        for page in (self.service.ListOrders(request, self.ctx), self.service.ListFills(request, self.ctx)):
+            self.assertEqual(page.info.observation.trading_day, 20240104)
+            self.assertFalse(page.info.next_page_token)
+        self.assertEqual(self.service.ListOrders(request, self.ctx).orders[0].broker_order_id, 'broker-1')
+        self.assertEqual(self.service.ListFills(request, self.ctx).fills[0].execution_id, 'fill-1')
+        self.fill['m_strTradeDate'] = '20240105'
+        with self.assertRaisesRegex(SourceError, 'FAILED_PRECONDITION'):
+            self.service.ListFills(request, self.ctx)
+
+    def test_pending_command_reconciles_against_prior_day_terminal_order(self):
+        def lost_reply(*args):
+            self.place(*args)
+            raise RuntimeError('lost reply')
+        self.source.kernel._passorder = lost_reply
+        req = self.order_req()
+        self.assertEqual(self.service.PlaceLimitOrder(req, self.ctx).phase, 5)
+        self.assets[0]['m_strTradingDate'] = '20240105'
+        self.order.update(m_nOrderStatus=54, m_nVolumeTotal=0)
+        page = self.service.ListOrders(acct.AccountListRequest(binding_id='fixture'), self.ctx)
+        self.assertFalse(page.orders)
+        self.assertTrue(self.service.GetCommand(req.key, self.ctx).terminal_order_observed)
+
     def test_account_amounts_require_currency_from_the_account_object(self):
         request = acct.AccountRequest(binding_id='fixture')
         for currency in ('CNY', 'RMB', '人民币'):
@@ -473,6 +499,14 @@ class TradeTest(unittest.TestCase):
         with self.assertRaisesRegex(SourceError,'ALREADY_EXISTS'):
             self.service.CancelOrder(cancel,self.ctx)
         self.assertEqual([op for op,_ in self.calls],['place','cancel'])
+
+        request = acct.AccountListRequest(binding_id='fixture')
+        self.service.ListOrders(request, self.ctx)
+        with self.assertRaisesRegex(SourceError, 'FAILED_PRECONDITION'):
+            self.service.PlaceLimitOrder(self.order_req(), self.ctx)
+        self.order.update(m_nOrderStatus=54, m_nVolumeTotal=0)
+        self.service.ListOrders(request, self.ctx)
+        self.assertEqual(self.service.PlaceLimitOrder(self.order_req(), self.ctx).phase, 4)
 
     def test_unverified_sdk_result_remains_unknown_and_source_staleness_gates_new_orders(self):
         self.cfg['operations'].append('PollTradeReports')

@@ -18,7 +18,7 @@ class AccountEquityHistory:
     def __init__(self, path):
         self.path = Path(path) if path else None
 
-    def observe(self, overview, days):
+    def observe(self, overview, days, *, scope_key=None):
         """Store one observation per window. An unavailable cache never replaces the account result."""
         if self.path is None:
             return {'points': [], 'reason': '当前部署未启用账户估值历史'}
@@ -45,7 +45,9 @@ class AccountEquityHistory:
             if not clock - _RETENTION_SECONDS <= observed <= clock + 5:
                 return {'points': [], 'reason': '账户估值时间超出历史范围'}
             # Hash the source identity before storing. No account identifiers or credentials enter this cache.
-            identity = [scope, getattr(publication, 'scope_id', None), source.model_dump(mode='json')]
+            scope_key = scope_key or getattr(overview, '_history_scope', None)
+            identity = ([scope_key, source.kind, source.environment] if scope_key else
+                        [scope, getattr(publication, 'scope_id', None), source.model_dump(mode='json')])
             key = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
             points = self._record(key, observed, str(equity), clock, days)
         except (ValueError, OverflowError, InvalidOperation, sqlite3.Error):

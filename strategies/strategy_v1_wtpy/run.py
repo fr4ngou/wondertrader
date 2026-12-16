@@ -104,15 +104,16 @@ def run_engine(launch, locate, settings, market):
         factors = FactorInput(archive, launch.manifest['instruments'], day_number(sessions[-1]))
         source = RawDaily(storage/'history', calendar)
 
-        def verify_positions():
-            check_recovery(private, journal.read(), account.snapshot(int(clock().strftime('%Y%m%d'))))
+        def verify_positions(*, check_pending=True):
+            check_recovery(private, journal.read(), account.snapshot(int(clock().strftime('%Y%m%d'))),
+                           check_pending=check_pending)
 
         channel = None
         if launch.allocation:
             from paper_allocation import PaperChannel
             channel = stack.enter_context(closing(PaperChannel(launch, sdk, dict(launch.allocation))))
         else:
-            verify_positions()
+            verify_positions(check_pending=False)
         os.chdir(private)
         for key, sub in [('parser_library', 'parsers'), ('trader_library','traders')]:
             lib = locate(key)

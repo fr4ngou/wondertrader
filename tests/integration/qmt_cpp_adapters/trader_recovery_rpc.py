@@ -59,9 +59,15 @@ class RecoverySource(MockTradeRuntime, orders_pb2_grpc.OrderServiceServicer):
         self.placements += 1
         if self.command is None:
             self.command = req
-        else:
-            assert self.day == 20260106 and (self.path/'new-day-heartbeat').exists()
+            return orders.CommandReceipt(key=req.key, phase=orders.COMMAND_PHASE_OUTCOME_UNKNOWN)
+        assert self.day == 20260106 and (self.path/'new-day-heartbeat').exists()
         return orders.CommandReceipt(key=req.key,phase=orders.COMMAND_PHASE_SDK_RETURNED)
+
+    def GetCommand(self, req, context):
+        self.check_target(req, context)
+        assert req == self.command.key
+        (self.path / 'startup-lookup').touch()
+        return orders.CommandReceipt(key=req, phase=orders.COMMAND_PHASE_SDK_RETURNED)
 
     def CancelOrder(self, req, context):
         self.check_target(req.key, context)

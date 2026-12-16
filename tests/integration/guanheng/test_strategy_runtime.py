@@ -264,6 +264,40 @@ def test_replayed_links_publish_by_broker_day(runtime, launch, tmp_path):
         db.close()
 
 
+@pytest.mark.parametrize('resolved', [False, True])
+def test_pending_commands_checked_after_native_configuration(runtime, launch, tmp_path, resolved):
+    from contextlib import closing
+    from online_guard import check_recovery
+
+    verified = launch.start()
+    path = tmp_path / 'commands.sqlite'
+    status = runtime.online.Heartbeat(verified, path)
+    engine, channel = Mock(), Mock()
+    channel.state.return_value = 0
+    with closing(sqlite3.connect(path)) as db:
+        db.execute('CREATE TABLE commands(pending INTEGER)')
+        db.execute('INSERT INTO commands VALUES (1)')
+        db.commit()
+        check_recovery(tmp_path, {}, dict(positions={}, working=False), check_pending=False)
+
+        def configure():
+            if resolved:
+                db.execute('UPDATE commands SET pending=0')
+                db.commit()
+        engine.commitConfig.side_effect = configure
+        engine.run.side_effect = lambda _: status.stop.set()
+        def verify():
+            engine.commitConfig.assert_called_once()
+            check_recovery(tmp_path, {}, dict(positions={}, working=False))
+        if resolved:
+            status.run(launch.sdk, engine, None, verify, channel=channel)
+            engine.run.assert_called_once_with(True)
+        else:
+            with pytest.raises(ValueError, match='结果未知'):
+                status.run(launch.sdk, engine, None, verify, channel=channel)
+            engine.run.assert_not_called()
+
+
 def test_stop_during_configuration_prevents_engine_start(runtime, launch, tmp_path, monkeypatch):
     verified = launch.start()
     status = runtime.online.Heartbeat(verified, tmp_path/'commands.sqlite')

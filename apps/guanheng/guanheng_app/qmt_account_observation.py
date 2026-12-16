@@ -185,7 +185,7 @@ class QmtAccount:
         self.pool.shutdown(wait=False, cancel_futures=True)
 
     def _clear(self):
-        self.route = self.day = self.scope = None
+        self.route = self.day = self.scope = self.history_scope = None
         self.batches = {}
         self.pending = {}
         self.errors = {}
@@ -217,6 +217,8 @@ class QmtAccount:
                 if self.route != route or (self.day and self.day != day):
                     self._clear()
                     self.scope = uuid4().hex
+                    self.history_scope = (info.source_id, a.binding_id, a.active_trade_route,
+                                          a.account_environment, a.paper_ledger_generation)
                 self.route, self.day = route, day
                 return self.scope, route, day
         except RouteChanged:
@@ -393,9 +395,11 @@ class QmtAccount:
                     else:
                         groups[kind] = dict(batch, valid_for_ms=int((10-age)*1000),
                                             freshness='fresh' if age < CACHE_SECONDS else 'stale')
+                history_scope = self.history_scope
                 frame = dict(scope=scope, environment=route[2], revision=max(1, self.revision),
                              published_ms=time_ns() // 1_000_000, groups=groups)
             view = project_account_view(frame, reason='QMT Proxy 账户暂不可用', runtime_state='ready')
+            view._history_scope = history_scope
             view.server_elapsed_ms = int((measured_at - started_at) * 1000)
             return view
         except (ValueError, TimeoutError):

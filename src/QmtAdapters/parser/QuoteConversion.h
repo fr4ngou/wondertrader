@@ -33,8 +33,8 @@ inline wtp::WTSTickStruct toWtTick(const ::qmt::proxy::v1::Tick& source)
         for (int i = 0; i < count; ++i)
         {
             auto price = levels[i].price();
-            requireSource(std::isfinite(price) && price > 0 && (i == 0 ||
-                (bids ? prices[i-1] > price : prices[i-1] < price)), "invalid source book depth");
+            if (!std::isfinite(price) || price <= 0 || (i > 0 &&
+                (bids ? prices[i-1] <= price : prices[i-1] >= price))) break;
             prices[i] = price;
             volumes[i] = wtQuantity(levels[i].quantity());
         }

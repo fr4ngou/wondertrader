@@ -61,19 +61,27 @@ class TradingKernel(object):
     def fence_unknown(self):
         self._unknown_fenced = True
 
-    def observe_order_query(self, commands, rows):
-        """原线程消费已核完整ORDER；保留原结果及去重身份，只退役已证明的insert等待。"""
+    def observe_order_query(self, commands, rows, *, cancel_id=None):
+        """原线程消费已核完整ORDER；保留原结果及去重身份，只解除已核实终态的下单或撤单等待。"""
         if get_ident() != self._owner or self._executing:
             _fail('wrong_thread')
         changed = False
         for command in commands:
-            identity = command['command_id']
+            original = command['command_id']
+            identity = cancel_id or original
             old = self._commands.get(identity)
-            if (old is not None and old[0] == command_digest(command)
-                    and old[1]['stage'] == 'unknown' and identity not in self._observed_unknown
-                    and terminal_insert_observed(command, rows)):
-                self._observed_unknown.add(identity)
-                changed = True
+            if (old is None or old[1]['stage'] != 'unknown' or identity in self._observed_unknown
+                    or not terminal_insert_observed(command, rows)):
+                continue
+            if cancel_id:
+                broker = next(row['m_strOrderSysID'] for row in rows
+                              if row.get('m_strRemark') == command['sdk_user_order_id'])
+                if old[2] != (original, broker):
+                    continue
+            elif old[0] != command_digest(command):
+                continue
+            self._observed_unknown.add(identity)
+            changed = True
         if changed:
             self._unknown_fenced = any(value[1]['stage'] == 'unknown'
                 and identity not in self._observed_unknown for identity, value in self._commands.items())
@@ -137,7 +145,8 @@ class TradingKernel(object):
             # 在任何注入时钟/SDK 前占身份。调用前拒绝也不因刷新 D 而重试。
             stored = _result(frozen, digest, 'definitely_not_called', False,
                              'not_admitted')
-            self._commands[identity] = (digest, stored)
+            link = (frozen['original_command_id'], frozen['broker_order_id']) if frozen['operation'] == 'order.cancel' else None
+            self._commands[identity] = (digest, stored, link)
             self._execute(frozen, deadline, stored)
             return dict(stored)
         finally:

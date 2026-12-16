@@ -248,7 +248,31 @@ def test_dynamic_capture_two_clients_live_addition_and_removal(tmp_path, new):
         assert sdk.reference.GetRuntimeInfo(ref.RuntimeInfoRequest(), timeout=2).role == 'collection'
 
 
-def test_dynamic_directory_spans_multiple_shm_reads_and_rejects_conflicts(tmp_path):
+@pytest.mark.parametrize('whole', [False, True])
+def test_auction_surplus_and_bad_tick_are_local_to_one_callback_row(whole):
+    profile = dict(collection_profile(json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes()), [CODE]),
+                   max_quote_events=2)
+    channel = AgentChannel(profile, ADAPTER)
+    terminal = channel.terminal
+    source = channel.namespace['Source'](terminal, profile, {})
+    if whole:
+        terminal.subscribe_whole_quote = Mock(return_value=1)
+        source._collection_subscription({CODE}, set())
+        callback = terminal.subscribe_whole_quote.call_args.args[1]
+    else:
+        token = source.quote_tokens[CODE] = object()
+        callback = lambda data: source.on_quote(CODE, token, data)
+    auction = dict(terminal.tick, bidPrice=[4.12, 0], bidVol=[5000, 1200])
+    bad = dict(terminal.tick, lastPrice=float('nan'))
+    callback({CODE: [auction, bad, terminal.tick, bad]})
+    assert len(source.events) == 2 and not source.lost
+    levels = source.events[0]['bids']['levels']
+    assert len(levels) == 1 and float(levels[0]['price']) == 4.12
+    callback({CODE: [terminal.tick]})
+    assert source.lost
+
+
+def test_dynamic_directory_spans_multiple_shm_reads_and_skips_non_targets(tmp_path):
     profile = collection_profile(json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes()))
     with ExitStack() as stack:
         sdk, source = start(stack, tmp_path/'capture', profile, page_size=512, rpc_timeout_seconds=10)
@@ -262,15 +286,17 @@ def test_dynamic_directory_spans_multiple_shm_reads_and_rejects_conflicts(tmp_pa
             assert page.instrument_version == version
             codes.extend(row.instrument.stock_code for row in page.instruments)
         assert codes == sorted(source.terminal.sectors['沪深A股'] + source.terminal.sectors['沪深ETF'])
-        source.terminal.sectors['沪深A股'].append(CODE)
-        with pytest.raises(grpc.RpcError) as conflict:
-            sdk.reference.ListInstruments(ref.ListInstrumentsRequest(), timeout=2)
-        assert conflict.value.code() == grpc.StatusCode.DATA_LOSS
-        source.terminal.sectors['沪深A股'] = ['000001.SZ']
+        skipped = [f'{n:06}.SZ' for n in range(2, 258)]
+        for code in skipped:
+            source.terminal.instruments[code] = dict(InstrumentID=code[:6], ExchangeID='SZ', ProductType=1)
+        source.terminal.sectors['沪深A股'] = skipped + ['000301.SZ', CODE, '900001.SH', '430001.BJ']
+        source.terminal.sectors['沪深ETF'] = [CODE, '159915.SZ', '500001.SH']
         source.terminal.instruments[CODE] = dict(InstrumentID='510300', ExchangeID='SH', ProductType=1)
+        page = sdk.reference.ListInstruments(ref.ListInstrumentsRequest(), timeout=2)
+        assert [row.instrument.stock_code for row in page.instruments] == ['000301.SZ', '159915.SZ']
         with pytest.raises(grpc.RpcError) as conflict:
             sdk.market.SetSubscription(request(sdk, CODE), timeout=2)
-        assert conflict.value.code() == grpc.StatusCode.DATA_LOSS
+        assert conflict.value.code() == grpc.StatusCode.PERMISSION_DENIED
         assert not source.terminal.handles
 
 
@@ -732,6 +758,38 @@ def collector(tmp_path, monkeypatch):
         yield SimpleNamespace(api=collection, cfg=cfg, native=native, calendar=calendar, work=work, job=job,
                               archive=archive, clock=clock, verified=verified, writer=writer, event=event,
                               scope=scope, query=query)
+
+
+@pytest.mark.parametrize('status', [{}, []])
+def test_incomplete_writer_status_is_unknown(collector, status):
+    c = collector
+    c.api.write(c.job / 'quotefactory.status.json', status)
+    assert c.api.collection_status(c.cfg)[0] == 'unknown'
+
+
+def test_writer_survives_status_read_failure(collector):
+    c = collector
+    c.clock.return_value = c.clock.return_value.replace(hour=10)
+    status = c.job / 'quotefactory.status.json'
+    def start_writer(*_):
+        status.touch()
+        return c.writer.return_value
+    c.writer.side_effect = start_writer
+    read = c.api.read
+    def blocked(path):
+        if path == status:
+            raise PermissionError
+        return read(path)
+    def poll(_):
+        c.writer.return_value.stop.assert_not_called()
+        if c.event.wait.call_count == 2:
+            c.event.is_set.return_value = True
+    c.event.wait.side_effect = poll
+    with patch.object(c.api, '_prepare'), patch.object(c.api, 'read', side_effect=blocked) as reader:
+        c.api.run(c.cfg)
+    reader.assert_any_call(status)
+    c.writer.assert_called_once()
+    c.writer.return_value.stop.assert_called_once()
 
 
 def test_catalog_rpc_failure_includes_status_but_not_server_details(collector, capsys):
