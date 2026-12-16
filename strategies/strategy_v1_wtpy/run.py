@@ -10,7 +10,12 @@ import shutil
 import sqlite3
 import sys
 
-from launch_settings import HERE, effective_settings
+if sys.platform == 'win32':
+    # online_runtime 导入 hashlib 会先加载 Python 的 libcrypto。让同版本的
+    # libssl 一起加载，避免 Windows 将其与 SDK 目录中另一版本的 libssl 混用。
+    import ssl  # noqa: F401
+
+from launch_settings import HERE, effective_settings, native_config
 
 sys.path.insert(0, str(HERE.parent))
 from online_runtime import Heartbeat, Launch, cta_filters
@@ -114,22 +119,24 @@ def run_engine(launch, locate, settings, market):
         else:
             verify_positions()
         os.chdir(private)
+        # WT 以当前工作目录解析相对路径。避免将中文运行目录传进原生文件接口。
+        wt_dir = Path('.') if sys.platform == 'win32' and not str(private).isascii() else private
         for key, sub in [('parser_library', 'parsers'), ('trader_library','traders')]:
             lib = locate(key)
             Path(sub).mkdir(exist_ok=True)
             shutil.copy2(lib, Path(sub)/lib.name)
-        base = HERE/'basefiles'
+        base = native_config(HERE/'basefiles', wt_dir)
         files = dict(session=str(base/'sessions.json'), commodity=str(base/'commodities.json'),
-                     contract=str(base/'contracts.json'), holiday=str(locate('holidays')))
+                     contract=str(base/'contracts.json'), holiday=str(native_config(locate('holidays'), wt_dir)))
         executor = dict(id='exec', active=True, local=True, scale=1, trader='qmt',
                         policy=dict(default=dict(name='WtExeFact.WtMinImpactExeUnit', offset=0, expire=5,
                                          pricemode=1, span=500, byrate=False, lots=100, rate=0)))
         writable = launch.enabled
         store = dict(module='WtDataStorage', path=str(storage/'work/market'),
-                     his_path=str(storage/'history/his'), adjfactor=factors.write(private/'adjfactors.json'))
+                     his_path=str(storage/'history/his'), adjfactor=factors.write(wt_dir/'adjfactors.json'))
         native = dict(basefiles=files, env=dict(name='cta', mode='product', filters=cta_filters(private), product=dict(session='SD0930')),
                       data=dict(store=store),
-                      bspolicy=str(demo/'cta/actpolicy.yaml'),
+                      bspolicy=str(native_config(demo/'cta/actpolicy.yaml', wt_dir)),
                       parsers=[dict(active=True,id='qmt',module='ParserQmtProxy',proxy=proxy)],
                       traders=[dict(active=True,id='qmt',module='TraderQmtProxy', **launch.trader())],
                       executers=[executor] if writable else [])
@@ -138,7 +145,7 @@ def run_engine(launch, locate, settings, market):
         config = private/'wt.json'
         config.write_text(json.dumps(native), encoding='ascii')
         shutil.copy2(HERE.parents[1]/'dist/WtRunnerCta/logcfg.yaml', private/'logcfg.yaml')
-        engine = WtEngine(EngineType.ET_CTA, logCfg='logcfg.yaml', genDir=str(generated))
+        engine = WtEngine(EngineType.ET_CTA, logCfg='logcfg.yaml', genDir=str(wt_dir/generated.name))
         factors.check_porter(engine, 'online')
         engine.init(str(base), str(config))
 

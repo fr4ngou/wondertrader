@@ -225,14 +225,14 @@ def verify_native_storage(data_helper, symbols):
 
     day = 20261209
 
-    def mock_history(_code, period, start, end, *, as_of):
+    def mock_history(_code, period, start, end, *, as_of, adjustment):
+        assert adjustment == 'none', '原生行情归档必须请求未复权数据'
         stamps = expected_recent([day], period, start, min(end, as_of))
         return HistoryResult(tuple(Bar(stamp, 2, 2, 2, 2, 100, 200) for stamp in stamps),
                              'mock', True, 'mock-v1')
 
-    parent = BUILD/'collection-validation'
-    parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix='storage-mock-', dir=parent) as workspace:
+    # 原生 WtDtHelper 在 Windows 无法可靠读取含中文的工程路径。
+    with TemporaryDirectory(prefix='storage-mock-') as workspace:
         staging = Path(workspace)/'input'
         staging.mkdir()
         (staging/'marker.ini').write_text(f'[markers]\nSD0930={day}\n', encoding='ascii')

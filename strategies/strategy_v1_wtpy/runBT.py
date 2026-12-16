@@ -26,6 +26,7 @@ def replay_calendar(calendar, first_day, start, end):
 
 
 def run(start, end, *, capital='1000000', reserve='5', budget=.8, settings=None, shared=None):
+    from launch_settings import native_config
     manifest = json.loads((HERE/'strategy.json').read_bytes())
     market = market_config(manifest, 'backtest', settings, shared)
     from wtpy import EngineType, WtBtEngine
@@ -52,7 +53,8 @@ def run(start, end, *, capital='1000000', reserve='5', budget=.8, settings=None,
         holidays = [str(day_number(d)) for n in range((end-warmup).days+1)
                     if (d := warmup + timedelta(days=n)).weekday() < 5 and d not in sessions]
         (output/'holidays.json').write_text(json.dumps({'CHINA': holidays}), encoding='utf8')
-        base = HERE / 'basefiles'
+        base = native_config(HERE / 'basefiles', output)
+        log_config = native_config(ROOT/'dist/WtBtRunner/logcfgbt.yaml', output)
         files = {k: str(base/(v+'.json')) for k,v in (
             ('session','sessions'), ('commodity','commodities'), ('contract','contracts'))}
         files['holiday'] = str(output/'holidays.json')
@@ -70,7 +72,7 @@ def run(start, end, *, capital='1000000', reserve='5', budget=.8, settings=None,
         previous = Path.cwd()
         os.chdir(output)
         try:
-            engine = WtBtEngine(EngineType.ET_CTA, logCfg=str(ROOT/'dist/WtBtRunner/logcfgbt.yaml'),
+            engine = WtBtEngine(EngineType.ET_CTA, logCfg=str(log_config),
                                 outDir=str(output))
             try:
                 porter_hash = porter_digest(engine)

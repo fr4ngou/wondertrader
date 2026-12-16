@@ -1,13 +1,16 @@
 """生成合成 WT 日线归档，运行八 ETF 的原生 wtpy CTA 命令行回测。"""
 import csv
+from contextlib import nullcontext
 from datetime import date, datetime, time, timedelta, timezone
 import json
+import logging
 from math import isclose
 import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import plugin_rpc  # noqa: F401 生成共享 mock 使用的临时 gRPC 存根。
 from qmt.proxy.v1 import history_pb2 as pb, history_pb2_grpc, reference_pb2 as ref, reference_pb2_grpc
@@ -66,6 +69,21 @@ def rows(path):
         return list(csv.DictReader(stream))
 
 
+def native_log(helper):
+    # Windows 版 WtDtHelper 可能以 GBK 输出中文，wtpy 默认只接受 UTF-8。
+    if sys.platform != 'win32' or not hasattr(helper, 'cb_dthelper_log'):
+        return nullcontext()
+
+    def log(message):
+        try:
+            text = message.decode('utf8')
+        except UnicodeDecodeError:
+            text = message.decode('gb18030', errors='replace')
+        logging.info('%s', text)
+
+    return patch.object(helper, 'cb_dthelper_log', type(helper.cb_dthelper_log)(log))
+
+
 def write_history(helper, bar_type, market, storage, instruments, first, last):
     lo = int(datetime.combine(first, time.min, SH).timestamp()) * 1000
     hi = int(datetime.combine(last + timedelta(days=1), time.min, SH).timestamp()) * 1000
@@ -83,8 +101,9 @@ def write_history(helper, bar_type, market, storage, instruments, first, last):
         path = storage/'history/his/day'/exchange/(symbol+'.dsb')
         path.parent.mkdir(parents=True, exist_ok=True)
         path.unlink(missing_ok=True)
-        if not helper.store_bars(str(path), bars, len(bars), 'd'):
-            raise RuntimeError(f'未写入合成日线 {code}')
+        with native_log(helper):
+            if not helper.store_bars(str(path), bars, len(bars), 'd'):
+                raise RuntimeError(f'未写入合成日线 {code}')
 
 
 def write_market_config(root, first, last, instruments, porter_hashes, *, config_version=1):

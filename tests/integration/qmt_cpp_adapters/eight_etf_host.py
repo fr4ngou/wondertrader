@@ -74,7 +74,9 @@ def stage_online_market(work, instruments, config_version):
 
 def stage_launch(work, deployment, identity):
     # Launch 要求部署与策略同目录。只复制代码和公共样本，不接触本机在线部署与账户状态。
-    folder = work/'strategies/strategy_v1_wtpy'
+    # Windows 下覆盖中文项目路径，行情存储仍在独立的临时目录中。
+    project = work/'量化' if sys.platform == 'win32' else work
+    folder = project/'strategies/strategy_v1_wtpy'
     original = ROOT/'strategies/strategy_v1_wtpy'
     folder.mkdir(parents=True)
     for pattern in ('*.py', '*/**/*.py', 'strategy.json', 'basefiles/*.json'):
@@ -84,8 +86,8 @@ def stage_launch(work, deployment, identity):
             shutil.copyfile(source, target)
     for name in ('strategies/online_runtime.py', 'strategies/attribution.py', 'strategies/runtime_paths.py', 'strategies/market_data.py',
                  'strategies/wtpy_demos/cta/actpolicy.yaml', 'dist/WtRunnerCta/logcfg.yaml'):
-        (work/name).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT/name, work/name)
+        (project/name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT/name, project/name)
     sys.path.insert(0, str(ROOT/'strategies'))
     from online_runtime import FIELDS, digest, recovery_id
     entry, manifest = folder/'run.py', folder/'strategy.json'
@@ -105,7 +107,7 @@ def stage_launch(work, deployment, identity):
                     entry_digest=sha256(entry.read_bytes()).hexdigest())
     proxy = json.loads(Path(deployment['client']).read_bytes())
     key = recovery_id(expected['identity_digest'], {k: work/proxy[k] for k in ('ca_file', 'client_id_file')})
-    expected.update(runtime_dir=str(work/'strategy-runtime'/spec['id']/key), process_generation=Mock.generation)
+    expected.update(runtime_dir=str(project/'strategy-runtime'/spec['id']/key), process_generation=Mock.generation)
     descriptor = work/run/'expected.json'
     descriptor.parent.mkdir()
     descriptor.write_text(json.dumps(expected))
