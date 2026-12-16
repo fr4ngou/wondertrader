@@ -1,0 +1,2 @@
+# wtpy 0.9.9.3 pins pandas 1.3.5, which has no CPython 3.12 wheels.
+pandas==2.2.3

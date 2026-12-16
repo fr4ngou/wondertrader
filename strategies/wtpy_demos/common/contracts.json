@@ -1,0 +1,36 @@
+{
+  "CFFEX": {
+    "IF2312": {
+      "name": "\u6caa\u6df12312",
+      "code": "IF2312",
+      "exchg": "CFFEX",
+      "product": "IF",
+      "maxlimitqty": 20,
+      "maxmarketqty": 10
+    },
+    "IF2401": {
+      "name": "\u6caa\u6df12401",
+      "code": "IF2401",
+      "exchg": "CFFEX",
+      "product": "IF",
+      "maxlimitqty": 20,
+      "maxmarketqty": 10
+    },
+    "IF2403": {
+      "name": "\u6caa\u6df12403",
+      "code": "IF2403",
+      "exchg": "CFFEX",
+      "product": "IF",
+      "maxlimitqty": 20,
+      "maxmarketqty": 0
+    },
+    "IF2406": {
+      "name": "\u6caa\u6df12406",
+      "code": "IF2406",
+      "exchg": "CFFEX",
+      "product": "IF",
+      "maxlimitqty": 20,
+      "maxmarketqty": 0
+    }
+  }
+}

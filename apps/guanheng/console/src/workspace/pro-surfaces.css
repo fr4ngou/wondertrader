@@ -1,0 +1,301 @@
+/* 业务页专业化表面：总览、行情、策略控制、仿真分账、回测、运维与补数。
+   只依赖 observer-palettes 的设计 token，不改变任何 DOM 语义。 */
+
+/* ---------- 总览 ---------- */
+.observer-design .overview-amounts,
+.observer-design .overview-counts {
+  border-radius: 10px;
+  box-shadow: var(--card-shadow);
+}
+.observer-design .overview-amounts strong {
+  font-family: var(--font-mono, monospace);
+  letter-spacing: -0.02em;
+}
+.observer-design .overview-counts strong { font-family: var(--font-mono, monospace); }
+.observer-design .overview-risk {
+  border-inline-start: 4px solid var(--warning);
+  background: var(--warning-soft);
+  border-color: var(--warning-border);
+}
+.observer-design .overview-risk h2 { color: var(--warning); }
+.observer-design .overview-risk ul {
+  list-style: none;
+  padding: 0;
+  gap: 8px;
+}
+.observer-design .overview-risk li a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border: 1px solid var(--warning-border);
+  border-radius: 999px;
+  background: var(--panel-solid);
+  color: var(--ink);
+  font-size: 12.5px;
+}
+.observer-design .overview-risk li a:hover { border-color: var(--warning); color: var(--warning); }
+.observer-design .overview-panel > header {
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line-subtle, var(--line));
+  margin-bottom: 8px;
+}
+.observer-design .overview-panel > header > a { color: var(--accent); font-size: 12.5px; }
+.observer-design .overview-summary-rows > div { border-bottom-color: var(--line-subtle, var(--line)); }
+.observer-design .overview-summary-rows dt a { color: var(--ink-secondary, var(--ink)); }
+.observer-design .overview-summary-rows dt a:hover { color: var(--accent); }
+.observer-design .overview-running a:hover { background: var(--row-hover); }
+.observer-design .financial-gain { color: var(--negative); }
+.observer-design .financial-loss { color: var(--positive); }
+
+/* ---------- 行情 ---------- */
+.market-watchlist > header { background: var(--panel-soft); }
+.market-watch-identity small { font-size: 11px; font-family: var(--font-mono, monospace); }
+.observer-design .market-watch-open { min-height: 72px; padding: 11px 13px; }
+.observer-design .market-watch-open:hover { background: var(--row-hover); }
+.market-price-strip strong { font-family: var(--font-mono, monospace); letter-spacing: -0.03em; }
+.market-price-strip dd { font-family: var(--font-mono, monospace); }
+.market-price-strip { background: var(--panel-solid); }
+.market-instrument-title code { font-family: var(--font-mono, monospace); padding: 1px 7px; }
+.market-instrument-title > span { border: 1px solid var(--accent-border); color: var(--accent); }
+.observer-design :is(.market-periods, .market-ranges) {
+  border-radius: 7px;
+  background: var(--panel-soft);
+  border-color: var(--line);
+}
+.observer-design :is(.market-periods, .market-ranges) button { background: transparent; box-shadow: none; }
+.market-data-footer { background: var(--panel-soft); }
+
+/* ---------- 策略 / 回测 / 运行控制 ---------- */
+.observer-design .strategy-page-controls {
+  border-radius: 10px;
+  box-shadow: var(--card-shadow);
+}
+.observer-design .strategy-view-tabs { border-radius: 8px; }
+.observer-design .strategy-live-badge { border: 1px solid var(--positive-border); border-radius: 999px; }
+.observer-design .strategy-offline-badge { border-radius: 999px; background: var(--panel-soft); }
+.observer-design .run-summary {
+  padding: 16px 18px;
+}
+.observer-design .run-summary > h2:first-child,
+.observer-design .run-actions h2 { color: var(--ink); }
+.observer-design .run-summary-values {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-soft);
+}
+.observer-design .run-summary-values dt { font-size: 12px; }
+.observer-design .run-summary-values dd { font-family: var(--font-mono, monospace); font-size: 13px; font-weight: 550; }
+.observer-design .run-confirmation {
+  margin-top: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--accent-border);
+  border-radius: 10px;
+  background: var(--accent-soft);
+}
+.observer-design .run-confirmation > h3 { margin-top: 0; color: var(--accent-strong); }
+.observer-design .run-operation-status {
+  border-inline-start: 3px solid var(--accent);
+  border-radius: 0 7px 7px 0;
+  background: var(--panel-soft);
+  padding: 8px 12px;
+}
+.observer-design .run-actions { gap: 8px; margin-top: 10px; }
+/* 启动/确认类按钮为主操作；停止/强制/删除为危险操作 */
+.observer-design .run-confirmation .run-actions button:first-child,
+.observer-design .bt-run-form > button:not([type=button]):first-of-type {
+  color: var(--on-accent);
+  border-color: var(--accent);
+  background: var(--accent);
+  font-weight: 600;
+}
+.observer-design .run-confirmation .run-actions button:first-child:hover:not(:disabled),
+.observer-design .bt-run-form > button:not([type=button]):first-of-type:hover:not(:disabled) {
+  color: var(--on-accent);
+  background: var(--accent-strong);
+}
+.observer-design .run-confirmation[aria-label="确认停止策略组"] .run-actions button:first-child {
+  color: var(--on-danger);
+  border-color: var(--negative);
+  background: var(--negative);
+}
+.observer-design .run-confirmation[aria-label="确认停止策略组"] .run-actions button:first-child:hover:not(:disabled) {
+  background: var(--negative);
+  filter: brightness(0.92);
+}
+
+/* 表单分区：fieldset 改为卡片分组，字段网格对齐 */
+.observer-design .bt-run-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  align-items: end;
+  gap: 12px 16px;
+  padding: 14px 16px;
+  margin: 12px 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-soft);
+}
+.observer-design .bt-run-form > p,
+.observer-design .bt-run-form > fieldset,
+.observer-design .bt-run-form > button,
+.observer-design .bt-run-form > [role=alert],
+.observer-design .bt-run-form > [role=status] { grid-column: 1 / -1; }
+.observer-design .bt-run-form > button { justify-self: start; }
+.observer-design .bt-run-form label { color: var(--muted); font-size: 12.5px; }
+.observer-design .bt-run-form fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  align-items: end;
+  gap: 12px 16px;
+  padding: 12px 14px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-solid);
+}
+.observer-design .bt-run-form legend {
+  padding: 0 6px;
+  color: var(--ink-secondary, var(--ink));
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.observer-design .bt-run-form fieldset > :is(p, small, button, div) { grid-column: 1 / -1; }
+.observer-design .bt-run-form fieldset > button { justify-self: start; }
+.observer-design .bt-run-form fieldset > div { padding: 8px 10px; border-radius: 7px; background: var(--panel-soft); }
+.observer-design .bt-run-form fieldset > div strong { font-family: var(--font-mono, monospace); font-size: 12.5px; }
+.observer-design .bt-run-form input[type=checkbox] { width: 15px; height: 15px; margin-inline-start: 6px; }
+.observer-design .bt-run-form input[type=number] { font-family: var(--font-mono, monospace); }
+/* 星期选择：紧凑胶囊式复选 */
+.observer-design .bt-run-form label:has(> input[type=checkbox][name^="day"]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--panel-solid);
+  color: var(--ink-secondary, var(--ink));
+}
+.observer-design .bt-run-form label:has(> input[type=checkbox][name^="day"]:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.observer-design .backtest-task-list li {
+  padding: 8px 2px;
+  border-top-color: var(--line-subtle, var(--line));
+}
+.observer-design .backtest-task-list a { color: var(--accent); font-weight: 550; }
+
+/* WT 监控台 */
+.observer-design .wt-monitor .page-heading { border-bottom: 0; padding-bottom: 0; }
+.observer-design .wt-runner-log {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--terminal-bg, var(--panel-inset));
+  color: var(--terminal-ink, var(--ink));
+  font-family: var(--font-mono, monospace);
+  font-size: 12.5px;
+}
+.observer-design .wt-monitor footer { align-items: center; gap: 12px; }
+.observer-design .wt-monitor footer a { color: var(--accent); font-size: 12.5px; }
+
+/* 报告与资金面板 */
+.observer-design .bt-metric-strip {
+  border-radius: 10px;
+  box-shadow: var(--card-shadow);
+}
+.observer-design .bt-metric-strip dd,
+.observer-design .strategy-capital-facts dd,
+.observer-design .strategy-run-facts dd,
+.observer-design .live-strategy-metrics strong { font-family: var(--font-mono, monospace); letter-spacing: -0.02em; }
+.observer-design .bt-chart-panel,
+.observer-design .bt-date-detail,
+.observer-design .bt-report-list { border-radius: 10px; box-shadow: var(--card-shadow); }
+.observer-design .bt-report-list th { position: sticky; top: 0; }
+.observer-design .bt-list-selection { border-radius: 10px; }
+.observer-design .bt-return { color: var(--accent); font-weight: 650; }
+.observer-design .bt-gain { color: var(--negative); }
+.observer-design .bt-loss { color: var(--positive); }
+
+/* ---------- 账户 / 交易记录 ---------- */
+.observer-design .account-table-scroll td:not(:first-child) { font-variant-numeric: tabular-nums; }
+.observer-design .account-table-scroll tbody td:first-child { font-family: var(--font-mono, monospace); font-weight: 550; }
+.observer-design .account-filters {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-soft);
+}
+.observer-design .account-actions { gap: 10px; margin-top: 12px; }
+.observer-design .account-funds > article strong { font-family: var(--font-mono, monospace); }
+/* 交易记录页：账户记录与 WT 成交的分区间距 */
+.observer-design .workspace-main > section.workspace-page + section.workspace-page {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px dashed var(--line-strong);
+}
+
+/* ---------- 运维 / 管理 / 补数 ---------- */
+.observer-design .runtime-instance { border-radius: 10px; }
+.observer-design .runtime-instance > header { background: var(--panel-soft); }
+.observer-design .runtime-component-list > li:hover { background: var(--row-hover); }
+.observer-design .operations-issue {
+  border-radius: 0 7px 7px 0;
+  background: var(--warning-soft);
+  padding: 8px 12px;
+}
+.observer-design .archive-progress {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-soft);
+}
+.observer-design .archive-progress progress {
+  height: 8px;
+  border-radius: 4px;
+  appearance: none;
+  -webkit-appearance: none;
+}
+.observer-design .archive-progress progress::-webkit-progress-bar { background: var(--line); border-radius: 4px; }
+.observer-design .archive-progress progress::-webkit-progress-value { background: var(--accent); border-radius: 4px; }
+.observer-design .archive-progress progress::-moz-progress-bar { background: var(--accent); border-radius: 4px; }
+.observer-design .mgmt-tabs {
+  gap: 4px;
+  padding-bottom: 0;
+}
+.observer-design .mgmt-tabs a {
+  padding: 8px 12px 9px;
+  border-radius: 6px 6px 0 0;
+}
+.observer-design .mgmt-tabs a:hover { background: var(--panel-soft); }
+.observer-design .mgmt-tabs [aria-current] { background: var(--accent-soft); }
+.observer-design .mgmt-form { padding: 4px 0 0; }
+.observer-design .mgmt-fields input { font-family: var(--font-mono, monospace); }
+.observer-design .mgmt-heading { padding-bottom: 8px; border-bottom: 1px solid var(--line-subtle, var(--line)); }
+.observer-design .mgmt-dialog {
+  border-radius: 12px;
+  box-shadow: 0 24px 60px var(--popover-shadow);
+}
+.observer-design .mgmt-state { font-weight: 550; }
+.observer-design .mgmt pre {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--terminal-bg, var(--panel-soft));
+  color: var(--terminal-ink, var(--ink));
+  font-family: var(--font-mono, monospace);
+}
+
+/* ---------- 市场观察 ---------- */
+.observer-design .observation-chart-title h2 { letter-spacing: -0.01em; }
+.observer-design .observation-last strong { font-family: var(--font-mono, monospace); }
+.observer-design .observation-repair-list { box-shadow: 0 12px 28px var(--popover-shadow); }
+.observer-design .observation-metric-buttons,
+.observer-design .observation-breaknet-segments { background: var(--panel-soft); }
+.observer-design .observation-table-scroll {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.observer-design .guanheng table { font-size: 12.5px; }
+.observer-design .guanheng th { background: var(--table-head-bg, var(--panel-soft)); }

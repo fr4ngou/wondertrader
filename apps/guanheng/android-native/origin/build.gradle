@@ -1,0 +1,19 @@
+plugins { id 'java-library' }
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+// Share the reviewed origin class without adding the WebView app to the native APK.
+sourceSets.main.java {
+    srcDirs = ['../../android/app/src/main/java']
+    include '**/ServerOrigin.java'
+}
+
+sourceSets.test.java {
+    srcDirs = ['../../android/app/src/test/java']
+    include '**/ServerOriginTest.java'
+}
+
+dependencies { testImplementation 'junit:junit:4.13.2' }

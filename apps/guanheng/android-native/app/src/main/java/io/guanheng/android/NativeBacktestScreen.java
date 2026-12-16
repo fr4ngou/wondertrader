@@ -1,0 +1,600 @@
+package io.guanheng.android;
+
+import android.annotation.SuppressLint;
+import android.app.AlertDialog;
+import android.app.DatePickerDialog;
+import android.content.Context;
+import android.text.InputType;
+import android.view.View;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+import static io.guanheng.android.NativeAppearance.*;
+import static io.guanheng.android.NativeMarketData.*;
+import static io.guanheng.android.NativePanels.*;
+
+final class NativeBacktestScreen {
+    private static final String JOBS = "/v1/ui/backtest-jobs";
+    private static final String ARCHIVE = "/v1/ui/backtest/archive-summaries";
+    private final NativeActivity app;
+    private JSONObject strategy;
+    private JSONObject report;
+    private LocalDate end;
+    private LocalDate start;
+    private String task;
+    private String preferredId = "";
+    private String preferredVersion = "";
+    private boolean creating;
+    private int listPage;
+    private int reportPage;
+    private String sending;
+    private String submitError = "";
+    private int slip;
+    private String units = "ticks";
+    private String instruments = "";
+    private String benchmark = "";
+    private JSONObject replayConfig;
+    private JSONObject replayOptions;
+    private boolean replayApplied;
+    private final Map<String, Object> edited = new LinkedHashMap<>();
+
+    private record Pending(String id, JSONObject body) { }
+
+    NativeBacktestScreen(NativeActivity app) {
+        this.app = app;
+        resetDates();
+        Pending pending = pending();
+        if (pending != null) task = pending.id();
+    }
+
+    private String storageKey() { return "backtest:" + app.origin() + ":" + app.username(); }
+    private String pendingKey() { return storageKey() + ":pending"; }
+
+    private Pending pending() {
+        String saved = app.getPreferences(Context.MODE_PRIVATE).getString(pendingKey(), "");
+        try {
+            JSONObject data = new JSONObject(saved);
+            String id = data.getString("id");
+            if (UUID.fromString(id).toString().equals(id)) return new Pending(id, data.getJSONObject("body"));
+        } catch (JSONException | IllegalArgumentException invalid) { }
+        return null;
+    }
+
+    void newFor(String id, String version) {
+        Pending pending = pending();
+        if (pending != null) {
+            creating = false;
+            report = null;
+            task = pending.id();
+            return;
+        }
+        creating = true;
+        report = null;
+        task = null;
+        strategy = null;
+        replayConfig = null;
+        replayOptions = null;
+        replayApplied = false;
+        edited.clear();
+        preferredId = id;
+        preferredVersion = version;
+        submitError = "";
+        resetDates();
+    }
+
+    void header(LinearLayout root) {
+        String title = report != null ? "回测报告" : task != null ? "回测任务" : creating ? "新建回测" : "回测";
+        boolean inner = report != null || task != null || creating;
+        LinearLayout bar = toolbar(root, title, inner ? this::back : null);
+        if (creating) topAction(bar, "重置", () -> {
+            replayConfig = null;
+            replayOptions = null;
+            replayApplied = false;
+            if (strategy != null) applyChoice(strategy);
+            else resetDates();
+            reopen();
+        });
+        else if (!inner) topAction(bar, "＋ 新建", () -> app.newBacktest("", ""));
+    }
+
+    boolean back() {
+        if (!creating && report == null && task == null) return false;
+        creating = false;
+        report = null;
+        task = null;
+        reopen();
+        return true;
+    }
+
+    void render(LinearLayout body) {
+        if (report != null) showReport(body);
+        else if (task != null) task(body);
+        else if (creating) create(body);
+        else list(body);
+    }
+
+    private void list(LinearLayout body) {
+        tabs(body, new String[]{"记录", "运行中", "已归档"}, listPage, index -> {
+            listPage = index;
+            reopen();
+        });
+        String last = app.getPreferences(Context.MODE_PRIVATE).getString(storageKey(), null);
+        if (listPage == 1) { jobs(body, last); return; }
+        if (last != null && listPage == 0) entry(body, "上次提交", "核对任务", () -> showTask(last));
+        section(body, listPage == 0 ? "历史报告" : "已归档报告");
+        TextView state = app.hint("正在读取报告目录…");
+        body.addView(state);
+        app.request(api -> api.get(ARCHIVE), index -> {
+            List<JSONObject> reports = rows(index, "runs");
+            state.setText(reports.isEmpty() ? "还没有归档报告" : reports.size() + " 份报告");
+            for (JSONObject row : reports) {
+                JSONObject summary = at(row, "summary");
+                JSONObject performance = at(summary, "performance");
+                double rate = performance.optDouble("total_return_pct");
+                double pnl = summary.optDouble("net_pnl_cny");
+                LinearLayout card = panel(body);
+                LinearLayout heading = row(app);
+                heading.addView(label(app, NativeBacktestReport.title(row), 16, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
+                heading.addView(label(app, Double.isFinite(rate) ? percent(rate) : signedMoney(pnl), 18,
+                        movement(Double.isFinite(rate) ? rate : pnl), true));
+                card.addView(heading);
+                card.addView(caption(app, NativeBacktestReport.window(row)));
+                String version = message(at(summary, "strategy"), "version", "版本未记录");
+                card.addView(caption(app, version));
+                action(card, "打开报告 " + NativeBacktestReport.title(row), view -> openReport(row));
+            }
+        }, failure -> state.setText(NativeActivity.error(failure)));
+    }
+
+    private void jobs(LinearLayout body, String last) {
+        if (last != null) entry(body, "核对上次提交", "", () -> showTask(last));
+        TextView state = app.hint("正在读取运行中的任务…");
+        body.addView(state);
+        app.request(api -> api.array("/v1/ui/backtest-tasks"), jobs -> {
+            int count = 0;
+            for (int i = 0; i < jobs.length(); i++) {
+                JSONObject job = jobs.optJSONObject(i);
+                if (job == null || !List.of("accepted", "running", "publishing", "cancelling").contains(job.optString("state"))) continue;
+                count++;
+                entry(body, message(job, "strategy", "回测任务"), taskLabel(job.optString("state")), () -> showTask(job.optString("key")));
+            }
+            state.setText(count == 0 ? "暂无运行中的回测" : "运行中任务  " + count);
+        }, failure -> state.setText(NativeActivity.error(failure)));
+    }
+
+    private void openReport(JSONObject row) {
+        creating = false;
+        task = null;
+        report = row;
+        reportPage = 0;
+        reopen();
+    }
+
+    private void showReport(LinearLayout body) {
+        JSONObject visible = report;
+        NativeBacktestReport content = new NativeBacktestReport(app, visible);
+        section(body, NativeBacktestReport.title(visible));
+        body.addView(caption(app, NativeBacktestReport.window(visible)));
+        tabs(body, new String[]{"收益分析", "逐日回放", "成交记录"}, reportPage, index -> {
+            reportPage = index;
+            reopen();
+        });
+        LinearLayout page = column(app);
+        page.setPadding(0, dp(app, 13), 0, dp(app, 13));
+        body.addView(page);
+        if (reportPage != 0) content.records(page, reportPage == 2, 0);
+        else {
+            content.preview(page);
+            LinearLayout options = row(app);
+            if (content.ready()) options.addView(button(app, "对比报告", false, view -> content.compare()),
+                    new LinearLayout.LayoutParams(0, -2, 1));
+            options.addView(button(app, "再次回测", true, view -> {
+                if (content.ready() && content.isWtpy()) app.request(api -> api.get(content.route("/wtpy") + "&limit=1"),
+                        details -> {
+                            if (content.matches(details)) reuse(visible, at(details, "provenance"));
+                            else show(app, "再次回测", "报告已变化，请重新选择归档");
+                        }, failure -> show(app, "再次回测", NativeActivity.error(failure)));
+                else reuse(visible, new JSONObject());
+            }), new LinearLayout.LayoutParams(0, -2, 1));
+            body.addView(options);
+        }
+    }
+
+    private void reuse(JSONObject report, JSONObject provenance) {
+        JSONObject identity = at(at(report, "summary"), "strategy");
+        newFor(identity.optString("id"), identity.optString("version"));
+        if (!creating) { reopen(); return; }
+        replayConfig = at(report, "configuration");
+        replayOptions = provenance;
+        reopen();
+    }
+
+    private void create(LinearLayout body) {
+        LinearLayout form = column(app);
+        body.addView(form);
+        TextView state = app.hint("正在核对可用策略…");
+        body.addView(state);
+        Button submit = button(app, "开始回测", true, view -> confirm(state, view));
+        submit.setEnabled(false);
+        body.addView(submit);
+        app.request(api -> api.array(JOBS), choices -> {
+            List<JSONObject> available = new ArrayList<>();
+            for (int i = 0; i < choices.length(); i++) {
+                JSONObject item = choices.optJSONObject(i);
+                if (item != null) available.add(item);
+            }
+            if (available.isEmpty()) { state.setText("当前没有可用的回测策略"); return; }
+            if (strategy == null && !preferredId.isBlank()) for (JSONObject choice : available) {
+                if (preferredId.equals(choice.optString("id")) && preferredVersion.equals(choice.optString("strategy_version"))) {
+                    applyChoice(choice);
+                    applyReplay();
+                    break;
+                }
+            }
+            section(form, "策略与标的");
+            LinearLayout scope = panel(form);
+            entry(scope, "策略", strategy == null ? "请选择" : choiceLabel(strategy), () -> {
+                String[] labels = available.stream().map(NativeBacktestScreen::choiceLabel).toArray(String[]::new);
+                new AlertDialog.Builder(app).setTitle("选择回测策略").setItems(labels, (dialog, index) -> {
+                    replayConfig = null;
+                    replayOptions = null;
+                    replayApplied = false;
+                    applyChoice(available.get(index));
+                    reopen();
+                }).show();
+            });
+            boolean configurable = strategy != null && strategy.has("parameters");
+            if (configurable) {
+                entry(scope, "交易标的", instruments.isBlank() ? "待填写" : instruments,
+                        strategy.optBoolean("fixed_instruments") ? null : () -> symbols("交易标的", true));
+                entry(scope, "业绩基准", benchmark.isBlank() ? "未设置" : benchmark, () -> symbols("业绩基准", false));
+            }
+            section(form, "回测区间");
+            LinearLayout dates = panel(form);
+            entry(dates, "开始日期", start.toString(), () -> chooseDate(true));
+            entry(dates, "结束日期", end.toString(), () -> chooseDate(false));
+            if (configurable) {
+                section(form, "撮合设置");
+                LinearLayout settings = panel(form);
+                if (supportsSlippage()) entry(settings, "模拟滑点", slip + (units.equals("ticks") ? " 跳" : " 万分比"), this::slippage);
+                if (at(strategy, "parameters").length() > 0) entry(settings, "策略参数", edited.isEmpty() ? "默认" : "已编辑", this::parameters);
+            }
+            String hint = strategy == null ? (replayConfig == null ? "选择策略后核对历史回测参数" : "当前没有与原报告匹配的策略版本，请选择策略")
+                    : message(strategy, "unavailable", replayApplied ? "已沿用报告区间及可复用参数，请核对其余默认值" : "仅运行历史回测");
+            state.setText(submitError.isEmpty() ? hint : submitError);
+            submit.setEnabled(strategy != null && strategy.isNull("unavailable"));
+        }, failure -> state.setText(NativeActivity.error(failure)));
+    }
+
+    private static String choiceLabel(JSONObject row) {
+        String version = message(row, "strategy_version", "");
+        return row.optString("name", row.optString("id")) + (version.isBlank() ? "" : "  " + version);
+    }
+
+    private void applyChoice(JSONObject choice) {
+        strategy = choice;
+        preferredId = "";
+        preferredVersion = "";
+        resetDates();
+        start = dateValue(choice.optString("start"), start);
+        end = dateValue(choice.optString("end"), end);
+        instruments = join(choice.optJSONArray("instruments"));
+        benchmark = join(choice.optJSONArray("benchmarks"));
+        slip = 0;
+        units = "ticks";
+        edited.clear();
+    }
+
+    private void applyReplay() {
+        if (replayConfig == null) return;
+        start = dateValue(NativeBacktestReport.day(replayConfig.optString("start")), start);
+        end = dateValue(NativeBacktestReport.day(replayConfig.optString("end")), end);
+        JSONArray replayInstruments = replayOptions.optJSONArray("instruments");
+        if (!strategy.optBoolean("fixed_instruments") && replayInstruments != null && replayInstruments.length() > 0)
+            instruments = join(replayInstruments);
+        JSONArray replayBenchmarks = replayOptions.optJSONArray("benchmarks");
+        if (replayBenchmarks != null) benchmark = join(replayBenchmarks);
+        JSONObject archivedSlippage = at(replayOptions, "slippage");
+        int oldSlip = archivedSlippage.optInt("value", -1);
+        String oldUnit = archivedSlippage.optString("unit");
+        if (supportsSlippage() && oldSlip >= 0 && (oldUnit.equals("ticks") || oldUnit.equals("bps"))) { slip = oldSlip; units = oldUnit; }
+        JSONObject definitions = at(strategy, "parameters");
+        JSONObject saved = at(replayOptions, "parameters");
+        for (String key : keys(definitions)) {
+            JSONObject field = at(definitions, key);
+            Object value = saved.opt(key);
+            if (!field.optBoolean("editable", true) || value == null) continue;
+            String type = field.optString("type");
+            if (type.equals("boolean") && value instanceof Boolean) edited.put(key, value);
+            else if (type.equals("string") ? value instanceof String : value instanceof Number) {
+                try { edited.put(key, parameter(String.valueOf(value), field)); }
+                catch (IllegalArgumentException invalid) { /* Use the current manifest default for an incompatible value. */ }
+            }
+        }
+        replayApplied = true;
+    }
+
+    private void resetDates() { end = LocalDate.now(ZoneId.of("Asia/Shanghai")); start = end.minusMonths(1); }
+    private static LocalDate dateValue(String value, LocalDate fallback) {
+        try { return LocalDate.parse(value); }
+        catch (DateTimeParseException badDate) { return fallback; }
+    }
+    private void chooseDate(boolean from) {
+        LocalDate date = from ? start : end;
+        new DatePickerDialog(app, (picker, year, month, day) -> {
+            if (from) start = LocalDate.of(year, month + 1, day);
+            else end = LocalDate.of(year, month + 1, day);
+            reopen();
+        }, date.getYear(), date.getMonthValue() - 1, date.getDayOfMonth()).show();
+    }
+
+    private void symbols(String title, boolean instrument) {
+        EditText input = new EditText(app);
+        input.setSingleLine();
+        input.setHint("多个证券使用逗号分隔");
+        input.setText(instrument ? instruments : benchmark);
+        new AlertDialog.Builder(app).setTitle(title).setView(input).setNegativeButton("取消", null)
+                .setPositiveButton("确定", (dialog, which) -> {
+                    if (instrument) instruments = input.getText().toString();
+                    else benchmark = input.getText().toString();
+                    reopen();
+                }).show();
+    }
+
+    private boolean supportsSlippage() { return strategy != null && "cta".equals(strategy.optString("engine")); }
+    private void slippage() {
+        LinearLayout group = column(app);
+        group.setPadding(dp(app, 20), 0, dp(app, 20), 0);
+        EditText count = app.field(group, "滑点值", InputType.TYPE_CLASS_NUMBER);
+        count.setText(String.valueOf(slip));
+        CheckBox bp = new CheckBox(app);
+        bp.setText("以万分比计（默认按跳数）");
+        bp.setChecked(units.equals("bps"));
+        group.addView(bp);
+        AlertDialog dialog = new AlertDialog.Builder(app).setTitle("模拟滑点").setView(group)
+                .setNegativeButton("取消", null).setPositiveButton("确定", null).create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            try { slip = Integer.parseInt(count.getText().toString()); if (slip < 0) throw new NumberFormatException(); }
+            catch (NumberFormatException invalid) { count.setError("请输入有效的非负整数"); return; }
+            units = bp.isChecked() ? "bps" : "ticks";
+            dialog.dismiss();
+            reopen();
+        }));
+        dialog.show();
+    }
+
+    private void parameters() {
+        JSONObject fields = at(strategy, "parameters");
+        Map<String, View> controls = new LinkedHashMap<>();
+        LinearLayout pane = column(app);
+        pane.setPadding(dp(app, 20), 0, dp(app, 20), 0);
+        for (String key : keys(fields)) {
+            JSONObject spec = at(fields, key);
+            boolean editable = spec.optBoolean("editable", true);
+            Object value = edited.getOrDefault(key, spec.opt("default"));
+            String title = message(spec, "label", key);
+            if (!editable) { entry(pane, title, String.valueOf(value), null); continue; }
+            if ("boolean".equals(spec.optString("type"))) {
+                CheckBox check = new CheckBox(app);
+                check.setText(title);
+                check.setChecked(Boolean.TRUE.equals(value));
+                pane.addView(check);
+                controls.put(key, check);
+            } else {
+                EditText edit = app.field(pane, title, "string".equals(spec.optString("type")) ? InputType.TYPE_CLASS_TEXT
+                        : InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+                edit.setText(value == null ? "" : String.valueOf(value));
+                controls.put(key, edit);
+            }
+        }
+        ScrollView scroll = new ScrollView(app);
+        scroll.addView(pane);
+        AlertDialog dialog = new AlertDialog.Builder(app).setTitle("策略参数").setView(scroll)
+                .setNegativeButton("取消", null).setPositiveButton("应用", null).create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            Map<String, Object> replacement = new LinkedHashMap<>();
+            for (Map.Entry<String, View> item : controls.entrySet()) {
+                String key = item.getKey();
+                if (item.getValue() instanceof CheckBox check) replacement.put(key, check.isChecked());
+                else if (item.getValue() instanceof EditText edit) {
+                    JSONObject spec = at(fields, key);
+                    String typed = edit.getText().toString().strip();
+                    try { replacement.put(key, parameter(typed, spec)); }
+                    catch (IllegalArgumentException invalid) { edit.setError("请核对参数类型及允许范围"); return; }
+                }
+            }
+            edited.clear();
+            edited.putAll(replacement);
+            dialog.dismiss();
+            reopen();
+        }));
+        dialog.show();
+    }
+
+    private static Object parameter(String value, JSONObject spec) {
+        if (value.isBlank()) throw new IllegalArgumentException();
+        String type = spec.optString("type");
+        if (type.equals("string")) return value;
+        double number = Double.parseDouble(value);
+        if (!Double.isFinite(number) || number < spec.optDouble("min", Double.NEGATIVE_INFINITY)
+                || number > spec.optDouble("max", Double.POSITIVE_INFINITY)) throw new IllegalArgumentException();
+        if (type.equals("integer")) {
+            if (number != Math.rint(number) || Math.abs(number) > 9_007_199_254_740_991d) throw new IllegalArgumentException();
+            return (long) number;
+        }
+        return number;
+    }
+
+    private static String join(JSONArray items) {
+        List<String> values = new ArrayList<>();
+        if (items != null) for (int i = 0; i < items.length(); i++) values.add(items.optString(i));
+        return String.join(", ", values);
+    }
+    private static JSONArray codes(String input) {
+        JSONArray result = new JSONArray();
+        for (String item : input.split("[,，]")) if (!item.isBlank()) result.put(item.strip());
+        return result;
+    }
+
+    private void confirm(TextView state, View button) {
+        if (strategy == null || !strategy.isNull("unavailable") || start.isAfter(end)) {
+            state.setText("请核对策略及日期顺序"); return;
+        }
+        try {
+            JSONObject body = NativeApi.object("strategy", strategy.getString("id"), "strategy_version", strategy.opt("strategy_version"),
+                    "start", start.toString(), "end", end.toString());
+            if (strategy.has("parameters")) {
+                JSONArray symbols = codes(instruments);
+                if (symbols.length() == 0) { state.setText("请输入有效的交易标的"); return; }
+                JSONObject parameters = new JSONObject();
+                JSONObject definitions = at(strategy, "parameters");
+                for (String name : keys(definitions)) parameters.put(name, edited.getOrDefault(name, at(definitions, name).opt("default")));
+                body.put("parameters", parameters);
+                body.put("instruments", symbols);
+                body.put("benchmarks", codes(benchmark));
+                if (supportsSlippage()) body.put("slippage", NativeApi.object("value", slip, "unit", units));
+            }
+            String confirmation = choiceLabel(strategy) + "\n" + start + " 至 " + end + "\n"
+                    + (instruments.isBlank() ? "" : "标的  " + instruments + "\n") + "仅运行历史回测";
+            new AlertDialog.Builder(app).setTitle("确认开始回测").setMessage(confirmation).setNegativeButton("取消", null)
+                    .setPositiveButton("确认运行回测", (dialog, which) -> submit(state, button, body)).show();
+        } catch (JSONException invalid) { state.setText("本次回测参数不完整"); }
+    }
+
+    private void submit(TextView state, View button, JSONObject body) {
+        Pending previous = pending();
+        if (previous != null) { showTask(previous.id()); return; }
+        Pending submission = new Pending(UUID.randomUUID().toString(), body);
+        if (!send(submission, true)) { state.setText(submitError); return; }
+        button.setEnabled(false);
+        showTask(submission.id());
+    }
+
+    @SuppressLint("ApplySharedPref") // Only send once the task identity and body have been persisted.
+    private boolean persist(Pending submission) {
+        String journal = new JSONObject(java.util.Map.of("id", submission.id(), "body", submission.body())).toString();
+        return app.getPreferences(Context.MODE_PRIVATE).edit().putString(storageKey(), submission.id())
+                .putString(pendingKey(), journal).commit();
+    }
+
+    private boolean send(Pending submission, boolean initial) {
+        if (sending != null) { submitError = "本次回测仍在提交，请稍后核对"; return false; }
+        // Android may update its in-memory preferences even if writing them to disk failed.
+        if (!persist(submission)) { submitError = "无法保存本次回测编号，发送前请重试"; return false; }
+        String id = submission.id();
+        sending = id;
+        submitError = "";
+        app.requestForSession(api -> api.write("PUT", JOBS + "/" + id, submission.body()), response -> {
+            if (id.equals(sending)) sending = null;
+            if (id.equals(response.optString("key"))) resolve(id, true);
+            if (id.equals(task)) app.refreshBacktest();
+        }, failure -> {
+            if (!id.equals(sending)) return;
+            sending = null;
+            submitError = NativeActivity.error(failure);
+            if (initial && failure instanceof NativeApi.ResponseError rejected
+                    && (rejected.status == 400 || rejected.status == 403 || rejected.status == 422
+                        || rejected.code.equals("admission_paused") || rejected.code.equals("strategy_version_unavailable"))
+                    && resolve(id, false) && id.equals(task)) {
+                task = null;
+                creating = true;
+                app.refreshBacktest();
+            } else if (id.equals(task)) app.refreshBacktest();
+        });
+        return true;
+    }
+
+    @SuppressLint("ApplySharedPref") // Releasing the journal must be durable before a new UUID may be used.
+    private boolean resolve(String id, boolean accepted) {
+        Pending stored = pending();
+        if (stored == null || !stored.id().equals(id)) return false;
+        android.content.SharedPreferences.Editor editor = app.getPreferences(Context.MODE_PRIVATE).edit().remove(pendingKey());
+        if (!accepted) editor.remove(storageKey());
+        if (editor.commit()) return true;
+        // A failed commit can still update the in-memory preferences. Reinstall the pending entry before proceeding.
+        if (!persist(stored)) {
+            submitError = "无法确认本地任务记录已保存，仍可核对原任务";
+        }
+        return false;
+    }
+
+    private void showTask(String id) {
+        if (!id.matches("[0-9a-f-]{36}")) return;
+        task = id;
+        report = null;
+        creating = false;
+        reopen();
+    }
+
+    private void task(LinearLayout body) {
+        String id = task;
+        LinearLayout card = panel(body);
+        card.addView(caption(app, "任务编号  " + id));
+        TextView state = app.hint(id.equals(sending) ? "正在提交并核对本次任务…" : "正在核对回测任务…");
+        card.addView(state);
+        Button stop = button(app, "取消回测", false, ignored -> new AlertDialog.Builder(app)
+                .setTitle("取消此回测？").setNegativeButton("返回", null)
+                .setPositiveButton("确认取消", (dialog, which) -> {
+                    JSONObject empty = new JSONObject();
+                    app.request(api -> api.write("POST", "/v1/ui/backtest-tasks/" + id + "/cancel", empty),
+                            result -> showTask(id), failure -> state.setText(NativeActivity.error(failure)));
+                }).show());
+        stop.setEnabled(false);
+        card.addView(button(app, "刷新任务", false, ignored -> showTask(id)));
+        card.addView(stop);
+        app.request(api -> api.get(JOBS + "/" + id), data -> {
+            if (!id.equals(data.optString("key"))) { state.setText("返回的任务编号与请求不一致"); return; }
+            if (id.equals(sending)) sending = null;
+            resolve(id, true);
+            String value = data.optString("state");
+            state.setText(taskLabel(value) + (data.isNull("message") ? "" : "\n" + data.optString("message")));
+            stop.setEnabled("accepted".equals(value) || "running".equals(value));
+            String run = data.optString("run_id", "");
+            if ("completed".equals(value) && run.matches("[a-f0-9]{32}")) card.addView(button(app, "查看本次报告", true,
+                    view -> app.request(api -> api.get(ARCHIVE), index -> {
+                        for (JSONObject row : rows(index, "runs")) if (run.equals(row.optString("run_id"))) { openReport(row); return; }
+                        state.setText("任务已完成，报告目录暂未收录本次结果");
+                    }, failure -> state.setText(NativeActivity.error(failure)))));
+        }, failure -> {
+            Pending pending = pending();
+            if (pending == null || !pending.id().equals(id)) {
+                state.setText(NativeActivity.error(failure));
+            } else if (sending != null) {
+                state.setText("正在提交并核对本次任务…");
+            } else if (failure instanceof NativeApi.ResponseError missing && missing.code.equals("task_not_found")) {
+                state.setText((submitError.isEmpty() ? "" : submitError + "。") + "暂未查到本次任务，可使用原编号核对或重试。");
+                card.addView(button(app, "按原编号重试", true, view -> {
+                    send(pending, false);
+                    reopen();
+                }));
+            } else state.setText(NativeActivity.error(failure) + "。本次任务编号已保留，请重新核对。");
+        });
+    }
+
+    private static String taskLabel(String value) {
+        return switch (value) {
+            case "accepted" -> "已受理"; case "running" -> "运行中"; case "publishing" -> "正在生成报告";
+            case "completed" -> "已完成"; case "failed" -> "失败"; case "cancelling" -> "正在取消";
+            case "cancelled" -> "已取消"; default -> "状态待核对";
+        };
+    }
+
+    private void reopen() { app.touchSession(); app.open(NativeActivity.Tab.BACKTEST); }
+}

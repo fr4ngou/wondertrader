@@ -1,0 +1,29 @@
+.overview-panels { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+.overview-panels > .overview-panel { grid-column: span 4; }
+.overview-panels > .overview-systems { grid-column: 1 / -1; }
+.overview-panel { min-width: 0; }
+.overview-panel > header { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; }
+.overview-panel > header > h2 { margin: 0; font-size: 1rem; }
+.overview-panel > header > a, .overview-summary-rows { font-size: .875rem; }
+.overview-panel > p { margin: 12px 0 4px; }
+.overview-risk ul { display: flex; flex-wrap: wrap; gap: 6px 20px; padding-left: 1.25rem; margin: 8px 0 0; }
+.overview-detail { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); font-size: .8125rem; overflow-wrap: anywhere; }
+.overview-running li .overview-detail:last-child { padding-bottom: 6px; }
+.overview-summary-rows { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 10px 0; gap: 0 20px; }
+.overview-summary-rows > div { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px; padding-block: 9px; border-bottom: 1px solid var(--line); }
+.overview-summary-rows dd { margin: 0; }
+.overview-task-list { list-style: none; padding: 0; margin: 8px 0 0; }
+.overview-task-list li + li { border-top: 1px solid var(--line); }
+.overview-task-list a { display: flex; gap: 8px; justify-content: space-between; align-items: center; padding-block: 7px; font-size: .875rem; }
+.overview-task-list a span:first-child { overflow-wrap: anywhere; }
+.overview-task-list a span:last-child { flex-shrink: 0; }
+.overview-task-list small { display: block; color: var(--muted); font-size: .75rem; }
+@media (max-width: 1059px) {
+  .overview-summary-rows { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .overview-panels > .overview-panel { grid-column: span 6; }
+  .overview-panels > .overview-systems { grid-column: 1 / -1; }
+}
+@media (max-width: 640px) {
+  .overview-panels > .overview-panel { grid-column: 1 / -1; }
+  .overview-summary-rows { grid-template-columns: 1fr; }
+}

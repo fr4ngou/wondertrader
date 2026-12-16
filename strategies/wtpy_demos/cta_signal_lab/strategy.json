@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "id": "etf_signal_lab",
+  "name": "ETF 均线与区间突破示例",
+  "engine": "cta",
+  "instruments": ["SSE.ETF.510300"],
+  "benchmarks": ["SSE.ETF.510300"],
+  "online": {
+    "multi_instance": true,
+    "market_data": {"mode": "wt_local", "adjustment": "none", "require_complete": true}
+  },
+  "backtest": {
+    "start": "2026-12-07",
+    "end": "2026-12-11",
+    "market_data": {"mode": "wt_local", "adjustment": "none", "require_complete": true}
+  },
+  "parameters": {
+    "rule": {"label": "信号规则（ma 或 breakout）", "default": "ma"},
+    "days": {"label": "计算窗口（根）", "default": 5, "min": 2, "max": 10},
+    "period": {"label": "K 线周期", "default": "d1", "editable": false},
+    "barCnt": {"label": "预热根数", "default": 12, "editable": false},
+    "isForStk": {"label": "股票交易模式", "default": true, "editable": false}
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "SSE": {
+    "510050": {
+      "code": "510050",
+      "exchg": "SSE",
+      "product": "ETF",
+      "name": "510050"
+    },
+    "510300": {
+      "code": "510300",
+      "exchg": "SSE",
+      "product": "ETF",
+      "name": "510300"
+    },
+    "510500": {
+      "code": "510500",
+      "exchg": "SSE",
+      "product": "ETF",
+      "name": "510500"
+    },
+    "512100": {
+      "code": "512100",
+      "exchg": "SSE",
+      "product": "ETF",
+      "name": "512100"
+    },
+    "515080": {
+      "code": "515080",
+      "exchg": "SSE",
+      "product": "ETF",
+      "name": "515080"
+    },
+    "588000": {
+      "code": "588000",
+      "exchg": "SSE",
+      "product": "ETF",
+      "name": "588000"
+    },
+    "588030": {
+      "code": "588030",
+      "exchg": "SSE",
+      "product": "ETF",
+      "name": "588030"
+    }
+  },
+  "SZSE": {
+    "159780": {
+      "code": "159780",
+      "exchg": "SZSE",
+      "product": "ETF",
+      "name": "159780"
+    }
+  }
+}

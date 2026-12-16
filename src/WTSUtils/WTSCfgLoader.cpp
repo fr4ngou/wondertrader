@@ -19,10 +19,10 @@ bool json_to_variant(const rj::Value& root, WTSVariant* params)
 
 	if (root.IsObject())
 	{
-		for (auto& m : root.GetObject())
+		for (auto member = root.MemberBegin(); member != root.MemberEnd(); ++member)
 		{
-			const char* key = m.name.GetString();
-			const rj::Value& item = m.value;
+			const char* key = member->name.GetString();
+			const rj::Value& item = member->value;
 			switch (item.GetType())
 			{
 			case rj::kObjectType:

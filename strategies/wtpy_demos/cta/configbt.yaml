@@ -1,0 +1,14 @@
+env:
+  mocker: cta
+replayer:
+  basefiles:
+    commodity: ../common/etf_comms.json
+    contract: ../common/etfs.json
+    session: ../common/sessions.json
+    holiday: ../common/holidays.json
+  fees: ../common/fees_etf.json
+  mode: csv
+  path: ../storage/
+  tick: false
+  stime: 201901020930
+  etime: 201901081500
