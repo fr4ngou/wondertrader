@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build --config vite.config.ts && node scripts/check-build-chunks.mjs",
     "test": "vitest run --config vite.config.ts --no-file-parallelism --testTimeout=15000",
     "test:e2e": "playwright test --config playwright.config.ts",
+    "check:browser": "node scripts/check-browser.mjs",
     "typecheck": "tsc -b --pretty false"
   },
   "dependencies": {
