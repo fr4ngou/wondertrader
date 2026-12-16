@@ -11,7 +11,8 @@ import sys
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
-from windows import APP, BUILD, ROOT, npm
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from windows import APP, BUILD, ROOT, npm  # noqa: E402
 
 sys.path[:0] = [str(ROOT / 'apps/guanheng_manager'), str(APP)]
 from guanheng_manager.configuration import initialize_settings  # noqa: E402
