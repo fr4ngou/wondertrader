@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 _SH = timezone(timedelta(hours=8))
 _BAR = ('time', 'open', 'high', 'low', 'close', 'volume', 'amount')
 _BAR_REPLY_COLUMNS = ('time_ms',) + _BAR[1:]
+_SUSPENSION_FIELDS = ('time', 'suspendFlag', 'volume')
 _PERIOD = {'1d': 86400000, '1m': 60000, '5m': 300000}
 _BATCH_DAYS = {'1d': 731, '1m': 90, '5m': 366}
 
@@ -118,6 +119,10 @@ class Source:
         require(threading.get_ident() == self.owner, 'FAILED_PRECONDITION')
         if operation == 'Ping':
             return {}
+        if operation == 'QueryDailySuspensions':
+            # 与批量 K 线一样继承配对已有的历史行情权限。
+            require(all(op in self.cfg['operations'] for op in ('QueryBars', 'GetTradingDays')), 'PERMISSION_DENIED')
+            return self.daily_suspensions(args)
         require(operation in self.cfg['operations'], 'PERMISSION_DENIED')
         single_history = ('QueryBars', 'PrepareHistory', 'QueryAdjustmentFactors')
         if (self.collection is not None and operation in single_history
@@ -299,12 +304,12 @@ class Source:
         for code in wanted:
             self._listed(code, members[code])
 
-    def market_data(self, codes, period, adjustment, fields, start, end):
+    def market_data(self, codes, period, adjustment, fields, start, end, *, fill_data=False):
         require(end > start >= 0)
         values = self.context.get_market_data_ex(fields=list(fields), stock_code=codes, period=period,
             start_time=local_time(start).strftime('%Y%m%d%H%M%S'),
             end_time=local_time(end).strftime('%Y%m%d%H%M%S'), count=-1,
-            dividend_type=adjustment, fill_data=False, subscribe=False)
+            dividend_type=adjustment, fill_data=fill_data, subscribe=False)
         require(isinstance(values, dict), 'DATA_LOSS')
         return values
 
@@ -320,6 +325,40 @@ class Source:
         if len(frame):
             require(set(fields).issubset(columns), 'DATA_LOSS')
         return (dict(zip(columns, row)) for row in frame.itertuples(index=False, name=None))
+
+    def daily_suspensions(self, args):
+        codes, first, last = args['codes'], args['first_day'], args['last_day']
+        require(isinstance(codes, list) and 1 <= len(codes) <= 16 and type(first) is int and type(last) is int
+                and 19900101 <= first <= last <= 21991231)
+        lower, upper = source_day(first), source_day(last)
+        require((upper - lower).days < _BATCH_DAYS['1d'])
+        wanted = {symbol(code) for code in codes}
+        require(len(wanted) == len(codes))
+        if self.collection is not None:
+            self._authorize_collection(wanted)
+        frames = self.market_data(codes, '1d', 'none', _SUSPENSION_FIELDS, int(lower.timestamp() * 1000),
+                                  int((upper + timedelta(days=1)).timestamp() * 1000) - 1000, fill_data=True)
+        result = {}
+        for code in codes:
+            try:
+                frame = frames.get(code)
+                rows = {}  # 只传观察到的标志，缺记录由 Proxy 标为未知。
+                if frame is not None:
+                    for row in self.frame_rows(frame, _SUSPENSION_FIELDS):
+                        day = calendar_date(row['time'])
+                        if not first <= day <= last:
+                            continue
+                        flag = row['suspendFlag']
+                        require(day not in rows, 'DATA_LOSS')
+                        rows[day] = None
+                        if not isinstance(flag, bool) and flag in (0, 1):
+                            # 停牌行有成交量时证据冲突，不能用来跳过归档。
+                            if flag == 0 or float(row['volume']) == 0:
+                                rows[day] = int(flag)
+                result[code] = sorted((day, flag) for day, flag in rows.items() if flag is not None)
+            except (SourceFault, AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                result[code] = None
+        return result
 
     def bars(self, args):
         code, period, adj = symbol(args['code']), args['period'], args['adjustment']

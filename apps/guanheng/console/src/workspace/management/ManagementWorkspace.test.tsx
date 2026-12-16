@@ -199,11 +199,12 @@ test('区间补数默认只补缺失，三个周期共用日期与证券清单',
 
 test('区间补数按全部失败原因计数，明细仅展示样本', async () => {
   mount('/management?tab=collection', true, false, {
-    state: 'partial', failed: 52, failures: ['510300.SH/d1 source_incomplete'],
+    state: 'partial', failed: 52, suspended_count: 3, failures: ['510300.SH/d1 source_incomplete'],
     error_counts: { source_incomplete: 50, UNAVAILABLE: 2 },
   })
   expect(await screen.findByText('来源数据不完整 · 50 项')).toBeVisible()
   expect(screen.getByText('UNAVAILABLE · 2 项')).toBeVisible()
+  expect(screen.getByText(/停牌 3 项 · 待补 52 项/)).toBeVisible()
 })
 
 test('未选周期时先校验不弹确认框，停止任务后立即刷新为已提交停止状态', async () => {

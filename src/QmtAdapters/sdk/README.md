@@ -78,6 +78,8 @@ finally:
 
 批量接口只读 QMT 本地缓存，每只证券单独返回覆盖缺口。需要下载历史时使用单标的 `QueryBars`。Agent 将整批代码传给同一次 `ContextInfo.get_market_data_ex()`。
 
+`HistoryService.QueryDailySuspensions` 按证券和日期查询历史全天停牌，业务与全推通道共用，沿用配对的历史 K 线和交易日历权限。请求使用北京时间 `YYYYMMDD`，含首尾，每批最多 16 只证券、731 个自然日。Agent 一次批量读取 QMT 的日线停牌标记，Proxy 只返回已结束的交易日及状态。该接口不下载历史、也不返回填充的 K 线。Python 可用 `HistorySource(client).query_daily_suspensions(codes, first_day, last_day)` 读取，结果以 WT 证券代码和日期索引，值为 `True`（停牌）、`False`（未停牌）或 `None`（未知）。升级时同步更新 Proxy、SDK 协议桩，并在管理器原地更新配对后安装新版 Agent。
+
 Agent 的共享内存回包对单只和批量使用同一格式。`columns` 只在回包中出现一次，`bars` 按证券代码保存数值行数组。共享内存中的 `time_ms` 保留 QMT 的原始毫秒值。
 
 两种查询的 `Bar.time` 都是 Unix 秒，沿用 QMT 的原始时间标签。分钟线按结束时间标记，日线沿用来源的上海日期标签。查询窗口、分页覆盖与缺口仍为 Unix 毫秒半开区间，窗口按来源标签筛选。例如查询至 15:00 且需要包含结束于 15:00 的分钟线，右界要晚于 15:00。交易日从 `time` 按北京时间推导。

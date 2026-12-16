@@ -8,7 +8,8 @@ const states = {
 }
 type Job = {
   id: string; state?: keyof typeof states; stop_requested?: boolean; start: number; end: number; symbol_count: number
-  total: number; checked: number; failed: number; failures: string[]; error_counts?: Record<string, number>; reason?: string
+  total: number; checked: number; failed: number; suspended_count?: number
+  failures: string[]; error_counts?: Record<string, number>; reason?: string
 }
 
 export function ArchiveRange({ act, disabled }: { act: Action; disabled: boolean }) {
@@ -71,7 +72,7 @@ export function ArchiveRange({ act, disabled }: { act: Action; disabled: boolean
       </div>
     </form>
     {query.isError ? <p role="alert">暂时无法读取区间任务。</p> : job?.state && <>
-      <p>{job.start} – {job.end} · {job.symbol_count} 只 · {stateLabel} · 已检查 {job.checked} / {job.total} 项 · 待补 {job.failed} 项</p>
+      <p>{job.start} – {job.end} · {job.symbol_count} 只 · {stateLabel} · 已检查 {job.checked} / {job.total} 项 · 停牌 {job.suspended_count ?? 0} 项 · 待补 {job.failed} 项</p>
       {job.reason && <p role="alert">{job.reason}</p>}
       {Object.entries(job.error_counts ?? {}).map(([code, count]) =>
         <p key={code}>{code === 'source_incomplete' ? '来源数据不完整' : code} · {count} 项</p>)}

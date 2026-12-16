@@ -30,7 +30,7 @@ export type Settings = {
 }
 export type Receipt = {
   day: string | number; state: string; retry?: boolean; in_progress?: boolean; interrupted?: boolean
-  failures?: Record<string, string>; completed_count?: number; total_count?: number; updated_at?: string
+  failures?: Record<string, string>; completed_count?: number; suspended_count?: number; total_count?: number; updated_at?: string
   auto_retry_count?: number | null; auto_retry_limit?: number | null; next_auto_retry_at_ms?: number | null
 }
 export const loginHint = '请从本机观衡启动器点击「打开观衡 Web」，在打开的标签页中进入系统管理。'

@@ -136,6 +136,43 @@ class HistorySource:
     def __init__(self, sdk):
         self.sdk = sdk
         self.batch_supported = True
+        self.suspensions_supported = True
+
+    def query_daily_suspensions(self, codes, first_day, last_day):
+        """按 WT 代码和交易日返回 True（停牌）、False（未停牌）或 None（未知）。"""
+        import grpc
+        from qmt.proxy.v1 import history_pb2 as pb
+
+        rpc = getattr(self.sdk.history, 'QueryDailySuspensions', None)
+        if not self.suspensions_supported or rpc is None:
+            return {}
+        codes = tuple(codes)
+        symbols = [qmt_code(code) for code in codes]
+        request = pb.QueryDailySuspensionsRequest(first_day=first_day, last_day=last_day,
+                                                  instruments=[{'stock_code': code} for code in symbols])
+        try:
+            reply = rpc(request, timeout=self.sdk.timeout)
+        except grpc.RpcError as error:
+            if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+                raise
+            self.suspensions_supported = False
+            return {}
+        if [item.instrument.stock_code for item in reply.results] != symbols:
+            raise ValueError('QMT suspension results do not match requested instruments')
+        flags = {pb.DAILY_SUSPENSION_UNKNOWN: None, pb.DAILY_SUSPENSION_NOT_SUSPENDED: False,
+                 pb.DAILY_SUSPENSION_SUSPENDED: True}
+        result = {}
+        for code, item in zip(codes, reply.results):
+            by_day = {}
+            result[code] = by_day
+            if item.error_code:
+                continue
+            for row in item.days:
+                if (not first_day <= row.trading_day <= last_day or row.trading_day in by_day
+                        or row.status not in flags):
+                    raise ValueError('QMT returned invalid daily suspension status')
+                by_day[row.trading_day] = flags[row.status]
+        return result
 
     def query_closed_batch(self, codes, period, day):
         """盘后只读缓存。返回 None 表示当前配对尚未支持批量查询。"""

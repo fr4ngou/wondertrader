@@ -252,7 +252,8 @@ def _publish_manifest(cfg, native, path, day, history_only, refresh, should_stop
     if (history_only and not refresh and progress.get('manifest_version') == manifest['version']
             and native.get('archive_tick') and progress.get('history_only') and progress.get('failures')
             and set(progress['failures'].values()) == {'missing_writer_archive'}
-            and len(progress.get('finished', ())) == len(manifest['symbols']) * 3):
+            and (len(progress.get('finished', ())) + len(progress.get('suspended', ()))
+                 == len(manifest['symbols']) * 3)):
         return
     # 已发布回执用于展示。手工复核以单独的回执记录新一轮进度与重试次数。
     same_progress_scope = (progress.get('manifest_version') == manifest['version']
@@ -280,7 +281,8 @@ def _publish_manifest(cfg, native, path, day, history_only, refresh, should_stop
                              manifest['symbols'], reconcile=reconcile, refresh=refresh, history_only=history_only,
                              should_stop=should_stop, manifest_version=manifest['version'],
                              archive_tick=native.get('archive_tick', False), retry_plan=retry_plan, clock_ms=clock_ms)
-    print(f'{day} 归档 {result["state"]}，待补 {len(result["failures"])} 项', flush=True)
+    print(f'{day} 归档 {result["state"]}，停牌 {len(result.get("suspended", ()))} 项，待补 {len(result["failures"])} 项',
+          flush=True)
     return result
 
 

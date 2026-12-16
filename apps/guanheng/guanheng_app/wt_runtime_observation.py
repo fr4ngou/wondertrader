@@ -207,7 +207,8 @@ def execution_startup_status(component):
 def _proxy_activity(value, published_at):
     """仅允许已知 RPC 成功时间和流数进入 HTTP 投影，保留缺项语义。"""
     labels = {'GetSnapshot':'快照', 'WatchTicks':'行情推送', 'QueryBars':'历史 K 线', 'QueryTicks':'历史 Tick',
-              'QueryAdjustmentFactors':'复权因子', 'GetInstrument':'证券资料', 'GetTradingDays':'交易日历',
+              'QueryDailySuspensions':'历史停牌', 'QueryAdjustmentFactors':'复权因子',
+              'GetInstrument':'证券资料', 'GetTradingDays':'交易日历',
               'GetAccount':'资金查询', 'ListPositions':'持仓查询', 'ListOrders':'委托查询',
               'ListFills':'成交查询', 'WatchTradeReports':'交易回报'}
     if not isinstance(value, dict) or type(published_at) is not int:

@@ -16,7 +16,7 @@ import pytest
 
 from .test_contract import (ADAPTER, AgentChannel, Client, CODE, DAY, DEFAULTS, OPEN, accounts, common,
                             credentials, hist, market, ref, serve)
-from .mock_terminal import Frame
+from .mock_terminal import Frame, MIDNIGHT
 from history.bars import Bar as SourceBar, HistoryResult, HistorySource, SHANGHAI, expected_recent, milliseconds
 from history.factors import FIRST_DAY, query_events, revisions, wt_document
 from proxy.collection_archive import Bar, label, publish_day, take_day, verified_bars
@@ -467,6 +467,53 @@ def test_batch_archive_downloads_only_the_symbol_with_incomplete_cache(tmp_path)
         assert singles == [([codes[0]], '5m'), ([codes[0]], '5m')]
         download.assert_called_once()
         assert download.call_args.args[:2] == (codes[0], '5m')
+
+
+def test_daily_archive_keeps_suspensions_out_of_retry_and_dsb(tmp_path):
+    from proxy.collection_archive import bar_path
+
+    unknown = '000001.SZ'
+    codes = [unknown, CODE]
+    profile = collection_profile(json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes()), codes)
+    opening = datetime.fromtimestamp(MIDNIGHT / 1000, SHANGHAI)
+    with ExitStack() as stack, patch('proxy.services.datetime', wraps=datetime) as clock:
+        clock.now.return_value = opening.replace(hour=16)
+        sdk, agent = start(stack, tmp_path/'proxy', profile)
+
+        def quotes(**query):
+            codes = query['stock_code']
+            if query['fill_data']:
+                return {code: Frame([dict(time=MIDNIGHT, suspendFlag=1, volume=0)] if code == CODE else [])
+                        for code in codes}
+            return {code: Frame([]) for code in codes}
+
+        reads = agent.terminal.get_market_data_ex = Mock(side_effect=quotes)
+        download = agent.namespace['_native'].api['download_history_data'] = Mock()
+        stage, archive = tmp_path/'stage', tmp_path/'history'
+        stage.mkdir()
+        (stage/'marker.ini').write_text(f'[markers]\nSD0930={DAY}\n')
+        old = archive/bar_path(CODE, 'd1')
+        codec = Files()
+        codec.publish(old, [Bar(date=DAY, open=2, high=3, low=1, close=2)], 'd')
+        before = old.read_bytes()
+
+        def run():
+            return publish_day(codec, HistorySource(sdk), stage, archive, DAY, codes, reconcile=True)
+
+        receipt = run()
+        assert receipt['suspended'] == [f'{CODE}/{period}' for period in ('d1', 'm1', 'm5')]
+        assert receipt['failures'] == {f'{unknown}/{period}': 'source_incomplete' for period in ('d1', 'm1', 'm5')}
+        assert not receipt['finished']
+        assert old.read_bytes() == before
+        assert not (archive/bar_path(CODE, 'm1')).exists()
+        assert not (archive/bar_path(CODE, 'm5')).exists()
+        assert [call.kwargs['stock_code'] for call in reads.call_args_list if call.kwargs['fill_data']] == [codes]
+        assert {call.args[0] for call in download.call_args_list} == {unknown}
+        reads.reset_mock()
+        download.reset_mock()
+        assert run()['suspended'] == receipt['suspended']
+        assert all(CODE not in call.kwargs['stock_code'] for call in reads.call_args_list)
+        assert {call.args[0] for call in download.call_args_list} == {unknown}
 
 
 def test_batch_respects_collection_limits_and_detects_old_agent(tmp_path):
@@ -1312,6 +1359,57 @@ def test_range_stop_during_final_query(collector):
         assert ar.status(c.cfg)['error_counts'] == {'OSError': 1}
 
 
+def test_range_counts_suspensions_and_does_not_download_across_suspended_days(collector):
+    from guanheng_manager import archive_range as ar
+    from proxy.collection_archive import bar_path
+
+    c = collector
+    c.clock.return_value = datetime(2026, 12, 11, 8, 30, tzinfo=SHANGHAI)
+    days = [20261208, 20261209, 20261210]
+    pause_next = False
+
+    class Source:
+        def query_batch(self, codes, period, *args, **kwargs):
+            return {code: HistoryResult((), 'qmt', False, 'empty-but-verified') for code in codes}
+
+        query_daily_suspensions = Mock(return_value={'SSE.510300': {days[1]: True}})
+        query = c.query
+
+    payload = dict(start=days[0], end=days[-1], symbols=[CODE], periods=['d1', 'm1'], overwrite=True)
+    ready = dict(source_id='mock', role='fullpush', agent_ready=True, calendar_version='v1')
+    with patch.object(ar, '_calendar', return_value=c.calendar), patch.object(ar, '_clock', c.clock), \
+            patch.object(ar, 'runtime', return_value=ready), \
+            patch('history.bars.HistorySource', return_value=Source()):
+        ar.submit(c.cfg, payload)
+
+        def pause_between_batches(_work, job=None):
+            nonlocal pause_next
+            if job and job['checked'] == 3:
+                pause_next = True
+            return checkpoint(_work, job)
+
+        checkpoint = ar._checkpoint
+        with patch.object(ar, '_checkpoint', side_effect=pause_between_batches):
+            ar.process(c.cfg, c.native, lambda: pause_next)
+        assert ar.status(c.cfg)['checked'] == 3
+        assert ar.status(c.cfg)['suspended_count'] == 1
+        ar.process(c.cfg, c.native, lambda: False)
+
+    job = ar.status(c.cfg)
+    assert job['state'] == 'completed' and job['checked'] == 6 and not job['failed']
+    assert job['suspended_count'] == 2
+    assert job['suspended'] == {str(days[1]): [f'{CODE}/d1', f'{CODE}/m1']}
+    assert [call.args for call in Source.query_daily_suspensions.call_args_list] == [
+        ({'SSE.510300': days}, days[0], days[-1]),
+        ({'SSE.510300': [days[0], days[2]]}, days[0], days[-1]),
+    ]
+    windows = [(int(call.args[2].strftime('%Y%m%d')), int(call.args[3].strftime('%Y%m%d')))
+               for call in c.query.call_args_list]
+    assert windows == [(days[0], days[1]), (days[2], days[2]+1)] * 2
+    for period in ('d1', 'm1'):
+        assert {bar.date for bar in Files().read(c.archive/bar_path(CODE, period))} == {days[0], days[2]}
+
+
 def test_range_distinguishes_transient_recovery_from_permanent_failures(collector):
     from guanheng_manager import archive_range as ar
     from guanheng_manager.connections import RuntimeUnavailable
@@ -1481,8 +1579,9 @@ def test_staged_daily_publish_preserves_prior_verified_coverage(tmp_path):
 
     # 20261210 由 WT 工作区直接发布完整日线（未经 QMT 查询核验）
     codec.publish(staging / relative, [Bar(date=20261210, open=3, high=3, low=3, close=3, vol=10, money=30)], 'd')
-    state = ({}, set(), {})
-    assert publish_period(codec, source, staging, published, 20261210, [CODE], 'd1', reconcile=False, state=state, should_stop=None)
+    state = ({}, set(), {}, set())
+    assert publish_period(codec, source, staging, published, 20261210, [CODE], 'd1', reconcile=False,
+                          state=state, should_stop=None, suspension_cache={})
     assert source.query.call_count == 1
 
     # 再次对 20261208..20261210 区间补数：前两日核验缓存仍有效（直接跳过），仅查询未经 QMT 核验的 20261210

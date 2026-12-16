@@ -15,7 +15,7 @@ from cryptography import x509
 from google.protobuf.json_format import ParseDict, ParseError
 from qmt.proxy.v1 import history_pb2 as hist
 from qmt.proxy.v1 import reference_pb2 as ref
-from history.bars import MAX_BATCH_DAYS, MAX_BATCH_ROWS, MAX_CLOSED_BATCH, ROWS_PER_DAY
+from history.bars import MAX_BATCH_DAYS, MAX_BATCH_ROWS, MAX_CLOSED_BATCH, ROWS_PER_DAY, from_day
 from proxy.activity import Activity
 from proxy.collection_profile import STOCK_OR_ETF, collection_symbols
 from proxy.identity import registered
@@ -507,6 +507,65 @@ class Services:
                 for row in values:
                     append_wire_bar(item.page.bars, row)
             logging.info("SHM QueryBarsBatch %s [%d,%d) symbols=%d", period, start, end, len(codes))
+            return response
+        finally:
+            if collection:
+                self.collection_history.release()
+
+    @rpc
+    def QueryDailySuspensions(self, req, ctx, principal):
+        operations = self.cfg['channel']['profile']['operations']
+        check('QueryBars' in operations and 'GetTradingDays' in operations, 'PERMISSION_DENIED')
+        codes = [instrument.stock_code for instrument in req.instruments]
+        check(1 <= len(codes) <= MAX_CLOSED_BATCH and len(set(codes)) == len(codes)
+              and all(re.fullmatch(r'[0-9]{6}\.(SH|SZ)', code) for code in codes))
+        first, last = req.first_day, req.last_day
+        check(19900101 <= first <= last <= 21991231)
+        check((from_day(last) - from_day(first)).days < MAX_BATCH_DAYS['1d'])
+        now = datetime.now(SH)
+        today = int(now.strftime('%Y%m%d'))
+        collection = self.collection_symbols is not None
+        if collection:
+            check(now.weekday() >= 5 or now.hour >= 15 or now.hour < 9, 'FAILED_PRECONDITION')
+            check(self.collection_history.acquire(blocking=False), 'RESOURCE_EXHAUSTED')
+        try:
+            deadline = self.deadline(ctx)
+            if collection:
+                self.authorize_collection(set(codes), deadline)
+            days = {}
+            closed_through = today if now.hour >= 15 else int((now.date() - timedelta(days=1)).strftime('%Y%m%d'))
+            for exchange in sorted({code[-2:] for code in codes}):
+                days[exchange] = self.trading_days(
+                    dict(exchange=exchange, first_day=first, last_day=min(last, closed_through)), deadline
+                )['days'] if first <= closed_through else []
+            check(sum(len(days[code[-2:]]) for code in codes) <= MAX_BATCH_ROWS)
+            last_closed = max((day for group in days.values() for day in group), default=None)
+            if last_closed is None:
+                source = {code: [] for code in codes}
+            else:
+                source = self.channel.call(
+                    'QueryDailySuspensions', dict(codes=codes, first_day=first, last_day=last_closed), deadline)
+                check(isinstance(source, dict) and source.keys() == set(codes), 'DATA_LOSS')
+            response = hist.QueryDailySuspensionsResponse()
+            for code in codes:
+                instrument = response.results.add()
+                instrument.instrument.stock_code = code
+                rows = source[code]
+                observed = {}
+                if isinstance(rows, list):
+                    for row in rows:
+                        if (not isinstance(row, (list, tuple)) or len(row) != 2 or type(row[0]) is not int
+                                or not first <= row[0] <= last_closed or row[0] in observed
+                                or type(row[1]) is not int or row[1] not in (0, 1)):
+                            break
+                        observed[row[0]] = (hist.DAILY_SUSPENSION_SUSPENDED if row[1]
+                                            else hist.DAILY_SUSPENSION_NOT_SUSPENDED)
+                    else:
+                        for day in days[code[-2:]]:
+                            instrument.days.add(trading_day=day,
+                                                status=observed.get(day, hist.DAILY_SUSPENSION_UNKNOWN))
+                        continue
+                instrument.error_code = 'DATA_LOSS'
             return response
         finally:
             if collection:

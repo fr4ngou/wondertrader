@@ -117,7 +117,7 @@ def submit(cfg, body):
     periods = list(dict.fromkeys(periods))
     job = dict(id=uuid4().hex, start=first, end=last, periods=periods, overwrite=overwrite,
                symbol_count=len(symbols), total=len(days)*len(symbols)*len(periods), checked=0,
-               failed=0, failures=[], error_counts={}, state='queued')
+               failed=0, failures=[], error_counts={}, suspended_count=0, suspended={}, state='queued')
     plan = dict(id=job['id'], days=days, symbols=symbols, calendar=calendar['version'],
                 periods=periods, overwrite=overwrite, windows=list(archive_windows(days, periods)))
     job['plan_hash'] = sha256(encode(plan)).hexdigest()
@@ -132,7 +132,7 @@ def submit(cfg, body):
 def process(cfg, native, stop):
     import grpc
     from history.bars import HistorySource, archive_batches
-    from proxy.collection_archive import ArchiveLockBusy, Dsb, publication_lease, sync_batch
+    from proxy.collection_archive import ArchiveLockBusy, Dsb, EXCHANGE, SUSPENDED, publication_lease, sync_batch
     from sdk.python_client import Client
 
     work, _, archive = locations(cfg)
@@ -184,6 +184,13 @@ def process(cfg, native, stop):
             return
         batches = archive_batches(plan['symbols'], plan['days'], plan['periods'],
                                   windows=plan['windows'], checked=job['checked'])
+        suspended = job.setdefault('suspended', {})
+        suspension_cache = {}
+        for day, items in suspended.items():
+            for item in items:
+                symbol = item.split('/')[0]
+                suspension_cache[f'{EXCHANGE[symbol[-2:]]}.{symbol[:6]}', int(day)] = True
+        job.setdefault('suspended_count', 0)
         try:
             with closing(Client(cfg['client_config'])) as sdk, publication_lease(archive):
                 source = HistorySource(sdk)
@@ -195,12 +202,16 @@ def process(cfg, native, stop):
                         break
                     results = list(sync_batch(codec, source, archive, symbols, period, days,
                                               overwrite=job['overwrite'], should_stop=pause,
-                                              cancelled=marker.is_file, interrupt_on_rpc=True))
+                                              cancelled=marker.is_file, interrupt_on_rpc=True,
+                                              suspension_cache=suspension_cache))
                     if len(results) != len(symbols) * len(days):
                         job['state'] = 'paused'
                         break
                     for symbol, day, error, _ in results:
-                        if error:
+                        if error == SUSPENDED:
+                            job['suspended_count'] += 1
+                            suspended.setdefault(str(day), []).append(f'{symbol}/{period}')
+                        elif error:
                             job['failed'] += 1
                             counts = job.setdefault('error_counts', {})
                             counts[error] = counts.get(error, 0) + 1

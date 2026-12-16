@@ -218,7 +218,8 @@ export function Receipts({ act, disabled }: Props) {
             <td>{row.day}</td><td>{row.retry && '已发布 · '}<State state={row.state}>
               {row.in_progress ? (row.retry ? '正在复核' : '正在归档') : row.interrupted ? '归档中断' : row.retry && failures.length ? '复核待补' : undefined}
             </State></td>
-            <td>{row.total_count != null && row.completed_count != null ? `${row.completed_count.toLocaleString('zh-CN')} / ${row.total_count.toLocaleString('zh-CN')}` : '—'}</td>
+            <td>{row.total_count != null && row.completed_count != null ? `${row.completed_count.toLocaleString('zh-CN')} / ${row.total_count.toLocaleString('zh-CN')}` : '—'}
+              {!!row.suspended_count && <div>停牌 {row.suspended_count.toLocaleString('zh-CN')} 项</div>}</td>
             <td>{counted ? `${row.auto_retry_count} / ${row.auto_retry_limit}` : '—'}
               {!row.in_progress && (exhausted ? <div>已达上限，可手工补数</div>
                 : retryAt && <div>下次最早 <time dateTime={retryAt}>{absoluteChinaTime(retryAt)}</time></div>)}</td>

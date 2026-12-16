@@ -8,6 +8,8 @@ service HistoryService {
   rpc QueryBars(QueryBarsRequest) returns (BarPage);
   // 对多个证券批量读同一窗口的 QMT 本地缓存。缺数据时逐证券报告覆盖缺口。
   rpc QueryBarsBatch(QueryBarsBatchRequest) returns (QueryBarsBatchResponse);
+  // 批量核实沪深证券的历史全天停牌状态，只读终端数据。
+  rpc QueryDailySuspensions(QueryDailySuspensionsRequest) returns (QueryDailySuspensionsResponse);
   // 查询来源记录的历史快照 Tick，按源时间及同毫秒源顺序分页。
   rpc QueryTicks(QueryTicksRequest) returns (TickPage);
   // 查询单证券除权除息事件；分页固定来源版本，系数沿用 QMT 源口径。
@@ -63,6 +65,33 @@ message InstrumentBars {
 
 message QueryBarsBatchResponse {
   repeated InstrumentBars results = 1; // 结果按请求顺序返回。
+}
+
+message QueryDailySuspensionsRequest {
+  repeated Instrument instruments = 1; // 1 至 16 个互异且获授权的证券。
+  uint32 first_day = 2; // 北京时间 YYYYMMDD，含起点。
+  uint32 last_day = 3; // 含终点，最多 731 个自然日。
+}
+
+enum DailySuspensionStatus {
+  DAILY_SUSPENSION_UNKNOWN = 0;
+  DAILY_SUSPENSION_NOT_SUSPENDED = 1;
+  DAILY_SUSPENSION_SUSPENDED = 2;
+}
+
+message DailySuspension {
+  uint32 trading_day = 1;
+  DailySuspensionStatus status = 2;
+}
+
+message InstrumentDailySuspensions {
+  Instrument instrument = 1;
+  repeated DailySuspension days = 2; // 已结束的交易日，按日期升序。
+  string error_code = 3; // 有值时该证券的来源数据无法使用。
+}
+
+message QueryDailySuspensionsResponse {
+  repeated InstrumentDailySuspensions results = 1; // 按请求证券顺序返回。
 }
 
 message QueryTicksRequest {

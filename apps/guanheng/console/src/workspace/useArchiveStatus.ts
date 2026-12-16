@@ -4,7 +4,7 @@ import { isTradingDay } from './workspaceAccess'
 
 export type ArchiveProgressData = {
   trading_day: string; in_progress: boolean; retry: boolean; history_only: boolean; interrupted?: boolean
-  total_count: number; completed_count: number; pending_count: number; updated_at: string
+  total_count: number; completed_count: number; pending_count: number; suspended_count?: number; updated_at: string
 }
 
 type ArchiveStatus = {
@@ -22,7 +22,8 @@ function validProgress(progress: ArchiveProgressData) {
     && typeof progress.retry === 'boolean' && typeof progress.history_only === 'boolean'
     && count(progress.total_count) && progress.total_count > 0
     && count(progress.completed_count) && count(progress.pending_count)
-    && progress.completed_count + progress.pending_count <= progress.total_count
+    && count(progress.suspended_count ?? 0)
+    && progress.completed_count + progress.pending_count + (progress.suspended_count ?? 0) <= progress.total_count
     && typeof progress.updated_at === 'string' && Number.isFinite(Date.parse(progress.updated_at))
 }
 

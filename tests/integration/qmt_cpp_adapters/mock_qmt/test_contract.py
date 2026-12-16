@@ -522,6 +522,26 @@ class MockQmt(unittest.TestCase):
                                                     as_of=first.replace(hour=15), adjustment='front_ratio')
         self.assertTrue(all(result.complete and len(result.bars) == 1 for result in closed.values()))
 
+    def test_daily_suspensions_reads_multiple_instruments_and_days(self):
+        from unittest.mock import Mock
+
+        second = '000001.SZ'
+        codes = ['SSE.ETF.510300', 'SZSE.STK.000001']
+        self.term.get_market_data_ex = Mock(return_value={
+            CODE: Frame([dict(time=MIDNIGHT, suspendFlag=0, volume=50),
+                         dict(time=MIDNIGHT + 86400000, suspendFlag=1, volume=0)]),
+            second: Frame([dict(time=MIDNIGHT + 86400000, suspendFlag=1, volume=12)]),
+        })
+        result = HistorySource(self.sdk).query_daily_suspensions(codes, DAY, DAY+1)
+        self.assertEqual(result, {codes[0]: {DAY: False, DAY+1: True}, codes[1]: {DAY: None, DAY+1: None}})
+        self.term.get_market_data_ex.assert_called_once()
+        args = self.term.get_market_data_ex.call_args.kwargs
+        self.assertEqual((args['stock_code'], args['period'], args['dividend_type']), ([CODE, second], '1d', 'none'))
+        self.assertTrue(args['fill_data'])
+        self.assertFalse(args['subscribe'])
+        self.assertTrue(args['end_time'].endswith('235959'))
+        self.assertFalse(self.term.downloads)
+
     def test_minute_sources_share_wire_format_and_skip_only_the_opening_label(self):
         second = common.Instrument(stock_code='000001.SZ')
         columns = ['time_ms', 'open', 'high', 'low', 'close', 'volume', 'amount']
@@ -598,6 +618,7 @@ class MockQmt(unittest.TestCase):
             QueryBars=hist.QueryBarsRequest(query=q,period=hist.BAR_PERIOD_DAY,adjustment=hist.ADJUSTMENT_RAW),
             QueryBarsBatch=hist.QueryBarsBatchRequest(instruments=[SYMBOL], range=q.range, period=hist.BAR_PERIOD_DAY,
                                                      adjustment=hist.ADJUSTMENT_RAW),
+            QueryDailySuspensions=hist.QueryDailySuspensionsRequest(instruments=[SYMBOL], first_day=DAY, last_day=DAY),
             QueryTicks=hist.QueryTicksRequest(query=q),QueryAdjustmentFactors=q,
             GetSnapshot=market.GetSnapshotRequest(instruments=[SYMBOL]),SetSubscription=sub,
             WatchTicks=market.WatchTicksRequest(subscription=handle),CloseSubscription=handle,
@@ -622,6 +643,8 @@ class MockQmt(unittest.TestCase):
             QueryBarsBatch=[('instruments.stock_code', '510300', INVALID),
                             ('range.start_ms', 0, INVALID), ('range.end_ms', MIDNIGHT, INVALID),
                             ('period', 0, INVALID), ('adjustment', 0, INVALID), ('as_of_ms', -1, INVALID)],
+            QueryDailySuspensions=[('instruments.stock_code', '510300', INVALID),
+                                   ('first_day', 0, INVALID), ('last_day', DAY-1, INVALID)],
             QueryTicks=prefix('query.',window),QueryAdjustmentFactors=window,
             GetSnapshot=[('instruments.stock_code','510300',INVALID)],
             SetSubscription=prefix('subscription.',subscription)+[('instruments.stock_code','510300',INVALID),

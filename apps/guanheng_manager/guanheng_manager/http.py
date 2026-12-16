@@ -279,7 +279,9 @@ def admin_action(app, method, route, body):
             from .archive_range import status
             active = app.guardian.snapshot()['collection']
             version = active['config_version'] or store.current()[0]
-            return status(read(store.config / str(version) / 'collection.json'))
+            job = status(read(store.config / str(version) / 'collection.json'))
+            job.pop('suspended', None)  # 完整明细保留在任务回执，轮询只需数量。
+            return job
         if route == '/api/collection/receipts':
             from guanheng_app.workspace_routes import active_archive_run
 
@@ -303,6 +305,7 @@ def admin_action(app, method, route, body):
                     if isinstance(doc.get('symbols'), list) and isinstance(doc.get('finished'), list):
                         row['total_count'] = len(doc['symbols']) * (4 if doc.get('archive_tick') is True else 3)
                         row['completed_count'] = len(doc['finished'])
+                        row['suspended_count'] = len(doc.get('suspended', ()))
                     if row['in_progress'] is True and (active is None or doc.get('archive_run') != active):
                         row.update(in_progress=False, interrupted=True)
                 except FileNotFoundError:
