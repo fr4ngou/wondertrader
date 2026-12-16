@@ -1,10 +1,13 @@
 """八 ETF 使用验收过的 WT 因子，并通过原生 Reader 读取原价与前复权日线。"""
+from copy import copy
 from datetime import datetime, time, timedelta
 from functools import lru_cache
 from hashlib import sha256
 import json
+import logging
 from math import isfinite
 from pathlib import Path
+import sys
 
 from history.bars import Bar, HistoryResult, SHANGHAI, day_number, from_day
 from history.factors import PROOF, adjust_prices, read_snapshot, wt_document, wt_rows
@@ -12,6 +15,25 @@ from history.wtpy_loader import QmtHistoryLoader
 
 
 BENCHMARK = 'SSE.ETF.510300'
+
+
+def with_native_log(helper):
+    """Windows DLL 也会输出 GBK。只为本次 DSB 调用替换日志回调，保留 wtpy 单例。"""
+    if sys.platform != 'win32' or not hasattr(helper, 'cb_dthelper_log'):
+        return helper
+
+    def log(message):
+        if not message:
+            return
+        try:
+            text = message.decode('utf8')
+        except UnicodeDecodeError:
+            text = message.decode('gb18030', errors='replace')
+        logging.info('%s', text)
+
+    local = copy(helper)
+    local.cb_dthelper_log = type(helper.cb_dthelper_log)(log)
+    return local
 
 
 def porter_digest(engine):
@@ -96,7 +118,7 @@ class RawDaily:
         result = None
         if path.is_file() and target:
             from wtpy.wrapper import WtDataHelper
-            stored = WtDataHelper().read_dsb_bars(str(path))
+            stored = with_native_log(WtDataHelper()).read_dsb_bars(str(path))
             if stored is not None:
                 fields = ('open', 'high', 'low', 'close', 'volume', 'turnover')
                 rows = [(int(row['date']), tuple(float(row[field]) for field in fields)) for row in stored.ndarray
