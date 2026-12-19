@@ -44,6 +44,8 @@ wondertrader/
 
 策略运行时直接加载 `wtpy` 动态库。需要修改 QMT 行情、交易、历史查询或观衡管控时，可按下面的功能索引定位源码。
 
+`strategy_job.py`、`strategy_replay_facts.py` 和 `thread_owner.py` 以 `apps/guanheng/guanheng_app/` 为维护源。修改时同步更新 `packages/observer-read-side/wt_runtime/guanheng_wt_runtime/` 下的同名只读包副本。
+
 ## 从一个功能找到源码
 
 | 要改什么 | 从哪些文件看起 |

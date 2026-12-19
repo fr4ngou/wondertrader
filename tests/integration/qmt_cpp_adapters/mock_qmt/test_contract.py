@@ -702,7 +702,8 @@ class MockQmt(unittest.TestCase):
             GetSnapshot=[('instruments.stock_code','510300',INVALID)],
             SetSubscription=prefix('subscription.',subscription)+[('instruments.stock_code','510300',INVALID),
                                                                   ('markets','SH',INVALID)],
-            WatchTicks=prefix('subscription.',subscription)+[('after_cursor',b'unknown',STALE)],
+            WatchTicks=prefix('subscription.',subscription)+[('after_cursor',b'unknown',STALE),
+                                                            ('accept_capture_gaps',True,'snapshot')],
             CloseSubscription=subscription,GetAccount=account,
             GetCommand=account+[('command_id','bad-id',INVALID),('command_id',uid(),grpc.StatusCode.NOT_FOUND)],
             WatchTradeReports=account+[('initial',0,INVALID),('initial',99,INVALID),('after_cursor',b'unknown',STALE)],
@@ -748,6 +749,14 @@ class MockQmt(unittest.TestCase):
                     if expected == 'page':
                         result = self.call(name,req)
                         self.assertFalse((result if name == 'ListInstruments' else result.info).next_page_token)
+                    elif expected == 'snapshot':
+                        stream = self.call(name, req)
+                        try:
+                            first = next(stream).batch
+                            self.assertTrue(first.snapshot_complete)
+                            self.assertFalse(first.capture_gap)
+                        finally:
+                            stream.cancel()
                     elif expected == 'expired':
                         receipt = self.call(name,req)
                         self.assertEqual((receipt.phase,receipt.reason_code),

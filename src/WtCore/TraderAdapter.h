@@ -16,6 +16,9 @@
 #include "../Share/StdUtils.hpp"
 #include "../Share/SpinMutex.hpp"
 
+#include <boost/noncopyable.hpp>
+#include <functional>
+
 NS_WTP_BEGIN
 class WTSVariant;
 class ActionPolicyMgr;
@@ -31,6 +34,9 @@ typedef std::function<void(const char*, bool, double, double, double, double)> F
 class TraderAdapter : public ITraderSpi
 {
 public:
+	// Register the local ID before sending, and remove it on synchronous rejection.
+	using EntrustRegistration = std::function<void(uint32_t localid, bool registered)>;
+
 	TraderAdapter(EventNotifier* caster = NULL);
 	~TraderAdapter();
 
@@ -121,7 +127,7 @@ public:
 	void queryFund();
 
 private:
-	uint32_t doEntrust(WTSEntrust* entrust);
+	uint32_t doEntrust(const char* stdCode, WTSEntrust* entrust, const EntrustRegistration& registration);
 	bool	doCancel(WTSOrderInfo* ordInfo);
 
 	inline void	printPosition(const char* stdCode, const PosItem& pItem);
@@ -138,13 +144,16 @@ private:
 
 	void	saveData(WTSArray* ayFunds = NULL);
 
-	inline void updateUndone(const char* stdCode, double qty, bool bOuput = true);
+	void updateUndone(const char* stdCode, double qty, bool bOutput = true);
+	std::string rollbackEntrust(uint32_t localid);
+	uint32_t parseLocalOrderID(const char* tag) const;
 
 public:
 	double getPosition(const char* stdCode, bool bValidOnly, int32_t flag = 3);
 	OrderMap* getOrders(const char* stdCode);
 	double getUndoneQty(const char* stdCode)
 	{
+		SpinLock lock(_mtx_undone);
 		auto it = _undone_qty.find(stdCode);
 		if (it != _undone_qty.end())
 			return it->second;
@@ -154,13 +163,13 @@ public:
 
 	void enumPosition(FuncEnumChnlPosCallBack cb);
 
-	uint32_t openLong(const char* stdCode, double price, double qty, int flag, WTSContractInfo* cInfo = NULL);
-	uint32_t openShort(const char* stdCode, double price, double qty, int flag, WTSContractInfo* cInfo = NULL);
-	uint32_t closeLong(const char* stdCode, double price, double qty, bool isToday, int flag, WTSContractInfo* cInfo = NULL);
-	uint32_t closeShort(const char* stdCode, double price, double qty, bool isToday, int flag, WTSContractInfo* cInfo = NULL);
+	uint32_t openLong(const char* stdCode, double price, double qty, int flag, WTSContractInfo* cInfo = NULL, const EntrustRegistration& registration = {});
+	uint32_t openShort(const char* stdCode, double price, double qty, int flag, WTSContractInfo* cInfo = NULL, const EntrustRegistration& registration = {});
+	uint32_t closeLong(const char* stdCode, double price, double qty, bool isToday, int flag, WTSContractInfo* cInfo = NULL, const EntrustRegistration& registration = {});
+	uint32_t closeShort(const char* stdCode, double price, double qty, bool isToday, int flag, WTSContractInfo* cInfo = NULL, const EntrustRegistration& registration = {});
 	
-	OrderIDs buy(const char* stdCode, double price, double qty, int flag, bool bForceClose, WTSContractInfo* cInfo = NULL);
-	OrderIDs sell(const char* stdCode, double price, double qty, int flag, bool bForceClose, WTSContractInfo* cInfo = NULL);
+	OrderIDs buy(const char* stdCode, double price, double qty, int flag, bool bForceClose, WTSContractInfo* cInfo = NULL, const EntrustRegistration& registration = {});
+	OrderIDs sell(const char* stdCode, double price, double qty, int flag, bool bForceClose, WTSContractInfo* cInfo = NULL, const EntrustRegistration& registration = {});
 	bool	cancel(uint32_t localid);
 	OrderIDs cancel(const char* stdCode, bool isBuy, double qty = 0);
 
@@ -243,6 +252,13 @@ private:
 	 */
 	bool			_ignore_sefmatch;		//忽略自成交限制
 
+	SpinMutex _mtx_undone;
+	struct PendingEntrust
+	{
+		std::string code;
+		double quantity;
+	};
+	wt_hashmap<uint32_t, PendingEntrust> _pending_entrusts;
 	wt_hashmap<std::string, double> _undone_qty;	//未完成数量
 
 	typedef WTSHashMap<std::string>	TradeStatMap;

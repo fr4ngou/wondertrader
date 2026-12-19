@@ -230,6 +230,76 @@ class TradeTest(unittest.TestCase):
         with self.assertRaisesRegex(SourceError,'PERMISSION_DENIED'):
             self.service.ListOrders(r,self.ctx)
 
+    def test_old_dated_position_preserves_contents_and_observation_date(self):
+        request = acct.AccountListRequest(binding_id='fixture')
+        self.rows['position'][:] = [
+            dict(self.positions[0], m_strOpenDate='20240103', m_strTradingDate='20240104'),
+            dict(self.positions[0], m_strOpenDate='20240104', m_strTradingDate='20240104',
+                 m_strInstrumentID='159915', m_strExchangeID='SZ'),
+        ]
+        page = self.service.ListPositions(request, self.ctx)
+        last = self.service.ListPositions(acct.AccountListRequest(
+            binding_id='fixture', page_token=page.info.next_page_token), self.ctx)
+        self.assertEqual({p.instrument.stock_code: p.quantity for p in [*page.positions, *last.positions]},
+                         {'510300.SH': 100, '159915.SZ': 100})
+        self.assertEqual(page.info.observation.trading_day, 20240104)
+        self.rows['position'][:] = [dict(self.positions[0], m_strOpenDate='20240103', m_strTradingDate='20240103')]
+        page = self.service.ListPositions(request, self.ctx)
+        self.assertEqual(len(page.positions), 1)
+        self.assertEqual(page.positions[0].instrument.stock_code, '510300.SH')
+        self.assertEqual(page.positions[0].quantity, 100)
+        self.assertEqual(page.info.observation.trading_day, 20240103)
+        # 持仓跨多交易日仍须按原校验拒绝，不能静默吞掉或改写为当日。
+        self.rows['position'].append(dict(self.rows['position'][0], m_strInstrumentID='159915',
+                                          m_strExchangeID='SZ', m_strTradingDate='20240104'))
+        with self.assertRaisesRegex(SourceError, 'FAILED_PRECONDITION'):
+            self.service.ListPositions(request, self.ctx)
+
+    def test_multiday_historical_orders_and_fills_filtered_to_account_day(self):
+        prior_terminal = dict(self.order, m_strInsertDate='20240103', m_strTradingDate='20240104', m_strOrderSysID='prior',
+                              m_nOrderStatus=56, m_nVolumeTraded=100, m_nVolumeTotal=0)
+        self.rows['order'].insert(0, prior_terminal)
+        self.rows['deal'].insert(0, dict(self.fill, m_strTradeDate='20240103',
+                                       m_strTradingDate='20240104', m_strTradeID='prior'))
+        request = acct.AccountListRequest(binding_id='fixture')
+        for page in (self.service.ListOrders(request, self.ctx), self.service.ListFills(request, self.ctx)):
+            self.assertEqual(page.info.observation.trading_day, 20240104)
+            self.assertFalse(page.info.next_page_token)
+        self.assertEqual([o.broker_order_id for o in self.service.ListOrders(request, self.ctx).orders], ['broker-1'])
+        self.assertEqual([f.execution_id for f in self.service.ListFills(request, self.ctx).fills], ['fill-1'])
+        # 仅有昨日已终结历史委托/成交时返回当日空集合而非报错。
+        self.rows['order'][:] = [prior_terminal]
+        self.rows['deal'][:] = [dict(self.fill, m_strTradeDate='20240103', m_strTradeID='prior')]
+        orders_only_prior = self.service.ListOrders(request, self.ctx)
+        fills_only_prior = self.service.ListFills(request, self.ctx)
+        self.assertEqual(orders_only_prior.info.observation.trading_day, 20240104)
+        self.assertFalse(orders_only_prior.orders)
+        self.assertEqual(fills_only_prior.info.observation.trading_day, 20240104)
+        self.assertFalse(fills_only_prior.fills)
+        # 昨日仍为未终结状态（例如 WORKING=50）的委托不能静默过滤，必须阻断。
+        self.rows['order'][:] = [dict(self.order, m_strInsertDate='20240103', m_strTradingDate='20240104', m_strOrderSysID='prior-live',
+                                      m_nOrderStatus=50)]
+        with self.assertRaisesRegex(SourceError, 'FAILED_PRECONDITION'):
+            self.service.ListOrders(request, self.ctx)
+        # 未来日期的成交/委托仍须报错。
+        self.rows['deal'][0]['m_strTradeDate'] = '20240105'
+        with self.assertRaisesRegex(SourceError, 'FAILED_PRECONDITION'):
+            self.service.ListFills(request, self.ctx)
+
+    def test_pending_command_reconciles_against_prior_day_terminal_order(self):
+        def lost_reply(*args):
+            self.place(*args)
+            raise RuntimeError('lost reply')
+        self.source.kernel._passorder = lost_reply
+        req = self.order_req()
+        self.assertEqual(self.service.PlaceLimitOrder(req, self.ctx).phase, 5)
+        self.assets[0]['m_strTradingDate'] = '20240105'
+        self.order.update(m_nOrderStatus=54, m_nVolumeTotal=0)
+        page = self.service.ListOrders(acct.AccountListRequest(binding_id='fixture'), self.ctx)
+        self.assertEqual(page.info.observation.trading_day, 20240105)
+        self.assertFalse(page.orders)
+        self.assertTrue(self.service.GetCommand(req.key, self.ctx).terminal_order_observed)
+
     def test_account_amounts_require_currency_from_the_account_object(self):
         request = acct.AccountRequest(binding_id='fixture')
         for currency in ('CNY', 'RMB', '人民币'):
@@ -473,6 +543,21 @@ class TradeTest(unittest.TestCase):
         with self.assertRaisesRegex(SourceError,'ALREADY_EXISTS'):
             self.service.CancelOrder(cancel,self.ctx)
         self.assertEqual([op for op,_ in self.calls],['place','cancel'])
+
+        request = acct.AccountListRequest(binding_id='fixture')
+        # 订单仍在挂（非终态）时，撤单 unknown 栅栏保持阻断。
+        self.service.ListOrders(request, self.ctx)
+        with self.assertRaisesRegex(SourceError, 'FAILED_PRECONDITION'):
+            self.service.PlaceLimitOrder(self.order_req(), self.ctx)
+        # 终态但券商委托号不匹配时，Agent 仍保持阻断。
+        self.order.update(m_nOrderStatus=54, m_nVolumeTotal=0, m_strOrderSysID='other-broker')
+        self.service.ListOrders(request, self.ctx)
+        with self.assertRaisesRegex(SourceError, 'FAILED_PRECONDITION'):
+            self.service.PlaceLimitOrder(self.order_req(), self.ctx)
+        # 原下单 ID、撤单 ID 与券商委托号全部匹配且达终态后，Agent 解除栅栏，新单可通过。
+        self.order['m_strOrderSysID'] = 'broker-1'
+        self.service.ListOrders(request, self.ctx)
+        self.assertEqual(self.service.PlaceLimitOrder(self.order_req(), self.ctx).phase, 4)
 
     def test_unverified_sdk_result_remains_unknown_and_source_staleness_gates_new_orders(self):
         self.cfg['operations'].append('PollTradeReports')

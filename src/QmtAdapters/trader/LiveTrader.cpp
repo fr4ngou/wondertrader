@@ -277,9 +277,14 @@ public:
 
     int orderInsert(wtp::WTSEntrust* order) override
     {
-        return invoke([&] {
+        if (!order) return -1;
+        bool notCalled = false;
+        std::string reason;
+        const int result = invoke([&] {
+            requireSource(spi_, "missing trader SPI");
+            notCalled = true;
             requireSource(!stopping_ && logged_ && writesEnabled_, "QMT trading writes disabled");
-            requireSource(order && order->getBusinessType() == wtp::BT_CASH && order->getPriceType() == wtp::WPT_LIMITPRICE &&
+            requireSource(order->getBusinessType() == wtp::BT_CASH && order->getPriceType() == wtp::WPT_LIMITPRICE &&
                 order->getOrderFlag() == wtp::WOF_NOR, "only ordinary cash limit orders supported");
             auto direction = order->getDirection();
             auto offset = order->getOffsetType();
@@ -298,9 +303,23 @@ public:
             request.set_quantity(static_cast<uint64_t>(qty));
             request.set_limit_price(positivePrice(order->getPrice()));
             request.mutable_instrument()->set_stock_code(qmtCode(order->getExchg(),order->getCode()));
-            if (issue("place",request.client_order_id(),request,&wire::OrderService::Stub::PlaceLimitOrder))
+            if (issue("place",request.client_order_id(),request,&wire::OrderService::Stub::PlaceLimitOrder,&notCalled))
                 spi_->onRspEntrust(order,nullptr);
-        });
+        }, &reason);
+        if (result == 0 || !notCalled) return result;
+        WtRef<wtp::WTSEntrust> row(wtp::WTSEntrust::create(order->getCode(),order->getVolume(),order->getPrice(),
+                                                         order->getExchg(),order->getBusinessType()));
+        row->setContractInfo(order->getContractInfo());
+        row->setEntrustID(order->getEntrustID());
+        row->setUserTag(order->getUserTag());
+        row->setDirection(order->getDirection());
+        row->setOffsetType(order->getOffsetType());
+        row->setPriceType(order->getPriceType());
+        row->setOrderFlag(order->getOrderFlag());
+        if (order->isNet()) row->setNetDirection(order->isBuy());
+        try { postFailure(std::move(row),reason); }
+        catch (const std::runtime_error&) { return -1; }
+        return 0;
     }
 
     int orderAction(wtp::WTSEntrustAction* action) override
@@ -326,12 +345,24 @@ public:
     }
 
 private:
-    template<class F> int invoke(F action)
+    void postFailure(WtRef<wtp::WTSEntrust> row, const std::string& reason)
+    {
+        owner_.post([this, row=std::shared_ptr<wtp::WTSEntrust>(std::move(row)), reason] {
+            WtRef<wtp::WTSError> error(wtp::WTSError::create(wtp::WEC_ORDERINSERT,reason.c_str()));
+            if (spi_) spi_->onRspEntrust(row.get(),error.get());
+        });
+    }
+
+    template<class F> int invoke(F action, std::string* reason = nullptr)
     {
         try {
             return owner_.call([&] {
                 try { action(); return 0; }
-                catch (const std::exception& ex) { if (spi_) spi_->handleTraderLog(wtp::LL_ERROR,ex.what()); return -1; }
+                catch (const std::exception& ex) {
+                    if (reason) *reason = ex.what();
+                    if (spi_) spi_->handleTraderLog(wtp::LL_ERROR,ex.what());
+                    return -1;
+                }
             });
         }
         catch (...) { return -1; }
@@ -507,46 +538,94 @@ private:
                       "previous command or report continuity needs reconciliation");
     }
 
-    void recordReceipt(const wire::CommandKey& key, const wire::CommandReceipt& receipt)
+    void recordReceipt(const wire::CommandKey& key, const wire::CommandReceipt& receipt, bool lookup)
     {
         requireSource(receipt.key().binding_id() == key.binding_id() && key.command_id() == receipt.key().command_id(),
                       "unexpected QMT command receipt");
-        if (receipt.phase() == wire::COMMAND_PHASE_SDK_RETURNED || receipt.phase() == wire::COMMAND_PHASE_NOT_CALLED ||
-            receipt.terminal_order_observed())
-            db_->exec("UPDATE commands SET pending=0 WHERE id=?", {key.command_id()});
+        WtRef<wtp::WTSEntrust> row;
+        if (lookup && spi_ && receipt.phase() == wire::COMMAND_PHASE_NOT_CALLED)
+        {
+            auto body = db_->select("SELECT body FROM commands JOIN command_runs ON command=id "
+                                    "WHERE id=? AND kind=? AND pending=1 AND run=?", {key.command_id(),"place",runId_});
+            if (body)
+            {
+                wire::PlaceLimitOrderRequest saved;
+                requireSource(saved.ParseFromString(*body), "invalid saved placement");
+                row = entrust(saved);
+            }
+        }
         if (receipt.phase()==wire::COMMAND_PHASE_NOT_CALLED ||
             (receipt.phase()==wire::COMMAND_PHASE_SDK_RETURNED && receipt.has_cancel_signal_sent() && !receipt.cancel_signal_sent()))
             // 确认未发撤单信号，保留此命令记录，同时允许 WT 下一次明确的撤单请求使用新身份。
-            db_->exec("UPDATE commands SET kind=?,business_id=id WHERE id=? AND kind=?",
-                      {"completed-cancel",key.command_id(),"cancel"});
+            db_->exec("UPDATE commands SET pending=0,kind=CASE WHEN kind=? THEN ? ELSE kind END,"
+                      "business_id=CASE WHEN kind=? THEN id ELSE business_id END WHERE id=?",
+                      {"cancel","completed-cancel","cancel",key.command_id()});
+        else if (receipt.phase() == wire::COMMAND_PHASE_SDK_RETURNED || receipt.terminal_order_observed())
+            db_->exec("UPDATE commands SET pending=0 WHERE id=?", {key.command_id()});
+        if (row) postFailure(std::move(row),"QMT placement not called");
+    }
+
+    WtRef<wtp::WTSEntrust> entrust(const wire::PlaceLimitOrderRequest& order)
+    {
+        auto code = order.instrument().stock_code().substr(0,6);
+        auto ex = exchangeOf(order.instrument());
+        WtRef<wtp::WTSEntrust> row(wtp::WTSEntrust::create(code.c_str(),wtQuantity(order.quantity()),money(order.limit_price()),ex.c_str()));
+        row->setContractInfo(contract(*spi_,order.instrument()));
+        row->setDirection(wtp::WDT_LONG);
+        row->setOffsetType(isBuy(order.side()) ? wtp::WOT_OPEN : wtp::WOT_CLOSE);
+        row->setEntrustID(order.client_order_id().c_str());
+        row->setUserTag(order.client_tag().c_str());
+        row->setPriceType(wtp::WPT_LIMITPRICE);
+        return row;
+    }
+
+    bool lookupPending(const std::string& id, std::chrono::system_clock::time_point until)
+    {
+        wire::CommandKey key;
+        key.set_binding_id(binding_);
+        key.set_command_id(id);
+        *key.mutable_expected() = expected_;
+        grpc::ClientContext ctx;
+        ctx.set_deadline(until);
+        wire::CommandReceipt receipt;
+        auto status = orders_->GetCommand(&ctx,key,&receipt);
+        if (status.ok()) recordReceipt(key,receipt,true);
+        return status.ok() && receipt.phase() == wire::COMMAND_PHASE_OUTCOME_UNKNOWN && !receipt.terminal_order_observed();
     }
 
     void reconcile()
     {
         std::vector<std::string> unknown;
-        auto lookup = [&](const std::string& id) {
-            wire::CommandKey key;
-            key.set_binding_id(binding_);
-            key.set_command_id(id);
-            *key.mutable_expected() = expected_;
-            grpc::ClientContext ctx;
-            ctx.set_deadline(deadline());
-            wire::CommandReceipt receipt;
-            auto status = orders_->GetCommand(&ctx,key,&receipt);
-            if (status.ok()) recordReceipt(key,receipt);
-            return status.ok() && receipt.phase() == wire::COMMAND_PHASE_OUTCOME_UNKNOWN && !receipt.terminal_order_observed();
-        };
         for (const auto& id : db_->pending())
-            if (lookup(id)) unknown.push_back(id);
+            if (lookupPending(id,deadline())) unknown.push_back(id);
         if (!unknown.empty())
         {
             // Proxy 在完整 ORDER 查询内核对未决命令；不重复交付给 WT 的统计回调。
             pages<wire::OrderPage>(&wire::AccountQueryService::Stub::ListOrders, [](const auto&) {});
-            for (const auto& id : unknown) lookup(id);
+            for (const auto& id : unknown) lookupPending(id,deadline());
         }
     }
 
-    template<class Request, class Method> bool issue(const std::string& kind, const std::string& businessId, Request& request, Method method)
+    void reconcileOnHeartbeat()
+    {
+        if (!writesEnabled_) return;
+        try
+        {
+            // 每次心跳只读一条原命令收据，避免账户分页和积压命令阻塞回报流。
+            auto id = db_->select("SELECT id FROM commands WHERE pending=1 AND id>? ORDER BY id LIMIT 1", {lastHeartbeatLookup_});
+            if (!id) id = db_->select("SELECT id FROM commands WHERE pending=1 ORDER BY id LIMIT 1");
+            if (!id) return;
+            lastHeartbeatLookup_ = *id;
+            auto budget = std::min(config_.timeout, config_.stream_idle_timeout / 2);
+            lookupPending(*id,std::chrono::system_clock::now() + budget);
+        }
+        catch (const std::exception& ex)
+        {
+            if (spi_) spi_->handleTraderLog(wtp::LL_WARN, ex.what());
+        }
+    }
+
+    template<class Request, class Method> bool issue(const std::string& kind, const std::string& businessId, Request& request, Method method, bool* notCalled = nullptr)
     {
         auto existing = db_->select("SELECT body FROM commands WHERE kind=? AND business_id=?", {kind,businessId});
         request.mutable_key()->set_binding_id(binding_);
@@ -556,6 +635,7 @@ private:
         ctx.set_deadline(deadline());
         if (existing)
         {
+            if (notCalled) *notCalled = false;
             Request saved;
             requireSource(saved.ParseFromString(*existing), "invalid saved command");
             requireSource(serialize(saved.key().expected()) == serialize(expected_), "saved command target changed");
@@ -577,6 +657,7 @@ private:
             request.mutable_key()->set_command_id(newUuid());
             request.set_expires_at_ms(utcMs(ctx.deadline()));
             db_->recordCommand(request.key().command_id(),kind,businessId,serialize(request),runId_);
+            if (notCalled) *notCalled = false;
             auto status = (orders_.get()->*method)(&ctx,request,&receipt);
             if (!status.ok())
             {
@@ -590,6 +671,7 @@ private:
                     db_->exec("UPDATE commands SET pending=-1 WHERE id=?",{request.key().command_id()});
                     if (kind=="cancel")
                         db_->exec("UPDATE commands SET kind=?,business_id=id WHERE id=?",{"completed-cancel",request.key().command_id()});
+                    if (notCalled) *notCalled = true;
                     checkRpc(status);
                 }
                 // 请求可能已到达 Proxy，沿同一身份核查；保留未决记录直到有明确收据。
@@ -603,7 +685,13 @@ private:
                 }
             }
         }
-        recordReceipt(request.key(),receipt);
+        recordReceipt(request.key(),receipt,existing.has_value());
+        if (notCalled && receipt.phase() == wire::COMMAND_PHASE_NOT_CALLED)
+        {
+            // 原委托由 recordReceipt 在首次核销时异步报错，重复查询也无需再次回报。
+            if (existing) return false;
+            *notCalled = true;
+        }
         requireSource(receipt.phase() != wire::COMMAND_PHASE_NOT_CALLED && receipt.phase() != wire::COMMAND_PHASE_UNSPECIFIED &&
                       (!receipt.has_cancel_signal_sent() || receipt.cancel_signal_sent()), "QMT command or cancel signal not admitted");
         return receipt.phase() == wire::COMMAND_PHASE_SDK_RETURNED;
@@ -705,14 +793,7 @@ private:
                 rejected.operation() == wire::Rejection::OPERATION_PLACE ? wtp::WEC_ORDERINSERT : wtp::WEC_ORDERCANCEL,message.c_str()));
             if (event.trading_day() == day_ && order && rejected.operation() == wire::Rejection::OPERATION_PLACE)
             {
-                auto code = order->instrument().stock_code().substr(0,6);
-                auto ex = exchangeOf(order->instrument());
-                WtRef<wtp::WTSEntrust> row(wtp::WTSEntrust::create(code.c_str(),wtQuantity(order->quantity()),money(order->limit_price()),ex.c_str()));
-                row->setContractInfo(contract(*spi_,order->instrument()));
-                row->setDirection(wtp::WDT_LONG);
-                row->setOffsetType(isBuy(order->side()) ? wtp::WOT_OPEN : wtp::WOT_CLOSE);
-                row->setEntrustID(order->client_order_id().c_str());
-                row->setUserTag(order->client_tag().c_str());
+                auto row = entrust(*order);
                 spi_->onRspEntrust(row.get(),error.get());
             }
             else if (event.trading_day() == day_)
@@ -795,6 +876,7 @@ private:
                             }
                             // 只有 Proxy 已追平来源且客户端已消费全部排队回报时才有心跳。
                             reportsHealthy_ = true;
+                            reconcileOnHeartbeat();
                         }
                     });
                 }
@@ -833,6 +915,7 @@ private:
     wire::TradeIdentity expected_;
     std::unique_ptr<wire::ReferenceDataService::Stub> runtime_;
     std::string process_, runId_;
+    std::string lastHeartbeatLookup_;
     std::string binding_;                                // 部署授权的账户绑定标识。
     std::unique_ptr<TradeState> db_;                      // 受管本地委托身份、回报游标。
     std::shared_ptr<grpc::Channel> channel_;              // 同一账户实例的认证通道。

@@ -40,6 +40,7 @@ message SetSubscriptionRequest {
 message WatchTicksRequest {
   Subscription subscription = 1; // 必须是当前已生效的版本。
   bytes after_cursor = 2; // 空则取新基线；非空则从已处理批次之后续读，绑定订阅及版本。
+  bool accept_capture_gaps = 3; // 支持原位报告坏行情缺口，仍按游标消费相邻报价。
 }
 
 enum QuoteBatchKind {
@@ -54,6 +55,7 @@ message TickBatch {
   bytes cursor = 3; // 整批处理成功后可保存的位置，包含来源代次。
   bool snapshot_complete = 4; // 仅快照最后一片为真；其后才交付增量。
   repeated Instrument unavailable = 5; // 仅最后一片列明初始快照中暂无值的订阅证券。
+  bool capture_gap = 6; // 有坏行情被隔离。该增量占一个游标，不包含报价。
 }
 
 message QuoteFrame {

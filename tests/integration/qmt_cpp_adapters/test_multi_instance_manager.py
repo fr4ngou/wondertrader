@@ -819,6 +819,92 @@ def test_collection_acceptance_uses_dedicated_port_and_pair(tmp_path: Path, monk
         assert [call.args[0] for call in proxy_runtime.call_args_list] == [pair, pair]
 
 
+@pytest.mark.parametrize('phase', [2, 5])
+def test_legacy_counter_requires_reconciled_commands(tmp_path, phase):
+    from manager.capabilities import business_profile
+    from manager.setup import BASE_PROFILE, create_pair_with_collector
+    from proxy import trade_mode
+
+    pair = tmp_path / 'pair'
+    qmt = tmp_path / 'qmt'
+    qmt.mkdir()
+    profile = business_profile(json.loads(BASE_PROFILE.read_bytes()), '66001234', 'gj-live')
+    create_pair_with_collector(pair, qmt_dir=qmt, approved_profile_dict=profile,
+                               sdk_collector=_mock_sdk_collector, pair_creator=_mock_pair_creator)
+    store = Instances(tmp_path)
+    store.activate(pair, str(qmt), 'WT_QMT_PROXY', str(qmt / 'pythonw.exe'), str(ROOT / 'LICENSE'), 0)
+    route = trade_route.route_file(pair)
+    route.unlink(missing_ok=True)
+    trade_mode.change(pair, json.loads((pair / 'proxy.json').read_bytes())['source_id'], False, True)
+    from manager.runtime import ProxyRuntime
+    with ProxyRuntime(pair).maintain_pair():
+        with pytest.raises(RuntimeError, match='停止当前 Proxy'):
+            store.migrate_legacy(tmp_path)
+        assert not route.exists() and not store.list_managed()
+    with closing(sqlite3.connect(pair / 'trade.sqlite3')) as db:
+        db.execute('CREATE TABLE commands(phase INTEGER, reconciled INTEGER)')
+        db.execute('INSERT INTO commands VALUES (?, 0)', (phase,))
+        db.commit()
+        with pytest.raises(RuntimeError, match='未核清'):
+            store.migrate_legacy(tmp_path)
+        assert not route.exists()
+        assert store.list_managed() == []
+        db.execute('UPDATE commands SET reconciled=1')
+        db.commit()
+    store.migrate_legacy(tmp_path)
+    assert json.loads(route.read_bytes())['mode'] == 'qmt_counter'
+
+
+def test_legacy_multi_pair_migration_retries_cleanly_after_pending_block(tmp_path: Path):
+    from manager.capabilities import business_profile
+    from manager.setup import BASE_PROFILE, create_pair_with_collector
+    from proxy import trade_mode
+
+    qmt = tmp_path / 'qmt'
+    qmt.mkdir()
+    base = json.loads(BASE_PROFILE.read_bytes())
+    pair1, pair2 = tmp_path / 'pair1', tmp_path / 'pair2'
+    create_pair_with_collector(pair1, qmt_dir=qmt, approved_profile_dict=business_profile(base, '66001234', 'gj-1'),
+                               port=18443, sdk_collector=_mock_sdk_collector, pair_creator=_mock_pair_creator)
+    create_pair_with_collector(pair2, qmt_dir=qmt, approved_profile_dict=business_profile(base, '66005678', 'gj-2'),
+                               port=18444, sdk_collector=_mock_sdk_collector, pair_creator=_mock_pair_creator)
+    store = Instances(tmp_path)
+    store.activate(pair2, str(qmt), 'WT_QMT_PROXY', str(qmt / 'pythonw.exe'), str(ROOT / 'LICENSE'), 0)
+    store.activate(pair1, str(qmt), 'WT_QMT_PROXY', str(qmt / 'pythonw.exe'), str(ROOT / 'LICENSE'), 1)
+    route1, route2 = trade_route.route_file(pair1), trade_route.route_file(pair2)
+    route1.unlink(missing_ok=True)
+    route2.unlink(missing_ok=True)
+    trade_mode.change(pair2, json.loads((pair2 / 'proxy.json').read_bytes())['source_id'], False, True)
+    with closing(sqlite3.connect(pair2 / 'trade.sqlite3')) as db:
+        db.execute('CREATE TABLE commands(phase INTEGER, reconciled INTEGER)')
+        db.execute('INSERT INTO commands VALUES (5, 0)')
+        db.commit()
+        with pytest.raises(RuntimeError, match='未核清'):
+            store.migrate_legacy(tmp_path)
+        assert not route2.exists()
+        assert store.list_managed() == []
+        db.execute('UPDATE commands SET reconciled=1')
+        db.commit()
+    # 注入第二个实例写入登记中途失败，核实重试能补齐剩余未迁移配对。
+    real_add = store.add_managed
+    calls = {'n': 0}
+
+    def fail_second(*args, **kwargs):
+        calls['n'] += 1
+        if calls['n'] == 2:
+            raise OSError('simulated write interruption')
+        return real_add(*args, **kwargs)
+
+    with patch.object(store, 'add_managed', side_effect=fail_second):
+        with pytest.raises(OSError, match='simulated write interruption'):
+            store.migrate_legacy(tmp_path)
+    assert len(store.list_managed()) == 1
+    migrated = store.migrate_legacy(tmp_path)
+    assert len(migrated) == 2
+    assert json.loads(route1.read_bytes())['mode'] == 'local_paper'
+    assert json.loads(route2.read_bytes())['mode'] == 'qmt_counter'
+
+
 def test_legacy_migration_and_smoke_imports(tmp_path: Path):
     from manager import autostart
 
@@ -866,6 +952,18 @@ def test_legacy_migration_and_smoke_imports(tmp_path: Path):
         'data_helper': str(helper_dll),
         'contracts': str(contracts),
     }), encoding='utf-8')
+
+    real_add = store.add_managed
+
+    def fail_legacy_collection(**kwargs):
+        if kwargs['role'] == 'collection':
+            raise OSError('simulated legacy collection registration interruption')
+        return real_add(**kwargs)
+
+    with patch.object(store, 'add_managed', side_effect=fail_legacy_collection):
+        with pytest.raises(OSError, match='registration interruption'):
+            store.migrate_legacy(state_root)
+    assert [row['role'] for row in store.list_managed()] == ['business']
 
     ctrl = ManagerController(state_root)
     try:

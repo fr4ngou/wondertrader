@@ -25,4 +25,6 @@ struct ConnectionConfig
 
 // mTLS 始终验证服务端名称。初次握手须在配置预算内完成。
 QMT_SDK_API std::shared_ptr<grpc::Channel> openChannel(const ConnectionConfig& config);
+// 可选跳过启动阻塞等待，供异步重连的客户端使用；保留单参导出符号。
+QMT_SDK_API std::shared_ptr<grpc::Channel> openChannel(const ConnectionConfig& config, bool waitConnected);
 }

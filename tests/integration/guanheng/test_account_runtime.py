@@ -99,6 +99,47 @@ def source():
     account.pool.shutdown()
 
 
+def test_qmt_equity_survives_rollover_and_restart_but_isolates_accounts(source, tmp_path):
+    from guanheng_app.account_equity_history import AccountEquityHistory
+
+    account, route, _, _ = source
+    info = account.market.runtime(0)
+    history = AccountEquityHistory(tmp_path / 'equity.sqlite3')
+    batch = account._batch
+    def valued(kind, *args):
+        result = batch(kind, *args)
+        if kind == 'account':
+            result['rows'] = [dict(identity={}, fields=dict(total_asset='100'))]
+            result['observed_ms'] -= (8 - len(scopes)) * 86400000
+        return result
+    account._batch = valued
+    scopes = set()
+    def observe(expected):
+        view = account.observe(monotonic() + 2)
+        data = view.model_dump(mode='json')
+        assert '_history_scope' not in data
+        source = data['groups']['account']['source']
+        assert set(source) == {'kind', 'environment', 'scope_id'}
+        assert source['scope_id'] not in scopes
+        scopes.add(source['scope_id'])
+        assert len(history.observe(view, 30)['points']) == expected
+    observe(1)
+    route.trading_day = 20261214
+    observe(2)
+    info.process_generation = 'restarted'
+    observe(3)
+    route.route_epoch += 1
+    observe(4)
+    route.paper_ledger_generation = 'second'
+    observe(1)
+    route.binding_id = 'other'
+    observe(1)
+    route.account_environment = 'live'
+    observe(1)
+    route.active_trade_route, route.paper_ledger_generation = 'qmt_counter', ''
+    observe(1)
+
+
 def test_refresh_before_freshness_boundary_only_renews_due_groups(source):
     account, _, calls, _ = source
     account.observe(monotonic() + 2)

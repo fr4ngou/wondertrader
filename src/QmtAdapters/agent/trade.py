@@ -22,12 +22,16 @@ def shares(value):
     return value
 
 
-def trade_day(row, extra=None):
+def trade_day(row):
     values = {day_number(source_day(value)) for value in (
-        trade_field(row, 'm_strTradingDay'), trade_field(row, 'm_strTradingDate'),
-        trade_field(row, extra) if extra else None) if value}
+        trade_field(row, 'm_strTradingDay'), trade_field(row, 'm_strTradingDate')) if value}
     require(len(values) <= 1, 'DATA_LOSS')
     return next(iter(values)) if values else None
+
+
+def trade_event_day(row, date_key, snapshot_day):
+    event_date = trade_field(row, date_key)
+    return day_number(source_day(event_date)) if event_date else snapshot_day
 
 
 def trade_row(kind, row):
@@ -137,27 +141,46 @@ class TradingSource(Source):
         self.bind(args)
         values = self.rows(kind)
         date_key = {'order': 'm_strInsertDate', 'deal': 'm_strTradeDate'}.get(kind)
-        days = {trade_day(row, date_key) for row in values}
-        days.discard(None)
-        if not days and kind != 'account':
-            days.add(trade_day(self.rows('account')[0]))
-        require(len(days) == 1 and None not in days, 'FAILED_PRECONDITION')
+        if date_key:
+            account_day = trade_day(self.rows('account')[0])
+            require(account_day is not None, 'FAILED_PRECONDITION')
+            selected = []
+            for row in values:
+                snapshot_day = trade_day(row)
+                day = trade_event_day(row, date_key, snapshot_day)
+                require(all(d is None or d <= account_day for d in (snapshot_day, day)), 'FAILED_PRECONDITION')
+                if day in (None, account_day):
+                    selected.append(row)
+                elif kind == 'order':
+                    # 旧日未终结委托不能静默隐藏，避免启动核账误判为空挂单。
+                    require(trade_field(row, 'm_nOrderStatus') in (53, 54, 56, 57), 'FAILED_PRECONDITION')
+            trading_day = account_day
+        else:
+            days = {trade_day(row) for row in values}
+            days.discard(None)
+            if not days and kind != 'account':
+                days.add(trade_day(self.rows('account')[0]))
+            require(len(days) == 1 and None not in days, 'FAILED_PRECONDITION')
+            selected = values
+            trading_day = days.pop()
         converters = {'account': lambda row: account_amounts(row, self.account_currency), 'position': position_row,
                       'order': lambda row: trade_row('order', snapshot_order(row)),
                       'deal': lambda row: trade_row('fill', snapshot_deal(row))}
-        answer = dict(rows=[converters[kind](row) for row in values], trading_day=days.pop(),
+        answer = dict(rows=[converters[kind](row) for row in selected], trading_day=trading_day,
                       observed_at_ms=int(time.time()*1000))
         if kind == 'order' and args.get('pending'):
             raw = [snapshot_order(row) for row in values]
             checked = []
             for item in args['pending']:
                 cmd = dict(item['insert'], account_id=self.binding['account_id'], account_type='stock')
+                if not item.get('broker') and item['id'] != cmd['command_id']:
+                    continue
                 if terminal_insert_observed(cmd, raw):
                     matched = next(row for row in raw if row.get('m_strRemark') == cmd['sdk_user_order_id'])
                     if item.get('broker') in (None, matched['m_strOrderSysID']):
                         checked.append(item['id'])
-                if self.kernel and item['id'] == cmd['command_id']:
-                    self.kernel.observe_order_query([cmd], raw)
+                        if self.kernel:
+                            self.kernel.observe_order_query([cmd], raw, cancel_id=item['id'] if item.get('broker') else None)
             answer['reconciled'] = checked
         return answer
 
@@ -198,7 +221,8 @@ class TradingSource(Source):
                     src = snapshot_order(row) if kind == 'order' else snapshot_deal(row)
                     projected = trade_row(kind, src)
                     event = {kind: projected, 'remark': src.get('m_strRemark'),
-                             'trading_day': trade_day(row, 'm_strInsertDate' if kind == 'order' else 'm_strTradeDate')}
+                             'trading_day': trade_event_day(
+                                 row, 'm_strInsertDate' if kind == 'order' else 'm_strTradeDate', trade_day(row))}
                     stamp = projected.get('executed_at_ms' if kind == 'fill' else 'created_at_ms')
                     if stamp and kind == 'fill':
                         event['source_time_ms'] = stamp

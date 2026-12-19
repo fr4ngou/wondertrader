@@ -43,7 +43,14 @@ class Source(MockTradeRuntime):
         self.commands = {}
         self.dispatches = []
         self.lookup = 0
+        self.still_unknown_id = None
+        self.still_unknown_lookups = 0
+        self.emit_heartbeats = False
         self.events = []
+        self.expired = None
+        self.persistent_precondition_calls = 0
+        self.failing_watch_subscriptions = set()
+        self.failing_watch_calls = 0
         self.sets = []
         self.closed = []
         self.cursors = []
@@ -56,12 +63,26 @@ class Source(MockTradeRuntime):
 
     def SetSubscription(self, request, context):
         assert context.auth_context()['x509_common_name'] == [self.client_id.encode('ascii')]
-        assert request.instruments == [INSTRUMENT]
         assert request.subscription.client_id == self.client_id and request.subscription.revision == 1
+        if list(request.instruments) == [common.Instrument(stock_code='510500.SH')]:
+            self.persistent_precondition_calls += 1
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, 'persistent upstream precondition')
+        if list(request.instruments) == [common.Instrument(stock_code='510050.SH')]:
+            self.failing_watch_subscriptions.add(request.subscription.subscription_id)
+            return request.subscription
+        assert request.instruments == [INSTRUMENT]
+        if self.expired is None:
+            self.expired = request.subscription.subscription_id
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, 'expired subscription')
+        assert request.subscription.subscription_id != self.expired
         self.sets.append(request.subscription)
         return request.subscription
 
     def WatchTicks(self, request, context):
+        if request.subscription.subscription_id in self.failing_watch_subscriptions:
+            self.failing_watch_calls += 1
+            yield market.QuoteFrame(heartbeat=common.Heartbeat(proxy_time_ms=STAMP))
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, 'persistent upstream precondition')
         assert request.subscription in self.sets
         if self.smoke_tick is not None:
             observation = common.Tick()
@@ -79,9 +100,17 @@ class Source(MockTradeRuntime):
         assert self.cursors == expected[:phase]
         snapshot = phase != 2
         assert context.time_remaining() is None or context.time_remaining() > 3600, 'healthy stream has a unary deadline'
+        tick = common.Tick(instrument=INSTRUMENT, time_ms=STAMP+phase, trading_day=DAY,
+                           last=4.25, volume=199+phase, amount=(199+phase)*4.25)
+        tick.bids.levels.add(price=4.12, quantity=5000)
+        tick.bids.levels.add(price=4.12 if phase == 2 else 0, quantity=1200)
+        ticks = [tick]
+        if phase == 2:
+            ticks[:0] = [common.Tick(instrument=INSTRUMENT, time_ms=STAMP, trading_day=DAY,
+                                     last=price, volume=10) for price in (-1, 4.25)]
         yield market.QuoteFrame(batch=market.TickBatch(
             kind=market.QUOTE_BATCH_KIND_SNAPSHOT if snapshot else market.QUOTE_BATCH_KIND_INCREMENTAL,
-            ticks=[common.Tick(instrument=INSTRUMENT, time_ms=STAMP+phase, trading_day=DAY, last=4.25, volume=199+phase, amount=(199+phase)*4.25)],
+            ticks=ticks,
             cursor=b'first' if phase == 1 else bytes([phase]), snapshot_complete=snapshot))
         if phase == 1:
             context.abort(grpc.StatusCode.UNAVAILABLE, 'simulated broken connection')
@@ -98,6 +127,8 @@ class Source(MockTradeRuntime):
             time.sleep(0.025)
 
     def CloseSubscription(self, request, context):
+        if request.subscription_id in self.failing_watch_subscriptions:
+            return Empty()
         assert request in self.sets
         self.closed.append(request)
         return Empty()
@@ -146,6 +177,24 @@ class Source(MockTradeRuntime):
 
     def PlaceLimitOrder(self, req, context):
         self.check_target(req.key, context)
+        if req.client_tag == 'gate':
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, 'write gate closed')
+        if req.client_tag in ('unsent', 'unknown', 'still-unknown', 'heartbeat-unknown'):
+            receipt = orders.CommandReceipt(key=req.key, phase=orders.COMMAND_PHASE_NOT_CALLED)
+            if req.client_tag == 'still-unknown':
+                with self.changed:
+                    self.still_unknown_id = req.key.command_id
+                    self.commands[req.key.command_id] = receipt
+                return orders.CommandReceipt(key=req.key, phase=orders.COMMAND_PHASE_OUTCOME_UNKNOWN)
+            self.commands[req.key.command_id] = receipt
+            if req.client_tag == 'heartbeat-unknown':
+                with self.changed:
+                    self.emit_heartbeats = True
+                    self.changed.notify_all()
+                return orders.CommandReceipt(key=req.key, phase=orders.COMMAND_PHASE_OUTCOME_UNKNOWN)
+            if req.client_tag == 'unknown':
+                return orders.CommandReceipt(key=req.key, phase=orders.COMMAND_PHASE_OUTCOME_UNKNOWN)
+            return receipt
         assert req.limit_price == '4.25' and req.quantity == 100 and req.side == common.SIDE_BUY and req.client_tag == 'test.1'
         with self.changed:
             assert req.key.command_id not in self.commands and req.key.command_id != req.client_order_id
@@ -169,6 +218,11 @@ class Source(MockTradeRuntime):
             self.lookup += 1
             if req.command_id not in self.commands:
                 context.abort(grpc.StatusCode.NOT_FOUND, 'no matching command')
+            if req.command_id == self.still_unknown_id:
+                self.still_unknown_lookups += 1
+                if self.still_unknown_lookups == 1:
+                    return orders.CommandReceipt(key=self.commands[req.command_id].key,
+                                                 phase=orders.COMMAND_PHASE_OUTCOME_UNKNOWN)
             return self.commands[req.command_id]
 
     def CancelOrder(self, req, context):
@@ -193,6 +247,10 @@ class Source(MockTradeRuntime):
                 if len(self.events) <= offset:
                     self.changed.wait(0.05)
                 available = self.events[offset:]
+            if not available:
+                if self.emit_heartbeats:
+                    yield reports.TradeFrame(heartbeat=common.Heartbeat(proxy_time_ms=STAMP))
+                continue
             for event in available:
                 yield reports.TradeFrame(event=event)
                 offset += 1
@@ -227,6 +285,8 @@ def run(probe, parser_smoke=None, parser_library=None, trader_host=None, trader_
         server.start()
         try:
             subprocess.run([str(probe.resolve()), '127.0.0.1:'+str(port), str(out)], check=True, timeout=60, env=child_env)
+            assert source.persistent_precondition_calls == 2
+            assert source.failing_watch_calls == len(source.failing_watch_subscriptions) == 2
             assert source.dispatches == ['place','cancel','cancel'] and source.lookup >= 1
             assert len(source.sets) == len(source.closed) == 1
             assert source.cursors == [b'', b'first', b'']

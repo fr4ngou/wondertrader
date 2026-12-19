@@ -1,4 +1,5 @@
 """管理器的本机目录清单和沿原配对入口执行的安装向导。"""
+from contextlib import ExitStack, closing
 from hashlib import sha256
 import json
 import os
@@ -355,68 +356,89 @@ class Instances:
 
     def migrate_legacy(self, state_root):
         """仅迁入旧版配对。封存旧采集登记，不启用旧 Writer 或改动历史数据。"""
-        from contextlib import ExitStack
-        from .runtime import _lease, _load
+        from .runtime import _lease
 
-        col_json = Path(state_root) / 'collection' / 'collection.json'
+        state_root = Path(state_root)
+        with ExitStack() as locks:
+            if not locks.enter_context(_lease(state_root / '.legacy-migration.lock')):
+                raise RuntimeError('正在迁移旧版配对，请稍后重试')
+            return self._migrate_legacy(state_root, locks)
+
+    def _migrate_legacy(self, state_root, locks):
+        from .runtime import ProxyRuntime, _lease, _load
+
+        col_json = state_root / 'collection' / 'collection.json'
         managed = self.list_managed()
-        with ExitStack() as locks, self._connect() as db, db:
-            db.execute('BEGIN IMMEDIATE')
+        with self._connect() as db:
+            completed = db.execute("SELECT value_json FROM manager_preferences WHERE key='legacy_migration_completed'").fetchone()
+            if completed and completed[0] == 'true':
+                return managed
             retired = db.execute("SELECT 1 FROM manager_preferences WHERE key='legacy_collection_retired'").fetchone()
             legacy = _load(col_json) if not retired and col_json.is_file() else {}
             old_table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collection_configs'").fetchone()
             settings = []
             if old_table:
                 settings.extend(json.loads(row[0]) for row in db.execute('SELECT settings_json FROM collection_configs'))
-            if legacy:
-                settings.append(legacy)
-            for work in {_legacy_work_dir(item) for item in settings}:
-                if work.is_dir():
-                    if not locks.enter_context(_lease(work / 'collection.lock')):
-                        raise RuntimeError('旧采集工作区仍被占用，请先停止旧采集和自启任务后再升级')
-                    status = _load(work / 'quote-factory' / 'quotefactory.status.json')
-                    if (status and (status.get('pid') or status.get('state') != 'stopped')
-                            and not _legacy_writer_exited(status.get('pid'))):
-                        raise RuntimeError('尚未核实旧 QuoteFactory 进程已退出，请先停止旧采集后再升级')
-            if old_table:
-                db.execute('ALTER TABLE collection_configs RENAME TO legacy_collection_configs')
-            if managed and legacy:
-                db.execute("INSERT OR IGNORE INTO manager_preferences VALUES ('legacy_collection_retired', 'true')")
-        if managed:
-            return managed
-        seen_pairs = set()
+        if legacy:
+            settings.append(legacy)
+        for work in {_legacy_work_dir(item) for item in settings}:
+            if work.is_dir():
+                if not locks.enter_context(_lease(work / 'collection.lock')):
+                    raise RuntimeError('旧采集工作区仍被占用，请先停止旧采集和自启任务后再升级')
+                status = _load(work / 'quote-factory' / 'quotefactory.status.json')
+                if (status and (status.get('pid') or status.get('state') != 'stopped')
+                        and not _legacy_writer_exited(status.get('pid'))):
+                    raise RuntimeError('尚未核实旧 QuoteFactory 进程已退出，请先停止旧采集后再升级')
+
+        seen_pairs = {os.path.normcase(str(Path(row['pair']).resolve())) for row in managed if row.get('pair')}
         default_row = self.default()
         candidates = []
         if default_row:
             candidates.append(default_row)
         for row in self.migration_rows():
             candidates.append((row[0], row[1], row[2], '', '', '', 0))
+        planned = []
         for item in candidates:
             pair_raw, qmt, model = item[0], item[1], item[2]
             sdk = item[4] if len(item) > 4 else ''
             license_file = item[5] if len(item) > 5 else ''
             try:
                 pair_path = Path(pair_raw).resolve(strict=True)
-                verify_manifest(pair_path)
+                frozen = verify_manifest(pair_path, retain=('proxy.json',))
             except (OSError, ValueError):
                 continue
             norm = os.path.normcase(str(pair_path))
             if norm in seen_pairs:
                 continue
             seen_pairs.add(norm)
-            cfg = json.loads((pair_path / 'proxy.json').read_bytes())
+            cfg = json.loads(frozen['proxy.json'])
             profile = (cfg.get('channel') or {}).get('profile') or {}
             role = 'collection' if collection_symbols(profile) is not None else 'business'
+            route_plan = None
             if role == 'business' and not trade_route.is_legacy_paper_only(profile) and not trade_route.route_file(pair_path).is_file():
-                initial_mode = 'local_paper'
-                trade_db_path = pair_path / 'trade.sqlite3'
-                if 'paper_broker' not in profile and trade_db_path.is_file():
-                    with __import__('contextlib').closing(sqlite3.connect(trade_db_path)) as tdb:
-                        if trade_mode.enabled(tdb, cfg.get('source_id', '')):
-                            initial_mode = 'qmt_counter'
-                paper_seed = profile.get('paper_broker') if 'paper_broker' in profile else None
-                trade_route.write_route(pair_path, initial_mode, paper_broker=paper_seed)
+                # 直到路由和实例登记均落盘，旧 Proxy 都不能启动或派发新的交易命令。
+                locks.enter_context(ProxyRuntime(pair_path).maintain_pair())
+                if verify_manifest(pair_path, retain=('proxy.json',)) != frozen:
+                    raise PairManifestChanged('旧配对在迁移前已变化，请重试')
+                if not trade_route.route_file(pair_path).is_file():
+                    initial_mode = 'local_paper'
+                    trade_db_path = pair_path / 'trade.sqlite3'
+                    if 'paper_broker' not in profile and trade_db_path.is_file():
+                        with closing(sqlite3.connect(trade_db_path.as_uri() + '?mode=ro', uri=True)) as tdb:
+                            if (tdb.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trade_mode_changes'").fetchone()
+                                    and trade_mode.enabled(tdb, cfg.get('source_id', ''))):
+                                if (tdb.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='commands'").fetchone()
+                                        and tdb.execute('SELECT 1 FROM commands WHERE phase IN (2, 5) AND reconciled=0 LIMIT 1').fetchone()):
+                                    raise RuntimeError('旧库仍有未核清的交易命令，请先在旧版核对后再升级')
+                                initial_mode = 'qmt_counter'
+                    route_plan = (initial_mode, profile.get('paper_broker'))
             default_name = '全推行情网关' if role == 'collection' else f'业务主通道 {len(seen_pairs)}'
+            planned.append((pair_path, role, route_plan, default_name, qmt, model, sdk, license_file))
+
+        for pair_path, role, route_plan, default_name, qmt, model, sdk, license_file in planned:
+            if route_plan is not None:
+                initial_mode, paper_seed = route_plan
+                trade_route.write_route(pair_path, initial_mode, paper_broker=paper_seed)
             self.add_managed(
                 name=default_name,
                 role=role,
@@ -434,16 +456,21 @@ class Instances:
                 col_pair = Path(legacy['pair']).resolve(strict=True)
                 verify_manifest(col_pair)
                 profile = _load(col_pair / 'proxy.json')['channel']['profile']
-                if os.path.normcase(str(col_pair)) not in seen_pairs and collection_symbols(profile) is not None:
-                    self.add_managed(
-                        name='全推行情网关', role='collection', pair=col_pair, qmt='',
-                        model=legacy.get('model') or 'WT_QMT_COLLECTION',
-                        start_with_manager=False, auto_restart_guard=True,
-                    )
-                with self._connect() as db:
-                    db.execute("INSERT OR IGNORE INTO manager_preferences VALUES ('legacy_collection_retired', 'true')")
+                register = os.path.normcase(str(col_pair)) not in seen_pairs and collection_symbols(profile) is not None
             except (OSError, ValueError, KeyError):
-                pass
+                return self.list_managed()
+            if register:
+                self.add_managed(
+                    name='全推行情网关', role='collection', pair=col_pair, qmt='',
+                    model=legacy.get('model') or 'WT_QMT_COLLECTION',
+                    start_with_manager=False, auto_restart_guard=True,
+                )
+        with self._connect() as db, db:
+            if old_table:
+                db.execute('ALTER TABLE collection_configs RENAME TO legacy_collection_configs')
+            if legacy:
+                db.execute("INSERT OR IGNORE INTO manager_preferences VALUES ('legacy_collection_retired', 'true')")
+            db.execute("INSERT OR IGNORE INTO manager_preferences VALUES ('legacy_migration_completed', 'true')")
         return self.list_managed()
 
 

@@ -37,7 +37,7 @@ public:
             capture_status_ = std::filesystem::u8path(settings->getString("capture_status_dir"));
             full_market_ = settings->getBoolean("full_market");
             requireSource(!full_market_ || !capture_status_.empty(), "market scope requires a capture directory");
-            channel_ = openChannel(config_);
+            channel_ = openChannel(config_, false);
             quotes_ = wire::MarketDataService::NewStub(channel_);
             return true;
         }
@@ -181,7 +181,7 @@ private:
         return result;
     }
 
-    grpc::Status watch(const wire::Subscription& key, const std::set<std::string>& selection, std::string& cursor, bool& baseline)
+    grpc::Status watch(const wire::Subscription& key, const std::set<std::string>& selection, std::string& cursor, bool& baseline, bool& retriedPrecondition)
     {
         grpc::ClientContext ctx;
         StreamWatchdog watchdog(ctx, config_.stream_idle_timeout);
@@ -198,6 +198,7 @@ private:
         wire::WatchTicksRequest request;
         *request.mutable_subscription() = key;
         request.set_after_cursor(cursor);
+        request.set_accept_capture_gaps(!capture_status_.empty());
         auto reader = quotes_->WatchTicks(&ctx, request);
         wire::QuoteFrame frame;
         while (reader->Read(&frame))
@@ -212,6 +213,11 @@ private:
             requireSource(batch.kind() == (baseline ? wire::QUOTE_BATCH_KIND_INCREMENTAL : wire::QUOTE_BATCH_KIND_SNAPSHOT),
                           "quote increment before baseline or unexpected second baseline");
             requireSource(!batch.snapshot_complete() || !baseline, "invalid quote baseline boundary");
+            if (batch.capture_gap())
+            {
+                requireSource(baseline && batch.ticks().empty(), "invalid capture gap frame");
+                captureGap();
+            }
             const wire::Tick* last = nullptr;
             uint64_t delivered = 0;
             for (const auto& quote : frame.batch().ticks())
@@ -238,8 +244,12 @@ private:
                     auto& previous = counters_[quote.instrument().stock_code()];
                     if (baseline && previous.day == tick.trading_date)
                     {
-                        requireSource(tick.total_volume >= previous.volume && tick.total_turnover >= previous.amount,
-                                      "QMT intraday quote counters regressed");
+                        if (tick.total_volume < previous.volume || tick.total_turnover < previous.amount)
+                        {
+                            spi_->handleParserLog(wtp::LL_WARN, "QMT intraday quote counters regressed");
+                            if (!capture_status_.empty()) markCaptureGap(tick.trading_date);
+                            continue;
+                        }
                         tick.volume = tick.total_volume - previous.volume;
                         tick.turn_over = tick.total_turnover - previous.amount;
                     }
@@ -253,8 +263,7 @@ private:
                 }
                 catch (const std::invalid_argument& ex)
                 {
-                    if (capture_status_.empty()) throw;
-                    markCaptureGap(quote.trading_day());
+                    if (!capture_status_.empty()) markCaptureGap(quote.trading_day());
                     log(ex.what());
                     continue;
                 }
@@ -263,7 +272,11 @@ private:
                 ++delivered;
             }
             if (batch.snapshot_complete()) baseline = true;
-            if (last && batch.kind() == wire::QUOTE_BATCH_KIND_INCREMENTAL) captureProgress(*last, delivered);
+            if (last && batch.kind() == wire::QUOTE_BATCH_KIND_INCREMENTAL)
+            {
+                retriedPrecondition = false;
+                captureProgress(*last, delivered);
+            }
             cursor = batch.cursor();
         }
         return reader->Finish();
@@ -277,7 +290,7 @@ private:
         key.set_client_id(client_);
         std::set<std::string> applied, pending;
         std::string cursor;
-        bool updating = false, baseline = false;
+        bool updating = false, baseline = false, retriedPrecondition = false;
         try
         {
             captureGap(); // 盘中启动时，起始快照不足以证明此前行情完整。
@@ -303,6 +316,7 @@ private:
                         applied.clear();
                         cursor.clear();
                         baseline = false;
+                        retriedPrecondition = false;
                         continue;
                     }
                 }
@@ -310,6 +324,7 @@ private:
                 {
                     if (!updating)
                     {
+                        if (pending != desired) retriedPrecondition = false;
                         if (key.subscription_id().empty())
                             key.set_subscription_id(newUuid());
                         key.set_revision(key.revision() + 1);
@@ -331,7 +346,7 @@ private:
                     }
                 }
                 else
-                    status = watch(key, applied, cursor, baseline);
+                    status = watch(key, applied, cursor, baseline, retriedPrecondition);
 
                 if (status.error_code() == grpc::StatusCode::CANCELLED)
                 {
@@ -340,8 +355,7 @@ private:
                 }
                 if (status.error_code() == grpc::StatusCode::PERMISSION_DENIED ||
                     status.error_code() == grpc::StatusCode::UNAUTHENTICATED ||
-                    status.error_code() == grpc::StatusCode::INVALID_ARGUMENT ||
-                    status.error_code() == grpc::StatusCode::FAILED_PRECONDITION)
+                    status.error_code() == grpc::StatusCode::INVALID_ARGUMENT)
                     throw std::runtime_error(status.error_message());
                 if (status.error_code() == grpc::StatusCode::OUT_OF_RANGE)
                 {
@@ -353,6 +367,21 @@ private:
                 }
                 else if (status.error_code() == grpc::StatusCode::NOT_FOUND)
                 {
+                    captureGap();
+                    key.clear_subscription_id();
+                    key.set_revision(0);
+                    applied.clear();
+                    cursor.clear();
+                    baseline = false;
+                    updating = false;
+                }
+                else if (status.error_code() == grpc::StatusCode::FAILED_PRECONDITION)
+                {
+                    // 仅允许对陈旧/过期订阅重建一次；持续的上游前置条件错误不再无限重试。
+                    if (retriedPrecondition)
+                        throw std::runtime_error(status.error_message());
+                    retriedPrecondition = true;
+                    log(("QMT rebuilding quote subscription after precondition failure (" + status.error_message() + ")").c_str());
                     captureGap();
                     key.clear_subscription_id();
                     key.set_revision(0);

@@ -229,6 +229,12 @@ class MarketServices:
                 state.generation = secrets.token_bytes(16)
             self.lock.notify_all()
 
+    def _append_update(self, state, batch):
+        state.sequence += 1
+        state.log.append((state.sequence, batch))
+        while len(state.log) > self.cfg['quote_retention_batches']:
+            state.log.popleft()
+
     def _wait_for_poll(self, deadline, revision):
         with self.lock:
             self.lock.wait_for(lambda: self.stop_market.is_set() or self.poll_revision != revision,
@@ -253,10 +259,16 @@ class MarketServices:
                 except SourceQueueFull:
                     # 此次未进入通道；源没有取走行情，原游标仍有效。
                     next_poll = time.monotonic() + cadence.reset()
-                except SourceError:
-                    if self.applied is not None:
-                        self.invalidate()
-                    self.applied = None
+                except SourceError as error:
+                    if error.code == 'CAPTURE_ROW_GAP' and getattr(self, 'collection_symbols', None) is not None:
+                        with self.lock:
+                            for state in self.subscriptions.values():
+                                self._append_update(state, None)
+                            self.lock.notify_all()
+                    else:
+                        if self.applied is not None:
+                            self.invalidate()
+                        self.applied = None
                     next_poll = time.monotonic() + cadence.reset()
 
     def poll_quotes(self):
@@ -294,10 +306,7 @@ class MarketServices:
                     else:
                         batch = [t for t in ticks if t.instrument.stock_code in state.symbols]
                     if batch:
-                        state.sequence += 1
-                        state.log.append((state.sequence, batch))
-                        while len(state.log) > self.cfg['quote_retention_batches']:
-                            state.log.popleft()
+                        self._append_update(state, batch)
                 self.lock.notify_all()
         return active, full
 
@@ -380,9 +389,14 @@ class MarketServices:
                 for seq, values in updates:
                     subscription_key(req.subscription,self.principal(ctx))
                     frame = market.QuoteFrame()
-                    frame.batch.ticks.extend(t for t in values if t.time_ms >= floor.get(t.instrument.stock_code, 0))
                     frame.batch.kind = market.QUOTE_BATCH_KIND_INCREMENTAL
                     frame.batch.cursor = generation + seq.to_bytes(8,'big')
+                    if values is None:
+                        # 旧客户端仍按原有游标缺口流程处理，已交付的有效批次不受影响。
+                        check(getattr(req, 'accept_capture_gaps', False), 'OUT_OF_RANGE')
+                        frame.batch.capture_gap = True
+                    else:
+                        frame.batch.ticks.extend(t for t in values if t.time_ms >= floor.get(t.instrument.stock_code, 0))
                     self.activity.record(key[0], 'WatchTicks' if frame.batch.ticks else None)
                     yield frame
         except SourceError as err:

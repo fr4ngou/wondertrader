@@ -14,9 +14,16 @@ from .state import encode, lease, read, write
 ACTIVE = {'queued', 'running', 'paused'}
 
 
+def _read_state(path):
+    try:
+        data = read(path)
+    except (FileNotFoundError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def status(cfg):
-    path = locations(cfg)[0] / 'archive-range.json'
-    return read(path) if path.is_file() else {}
+    return _read_state(locations(cfg)[0] / 'archive-range.json')
 
 
 @contextmanager
@@ -48,9 +55,12 @@ def _checkpoint(work, update=None):
     with _locked(work):
         path = work / 'archive-range.json'
         marker = work / 'archive-range-stop.json'
-        job = read(path) if path.is_file() else {}
-        if marker.is_file():
-            matched = job.get('state') in ACTIVE and job['id'] == read(marker)['id']
+        job = _read_state(path)
+        has_marker = marker.is_file()
+        if has_marker or job.get('stop_requested') is True:
+            stop_id = _read_state(marker).get('id') if has_marker else None
+            matched = job.get('state') in ACTIVE and (
+                job.get('stop_requested') is True or (stop_id is not None and job.get('id') == stop_id))
             if matched:
                 cancelled = {k: v for k, v in job.items() if k != 'stop_requested'}
                 cancelled['state'] = 'cancelled'
@@ -59,7 +69,7 @@ def _checkpoint(work, update=None):
             if matched:
                 return False
         if update is not None:
-            if job.get('state') not in ACTIVE or job['id'] != update['id']:
+            if job.get('state') not in ACTIVE or job.get('id') != update['id']:
                 return False
             if job.get('stop_requested') and update.get('state') in ACTIVE:
                 update = dict(update, stop_requested=True)

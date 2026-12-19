@@ -5,6 +5,7 @@
 #include "../../../src/Includes/WTSContractInfo.hpp"
 #include "../../../src/Includes/WTSVariant.hpp"
 #include "../../../src/Includes/WTSDataDef.hpp"
+#include "../../../src/Includes/WTSError.hpp"
 
 #include <atomic>
 #include <fstream>
@@ -62,7 +63,16 @@ class ParserSink : public IParserSpi
 {
 public:
     void handleSymbolList(const WTSArray*) override {}
-    void handleParserLog(WTSLogLevel,const char* text) override { std::cerr << text << '\n'; }
+    void handleParserLog(WTSLogLevel,const char* text) override
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (text && std::string(text) == "persistent upstream precondition")
+        {
+            persistentFailure = true;
+            cv.notify_all();
+        }
+        std::cerr << text << '\n';
+    }
     IBaseDataMgr* getBaseDataMgr() override {return nullptr;}
     void handleQuote(WTSTickData* quote,uint32_t flag) override
     {
@@ -71,9 +81,13 @@ public:
         // 初次快照与过期后新基线都没有可证明的单笔增量；连续游标重连须保留前值。
         expect(quote->volume()==(ticks==1 ? 1 : 0) && quote->turnover()==(ticks==1 ? 4.25 : 0),
                "incorrect quote volume/turnover delta");
+        const auto& book = quote->getTickStruct();
+        if (ticks < 3) expect(book.bid_prices[0]==4.12 && book.bid_qty[0]==5000 && book.bid_qty[1]==0,
+                              "invalid auction depth");
         ++ticks; cv.notify_all();
     }
     int ticks=0;
+    bool persistentFailure=false;
     std::mutex mutex;
     std::condition_variable cv;
 };
@@ -112,6 +126,18 @@ public:
                "fill projection failed");
         ++fills; cv.notify_all();
     }
+    void onRspEntrust(WTSEntrust* row, WTSError* error) override
+    {
+        if (!error) return;
+        expect(error->getErrorCode()==WEC_ORDERINSERT && row->getContractInfo()==contracts.etf.get() &&
+               row->getVolume()==100 && row->getPrice()==4.25 && row->getPriceType()==WPT_LIMITPRICE &&
+               std::this_thread::get_id()!=caller,"bad placement failure callback");
+        ++failures;
+        std::string tag(row->getUserTag());
+        if (tag=="unknown" || tag=="still-unknown" || tag=="heartbeat-unknown") ++reconciled;
+    }
+    const std::thread::id caller = std::this_thread::get_id();
+    std::atomic<int> failures{0}, reconciled{0};
     ITraderApi& trader;
     Contracts contracts;
     std::atomic<int> accounts{0};
@@ -209,7 +235,8 @@ void recoveryProbe(const std::string& endpoint,const std::filesystem::path& path
             expect(trader->makeEntrustID(order->getEntrustID(),64),"missing recovery entrust id");
         if (session == 0)
         {
-            awaitRecovery([&]{return trader->orderInsert(order.get())==0;},"initial simulated placement failed");
+            awaitRecovery([&]{return qmtChannelState(run.c_str())==20260105;},"missing ready heartbeat");
+            expect(trader->orderInsert(order.get())==0,"initial simulated placement failed");
             originalEntrust=order->getEntrustID();
         }
         else if (session == 1)
@@ -224,10 +251,12 @@ void recoveryProbe(const std::string& endpoint,const std::filesystem::path& path
         {
             auto signal=[&](const char* name){std::ofstream file(path/name); expect(bool(file),"cannot signal mock");};
             awaitRecovery([&]{return sink.owned==1;},"identical order not restored with original WT tag");
-            expect(trader->orderInsert(order.get())<0,"first replay record enabled writes");
+            expect(trader->orderInsert(order.get())==0,"missing placement acknowledgement");
+            awaitRecovery([&]{return sink.failures==1;},"first replay record enabled writes");
             signal("next-report");
             awaitRecovery([&]{return sink.errors==1;},"last replay record missing");
-            expect(trader->orderInsert(order.get())<0,"last replay event enabled writes without heartbeat");
+            expect(trader->orderInsert(order.get())==0,"missing placement acknowledgement");
+            awaitRecovery([&]{return sink.failures==2;},"last replay event enabled writes without heartbeat");
             expect(qmtChannelState(run.c_str())==0,"replaying channel marked ready");
             signal("caught-up");
             WtRef<WTSEntrustAction> cancel(WTSEntrustAction::create("510300","SSE"));
@@ -241,14 +270,16 @@ void recoveryProbe(const std::string& endpoint,const std::filesystem::path& path
             signal("rollover");
             awaitRecovery([&]{return sink.lost==1;}, "day change did not close the stale session");
             expect(qmtChannelState(run.c_str())==-3, "day change did not quarantine the managed account channel");
-            expect(sink.date==20260105 && trader->orderInsert(order.get())<0 && trader->orderAction(cancel.get())<0,
+            expect(sink.date==20260105 && trader->orderInsert(order.get())==0 && trader->orderAction(cancel.get())<0,
                 "old WT session remained writable after rollover");
+            awaitRecovery([&]{return sink.failures==3;},"rollover placement not rejected");
         }
         else
         {
             expect(sink.date==20260106, "fresh WT session did not read the new trading day");
             std::ofstream(path/"new-day-heartbeat").close();
-            awaitRecovery([&]{return trader->orderInsert(order.get())==0;}, "new-day placement not admitted after baseline and heartbeat");
+            awaitRecovery([&]{return qmtChannelState(run.c_str())==20260106;},"new-day heartbeat missing");
+            expect(trader->orderInsert(order.get())==0, "new-day placement not admitted after baseline and heartbeat");
             std::ofstream(path/"silence").close();
             awaitRecovery([&]{return std::filesystem::exists(path/"idle-reconnected");}, "stalled report stream did not reconnect with cursor");
         }
@@ -284,9 +315,26 @@ void probe(const std::string& end,const std::filesystem::path& path)
     parser->unsubscribe(assets); parser->release(); deleteParser(parser);
     expect(!parser,"parser still allocated");
 
+    // 持续的上游 FAILED_PRECONDITION 只能触发一次订阅重建，随后必须停止重试并报错。
+    for (const auto* code : {"SSE.510500", "SSE.510050"})
+    {
+        IParserApi* persistentParser=createParser(); ParserSink persistentSink;
+        persistentParser->registerSpi(&persistentSink);
+        expect(persistentParser->init(cfg.get()),"persistent parser init failed");
+        CodeSet failing; failing.insert(code);
+        persistentParser->subscribe(failing); expect(persistentParser->connect(),"persistent parser connect failed");
+        {
+            std::unique_lock<std::mutex> lock(persistentSink.mutex);
+            expect(persistentSink.cv.wait_for(lock,std::chrono::seconds(10),[&]{return persistentSink.persistentFailure;}),
+                   "persistent precondition error did not stop parser");
+        }
+        persistentParser->release(); deleteParser(persistentParser);
+        expect(!persistentParser,"persistent parser still allocated");
+    }
+
     for (bool writes : {false,true})
     {
-        if (writes) configureMockWrites(cfg.get());
+        if (writes) { configureMockWrites(cfg.get()); cfg->append("process_generation","mock-process"); }
         ITraderApi* trader=createTrader(); TraderSink sink(*trader);
         expect(trader->init(cfg.get()),"trader init failed"); trader->registerSpi(&sink);
         trader->connect();
@@ -294,20 +342,46 @@ void probe(const std::string& end,const std::filesystem::path& path)
         WtRef<WTSEntrust> order(WTSEntrust::create("510300",100,4.25,"SSE"));
         order->setPriceType(WPT_LIMITPRICE); order->setUserTag("test.1"); order->setContractInfo(sink.contracts.etf.get());
         if (!writes)
-            expect(!trader->makeEntrustID(order->getEntrustID(),64) && trader->orderInsert(order.get())<0,"read-only order submitted");
+        {
+            expect(!trader->makeEntrustID(order->getEntrustID(),64) && trader->orderInsert(order.get())==0,"read-only acknowledgement");
+            awaitRecovery([&]{return sink.failures==1;},"missing read-only rejection");
+        }
         else
         {
-            expect(trader->makeEntrustID(order->getEntrustID(),64),"no entrust id");
-            auto until=std::chrono::steady_clock::now()+std::chrono::seconds(8);
-            // 初次流要收到追平心跳后才可写，只重试同一 WT 委托号。
-            while (trader->orderInsert(order.get())<0 && std::chrono::steady_clock::now()<until)
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            awaitRecovery([&]{return qmtChannelState(cfg->getString("run_id").c_str())==20260105;},"no heartbeat");
+            auto place = [&](const char* tag) {
+                expect(trader->makeEntrustID(order->getEntrustID(),64),"no entrust id");
+                order->setUserTag(tag);
+                expect(trader->orderInsert(order.get())==0,"placement acknowledgement missing");
+            };
+            place("gate");
+            awaitRecovery([&]{return sink.failures==1;},"missing pre-dispatch rejection");
+            place("unsent");
+            awaitRecovery([&]{return sink.failures==2;},"missing NOT_CALLED rejection");
+            place("unknown");
+            expect(sink.failures==2,"unknown reported as rejected");
+            expect(trader->orderInsert(order.get())==0,"lookup rejection lost acknowledgement");
+            awaitRecovery([&]{return sink.reconciled==1;},"missing lookup rejection");
+            expect(trader->orderInsert(order.get())==0,"repeat lookup lost acknowledgement");
+            place("still-unknown");
+            expect(sink.failures==3,"still-unknown reported as rejected");
+            expect(trader->orderInsert(order.get())==0,"still-unknown retry lost acknowledgement");
+            expect(sink.failures==3 && sink.reconciled==1,"still-unknown must keep pending identity without rejecting");
+            place("test.1");
+            const std::string acceptedEntrust = order->getEntrustID();
+            awaitRecovery([&]{return sink.reconciled==2;},"missing reconciled rejection");
+            expect(sink.failures==4,"duplicate rejection");
             std::unique_lock<std::mutex> lock(sink.mutex);
             expect(sink.cv.wait_for(lock,std::chrono::seconds(8),[&]{return !sink.lastOrder.empty() && sink.fills==1;}),
                    "missing simulated reports");
             auto broker=sink.lastOrder; lock.unlock();
+            // 仅保持回报流心跳，不重查也不下下一笔单，验证 UNKNOWN -> NOT_CALLED 仍会异步送达且只回报一次。
+            place("heartbeat-unknown");
+            awaitRecovery([&]{return sink.reconciled==3;},"heartbeat did not reconcile UNKNOWN -> NOT_CALLED");
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            expect(sink.failures==5 && sink.reconciled==3,"heartbeat reconciliation duplicated rejection");
             WtRef<WTSEntrustAction> cancel(WTSEntrustAction::create("510300","SSE"));
-            cancel->setActionFlag(WAF_CANCEL); cancel->setOrderID(broker.c_str()); cancel->setEntrustID(order->getEntrustID());
+            cancel->setActionFlag(WAF_CANCEL); cancel->setOrderID(broker.c_str()); cancel->setEntrustID(acceptedEntrust.c_str());
             expect(trader->orderAction(cancel.get())<0,"confirmed unsent cancel reported as successful");
             expect(trader->orderAction(cancel.get())==0,"explicit second cancel failed");
             expect(trader->orderAction(cancel.get())==0,"confirmed cancel retry failed");

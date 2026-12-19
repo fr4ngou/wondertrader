@@ -51,9 +51,9 @@ def sell_fee_reserve(price, cumulative, charged, settings, *, taxable=False):
 
 @dataclass(frozen=True)
 class Lot:
-    day: int
-    quantity: int
-    cost: Optional[int]
+    day: int  # 买入交易日（YYYYMMDD）
+    quantity: int  # 该批次剩余数量
+    cost: Optional[int]  # 剩余总成本（厘，1000 厘 = 1 元）；None 表示成本未知
 
     def __post_init__(self):
         natural(self.day)
@@ -64,10 +64,10 @@ class Lot:
 
 @dataclass
 class AccountLedger:
-    initial: int
-    cash: int
-    positions: dict = field(default_factory=dict)
-    opening_value: int = 0
+    initial: int  # 初始资金（厘）
+    cash: int  # 当前现金余额（厘）
+    positions: dict = field(default_factory=dict)  # 按证券代码保存的持仓批次
+    opening_value: int = 0  # 期初持仓市值（厘）
 
     def __post_init__(self):
         natural(self.initial, 1)

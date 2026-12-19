@@ -92,12 +92,18 @@ if(WT_BUILD_TESTS)
   wt_component(TestHftOwnedSlice tests)
   target_link_libraries(TestHftOwnedSlice WtCore)
   add_dependencies(TestHftOwnedSlice WtDataStorage)
+  add_executable(TestTraderAdapterReject TestUnits/integration/trader_adapter_reject.cpp)
+  wt_component(TestTraderAdapterReject tests)
+  target_link_libraries(TestTraderAdapterReject WtCore)
   enable_testing()
   add_test(NAME hft-owned-slice COMMAND TestHftOwnedSlice
     "$<TARGET_FILE_DIR:WtDataStorage>"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tests/integration/qmt_cpp_adapters/fixtures/native_history")
   set_tests_properties(hft-owned-slice PROPERTIES TIMEOUT 30
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:WtDataStorage>")
+  add_test(NAME trader-adapter-reject COMMAND TestTraderAdapterReject
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tests/integration/qmt_cpp_adapters/fixtures/native_history")
+  set_tests_properties(trader-adapter-reject PROPERTIES TIMEOUT 30)
   file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/test-work")
   add_test(NAME native-units COMMAND TestUnits)
   set_tests_properties(native-units PROPERTIES WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/test-work"

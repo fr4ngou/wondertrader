@@ -226,19 +226,23 @@ class Services:
         epoch = self._catalog_epoch()
         self.catalog = None
         rows, codes, total = [], [], None
-        while total is None or len(rows) < total:
+        offset = 0
+        while total is None or offset < total:
             try:
-                chunk = self.channel.call('ListInstruments', {'offset': len(rows)}, deadline)
+                chunk = self.channel.call('ListInstruments', {'offset': offset}, deadline)
             except SourceError as exc:
-                logging.warning('ListInstruments Agent offset=%d error=%s', len(rows), exc.code)
+                logging.warning('ListInstruments Agent offset=%d error=%s', offset, exc.code)
                 raise
             check(epoch == self._catalog_epoch(), 'ABORTED')
             check(isinstance(chunk, dict) and type(chunk.get('total')) is int, 'DATA_LOSS')
             if total is None:
                 total = chunk['total']
             items = chunk.get('instruments')
+            end = chunk.get('next_offset', offset + len(items) if isinstance(items, list) else None)
             check(total == chunk['total'] and 0 < total <= 20000 and isinstance(items, list)
-                  and 0 < len(items) <= min(256, total - len(rows)), 'DATA_LOSS')
+                  and type(end) is int and offset < end <= min(offset + 256, total)
+                  and len(items) <= end - offset, 'DATA_LOSS')
+            offset = end
             for item in items:
                 check(isinstance(item, dict), 'DATA_LOSS')
                 try:
@@ -253,6 +257,7 @@ class Services:
                     raise SourceError('DATA_LOSS')
                 codes.append(code)
                 rows.append(row)
+        check(rows, 'DATA_LOSS')
         snapshot = ref.InstrumentPage(instruments=rows)
         version = hashlib.sha256(snapshot.SerializeToString(deterministic=True)).hexdigest()
         check(epoch == self._catalog_epoch(), 'ABORTED')

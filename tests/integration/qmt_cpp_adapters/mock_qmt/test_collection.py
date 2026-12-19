@@ -253,6 +253,99 @@ def test_dynamic_capture_two_clients_live_addition_and_removal(tmp_path, new):
         assert sdk.reference.GetRuntimeInfo(ref.RuntimeInfoRequest(), timeout=2).role == 'collection'
 
 
+def test_bad_quote_isolated_within_batch_and_collection_records_gap(tmp_path):
+    from agent.market import Source, SourceFault
+
+    class StubTerminal:
+        def __init__(self):
+            self.callback = None
+            self.sectors = {'沪深A股': ['000001.SZ'], '沪深ETF': [CODE]}
+            self.instruments = {
+                CODE: dict(InstrumentID='510300', ExchangeID='SH', InstrumentName='沪深300ETF'),
+                '000001.SZ': dict(InstrumentID='000001', ExchangeID='SZ', InstrumentName='平安银行'),
+            }
+
+        def get_stock_list_in_sector(self, sector):
+            return list(self.sectors[sector])
+
+        def get_instrument_detail(self, code):
+            return dict(self.instruments[code])
+
+        def subscribe_whole_quote(self, markets, callback):
+            self.callback = callback
+            return 1
+
+        def subscribe_quote(self, code, callback=None, **_kwargs):
+            self.callback = callback
+            return 1
+
+        def unsubscribe_quote(self, _handle):
+            return None
+
+    valid_row = dict(time=OPEN, lastPrice=4.25, open=4.20, high=4.26, low=4.19, lastClose=4.20,
+                     volume=200, amount=850.0,
+                     bidPrice=[4.24, 0.0, 4.22], bidVol=[100, 50, 10],
+                     askPrice=[4.26, 0.0, 4.28], askVol=[80, 20, 10])
+    bad_row = dict(valid_row, lastPrice=-1)
+
+    cfg = {'operations': ['SetSymbols', 'PollQuotes'], 'max_quote_events': 32, 'tick_volume_scale': 1}
+    # 即使仍有正常报价，下一次轮询也要上报缺口。
+    coll_term = StubTerminal()
+    coll = Source(coll_term, dict(cfg, collection={'markets': ['SH', 'SZ']}), {})
+    coll.call('SetSymbols', {'codes': [], 'markets': ['SH', 'SZ']})
+    coll_term.callback({CODE: [bad_row, valid_row]})
+    first = coll.call('PollQuotes', {'count': 8})
+    assert len(first['ticks']) == 1
+    assert first['ticks'][0]['bids']['levels'] == [{'price': 4.24, 'quantity': 100}]
+    assert first['ticks'][0]['asks']['levels'] == [{'price': 4.26, 'quantity': 80}]
+    next_valid = dict(valid_row, time=OPEN + 3000)
+    coll_term.callback({CODE: [next_valid]})
+    with pytest.raises(SourceFault) as gap:
+        coll.call('PollQuotes', {'count': 8})
+    assert gap.value.args == ('CAPTURE_ROW_GAP',)
+    after_gap = coll.call('PollQuotes', {'count': 8})
+    assert len(after_gap['ticks']) == 1 and after_gap['ticks'][0]['time_ms'] == OPEN + 3000
+
+    # 非采集模式：单条坏行情同样不拖掉同批有效报价，且不触发整批清空/OUT_OF_RANGE。
+    live_term = StubTerminal()
+    live = Source(live_term, cfg, {})
+    live.call('SetSymbols', {'codes': [CODE]})
+    live_term.callback({CODE: [bad_row, valid_row]})
+    second = live.call('PollQuotes', {'count': 8})
+    assert len(second['ticks']) == 1
+    assert live.call('PollQuotes', {'count': 8})['ticks'] == []
+
+
+def test_capture_gap_preserves_buffered_quotes_and_cursor(tmp_path):
+    base = json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes())
+    profile = collection_profile(base, [CODE])
+    with ExitStack() as stack:
+        sdk, source = start(stack, tmp_path/'capture', profile, quote_poll_count=1)
+        source.terminal.subscribe_whole_quote = Mock(return_value=1)
+        source.terminal.unsubscribe_quote = Mock()
+        key = sdk.market.SetSubscription(request(sdk, CODE), timeout=2)
+        stream = sdk.market.WatchTicks(market.WatchTicksRequest(subscription=key, accept_capture_gaps=True), timeout=5)
+        stack.callback(stream.cancel)
+        before = next(stream).batch.cursor
+        _, callback = source.terminal.subscribe_whole_quote.call_args.args
+        row = source.terminal.tick
+        callback({CODE: [row, dict(row, time=row['time'] + 1, lastPrice=-1), dict(row, time=row['time'] + 2)]})
+        batches = (frame.batch for frame in stream if frame.HasField('batch'))
+        first, gap, last = [next(batches) for _ in range(3)]
+        assert [batch.cursor[:16] for batch in (first, gap, last)] == [before[:16]] * 3
+        assert before < first.cursor < gap.cursor < last.cursor
+        assert first.ticks[0].time_ms == row['time']
+        assert gap.capture_gap and not gap.ticks
+        assert last.ticks[0].time_ms == row['time'] + 2
+
+        legacy = sdk.market.WatchTicks(market.WatchTicksRequest(subscription=key, after_cursor=before), timeout=5)
+        stack.callback(legacy.cancel)
+        assert next_ticks(legacy).cursor == first.cursor
+        with pytest.raises(grpc.RpcError) as error:
+            next_ticks(legacy)
+        assert error.value.code() == grpc.StatusCode.OUT_OF_RANGE
+
+
 def test_dynamic_directory_spans_multiple_shm_reads_and_rejects_conflicts(tmp_path):
     profile = collection_profile(json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes()))
     with ExitStack() as stack:
@@ -267,15 +360,23 @@ def test_dynamic_directory_spans_multiple_shm_reads_and_rejects_conflicts(tmp_pa
             assert page.instrument_version == version
             codes.extend(row.instrument.stock_code for row in page.instruments)
         assert codes == sorted(source.terminal.sectors['沪深A股'] + source.terminal.sectors['沪深ETF'])
+        # 同码同时出现在沪深A股与沪深ETF板块仍须触发 DATA_LOSS 冲突校验。
         source.terminal.sectors['沪深A股'].append(CODE)
         with pytest.raises(grpc.RpcError) as conflict:
             sdk.reference.ListInstruments(ref.ListInstrumentsRequest(), timeout=2)
         assert conflict.value.code() == grpc.StatusCode.DATA_LOSS
-        source.terminal.sectors['沪深A股'] = ['000001.SZ']
+        # 明确的非目标代码（北交所/B 股/老封基）与带 ProductType 的合约按过滤跳过，允许过滤后空页继续翻页。
+        skipped = [f'{n:06}.SZ' for n in range(2, 258)]
+        for code in skipped:
+            source.terminal.instruments[code] = dict(InstrumentID=code[:6], ExchangeID='SZ', ProductType=1)
+        source.terminal.sectors['沪深A股'] = skipped + ['000301.SZ', '900001.SH', '430001.BJ']
+        source.terminal.sectors['沪深ETF'] = [CODE, '159915.SZ', '500001.SH']
         source.terminal.instruments[CODE] = dict(InstrumentID='510300', ExchangeID='SH', ProductType=1)
-        with pytest.raises(grpc.RpcError) as conflict:
+        page = sdk.reference.ListInstruments(ref.ListInstrumentsRequest(), timeout=2)
+        assert [row.instrument.stock_code for row in page.instruments] == ['000301.SZ', '159915.SZ']
+        with pytest.raises(grpc.RpcError) as denied:
             sdk.market.SetSubscription(request(sdk, CODE), timeout=2)
-        assert conflict.value.code() == grpc.StatusCode.DATA_LOSS
+        assert denied.value.code() == grpc.StatusCode.PERMISSION_DENIED
         assert not source.terminal.handles
 
 
@@ -812,6 +913,63 @@ def collector(tmp_path, monkeypatch):
         yield SimpleNamespace(api=collection, cfg=cfg, native=native, calendar=calendar, work=work, job=job,
                               archive=archive, clock=clock, verified=verified, writer=writer, event=event,
                               scope=scope, query=query, upstream=upstream, local_calendar=local_calendar)
+
+
+@pytest.mark.parametrize('status', [{}, []])
+def test_incomplete_writer_status_is_unknown(collector, status):
+    c = collector
+    c.api.write(c.job / 'quotefactory.status.json', status)
+    assert c.api.collection_status(c.cfg)[0] == 'unknown'
+
+
+@pytest.mark.parametrize('state_text', ['[]', '{'])
+def test_archive_range_cancel_tolerates_corrupted_status(collector, state_text):
+    from guanheng_manager import archive_range
+
+    c = collector
+    (c.work / 'archive-range.json').write_text(state_text)
+    (c.work / 'archive-range-stop.json').write_text(state_text)
+    assert archive_range.status(c.cfg) == {}
+    assert archive_range.check_cancel(c.work) is False
+    with pytest.raises(ValueError, match='任务已结束'):
+        archive_range.cancel(c.cfg, 'job-1')
+
+
+def test_archive_range_uses_committed_stop_request_with_broken_marker(collector):
+    from guanheng_manager import archive_range
+
+    c = collector
+    c.api.write(c.work / 'archive-range.json', dict(id='job-1', state='running', stop_requested=True))
+    marker = c.work / 'archive-range-stop.json'
+    marker.write_text('{')
+    assert archive_range.check_cancel(c.work)
+    assert archive_range.status(c.cfg) == {'id': 'job-1', 'state': 'cancelled'}
+    assert not marker.exists()
+
+
+def test_writer_survives_status_read_failure(collector):
+    c = collector
+    c.clock.return_value = c.clock.return_value.replace(hour=10)
+    status = c.job / 'quotefactory.status.json'
+    def start_writer(*_):
+        status.touch()
+        return c.writer.return_value
+    c.writer.side_effect = start_writer
+    read = c.api.read
+    def blocked(path):
+        if path == status:
+            raise PermissionError
+        return read(path)
+    def poll(_):
+        c.writer.return_value.stop.assert_not_called()
+        if c.event.wait.call_count == 2:
+            c.event.is_set.return_value = True
+    c.event.wait.side_effect = poll
+    with patch.object(c.api, '_prepare'), patch.object(c.api, 'read', side_effect=blocked) as reader:
+        c.api.run(c.cfg)
+    reader.assert_any_call(status)
+    c.writer.assert_called_once()
+    c.writer.return_value.stop.assert_called_once()
 
 
 def test_catalog_rpc_failure_includes_status_but_not_server_details(collector, capsys):

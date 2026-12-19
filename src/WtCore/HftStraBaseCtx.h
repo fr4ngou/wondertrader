@@ -15,6 +15,10 @@
 #include "../Share/fmtlib.h"
 
 #include <boost/circular_buffer.hpp>
+#include <algorithm>
+#include <iterator>
+#include <mutex>
+#include <string>
 
 #include "ITrdNotifySink.h"
 
@@ -212,38 +216,31 @@ protected:
 	inline void	log_close(const char* stdCode, bool isLong, uint64_t openTime, double openpx, uint64_t closeTime, double closepx, double qty,
 		double profit, double maxprofit, double maxloss, double totalprofit, const char* enterTag, const char* exitTag);
 
-	inline const char* getOrderTag(uint32_t localid)
+	inline std::string getOrderTag(uint32_t localid)
 	{
-		thread_local static OrderTag oTag;
-		oTag._localid = localid;
-		auto it = std::lower_bound(_orders.begin(), _orders.end(), oTag, [](const OrderTag& a, const OrderTag& b) {
-			return a._localid < b._localid;
+		std::lock_guard<std::mutex> lock(_mtx_orders);
+		auto it = std::find_if(_orders.rbegin(), _orders.rend(), [localid](const OrderTag& order) {
+			return order._localid == localid;
 		});
-
-		if (it == _orders.end())
-			return "";
-
-		return (*it)._usertag;
+		return it == _orders.rend() ? std::string{} : it->_usertag;
 	}
 
-
-	inline void setUserTag(uint32_t localid, const char* usertag)
+	inline auto trackOrderTag(const char* userTag)
 	{
-		_orders.push_back({ localid, usertag });
-	}
+		return [this, userTag](uint32_t localid, bool registered) {
+			std::lock_guard<std::mutex> lock(_mtx_orders);
+			if (registered)
+			{
+				_orders.push_back({localid, userTag ? userTag : ""});
+				return;
+			}
 
-	inline void eraseOrderTag(uint32_t localid)
-	{
-		thread_local static OrderTag oTag;
-		oTag._localid = localid;
-		auto it = std::lower_bound(_orders.begin(), _orders.end(), oTag, [](const OrderTag& a, const OrderTag& b) {
-			return a._localid < b._localid;
-		});
-
-		if (it == _orders.end())
-			return;
-
-		_orders.erase(it);
+			auto it = std::find_if(_orders.rbegin(), _orders.rend(), [localid](const OrderTag& order) {
+				return order._localid == localid;
+			});
+			if (it != _orders.rend())
+				_orders.erase(std::prev(it.base()));
+		};
 	}
 
 protected:
@@ -306,21 +303,14 @@ private:
 	typedef wt_hashmap<std::string, PosInfo> PositionMap;
 	PositionMap		_pos_map;
 
-	typedef struct _OrderTag
+	struct OrderTag
 	{
-		uint32_t	_localid;
-		char		_usertag[64] = { 0 };
-
-		_OrderTag(){}
-		_OrderTag(uint32_t localid, const char* usertag)
-		{
-			_localid = localid;
-			wt_strcpy(_usertag, usertag);
-		}
-	} OrderTag;
-	//typedef wt_hashmap<uint32_t, std::string> OrderMap;
-	//OrderMap		_orders;
-	boost::circular_buffer<OrderTag> _orders;
+		uint32_t _localid;
+		std::string _usertag;
+	};
+	// Keep recent tags available for late order and fill callbacks.
+	boost::circular_buffer<OrderTag> _orders{4096};
+	std::mutex _mtx_orders;
 
 	typedef struct _StraFundInfo
 	{

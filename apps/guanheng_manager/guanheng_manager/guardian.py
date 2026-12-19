@@ -301,11 +301,14 @@ class Guardian:
             if name == 'collection':
                 from .collection import locations
 
-                config = read(self.root / 'config' / str(unit.version) / 'collection.json')
-                _, job, _ = locations(config)
-                marker = job / 'quotefactory.stop'
-                if marker.parent.is_dir():
-                    marker.touch()
+                try:
+                    config = read(self.root / 'config' / str(unit.version) / 'collection.json')
+                    _, job, _ = locations(config)
+                    marker = job / 'quotefactory.stop'
+                    if marker.parent.is_dir():
+                        marker.touch()
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
             signal_failed = False
             try:
                 self._signal(pid, birth)
