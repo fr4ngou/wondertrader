@@ -47,25 +47,30 @@ def compare(reference, original, observed):
     return error
 
 
-def worker(purpose):
+def worker(purpose, directory):
+    from native_runtime import check_wheel
+    check_wheel('WtPorter' if purpose == 'online' else 'WtBtPorter', 'WtDataStorage', 'WtDtHelper', runtime=directory)
     from history.bars import Bar, SHANGHAI, from_day
-    from native_history import FactorHistoryLoader, porter_digest
+    from history.wtpy_loader import QmtHistoryLoader, prepare_live_history
+    from native_history import porter_digest
     from wtpy import BaseCtaStrategy, EngineType, WtBtEngine, WtEngine
 
     here = Path.cwd()
     evidence = json.loads((here/'input.json').read_bytes())
     raw = evidence['raw']
-    start, end = [datetime.combine(from_day(row[0]), time.min, SHANGHAI) for row in (raw[0], raw[-1])]
+    end = datetime.combine(from_day(raw[-1][0]), time.min, SHANGHAI)
     bars = tuple(Bar(datetime.combine(from_day(row[0]), time.min, SHANGHAI), *row[1:]) for row in raw)
-    archive = SimpleNamespace(query=lambda *_a, **_kw: SimpleNamespace(bars=bars, complete=True))
-    loader = FactorHistoryLoader(archive, start, end + timedelta(days=1), as_of=end.replace(hour=15),
-                                 document=json.loads((here/'adjfactors.json').read_bytes()))
+    archive = SimpleNamespace(query=lambda code, period, start, end, **kw: SimpleNamespace(
+        bars=tuple(bar for bar in bars if start <= bar.time < end), complete=True))
+    loader = QmtHistoryLoader(archive, as_of=end.replace(hour=15))
     online = purpose == 'online'
 
     def save_result(rows):
         if not rows or loader.failures:
             raise ValueError(f'{purpose} WT 没有返回有效历史数据')
         result = {'rows': rows, 'porter': porter_digest(engine)}
+        if online:
+            result['reader'] = digest
         (here/'result.json').write_text(json.dumps(result), encoding='ascii')
 
     class Probe(BaseCtaStrategy):
@@ -84,8 +89,8 @@ def worker(purpose):
                 # Windows 的行情与交易插件留空。取证后直接退出，避免原生引擎继续启动在线线程。
                 os._exit(0)
             else:
-                context.stra_prepare_bars(CODE, 'd1', 1, isMain=True)
-                context.stra_prepare_bars(CODE + '-', 'd1', 1)
+                context.stra_prepare_bars(CODE, 'd1', len(raw) - 1, isMain=True)
+                context.stra_prepare_bars(CODE + '-', 'd1', len(raw) - 1)
 
         def on_calculate(self, context):
             if not online:
@@ -100,7 +105,7 @@ def worker(purpose):
                                   for row in found.ndarray] if found is not None else [])
 
     base = ETF/'basefiles'
-    basefiles = dict(session=str(base/'sessions.json'), commodity=str(base/'commodities.json'),
+    basefiles = dict(session=str(ROOT/'dist/common/sessions.json'), commodity=str(base/'commodities.json'),
                      contract=str(base/'contracts.json'), holiday=str(here/'holidays.json'))
     storage = {'path': str(here/'storage'), 'adjfactor': str(here/'adjfactors.json')}
     probe = Probe()
@@ -111,9 +116,20 @@ def worker(purpose):
         config = dict(basefiles=basefiles, data=dict(store=dict(module='WtDataStorage', **storage)),
                       env=dict(name='cta', mode='product', product=dict(session='SD0930')),
                       parsers=[], traders=[], executers=[])
+        # 让在线 Reader 在历史样本的最后一个收盘时点取线，不向真实账户发起请求。
+        from proxy.exchange_calendar import calendar_version
+        from history.bars import day_number
+        today = datetime.now(SHANGHAI).date()
+        closed = [int(d) for d in json.loads((here/'holidays.json').read_bytes())['CHINA']]
+        closed.extend(day_number(end.date()+timedelta(days=i)) for i in range(1, (today-end.date()).days+1)
+                      if (end.date()+timedelta(days=i)).weekday() < 5)
+        calendar = dict(calendar_coverage={k: [raw[0][0], day_number(today)] for k in ('SH', 'SZ')},
+                        calendar_weekday_closures={k: closed for k in ('SH', 'SZ')})
+        calendar['version'] = calendar_version(calendar)
+        digest = prepare_live_history(engine, config, calendar, directory)
+        engine.set_extended_data_loader(loader)
         (here/'wt.json').write_text(json.dumps(config), encoding='ascii')
         engine.init(str(base), str(here/'wt.json'))
-        engine.set_extended_data_loader(loader)
         engine.commitConfig()
         engine.add_cta_strategy(probe)
         engine.run(False)
@@ -124,7 +140,7 @@ def worker(purpose):
         config = dict(env=dict(mocker='cta'), replayer=dict(mode='wtp', tick=False, stime=day+930, etime=day+1500,
                       basefiles=basefiles, fees=str(base/'fees.json'), store=storage, **storage))
         engine.init_with_config(str(base), config)
-        engine.set_extended_data_loader(loader, bAutoTrans=False)
+        engine.set_extended_data_loader(loader)
         engine.commitBTConfig()
         engine.set_cta_strategy(probe)
         engine.run_backtest(bAsync=False)
@@ -188,15 +204,17 @@ def verify(args):
                         and from_day(day).weekday() < 5]
             write(path/'holidays.json', {'CHINA': list(map(str, holidays))})
             subprocess.run([sys.executable, '-B', str(Path(__file__).resolve()), '--stubs', str(args.stubs.resolve()),
-                            '--worker', purpose], cwd=path, check=True, timeout=90)
+                            '--reader-dir', str(args.reader_dir.resolve()), '--worker', purpose], cwd=path, check=True, timeout=90)
             result = json.loads((path/'result.json').read_bytes())
             wt_raw, wt_front = result['rows']
             if compare(raw, raw, wt_raw) > 1e-10:
                 raise ValueError(f'{purpose} WT 原价与 QMT 不一致')
             errors[purpose] = compare(front, raw, wt_front)
             porters[purpose] = result['porter']
+            if purpose == 'online':
+                reader = result['reader']
     proof = dict(schema=1, code=CODE, source_id=snapshot['source_id'], factors=events, through=cutoff,
-                 porters=porters, rows=len(raw), max_ohlc_error=errors)
+                 porters=porters, reader=reader, rows=len(raw), max_ohlc_error=errors)
     if args.activate:
         current = read_snapshot(archive)
         if (current['source_id'] != snapshot['source_id']
@@ -214,11 +232,12 @@ def main():
     parser.add_argument('--start', type=date.fromisoformat)
     parser.add_argument('--end', type=date.fromisoformat)
     parser.add_argument('--activate', action='store_true', help='两种原生读取都通过后写入启用凭证')
+    parser.add_argument('--reader-dir', type=Path, default=ROOT/'build/wt-native/runtime')
     parser.add_argument('--worker', choices=('online', 'backtest'), help=argparse.SUPPRESS)
     args = parser.parse_args()
     bootstrap(args.stubs.resolve(strict=True))
     if args.worker:
-        worker(args.worker)
+        worker(args.worker, args.reader_dir)
     elif not all((args.client, args.storage_root, args.start, args.end)):
         parser.error('须指定 --client、--storage-root、--start 和 --end')
     else:

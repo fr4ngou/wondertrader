@@ -57,7 +57,7 @@ function Records({ data, panel, scope }: { data: Snapshot; panel: string; scope:
   if (data.state !== 'ready') return <p role="status">{reasons[data.state] ?? '暂不可读'}</p>
   if (!data.rows.length) return <p>WT 暂未返回{titles[panel]}记录。</p>
   if (panel === 'logs') return <>
-    <small>组合 Runner 最近 100 行 · 仅限本机查看</small>
+    <small>组合 Runner 最近 100 行</small>
     <pre className="wt-runner-log">{data.rows.map(row => row.message).join('\n')}</pre>
   </>
   const keys = Object.keys(columns).filter(k => data.rows.some(row => k in row))

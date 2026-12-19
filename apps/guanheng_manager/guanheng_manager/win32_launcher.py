@@ -79,7 +79,7 @@ STOP_NOTICE = ('Web 将暂时无法访问。市场观察、采集、WtMonSvr 和
                '服务端恢复前，三个基础服务暂停守护。')
 STATES = dict(ready='运行中', starting='启动中', stopping='停止中', stopped='已停止',
               degraded='未就绪', backoff='等待重试', unknown='待核实', stop_timeout='停止超时',
-              circuit_open='启动失败', unconfigured='未配置')
+              unconfigured='未配置')
 
 
 def checked(result):
@@ -212,7 +212,7 @@ class Panel:
     def enable(self):
         unit = self.info['server'] if self.info else {}
         state = unit.get('state')
-        self.running = bool(unit.get('pid') or (unit.get('desired') and state != 'circuit_open'))
+        self.running = bool(unit.get('pid') or unit.get('desired'))
         available = bool(unit) and not self.busy
         can_edit = available and not self.running
         for key, enabled in [('open', available and state == 'ready'), ('toggle', available and state != 'stopping'),

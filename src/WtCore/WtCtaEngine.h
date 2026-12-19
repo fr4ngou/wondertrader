@@ -18,6 +18,7 @@ class WTSVariant;
 typedef std::shared_ptr<ICtaStraCtx> CtaContextPtr;
 
 class WtCtaRtTicker;
+class WtDaySessionTicker;
 
 class WtCtaEngine : public WtEngine, public IExecuterStub
 {
@@ -36,6 +37,7 @@ public:
 
 	virtual void on_init() override;
 	virtual void on_session_begin() override;
+	void prepare_closing_minute() override;
 	virtual void on_session_end() override;
 
 	virtual void run() override;
@@ -51,11 +53,11 @@ public:
 	virtual WTSCommodityInfo* get_comm_info(const char* stdCode) override;
 	virtual WTSSessionInfo* get_sess_info(const char* stdCode) override;
 	virtual IHotMgr* get_hot_mon() { return _hot_mgr; }
-	virtual uint32_t get_trading_day() { return _cur_tdate; }
+	virtual uint32_t get_trading_day() { return get_trading_date(); }
 
 
 public:
-	void on_schedule(uint32_t curDate, uint32_t curTime);	
+	void on_schedule(uint32_t curDate, uint32_t curTime) override;
 
 	void handle_pos_change(const char* straName, const char* stdCode, double diffPos);
 
@@ -84,6 +86,7 @@ private:
 	ContextMap		_ctx_map;
 
 	WtCtaRtTicker*	_tm_ticker;
+	std::unique_ptr<WtDaySessionTicker> _day_ticker;
 
 	WtExecuterMgr	_exec_mgr;
 

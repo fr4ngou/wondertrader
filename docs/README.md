@@ -12,6 +12,7 @@
 - [联合交付记录](guanheng-joint-delivery.md) · 本地与无影验证范围
 - [版本演进与修改历史](changelog.md) · 记录各阶段架构重构、模块变更与兼容性说明
 - [系统模块与源码索引](extension-modules.md) · 工程目录结构、核心功能源码入口与验证指引
+- [WT 原生构建与升级](wt-native-build.md) · 全量与核心构建、Python 封装、运行包校验及迁移
 - [部署与验证](qmt-setup.md) · 构建插件、安装 Agent、配置观衡和运行回归
 - [全推采集与盘后归档](qmt-market-collection.md) · 配置独立采集通道、QuoteFactory 和 DSB 发布
 - [策略示例](../strategies/wtpy_demos/README.md) · CTA 和 HFT 的在线、回测入口

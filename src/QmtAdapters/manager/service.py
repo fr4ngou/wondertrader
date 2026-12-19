@@ -509,7 +509,6 @@ class ManagerController:
                     'fingerprint': fp,
                     'client_id': rights.get('client_id', ''),
                     'bindings': rights.get('bindings', []),
-                    'download': bool(rights.get('download')),
                 })
             return out
         except sqlite3.Error:
@@ -1276,10 +1275,10 @@ class ManagerController:
                 raise ApiError(str(exc)) from exc
             return {'instance': self._build_instance_payload(row)}
 
-    def _issue_external(self, row, request, destination, download, binding, alias, writes_enabled, pair_digest):
+    def _issue_external(self, row, request, destination, binding, alias, writes_enabled, pair_digest):
         try:
             pair = Path(row['pair'])
-            client_id = identity.issue(pair, request, destination, download=download, binding=binding or None,
+            client_id = identity.issue(pair, request, destination, binding=binding or None,
                                        alias=alias or None, writes_enabled=writes_enabled,
                                        expected_pair_digest=pair_digest)
             return self._certificate_result(row, client_id, destination) | {'writes_enabled': writes_enabled}
@@ -1305,9 +1304,8 @@ class ManagerController:
         row = self._require_instance(instance_id)
         pair_path = Path(row['pair'])
         alias = _safe_str(payload.get('alias'))
-        download = payload.get('download', True)
         writes_enabled = payload.get('writes_enabled', False)
-        if any(type(flag) is not bool for flag in (download, writes_enabled, payload.get('allow_trade', True))):
+        if any(type(flag) is not bool for flag in (writes_enabled, payload.get('allow_trade', True))):
             raise ApiError('证书权限字段必须为布尔值')
         if writes_enabled and row['role'] != 'business':
             raise ApiError('全推行情实例固定为纯只读，不允许签发可写证书')
@@ -1332,11 +1330,11 @@ class ManagerController:
                 except UnicodeError as exc:
                     raise ApiError('请提供 PEM 格式的 CSR') from exc
                 return self._issue_external(row, request, request.with_suffix('.pem'),
-                                            download, binding_id, alias, writes_enabled, pair_digest)
+                                            binding_id, alias, writes_enabled, pair_digest)
         if csr_path_raw:
             csr_file = Path(csr_path_raw)
             dest = Path(_safe_str(payload.get('destination')) or str(csr_file.with_name('client.pem')))
-            result = self._issue_external(row, csr_file, dest, download, binding_id, alias, writes_enabled, pair_digest)
+            result = self._issue_external(row, csr_file, dest, binding_id, alias, writes_enabled, pair_digest)
             return {**result, 'cert_file': str(dest)}
 
         # 一键签发客户端目录独立存于 state_root/issued-clients/<instance_id>/，与 pair 目录隔离。
@@ -1357,7 +1355,6 @@ class ManagerController:
                 pair_path,
                 csr_file,
                 cert_file,
-                download=download,
                 binding=binding_id or None,
                 alias=alias or client_label,
                 writes_enabled=writes_enabled,
@@ -1406,14 +1403,12 @@ class ManagerController:
         pair_path = Path(row['pair'])
         csr_file = Path(_safe_str(payload.get('csr_path')))
         dest = Path(_safe_str(payload.get('destination')) or str(csr_file.with_name('client.pem')))
-        download = bool(payload['download']) if 'download' in payload and payload['download'] is not None else None
         binding = (_safe_str(payload.get('binding_id')) or None) if 'binding_id' in payload else None
         try:
             client_id = identity.issue(
                 pair_path,
                 csr_file,
                 dest,
-                download=download,
                 binding=binding,
                 rotate=True,
                 expected_fingerprint=_safe_str(payload.get('fingerprint')) or None,
@@ -1468,7 +1463,7 @@ class ManagerController:
         profile = (proxy_cfg.get('channel') or {}).get('profile') or {}
         cap_file = self.state_root / f'public-capabilities-{inst_id}.json'
         cap_payload = {
-            'operations': [op for op in profile.get('operations', []) if op in MARKET or op == 'PrepareHistory'],
+            'operations': [op for op in profile.get('operations', []) if op in MARKET],
             'calendar_coverage': profile.get('calendar_coverage', {}),
         }
         _save(cap_file, cap_payload)

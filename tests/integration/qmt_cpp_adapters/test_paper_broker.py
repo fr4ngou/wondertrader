@@ -330,7 +330,7 @@ def test_market_only_model_and_portable_settings():
     from manager.capabilities import compose, MARKET
 
     public = json.loads((ADAPTER / "proxy/readonly.example.json").read_bytes())
-    paper = compose(public, MARKET, [], "", "live", {})
+    paper = compose(public, MARKET, "", "live", {})
     agent = paper_config.market_profile(paper)
     assert not (set(agent["operations"]) & paper_config.TRADE_OPS)
     assert "trade_binding" not in agent and not agent["writes_enabled"]
@@ -340,7 +340,7 @@ def test_market_only_model_and_portable_settings():
     assert configuration.editor_profile(portable, public)["paper_broker"] == paper["paper_broker"]
     assert paper_config.market_profile(public) is public
     with pytest.raises(ValueError):
-        compose(public, [], [], "", "live", {})
+        compose(public, [], "", "live", {})
     for key, bad in [("initial_cash", "nan"), ("commission_bps", -1), ("t0_etfs", ["600000.SH"])]:
         with pytest.raises(ValueError):
             paper_config.settings({key: bad})

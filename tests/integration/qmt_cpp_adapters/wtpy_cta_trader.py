@@ -28,10 +28,9 @@ def run_engine(sdk_library):
     sys.path[:0] = [str(ROOT / 'src/QmtAdapters'), str(Path('stubs').resolve())]
     from datetime import datetime
     from history.bars import HistorySource, SHANGHAI
-    from history.wtpy_loader import QmtHistoryLoader
     from sdk.python_client import Client
     from wtpy import BaseCtaStrategy, EngineType, WtEngine
-    from wtpy_native_history import porters
+    from wtpy_native_history import legacy_loader_type, porters
     import wtpy
 
     print(json.dumps(porters('live', Path(wtpy.__file__).parent)), flush=True)
@@ -40,7 +39,7 @@ def run_engine(sdk_library):
     client = Client('client.json')
     start = datetime(2024, 4, 10, tzinfo=SHANGHAI)
     end = datetime(2024, 4, 11, tzinfo=SHANGHAI)
-    engine.set_extended_data_loader(QmtHistoryLoader(HistorySource(client), start, end, as_of=end))
+    engine.set_extended_data_loader(legacy_loader_type()(HistorySource(client), start, end, as_of=end))
 
     class Probe(BaseCtaStrategy):
         history_loaded = False
@@ -72,19 +71,23 @@ def run_mock(library, sdk_library, parser_library):
         INSTRUMENT, STAMP, DAY, Source, accounts_pb2_grpc, common, credentials, grpc, market_pb2_grpc, orders_pb2_grpc, reports_pb2_grpc, stubs,
     )
 
-    from qmt.proxy.v1 import history_pb2, history_pb2_grpc, reference_pb2_grpc
+    from qmt.proxy.v1 import history_pb2, history_pb2_grpc, reference_pb2, reference_pb2_grpc
     from wtpy_native_history import midnight_ms
     from datetime import date
 
     class ReadOnlySource(Source, history_pb2_grpc.HistoryServiceServicer):
         allow_commands = False
 
+        def GetTradingDays(self, request, context):
+            assert request.exchange == 'SH'
+            day = 20240410
+            return reference_pb2.TradingDays(days=[day] if request.first_day <= day <= request.last_day else [])
+
         def QueryBars(self, request, context):
             assert request.query.instrument == INSTRUMENT
             assert request.period == history_pb2.BAR_PERIOD_DAY
             page = history_pb2.BarPage()
             page.info.source_version = 'cta-history'
-            page.info.scanned.CopyFrom(request.query.range)
             page.bars.add(time=midnight_ms(date(2024, 4, 10)) // 1000,
                           open=4.25, high=4.25, low=4.25, close=4.25, volume=100, amount=425)
             return page

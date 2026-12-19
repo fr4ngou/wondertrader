@@ -25,6 +25,7 @@ namespace
 // 不会误读上一次启动残留的 ready 标记。
 std::mutex managedMutex;
 std::map<std::string, LiveTrader*> managed;
+enum class HostStatus : int { Active = 0, RestartRequired = -2, TradingDayChanged = -3 };
 
 void checkRpc(const grpc::Status& status)
 {
@@ -60,7 +61,9 @@ public:
 
     int channelState() const
     {
-        if (stopping_ || restartRequired_) return -2;
+        if (stopping_) return static_cast<int>(HostStatus::RestartRequired);
+        const auto state = hostStatus_.load();
+        if (state != HostStatus::Active) return static_cast<int>(state);
         return reportsHealthy_ ? publishedDay_.load() : 0;
     }
     void registerSpi(wtp::ITraderSpi* spi) override
@@ -90,6 +93,7 @@ public:
             auto flag = settings->getString("writes_enabled");
             requireSource(!opt || flag == "true" || flag == "false", "writes_enabled must be a boolean");
             writesEnabled_ = opt && flag == "true";
+            keepMarketOnDayChange_ = settings->getBoolean("keep_market_on_day_change");
             channel_ = openChannel(config_);
             runtime_ = wire::ReferenceDataService::NewStub(channel_);
             runId_ = settings->getString("run_id");
@@ -131,7 +135,7 @@ public:
                     requireSource(spi_ && accounts_, "trader not initialized");
                     if (connected_ || baselinePublished_ || stopping_) return;
                     connected_ = channel_->WaitForConnected(deadline());
-                    if (!connected_) restartRequired_ = true;
+                    if (!connected_) hostStatus_ = HostStatus::RestartRequired;
                     spi_->handleEvent(wtp::WTE_Connect, connected_ ? 0 : -1);
                 });
             });
@@ -421,11 +425,17 @@ private:
     }
 
     // 原版 WT 没有整套替换回调。让旧通道退出，交由新进程按持久身份重新对账。
-    void requireFreshHost(const char* reason)
+    void requireFreshHost(const char* reason, HostStatus state = HostStatus::RestartRequired)
     {
-        restartRequired_ = true;
+        hostStatus_ = state;
         if (spi_) spi_->handleTraderLog(wtp::LL_ERROR,reason);
         disconnect();
+    }
+
+    void onTradingDayChanged()
+    {
+        requireFreshHost("QMT trading day changed; restart WT to load the new account snapshot",
+                         keepMarketOnDayChange_ ? HostStatus::TradingDayChanged : HostStatus::RestartRequired);
     }
 
     template<class Read, class Callback> int query(Read read, Callback cb, unsigned bit)
@@ -478,14 +488,22 @@ private:
         verifyRuntime();
         // 自上次券商观测跨过上海自然日时，第一笔新指令也须核验交易日，
         // 防止日切后的首条业务回报或心跳还未到达就按昨日基线派单。
-        if (shanghaiTime(utcMs(std::chrono::system_clock::now())).date > day_ &&
-            getAccount(true).observation().trading_day() != day_)
+        if (shanghaiTime(utcMs(std::chrono::system_clock::now())).date > day_)
         {
-            requireFreshHost("QMT trading day changed; restart WT to load the new account snapshot");
-            throw std::runtime_error("account trading day changed");
+            auto day = getAccount(true).observation().trading_day();
+            if (day > day_)
+            {
+                onTradingDayChanged();
+                throw std::runtime_error("account trading day changed");
+            }
+            if (day < day_)
+            {
+                requireFreshHost("QMT account trading day regressed; restart WT to verify the account snapshot");
+                throw std::runtime_error("account trading day regressed");
+            }
         }
         reconcile();
-        requireSource(db_->pending().empty() && reportsHealthy_ && !stopping_ && !restartRequired_,
+        requireSource(db_->pending().empty() && reportsHealthy_ && !stopping_ && hostStatus_ == HostStatus::Active,
                       "previous command or report continuity needs reconciliation");
     }
 
@@ -623,7 +641,7 @@ private:
         requireSource(!event.cursor().empty() && event.trading_day() >= 19900101, "invalid report identity");
         if (event.trading_day() > day_)
         {
-            requireFreshHost("QMT trading day changed; restart WT to load the new account snapshot");
+            onTradingDayChanged();
             return;
         }
         auto order = associated(event);
@@ -714,7 +732,8 @@ private:
     {
         std::lock_guard<std::mutex> lock(readerMutex_);
         readingEnabled_ = live;
-        if (!live && baselinePublished_) restartRequired_ = true;
+        if (!live && baselinePublished_ && hostStatus_ == HostStatus::Active)
+            hostStatus_ = HostStatus::RestartRequired;
         ++generation_;
         reportsHealthy_ = false;
         if (active_) active_->TryCancel();
@@ -770,7 +789,7 @@ private:
                                 requireSource(day >= day_, "account trading day regressed");
                                 if (day != day_)
                                 {
-                                    requireFreshHost("QMT trading day changed; restart WT to load the new account snapshot");
+                                    onTradingDayChanged();
                                     return;
                                 }
                             }
@@ -821,10 +840,12 @@ private:
     std::unique_ptr<wire::OrderService::Stub> orders_;          // 提交、撤单和原命令核查。
     std::unique_ptr<wire::TradeReportService::Stub> reports_;   // 独立回报流。
     bool writesEnabled_ = false, logged_ = false;          // 配置写入授权和已登录状态。
+    bool keepMarketOnDayChange_ = false;
     bool collecting_ = false;                             // 初始查询只暂存完整响应，等待 WT 的嵌套回调。
     bool baselinePublished_ = false;                      // 此插件实例已向原版 WT 交付唯一一轮基线。
     std::atomic<int> publishedDay_{0};                   // 四项基线交付完成后才发布券商交易日。
-    std::atomic<bool> restartRequired_{false};           // WT 无完整替换快照的接口，必须换宿主。
+    // -3 与 -2 一样隔离交易通道。受管 CTA 可在 -3 状态保持行情与策略进程运行。
+    std::atomic<HostStatus> hostStatus_{HostStatus::Active};
     std::set<std::pair<std::string,std::string>> unattributed_; // 此次快照内交给 WT 时尚无本地归属的证券/券商单。
     std::array<WtRef<wtp::WTSArray>, 4> staged_;            // 顺序为资金、持仓、委托、成交，交付后释放。
     uint32_t day_ = 0;                                    // 由资金观测核验的券商交易日。
@@ -842,7 +863,7 @@ private:
 
 wtp::ITraderApi* createLiveTrader() { return new LiveTrader(); }
 
-// -1 表示未加载本次 Trader，-2 表示须重启，0 表示等待基线或流追平。
+// -1 未加载，-2 须重启，-3 换日后隔离账户通道，0 等待基线或流追平。
 extern "C" EXPORT_FLAG int qmtChannelState(const char* run) noexcept
 {
     try

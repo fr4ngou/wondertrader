@@ -2,10 +2,10 @@
   "client": "D:/qmt-client/client.json",
   "binding_id": "YOUR_BINDING",
   "source_id": "YOUR_SOURCE",
+  "trade_route": "local_paper",
   "stubs": "D:/wondertrader/build/qmt-stubs",
-  "sdk_library": "D:/wondertrader/build/qmt-adapters/runtime/QmtProxySdk.dll",
-  "parser_library": "D:/wondertrader/build/qmt-adapters/runtime/ParserQmtProxy.dll",
-  "trader_library": "D:/wondertrader/build/qmt-adapters/runtime/TraderQmtProxy.dll",
-  "holidays": "D:/qmt-client/holidays.json",
+  "sdk_library": "D:/wondertrader/build/wt-native/runtime/QmtProxySdk.dll",
+  "parser_library": "D:/wondertrader/build/wt-native/runtime/ParserQmtProxy.dll",
+  "trader_library": "D:/wondertrader/build/wt-native/runtime/TraderQmtProxy.dll",
   "enable_execution": false
 }

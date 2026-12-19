@@ -115,6 +115,8 @@ public:
 	virtual void on_tick(const char* stdCode, WTSTickData* newTick, bool bEmitStrategy = true) override;
 	virtual void on_bar(const char* stdCode, const char* period, uint32_t times, WTSBarStruct* newBar) override;
 	virtual bool on_schedule(uint32_t curDate, uint32_t curTime) override;
+	void reset_closed_bars() override;
+	bool reload_adjustment_factors() override;
 
 	virtual void enum_position(FuncEnumCtaPosCallBack cb, bool bForExecute = false) override;
 

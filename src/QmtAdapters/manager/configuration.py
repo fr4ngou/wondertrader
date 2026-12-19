@@ -4,13 +4,13 @@ import json
 from pathlib import Path
 
 from proxy import paper_config
-from .capabilities import MARKET, PERIODS
+from .capabilities import MARKET
 from .setup import ADAPTER, BASE_PROFILE
 
 SCHEMA = 'qmt.manager-settings.v2'
 LABELS = {'pair': '配对目录', 'qmt': 'QMT 安装目录', 'model': '模型名称', 'sdk': '配套解释器',
           'license': 'CPython 许可证', 'listen': '监听地址', 'server': '客户端访问地址', 'port': '端口',
-          'market': '行情与历史接口', 'download': '补数周期', 'account_required': '绑定股票账户',
+          'market': '行情与历史接口', 'account_required': '绑定股票账户',
           'environment': '账户环境'}
 
 
@@ -27,7 +27,6 @@ def portable(locations, profile):
     ops = profile['operations']
     return {k:locations[k] for k in ('pair','qmt','model','sdk','license','listen','server','port')} | dict(schema=SCHEMA,
             market=sorted(set(MARKET).intersection(ops)),
-            download=sorted(set(PERIODS).intersection(profile.get('download_periods', []))) if 'PrepareHistory' in ops else [],
             environment=binding.get('account_environment','simulation'),
             account_required=bool(binding) and 'paper_broker' not in profile,
             **({'paper_broker':paper_config.settings(profile['paper_broker'])} if 'paper_broker' in profile else {}))
@@ -39,6 +38,8 @@ def parse(raw):
         if obj.pop('rules', None) != {}:
             raise ValueError('旧配置缺少规则信息或包含证券限制，请沿用原配对或重新按账户配置。')
         obj['schema'] = SCHEMA
+    if isinstance(obj, dict):
+        obj.pop('download', None)  # 旧导出仍可导入。
     if not isinstance(obj, dict) or set(obj) - {'paper_broker'} != set(LABELS) | {'schema'} or obj['schema'] != SCHEMA:
         raise ValueError('请选择管理器导出的部署配置 JSON。')
     for key in ('pair','qmt','model','sdk','license','listen','server'):
@@ -46,9 +47,8 @@ def parse(raw):
             raise ValueError('无效字段：'+LABELS[key])
     if type(obj['port']) is not int or not 1 <= obj['port'] <= 65535:
         raise ValueError('端口必须在 1–65535 之间。')
-    for key, available in [('market', MARKET), ('download', PERIODS)]:
-        if not isinstance(obj[key],list) or any(not isinstance(v,str) or v not in available for v in obj[key]):
-            raise ValueError('无效字段：'+LABELS[key])
+    if not isinstance(obj['market'], list) or any(not isinstance(v, str) or v not in MARKET for v in obj['market']):
+        raise ValueError('无效字段：'+LABELS['market'])
     if type(obj['account_required']) is not bool or obj['environment'] not in ('simulation','live'):
         raise ValueError('账户配置格式无效。')
     if 'paper_broker' in obj:
@@ -66,8 +66,8 @@ def editor_profile(settings, base=None):
     else:
         profile.pop('paper_broker', None)
     ops = set(profile['operations']) - MARKET.keys() - {'PrepareHistory'}
-    profile['operations'] = sorted(ops | set(settings['market']) | ({'PrepareHistory'} if settings['download'] else set()))
-    profile['download_periods'] = settings['download']
+    profile['operations'] = sorted(ops | set(settings['market']))
+    profile.pop('download_periods', None)
     return profile
 
 
@@ -78,7 +78,7 @@ def difference(current, updated):
             continue
         def show(value):
             if isinstance(value, list):
-                return '、'.join(MARKET.get(k, PERIODS.get(k,k)) for k in value) or '无'
+                return '、'.join(MARKET.get(k, k) for k in value) or '无'
             if type(value) is bool:
                 return '是' if value else '否'
             return str(value) or '未设置'

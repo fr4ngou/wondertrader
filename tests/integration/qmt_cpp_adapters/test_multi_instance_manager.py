@@ -1233,13 +1233,13 @@ def test_certificate_read_write_separation_rotate_and_set_writes(tmp_path: Path)
         rotated_pem = rw_dir / 'rotated.pem'
         identity.issue(
             pair_dir, rw_dir / 'client.csr', rotated_pem,
-            download=True, binding='auth-bind', rotate=True, expected_fingerprint=rw_fp_before,
+            binding='auth-bind', rotate=True, expected_fingerprint=rw_fp_before,
         )
         rw_after_rotate = next(c for c in identity.list_clients(pair_dir) if c['client_id'] == rw_res['client_id'])
         assert rw_after_rotate['writes_enabled'] is True
 
         reissued_pem = rw_dir / 'reissued.pem'
-        identity.issue(pair_dir, rw_dir / 'client.csr', reissued_pem, download=True, binding='auth-bind')
+        identity.issue(pair_dir, rw_dir / 'client.csr', reissued_pem, binding='auth-bind')
         assert reissued_pem.read_bytes() == rotated_pem.read_bytes()
     finally:
         ctrl.close()
@@ -2975,10 +2975,8 @@ def test_guanheng_account_direct_query_keeps_routes_separate(tmp_path, monkeypat
             if op == 'GetTradingDays':
                 return {'days': [DAY]}
             if op == 'QueryBars':
-                return dict(columns=['time_ms', 'open', 'high', 'low', 'close', 'volume', 'amount'],
+                return dict(history_version=2, columns=['time_ms', 'open', 'high', 'low', 'close', 'volume', 'amount'],
                             bars={args['code']: [[STAMP, 10, 12, 9, 11, 100, 1100]]})
-            if op == 'PrepareHistory':
-                return {}
             return super().call(op, args, deadline)
 
     manager = tmp_path / 'manager'

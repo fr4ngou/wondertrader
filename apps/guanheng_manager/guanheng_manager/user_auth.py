@@ -225,12 +225,12 @@ class UserAccessMiddleware:
             await reject(400, '请使用观衡配置的访问地址')
             return
         if public:
-            if section == 'admin' or (section == 'management' and path not in {'/management', '/management/'}):
+            if section == 'management' and path not in {'/management', '/management/'}:
                 await reject(404, '接口不存在')
                 return
             # 外部 TLS 在 A 终止。只按接入的本机监听端口确认协议。
             scope = dict(scope, scheme='https')
-        scope.setdefault('state', {}).update(user_origin=origin, user_management_available=not public)
+        scope.setdefault('state', {})['user_origin'] = origin
         if method not in SAFE and (request.headers.getlist('origin') != [origin]
                                    or request.headers.get('sec-fetch-site') not in (None, 'same-origin')):
             await reject(403, '观衡仅接受同源写请求')
@@ -284,10 +284,10 @@ def auth_routes(auth):
         response.set_cookie(CHALLENGE, token, path='/v1/auth', max_age=300, **cookie_flags(request))
         return response
 
-    def session_details(request, session):
+    def session_details(session):
         remaining = max(0, min(session.used + IDLE, session.started + LIFETIME) - monotonic())
         return {'username': session.username, 'csrf': session.csrf, 'expires_at': int(time() + remaining),
-                'expires_in_seconds': remaining, 'management_available': request.state.user_management_available}
+                'expires_in_seconds': remaining, 'management_available': True}
 
     @router.post('/login')
     async def login(request: Request):
@@ -298,7 +298,7 @@ def auth_routes(auth):
         token, session = await run_in_threadpool(auth.login, request.cookies.get(CHALLENGE, ''), proofs[0],
                                                   body.get('username', ''), body.get('password', ''),
                                                   request.cookies.get(COOKIE, ''), origin=request.state.user_origin)
-        response = JSONResponse(session_details(request, session))
+        response = JSONResponse(session_details(session))
         cookie = cookie_flags(request)
         response.delete_cookie(CHALLENGE, path='/v1/auth', **cookie)
         response.set_cookie(COOKIE, token, path='/', max_age=LIFETIME, **cookie)
@@ -308,7 +308,7 @@ def auth_routes(auth):
         session = auth.get(request.state.user_session_id, origin=request.state.user_origin, touch=touch)
         if session is None:
             raise HTTPException(401, '会话已失效')
-        return session_details(request, session)
+        return session_details(session)
 
     @router.get('/session')
     def session(request: Request):

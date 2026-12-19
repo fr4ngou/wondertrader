@@ -139,8 +139,8 @@ class MarketChartQmtProxySource(MarketModel):
     transport: Literal["qmt_proxy"] = "qmt_proxy"  # 由观衡读取的 gRPC 来源。
     provider: Literal["Qmt"] = "Qmt"  # QMT 终端是价格来源。
     dataset_version: str = Field(pattern=r"^[0-9a-f]{64}$")  # QueryBars 分页的固定来源版本。
-    content_id: str = Field(pattern=r"^[0-9a-f]{64}$")  # Proxy 对窗口、记录和缺口的摘要。
-    coverage: Literal["Scanned", "Partial"]  # 扫描完成或来源报告存在缺口。
+    content_id: str = Field(pattern=r"^[0-9a-f]{64}$")  # Proxy 对窗口与实际记录的摘要。
+    coverage: Literal["Scanned", "Partial"]  # 请求成功返回数据，或图表窗口已缩短、无数据。
     adjustment: Literal["none"] = "none"  # 不复权。
     timezone: Literal["Asia/Shanghai"] = "Asia/Shanghai"  # 交易日及图表显示时区。
     source_minute_boundary: Literal["right", "unknown"]  # QMT 分钟线结束标签，日线无分钟边界。

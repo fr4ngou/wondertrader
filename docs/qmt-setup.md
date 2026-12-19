@@ -21,8 +21,8 @@
 
 需要分步安装、更新或验证时可使用下面的命令。
 
-- `setup.cmd` 自动找 Python 3.12，安装工程专用 uv、wtpy、观衡与前端依赖，生成协议桩和首次运行配置。本机 Node.js 不满足前端依赖时，自动从官网获取 Node.js 22.22.2 Windows x64 并核对 SHA-256。工具放在 `build/deploy-tools`，不用切换系统默认 Python，也不用提前安装 py 或 uv。wtpy 和观衡安装时优先使用显式设置的 uv 源，其次沿用 pip 的公开 HTTPS 源（如阿里云）。观衡仍核对锁文件中的版本和哈希。QMT Proxy 首次构建优先用本机 pip 的公开 HTTPS 源，下载失败后重试 PyPI。所有 wheel 仍按锁文件校验，后续构建优先复用已验证的本地文件。
-- `build.cmd` 生成 QMT Proxy 运行目录并自检、发布观衡前端、编译行情与交易插件、SDK、QuoteFactory 和 Writer。单独更新可用 `build.cmd qmt-proxy`、`build.cmd guanheng`、`build.cmd adapters`。更新前先关闭相应程序。拉取代码后如果依赖或协议有变动，先重跑 setup。
+- `setup.cmd` 自动找 Python 3.12，安装工程专用 uv 及策略、观衡与前端依赖，生成协议桩和首次运行配置。本机 Node.js 不满足前端依赖时，自动从官网获取 Node.js 22.22.2 Windows x64 并核对 SHA-256。工具放在 `build/deploy-tools`，不用切换系统默认 Python，也不用提前安装 py 或 uv。策略和观衡安装 Python 依赖时优先使用显式设置的 uv 源，其次沿用 pip 的公开 HTTPS 源（如阿里云）。观衡仍核对锁文件中的版本和哈希。QMT Proxy 首次构建优先用本机 pip 的公开 HTTPS 源，下载失败后重试 PyPI。Proxy 的 wheel 仍按锁文件校验，后续构建优先复用已验证的本地文件。
+- `build.cmd` 构建 QMT Proxy、[WT 原生运行包和工程版 wtpy](wt-native-build.md)，发布观衡前端，初始化监控和服务配置。单独更新可用 `build.cmd qmt-proxy`、`build.cmd native`、`build.cmd guanheng`。更新前先停止相关进程，退出托盘启动器。拉取代码后如果依赖或协议有变动，先重跑 setup。
 - `build.cmd check` 可选。检查管理器、观衡配置、两个样本回测和原生插件 mock。无需登录 QMT，不连接柜台，不启动在线策略。样本结果用临时目录。
 
 日常使用分别启动 Proxy 管理器和观衡启动器。分机部署在各自宿主执行对应命令。
@@ -36,9 +36,9 @@ QMT Proxy 管理器按实例设置启动网关。观衡使用 Windows 原生启�
 
 ### 启动观衡基础服务
 
-服务端只需维护 `build/guanheng-manager/guanheng.json`。初始化会自动准备 WT 登录材料、市场观察和 Writer 的运行文件。修改端口用启动器，其他设置在 Web 中保存。旧机器升级请先在 Web 停止基础服务，再从托盘退出，运行 `scripts/build.cmd guanheng`。此操作保留 QMT Proxy 配对和观衡连接。
+服务端只需维护 `build/guanheng-manager/guanheng.json`。初始化会自动准备 WT 登录材料、市场观察和 Writer 的运行文件。修改端口用启动器，其他设置在 Web 中保存。旧机器升级请先停止策略、回测与基础服务，再从托盘退出。首次切换到工程版 wtpy 请依次运行 `scripts/setup.cmd`、`scripts/build.cmd` 和 `scripts/build.cmd check`。已安装匹配运行包时，单独更新观衡可用 `scripts/build.cmd guanheng`。此操作保留 QMT Proxy 配对和观衡连接。
 
-启动器默认只启动 Guanheng Server。系统管理的「运行总览」支持一键启停和逐行启停。启动时跳过未启用、缺配置的项目。采集需要全推只读连接和 `scripts/build.cmd adapters` 生成的插件。休市时采集调度就绪即可。市场观察就绪表示进程心跳正常，各数据源的采集结果请在观衡 Web 查看。详见[观衡管理器说明](../apps/guanheng_manager/README.md)。 单停 Server 时三个服务继续运行，恢复后重新接管。完整停机请先在 Web 停止基础服务再退出启动器。
+启动器默认只启动 Guanheng Server。系统管理的「运行总览」支持一键启停和逐行启停。启动时跳过未启用、缺配置的项目。采集需要全推只读连接和 `scripts/build.cmd native` 生成的插件。休市时采集调度就绪即可。市场观察就绪表示进程心跳正常，各数据源的采集结果请在观衡 Web 查看。详见[观衡管理器说明](../apps/guanheng_manager/README.md)。 单停 Server 时三个服务继续运行，恢复后重新接管。完整停机请先在 Web 停止基础服务再退出启动器。
 
 ### QMT Proxy 管理窗口断开时
 
@@ -66,7 +66,7 @@ QMT Proxy 管理器按实例设置启动网关。观衡使用 Windows 原生启�
 
 观衡 Web 使用业务只读连接统一查询行情、资金、持仓、委托和成交。账户四项分别缓存，3 秒后在后台刷新，到 10 秒仍未刷新时该项失效。切换路由或重置仿真账本时丢弃旧代结果。页面会在身份确认后重新读取。无需部署独立账户采集进程。
 
-观衡的 `build/guanheng/.venv` 与策略、监控共用的 `build/wtpy` 都由同一个 3.12 创建，依赖各自隔离。wtpy 0.9.9.3 声明的 pandas 1.3.5 没有 3.12 对应的 wheel，安装脚本用 uv 的依赖覆盖功能选用 pandas 2.2.3 和 NumPy 1.26.4，沿用官方 wtpy 的 DLL。直接 pip 安装或 pip check 仍会按上游声明处理。QMT 内置 Agent 沿用券商终端自带的 Python。
+观衡的 `build/guanheng/.venv` 与策略、监控共用的 `build/wtpy` 都由同一个 Python 3.12 创建，依赖各自隔离。策略使用 pandas 2.2.3、NumPy 1.26.4 及包含本仓库原生库的 wtpy 0.9.9.3+gh 版本。不要用 pip 从 PyPI 覆盖安装 wtpy。QMT 内置 Agent 仍使用券商终端自带的 Python。
 
 如已存在旧版 Python 的 `build/wtpy`，先停止相关进程并将此子目录改名保留。受管部署自动选择工程内的 wtpy 解释器。非标准安装位置可将 `QMT_MANAGER_PYTHON` 设为 3.12 的 python.exe 绝对路径。
 
@@ -118,17 +118,17 @@ Proxy 每 5 秒刷新状态，发布失败会重试。管理器可用同一进�
 > - **管理器运行时凭据隔离**：已驻留管理器通过单次启动票据（有效期 60 秒）唤醒，本机环回端口与管理 Token（`.manager-server-<hash>.json`）存放在当前登录用户的私有目录（Windows 为 `%LOCALAPPDATA%\Guanheng\QmtProxyManager`，POSIX 为 `0600` 权限目录），依赖操作系统用户目录 ACL 与本机其他账户隔离。
 > - **同用户部署**只能按目录隔离凭据。需要操作系统强制隔离时，使用独立服务账户和目录访问控制。
 
-## 构建 WT 侧的 C++ 插件
+## 构建 WT 原生运行包
 
-策略需要用 WT 的 Parser 或 Trader 访问 QMT 时，再构建适配器。Windows x64 构建机需要 Python 3.12 x64 和 Visual Studio 2022 或更新的 C++ Build Tools（桌面 C++ 工作负载）。
+完整构建已包含下列步骤。仅重建 WT 时，先完成 setup 并停止使用原生库的进程。Windows x64 构建机需要 Python 3.12 x64 和 Visual Studio 2022 或更新的 C++ Build Tools（桌面 C++ 工作负载）。
 
 ```powershell
-py -3.12 -B scripts/qmt_build.py adapters
+.\scripts\build.cmd native
 ```
 
-原生构建默认在 `build/qmt-adapters`，首次下载构建依赖，随后复用。已有依赖可用 `--dependency-prefix` 指定。产物 `build/qmt-adapters/runtime` 包含 `ParserQmtProxy.dll`、`TraderQmtProxy.dll`、`QmtProxySdk.dll` 和运行所需的依赖 DLL。
+构建目录为 `build/wt-native`，首次下载构建依赖，随后复用。`runtime` 包含 QuoteFactory、Porter、Reader、Writer、QMT 插件、SDK 和依赖库。配套 Wheel 自动安装到 `build/wtpy`。只构建观衡需要的组件可使用 `build.cmd native-core`。详见[原生构建说明](wt-native-build.md)。
 
-部署到 Windows 的策略工作目录时，将两个插件分别放进 `parsers` 和 `traders`，将构建输出的 `runtime` 加入启动环境的 `PATH`。在 WT 在线配置中登记这两个模块。
+受管在线策略自动准备插件目录。手工部署到独立 Windows 策略目录时，将两个插件分别放进 `parsers` 和 `traders`，将同一套 `runtime` 加入启动环境的 `PATH`。在 WT 在线配置中登记这两个模块。
 
 ```python
 config['parsers'] = [dict(active=True, id='qmt_market', module='ParserQmtProxy', code='SSE.510300', proxy=client_config_values)]
@@ -142,30 +142,50 @@ Linux x64 同进程使用 Python 历史 SDK 和原生插件时，在导入 Pytho
 
 ## 注册 CTA 历史加载器
 
-应用先把 `src/QmtAdapters` 和生成的协议桩加入 Python 模块搜索路径。安装 `src/QmtAdapters/proxy/requirements.txt`，再执行 `python -B src/QmtAdapters/proxy/generate.py --output <stubs>`。已有配对的客户端材料通过 `sdk.python_client.Client` 读取。
+观衡启动的 CTA 示例和八 ETF 已在 `engine.init` 前准备交易日历并调用 `engine.set_extended_data_loader(loader)`。策略继续调用 `stra_get_bars`，不需要自行计算日期或配置额外配对。业务客户端应具备 `QueryBars`，本地归档完整时可离线回测。
+
+更新原生代码前停止在线策略、回测和基础服务，退出启动器。核心版和全量版均包含区间 Reader。在工程根目录执行以下命令。
+
+```powershell
+.\scripts\build.cmd native
+& .\build\wtpy\Scripts\python.exe -B .\tests\integration\qmt_cpp_adapters\wtpy_range_history.py
+```
+
+- 让 `online.local.json` 的 `parser_library` 指向本次构建的 `build/wt-native/runtime/ParserQmtProxy.dll`。同目录须有 `WtDataStorage.dll` 和依赖库。Linux x64 对应 `libWtDataStorage.so`。独立运行测试可用 `--reader-dir` 指定目录。
+- 进程时区使用 UTC+8。CTA 使用行情配置中的 `calendar_file` 生成 WT 假日表，HFT 仍用部署文件的 `holidays`。启动时核对运行包清单和文件摘要。WtPorter 初始化 Reader 时传入加载器。升级时必须同时更新原生库和工程版 wtpy，并重启策略。
+- 八 ETF 上线前重新运行 [510300 因子验收](qmt-market-collection.md#复权因子同步)，新凭证同时绑定 Reader 和两个 Porter。缺少 Reader 摘要的旧凭证只有在 WtBtPorter 摘要仍匹配时才可用于离线回测，不能启用新版在线八 ETF。
+- 测试在临时目录使用模拟 QMT 分页、压缩 DSB 和真实 wtpy，工作日已有闭合分钟时也验证 DMB。日志中的两次 `m5 first missing bar` 是缺口拒收用例，最后应打印 `PASS`。无真实交易插件。
+
+自定义应用可参考 [CTA 启动入口](../strategies/wtpy_demos/qmt_online.py)。创建 SDK 和引擎后，在策略独立工作目录注册。下面的 `native` 是待交给引擎的配置字典，`calendar` 为已发布的行情日历，`runtime` 为原生运行包目录。
 
 ```python
-from history.bars import HistorySource
-from history.wtpy_loader import QmtHistoryLoader
-from sdk.python_client import Client
+from datetime import datetime
+from history.bars import HistorySource, SHANGHAI
+from history.wtpy_loader import QmtHistoryLoader, prepare_live_history
 
-sdk = Client(client_config_path)  # 客户端 JSON 文件路径
-history = HistorySource(sdk)
-loader = QmtHistoryLoader(history, preload_start, preload_end, as_of=preload_cutoff)
+prepare_live_history(engine, native, calendar, runtime)
+loader = QmtHistoryLoader(HistorySource(sdk), as_of=lambda: datetime.now(SHANGHAI), calendar=calendar)
 engine.set_extended_data_loader(loader)
+# 将更新后的 native 写入 wt.json，再 engine.init(...) 和 commitConfig()
 ```
 
-实盘 `WtEngine` 和回测 `WtBtEngine` 的注册方式相同。策略照常调用 `ctx.stra_get_bars(code, 'd1', 60, isMain=True)`。在管理器的「对外接入与证书」中给客户端授予历史下载权限后，Proxy 会对配对允许下载的周期自动补数。只查终端已有历史时，使用未授予补数权限的客户端证书。观衡行情也沿用这套配置，授权操作见 [SDK 客户端登记](../src/QmtAdapters/sdk/README.md)。如果 WT 直接返回自己的短缓存，本次调用不会触发外部查询，预加载区间应覆盖策略所需的历史。
+`prepare_live_history` 核验环境并返回 Reader 摘要，写入 `basefiles.holiday` 和 `data.store.module`。旧配置可删除 `data.store` 下的 `range_loader`、`calendar_first`、`calendar_last`。保留原有 `calendar_file`，同一份日历用于生成 WT 假日表和限制 QMT 预取边界。Reader 使用 WT 的交易时段和休市日推算窗口。自定义应用应先核对日历能覆盖策略的预热期。
 
-预加载区间为带时区的半开区间。在线给 `preload_cutoff` 传入返回当前交易时钟的函数，回测给它传入回放区间的最后可见时刻，原生回放器负责随回放推进交付预载数据。WT 回调只带合约、周期和 feeder。可继续用 `stra_get_bars(..., isMain=True)` 注册 CTA 主周期。动态要求足够根数的逻辑使用同一份查询接口：
+在线引擎根据 Loader 是否实现 `load_bars_by_range` 自动选择读取方式。仅继承基类占位方法时沿用传统加载方式。传统 Loader 可继续实现 `load_final_his_bars` 与 `load_raw_his_bars`。未注册 Loader 时直接读取本地数据。区间 Loader 必须在 `commitConfig()` 前注册，注册和提交须串行执行。提交后如需更换区间 Loader，请重启策略。
 
-```python
-result = history.get_bars(context, 'SSE.ETF.510300', 'd1', 60, history_start=preload_start)
-if result.complete:
-    closes = [bar.close for bar in result.bars]
+`HistorySource(sdk)` 连接业务 Proxy。Reader 传查询起止时间，`as_of` 在每次加载时取北京时间，限制数据源只能交付已收盘的线。固定窗口加载器仍用同一 Python 注册入口。查询范围和数据优先级见[系统设计](system-design.md#在线-cta-首次取线)。
+
+### 正式 CTA 回测补数
+
+观衡管理的正式 CTA 示例和八 ETF 使用区间 Loader。回测初始化和加载本地数据时无需连接 QMT。管理器已有的 `qmt_market_client_config` 和 `qmt_client_stubs` 一并配置后，回测首次出现缺口时建立只读行情连接。缺少连接配置或远程仍无法补齐时，任务会报告证券、周期和最早缺失的时间标签。
+
+脚本独立运行时，可通过 `GUANHENG_BACKTEST_QMT_CONFIG` 与 `GUANHENG_BACKTEST_QMT_STUBS` 提供相同的客户端配置文件和协议桩目录。完整的本地档案可直接运行。原生 CSV 示例和 HFT 逐笔回测沿用原来的配置。回测补数结果只在内存使用，正式归档仍由采集服务发布。
+
+本地可以用工程版 wtpy 运行模拟回测验收。
+
+```powershell
+& .\build\wtpy\Scripts\python.exe -B .\tests\integration\qmt_cpp_adapters\wtpy_bt_range_history.py
 ```
-
-策略需要指定复权方式时可使用区间查询。预加载失败时可检查 `loader.failures`。每个进程单独创建客户端，等引擎和回调结束后调用 `sdk.close()`。查询范围、返回值和短缓存示例见[系统设计](system-design.md)。
 
 ## 观衡监控及回测归档
 
@@ -235,25 +255,25 @@ python -B -m unittest discover -s tests/tools -p test_qmt_manager_build.py
 python -B tests/integration/qmt_cpp_adapters/wtpy_native_history.py --output <新目录>
 ```
 
-历史探针需要在 Windows 或 Linux x64 安装官方 `wtpy==0.9.9.3` 和 Proxy 的 Python 依赖。它校验 WtPorter、WtBtPorter 与 pip wheel 的摘要，并以本机 mock 核对空缓存、磁盘短缓存、内存短缓存及显式补齐。Windows 运行以下探针时使用 `build/wtpy/Scripts/python.exe`。Linux x64 可用 Python 3.12 创建虚拟环境，在工程根目录执行 `uv pip install --overrides scripts/project_support/wtpy-overrides.txt -r scripts/project_support/wtpy-requirements.txt`。独立插件回归可使用 `adapters --regression-probes` 后运行 `tests/integration/qmt_cpp_adapters/plugin_rpc.py`。
+历史探针需要在 Windows 或 Linux x64 按[原生构建说明](wt-native-build.md)安装工程版 wtpy 和 Proxy 的 Python 依赖。它校验 WtPorter、WtBtPorter 与已安装 Wheel 的摘要，并以本机 mock 核对空缓存、磁盘短缓存、内存短缓存及显式补齐。以下命令使用 `build/wtpy` 中的解释器。全量版包含独立插件回归所用的探针。
 
-Linux x64 用下面的命令在同一个原版 CTA 进程核对 Parser、Trader 和 Python 历史加载器。替身模拟首次持仓查询失败，验收重试就绪、混合合约表下的 ETF 订阅和日线读取。
+Linux x64 先按原生构建说明设置运行环境，再用下面的命令在同一个 CTA 进程核对 Parser、Trader 和 Python 历史加载器。替身模拟首次持仓查询失败，验收重试就绪、混合合约表下的 ETF 订阅和日线读取。
 
 ```sh
-python -B tests/integration/qmt_cpp_adapters/wtpy_cta_trader.py \
-  --library build/qmt-adapters/libTraderQmtProxy.so \
-  --parser-library build/qmt-adapters/libParserQmtProxy.so \
-  --sdk-library build/qmt-adapters/sdk/libQmtProxySdk.so
+"$PY" -B tests/integration/qmt_cpp_adapters/wtpy_cta_trader.py \
+  --library build/wt-native/runtime/libTraderQmtProxy.so \
+  --parser-library build/wt-native/runtime/libParserQmtProxy.so \
+  --sdk-library build/wt-native/runtime/libQmtProxySdk.so
 ```
 
 Windows 使用同一探针时，将三个库参数指向同一套 `runtime`，用装有 wtpy 和 Proxy 测试依赖的解释器运行。
 
 ```powershell
-$runtime = (Resolve-Path build/qmt-adapters/runtime).Path
-python -B tests/integration/qmt_cpp_adapters/wtpy_cta_trader.py --library "$runtime/TraderQmtProxy.dll" --parser-library "$runtime/ParserQmtProxy.dll" --sdk-library "$runtime/QmtProxySdk.dll"
+$runtime = (Resolve-Path build/wt-native/runtime).Path
+& .\build\wtpy\Scripts\python.exe -B tests/integration/qmt_cpp_adapters/wtpy_cta_trader.py --library "$runtime/TraderQmtProxy.dll" --parser-library "$runtime/ParserQmtProxy.dll" --sdk-library "$runtime/QmtProxySdk.dll"
 ```
 
-同目录重复运行 `adapters` 会先生成完整的 DLL 目录，再替换 `runtime`。隔离测试覆盖了再次打包时清掉上一套依赖及构建失败时保留上一套运行包。发布前在目标 Windows x64 环境连续构建两次，再运行原版 CTA 联测。实际终端验收使用只读配对，分别核对历史查询、Trader 就绪、资金和持仓，以及交易回报流心跳。离线回归的覆盖范围见 [mock 测试说明](../tests/integration/qmt_cpp_adapters/mock_qmt/README.md)。
+同目录重复运行 `native` 会先生成完整的 DLL 目录，再替换 `runtime`。隔离测试覆盖了再次打包时清掉上一套依赖及构建失败时保留上一套运行包。发布前在目标 Windows x64 环境连续构建两次，再运行工程版 CTA 联测。实际终端验收使用只读配对，分别核对历史查询、Trader 就绪、资金和持仓，以及交易回报流心跳。离线回归的覆盖范围见 [mock 测试说明](../tests/integration/qmt_cpp_adapters/mock_qmt/README.md)。
 
 ### 从观衡运行策略
 

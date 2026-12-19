@@ -3,9 +3,16 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import sys
 from pathlib import Path
 from uuid import uuid4
 from time import monotonic
+
+
+def check_backtest():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src/QmtAdapters'))
+    from native_runtime import check_wheel
+    check_wheel('WtBtPorter', 'WtDtHelper', 'WtDataStorage', 'WtMsgQue')
 
 
 def _write_record(path, contents):
@@ -123,6 +130,34 @@ class ReplayTrace:
             except (AttributeError, OSError, ValueError, TypeError):
                 # Windows 读端短暂占用时，下一次采样会重新发布。
                 self.points.pop(stamp, None)
+
+    def sample_progress(self, context, code: str = '') -> None:
+        if not self.job or monotonic() < self.next_sample:
+            return
+        self.next_sample = monotonic() + .5
+        try:
+            get_d = getattr(context, 'stra_get_date', None)
+            get_t = getattr(context, 'stra_get_time', None)
+            d_val = int(get_d()) if callable(get_d) else 0
+            if d_val <= 0:
+                return
+            if self.daily or not callable(get_t):
+                stamp = f'{d_val:08d}'
+            else:
+                stamp = f'{d_val:08d}{int(get_t()):04d}'
+            hft = self.period == 'tick'
+            value = context.stra_get_position_profit(code) if hft else context.stra_get_fund_data(0)
+            metric = 'floating' if hft else 'net'
+            if not hft and self.capital is not None:
+                metric = 'equity'
+                value += self.capital
+            self.points[stamp] = float(value)
+            if len(self.points) > 300:
+                del self.points[next(iter(self.points))]
+            data = dict(job=self.job, metric=metric, points=list(self.points.items()))
+            _write_record(self.output/'replay-progress.json', json.dumps(data, allow_nan=False))
+        except (AttributeError, OSError, ValueError, TypeError):
+            pass
 
     def tick(self, context, code, tick):
         price = tick['price']

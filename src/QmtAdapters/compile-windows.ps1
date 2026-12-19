@@ -18,10 +18,16 @@ param(
     [string]$RuntimeOutput,
     [string]$RapidJsonInclude,
     [switch]$RegressionProbes,
-    [switch]$Collection,
+    [Alias('Collection')][switch]$Native,
+    [switch]$Core,
+    [string]$ConfigureFile,
     [ValidateScript({ $_ -gt 0 })][int]$Jobs = 4
 )
 $ErrorActionPreference = 'Stop'
+if ($Native -and (-not $RuntimeOutput -or $RegressionProbes)) {
+    throw 'Use -Native with -RuntimeOutput and optionally -Core. Probes are part of the full native build.'
+}
+if (-not $Native -and ($Core -or $ConfigureFile)) { throw 'Use -Core and -ConfigureFile with -Native.' }
 
 # Developers can launch from an ordinary PowerShell or an existing x64 VS shell.
 if (-not [Environment]::Is64BitProcess) { throw 'Run in 64-bit PowerShell.' }
@@ -68,8 +74,8 @@ $ninja = Find-BuildTool 'ninja.exe'
 $compiler = Find-BuildTool 'cl.exe'
 Write-Host "MSVC $env:VCToolsVersion ($compiler), CMake $cmake, Ninja $ninja"
 $build = [IO.Path]::GetFullPath($BuildDirectory)
+$project = if ($Native) { Split-Path -Parent $PSScriptRoot } else { $PSScriptRoot }
 $probes = if ($RegressionProbes) { 'ON' } else { 'OFF' }
-$collectionBuild = if ($Collection) { 'ON' } else { 'OFF' }
 # Imported package paths and the original worktree persist in CMakeCache.
 $fresh = @()
 $cache = Join-Path $build 'CMakeCache.txt'
@@ -78,27 +84,47 @@ if (Test-Path -LiteralPath $cache -PathType Leaf) {
     $entry = $lines | Where-Object { $_ -match '^CMAKE_PREFIX_PATH:[^=]+=' } | Select-Object -First 1
     $source = $lines | Where-Object { $_ -match '^CMAKE_HOME_DIRECTORY:[^=]+=' } | Select-Object -First 1
     if (-not $entry -or ($entry -split '=', 2)[1].Replace('/', '\') -ne $deps -or
-        -not $source -or ($source -split '=', 2)[1].Replace('/', '\') -ne $PSScriptRoot) {
+        -not $source -or ($source -split '=', 2)[1].Replace('/', '\') -ne $project) {
         $fresh += '--fresh'
     }
 }
-& $cmake @fresh -S $PSScriptRoot -B $build -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_PREFIX_PATH=$deps" `
-    "-DQMT_RAPIDJSON_INCLUDE=$RapidJsonInclude" `
-    '-DCMAKE_BUILD_TYPE=Release' `
-    "-DQMT_BUILD_PLUGIN_PROBE=$probes" "-DQMT_BUILD_COLLECTION=$collectionBuild"
-if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)." }
-$targets = @('QmtProxySdk', 'ParserQmtProxy', 'TraderQmtProxy', 'QmtParserSmoke')
-if ($RegressionProbes) { $targets += @('QmtPluginProbe') }
-if ($Collection) { $targets += @('QuoteFactory', 'WtDataStorage') }
-& $cmake --build $build --parallel $Jobs --target @targets
-if ($LASTEXITCODE -ne 0) { throw "CMake build failed ($LASTEXITCODE)." }
-
-foreach ($target in $targets) {
-    $dir = if ($target -eq 'QmtProxySdk') { Join-Path $build 'sdk' } else { $build }
-    $extension = if ($target -in @('QmtParserSmoke', 'QmtPluginProbe', 'QuoteFactory')) { 'exe' } else { 'dll' }
-    Get-FileHash -LiteralPath (Join-Path $dir "$target.$extension") -Algorithm SHA256
+$options = @("-DQMT_BUILD_PLUGIN_PROBE=$probes")
+if ($Native) {
+    $options = @()
+    if ($ConfigureFile) {
+        # powershell.exe -File cannot portably accept arrays. Keep paths with spaces as individual arguments.
+        $decoded = ConvertFrom-Json (Get-Content -LiteralPath $ConfigureFile -Raw -Encoding UTF8)
+        foreach ($option in $decoded) {
+            if ($option -isnot [string] -or $option -notmatch '^-D\w+(:\w+)?=') {
+                throw 'Expected an array of CMake -D definitions.'
+            }
+            $options += $option
+        }
+    }
+    $coreOnly = if ($Core) { 'ON' } else { 'OFF' }
+    $options += "-DWT_CORE_ONLY=$coreOnly"
 }
-Write-Host "Dependency DLL directories: $build\sdk and $bin"
+& $cmake @fresh -S $project -B $build -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_PREFIX_PATH=$deps" `
+    "-DQMT_RAPIDJSON_INCLUDE=$RapidJsonInclude" '-DCMAKE_BUILD_TYPE=Release' @options
+if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)." }
+$targets = @()
+if ($Native) {
+    & $cmake --build $build --parallel $Jobs
+    if ($LASTEXITCODE -ne 0) { throw "Native build failed ($LASTEXITCODE)." }
+    & $cmake --install $build --prefix $RuntimeOutput
+    if ($LASTEXITCODE -ne 0) { throw "Runtime install failed ($LASTEXITCODE)." }
+} else {
+    $targets = @('QmtProxySdk', 'ParserQmtProxy', 'TraderQmtProxy', 'QmtParserSmoke')
+    if ($RegressionProbes) { $targets += @('QmtPluginProbe') }
+    & $cmake --build $build --parallel $Jobs --target @targets
+    if ($LASTEXITCODE -ne 0) { throw "CMake build failed ($LASTEXITCODE)." }
+
+    foreach ($target in $targets) {
+        $dir = if ($target -eq 'QmtProxySdk') { Join-Path $build 'sdk' } else { $build }
+        $extension = if ($target -in @('QmtParserSmoke', 'QmtPluginProbe')) { 'exe' } else { 'dll' }
+        Get-FileHash -LiteralPath (Join-Path $dir "$target.$extension") -Algorithm SHA256
+    }
+}
 
 # Freeze imported third-party DLLs from the same dependency prefix. System
 # libraries remain provided by Windows. dumpbin also lists delay-load imports.
@@ -107,15 +133,19 @@ if ($RuntimeOutput) {
     $pending = [Collections.Generic.Queue[string]]::new()
     $seen = @{}
     $owned = @{}
+    if ($Native) {
+        foreach ($item in (Get-ChildItem -LiteralPath $RuntimeOutput -Recurse -File)) {
+            if ($item.Extension -notin @('.dll', '.exe')) { continue }
+            $owned[$item.Name] = $true
+            $pending.Enqueue($item.FullName)
+        }
+        if (-not $pending.Count) { throw 'Native runtime contains no binaries.' }
+    }
     foreach ($name in $targets) {
         if ($name -like '*Smoke' -or $name -like '*Probe') { continue }
-        if ($name -eq 'QuoteFactory') { continue }
         $folder = if ($name -eq 'QmtProxySdk') { Join-Path $build 'sdk' } else { $build }
         $owned["$name.dll"] = $true
         $pending.Enqueue((Join-Path $folder "$name.dll"))
-    }
-    if ($Collection) {
-        $pending.Enqueue((Join-Path $build 'QuoteFactory.exe'))
     }
     while ($pending.Count) {
         $current = $pending.Dequeue()

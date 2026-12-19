@@ -1,17 +1,17 @@
 """八 ETF 使用验收过的 WT 因子，并通过原生 Reader 读取原价与前复权日线。"""
-from datetime import datetime, time, timedelta
-from functools import lru_cache
+from ctypes import c_double, c_uint32
 from hashlib import sha256
 import json
-from math import isfinite
+import logging
 from pathlib import Path
 
-from history.bars import Bar, HistoryResult, SHANGHAI, day_number, from_day
-from history.factors import PROOF, adjust_prices, read_snapshot, wt_document, wt_rows
+from history.bars import day_number, from_day
+from history.factors import PROOF, SNAPSHOT, read_snapshot, wt_document, wt_rows
 from history.wtpy_loader import QmtHistoryLoader
 
 
 BENCHMARK = 'SSE.ETF.510300'
+LOG = logging.getLogger(__name__)
 
 
 def porter_digest(engine):
@@ -22,9 +22,9 @@ class FactorInput:
     def __init__(self, root, codes, day):
         self.root, self.codes = root, tuple(codes)
         self.proof = json.loads((root / PROOF).read_bytes())
-        self.source, self.document = self._read(day)
+        self.source, self.document = self.for_day(day)
 
-    def _read(self, day):
+    def for_day(self, day):
         snapshot = read_snapshot(self.root)
         records = snapshot['records']
         proof = self.proof
@@ -41,13 +41,56 @@ class FactorInput:
         path.write_text(json.dumps(self.document, allow_nan=False), encoding='ascii')
         return str(path)
 
-    def check_porter(self, engine, purpose):
+    def check_porter(self, engine, purpose, reader=None):
+        if purpose == 'online' and (not reader or self.proof.get('reader') != reader):
+            raise ValueError('区间 Reader 尚未完成 510300 前复权验收，请重新运行 verify_qmt_factors.py')
         if porter_digest(engine) != self.proof['porters'][purpose]:
             raise ValueError('当前 WT Porter 与 510300 前复权验收时的版本不一致')
 
-    def check_session(self, day):
-        if self._read(day_number(day)) != (self.source, self.document):
-            raise ValueError('八 ETF 复权因子已更新，请重启策略以刷新 WT 缓存')
+class EtfLiveHistoryLoader(QmtHistoryLoader):
+    """使用与通用 CTA 相同的原价区间读取，并通过 WT 回调提供已核验因子。"""
+
+    def __init__(self, source, *, as_of, calendar, factors, factor_day):
+        super().__init__(source, as_of=as_of, calendar=calendar)
+        self.factors, self.factor_day = factors, factor_day
+        self._checked = None
+        self._pending = None
+
+    def ensure_session(self, context, day):
+        stat = (self.factors.root / SNAPSHOT).stat()
+        revision = day, stat.st_ino, stat.st_size, stat.st_mtime_ns
+        if revision == self._checked:
+            return False
+        candidate = self.factors.for_day(day_number(day))
+        changed = candidate != (self.factors.source, self.factors.document)
+        if changed:
+            self._pending = candidate
+            try:
+                if not context.stra_reload_adjustment_factors():
+                    raise ValueError('WT 尚未重新加载本交易日已核验的复权因子')
+            finally:
+                self._pending = None
+        self._checked = revision
+        return changed
+
+    def load_adj_factors(self, stdCode='', feeder=None):
+        if stdCode or feeder is None:
+            return False
+        if self._pending is not None:
+            source, document = self._pending
+        else:
+            try:
+                source, document = self.factors.for_day(day_number(self.factor_day()))
+            except (OSError, ValueError, KeyError, TypeError, OverflowError):
+                LOG.warning('尚未取得完整的八 ETF 复权因子，策略会在求值前重新核验', exc_info=True)
+                source, document = self.factors.source, self.factors.document
+        for exchange, instruments in document.items():
+            for instrument, rows in instruments.items():
+                dates = (c_uint32 * len(rows))(*(row['date'] for row in rows))
+                factors = (c_double * len(rows))(*(row['factor'] for row in rows))
+                feeder(f'{exchange}.{instrument}', dates, factors)
+        self.factors.source, self.factors.document = source, document
+        return True
 
 
 def factor_archive(storage):
@@ -57,85 +100,11 @@ def factor_archive(storage):
     return factors
 
 
-def saved_calendar(path):
+def saved_calendar(calendar):
     from market_data import local_days
-    from proxy.exchange_calendar import load_calendar
-
-    calendar = load_calendar(path)
 
     def days(first, last):
         return [from_day(day) for day in local_days(calendar, first, last)]
 
     first = max(from_day(bounds[0]) for bounds in calendar['calendar_coverage'].values())
     return days, first
-
-
-class RawDaily:
-    """通过 WT 原生 DSB 读取冻结同一份原价和前复权输入。"""
-    def __init__(self, archive, calendar):
-        self.archive = archive
-        self.calendar = lru_cache(maxsize=4)(calendar)
-        self.cache = {}
-
-    def query(self, code, period, start, end, *, as_of):
-        if period != 'd1':
-            raise ValueError('八 ETF 复权加载器只读取本地日线')
-        closed = as_of.date() - timedelta(days=as_of.hour < 15)
-        through = min((end - timedelta(microseconds=1)).date(), closed)
-        key = code, start, end, through
-        if key in self.cache:
-            return self.cache[key]
-        if through < start.date():
-            return HistoryResult((), 'wt', True)
-        sessions = self.calendar(start.date(), through)
-        target = [day_number(day) for day in sessions
-                  if (stamp := datetime.combine(day, time.min, SHANGHAI)) < end
-                  and stamp.replace(hour=15) <= as_of]
-        exchange, _, symbol = code.split('.')
-        path = self.archive / 'his/day' / exchange / (symbol + '.dsb')
-        result = None
-        if path.is_file() and target:
-            from wtpy.wrapper import WtDataHelper
-            stored = WtDataHelper().read_dsb_bars(str(path))
-            if stored is not None:
-                fields = ('open', 'high', 'low', 'close', 'volume', 'turnover')
-                rows = [(int(row['date']), tuple(float(row[field]) for field in fields)) for row in stored.ndarray
-                        if target[0] <= row['date'] <= target[-1]]
-                if ([stamp for stamp, _ in rows] == target
-                        and all(all(isfinite(value) for value in values)
-                                and 0 < values[2] <= min(values[0], values[3])
-                                <= max(values[0], values[3]) <= values[1]
-                                and min(values[4:]) >= 0 for _, values in rows)):
-                    result = HistoryResult(tuple(Bar(datetime.combine(from_day(stamp), time.min, SHANGHAI),
-                                                     *values) for stamp, values in rows), 'wt', True)
-        if result is None:
-            raise ValueError(f'WT 本地 DSB 缺少 {code} 已闭合的完整日线窗口')
-        self.cache = {k: v for k, v in self.cache.items() if k[3] == key[3]}
-        self.cache[key] = result
-        return result
-
-
-class FactorHistoryLoader(QmtHistoryLoader):
-    def __init__(self, source, start, end, *, as_of, document):
-        super().__init__(source, start, end, as_of=as_of)
-        self.document = document
-
-    def load_raw_his_bars(self, stdCode, period, feeder):
-        if period != 'd1':
-            return False  # 分钟线交给 WT 原生实时与历史 Reader。
-        return super().load_raw_his_bars(stdCode, period, feeder)
-
-    def load_final_his_bars(self, stdCode, period, feeder):
-        if period != 'd1':
-            return False
-        if not stdCode.endswith(('-', '+')):
-            return super().load_final_his_bars(stdCode, period, feeder)
-        # pip 版 Porter 的内置复权回调可能缓存数据但返回空切片，走原生最终 K 线回调。
-        code = stdCode[:-1]
-        exchange, _, product_code = code.partition('.')
-        factors = self.document.get(exchange, {}).get(product_code)
-        if factors is None:
-            self.failures[stdCode, period] = '缺少合约复权因子'
-            return False
-        return self._load_series(stdCode, code, period, feeder,
-                                 transform=adjust_prices(factors, forward=stdCode.endswith('-')))

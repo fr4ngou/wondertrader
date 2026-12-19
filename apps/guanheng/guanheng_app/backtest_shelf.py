@@ -78,7 +78,7 @@ def is_shelved(root, directory):
 _ERRORS = (OSError, ValueError, TypeError, KeyError, ArithmeticError, csv.Error, IndexError, RuntimeError)
 
 
-def router(jobs, local_write):
+def router(jobs, require_control_write):
     routes = APIRouter()
 
     @routes.get('/backtest-shelf')
@@ -100,7 +100,7 @@ def router(jobs, local_write):
 
     @routes.post('/backtest-shelf/{key}')
     def move(key: UUID, body: Move, request: Request):
-        local_write(request)
+        require_control_write(request)
         directory = jobs.directory(key)
         deadline = monotonic() + 10
 

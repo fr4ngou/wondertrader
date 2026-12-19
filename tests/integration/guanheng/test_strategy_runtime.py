@@ -168,11 +168,15 @@ def test_sources_cannot_fall_back_to_samples(runtime):
     ([202609010950,202609011000], 202609010955),
     ([202609010955,202609011000], None),
 ])
-def test_local_window_reports_gaps(runtime, native, missing):
+def test_local_window_reports_gaps(runtime, native, missing, monkeypatch):
+    clock = Mock(wraps=runtime.market.datetime)
+    clock.now.return_value = runtime.market.datetime(2026, 9, 1, 10, 4, 55, tzinfo=runtime.market.SHANGHAI)
+    monkeypatch.setattr(runtime.market, 'datetime', clock)
     calendar = dict(version='v1',calendar_coverage={s:[20260101,20261231] for s in ('SH','SZ')},
                     calendar_weekday_closures=dict(SH=[],SZ=[]))
     bars = Obj(bartimes=native, closes=[1]*len(native))
-    ctx = Obj(stra_get_date=lambda:20260901, stra_get_time=lambda:1000, stra_get_bars=Mock(return_value=bars))
+    # Tick 显示 10:05，真实时间仍在 10:04，最后一根已闭合的 m5 是 10:00。
+    ctx = Obj(stra_get_date=lambda:20260901, stra_get_time=lambda:1005, stra_get_bars=Mock(return_value=bars))
     cfg = dict(mode='wt_local',calendar=calendar)
     if missing is None:
         assert runtime.market.online_bars(cfg, ctx, 'SSE.ETF.510300', 'm5', 2, 1) is bars
@@ -194,6 +198,43 @@ def test_only_caught_up_channel_can_write(runtime, launch, tmp_path):
     assert not status.allow_write() and verified.changed.is_set()
     launch.info.process_generation = 'p1'
     assert not status.allow_write()
+
+
+@pytest.mark.parametrize(('keep_market', 'channel_state', 'stops'), [
+    (True, -3, False), (False, -3, True), (True, -2, True),
+])
+def test_trading_day_quarantine_only_keeps_enabled_market_loop_running(runtime, launch, tmp_path,
+                                                                      keep_market, channel_state, stops):
+    status = runtime.online.Heartbeat(launch.start(), tmp_path/'commands.sqlite',
+                                      keep_market_on_day_change=keep_market)
+    status.sdk = launch.sdk
+    status.channel = Mock()
+    status.channel.state.return_value = channel_state
+    assert not status.allow_write()
+    assert status.stop.is_set() is stops
+    assert status.channel_failed is stops
+    assert status.account_day_changed is (not stops)
+    status.channel.state.return_value = 20260902
+    # 昨日账户基线失效后，不把随后出现的旧实例 ready 当成当日授权。
+    assert not status.allow_write()
+
+
+def test_trading_day_quarantine_heartbeat_keeps_publishing_market(runtime, launch, tmp_path):
+    status = runtime.online.Heartbeat(launch.start(), tmp_path/'commands.sqlite', interval=.01,
+                                      keep_market_on_day_change=True)
+    status.sdk, status.channel = launch.sdk, Mock()
+    status.channel.state.return_value = -3
+    with status:
+        status.callback(status.market)
+        deadline = monotonic()+2
+        while monotonic() < deadline:
+            report = heartbeat_report(status.target)
+            if report.get('trade_channel_reason') == 'trading_day_changed':
+                break
+            sleep(.01)
+        assert report['trade_channel'] == 'lost' and report['trade_channel_reason'] == 'trading_day_changed'
+        assert report['market'] == 'received' and not status.stop.is_set()
+        assert not status.allow_write()
 
 
 @pytest.mark.parametrize('reason', ['manual', 'generation', 'restart'])

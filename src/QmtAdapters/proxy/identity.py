@@ -177,7 +177,7 @@ def _authority_files(pair, expected_digest, names):
     return verify_manifest(pair, expected_digest=expected_digest, retain=names)
 
 
-def issue(pair, request, destination, *, download=None, binding=None, rotate=False,
+def issue(pair, request, destination, *, binding=None, rotate=False,
           expected_fingerprint=None, expected_csr_sha256=None, alias=None, writes_enabled=None,
           expected_pair_digest=None):
     """签发并登记唯一授权；再次导出相同 CSR 使用已有证书，密钥轮换须显式授权。"""
@@ -211,23 +211,21 @@ def issue(pair, request, destination, *, download=None, binding=None, rotate=Fal
         old_rights = json.loads(old[2]) if old is not None else None
         if rotate and old_rights is not None:
             eff_binding = ((old_rights.get('bindings') or [None])[0] if binding is None else (binding or None))
-            eff_download = bool(old_rights.get('download', False)) if download is None else bool(download)
             eff_writes = bool(old_rights.get('writes_enabled', False)) if writes_enabled is None else bool(writes_enabled)
         else:
             eff_binding = binding or None
-            eff_download = bool(download) if download is not None else False
             eff_writes = (bool(old_rights.get('writes_enabled', False))
                           if (writes_enabled is None and old_rights is not None)
                           else (bool(writes_enabled) if writes_enabled is not None else False))
-        if (eff_binding and eff_binding != (profile.get('trade_binding') or {}).get('binding_id')
-                or eff_download and 'PrepareHistory' not in profile['operations']):
+        if eff_binding and eff_binding != (profile.get('trade_binding') or {}).get('binding_id'):
             raise ValueError('requested authority exceeds the paired capabilities')
         if eff_writes and (not eff_binding or trade_mode.unavailable_reason(profile)):
             raise ValueError('requested authority exceeds the paired capabilities')
         claim = json.dumps(dict(client_id=identity,bindings=[eff_binding] if eff_binding else [],
-                                download=eff_download,writes_enabled=eff_writes), sort_keys=True)
+                                writes_enabled=eff_writes), sort_keys=True)
         if old and not rotate:
             previous_rights = json.loads(old[2])
+            previous_rights.pop('download', None)
             if old[0] != public_digest or previous_rights != json.loads(claim):
                 raise ValueError('already registered; explicit rotation needed')
             raw = old[1]
@@ -416,11 +414,10 @@ def cli(action):
     if action == 'client-issue':
         for name in ('pair','csr','out'):
             p.add_argument('--'+name,type=Path,required=True)
-        p.add_argument('--download',action='store_true')
         p.add_argument('--binding')
         p.add_argument('--rotate',action='store_true')
         args = p.parse_args()
-        print(issue(args.pair,args.csr,args.out,download=args.download,binding=args.binding,
+        print(issue(args.pair,args.csr,args.out,binding=args.binding,
                     rotate=args.rotate))
     else:
         p.add_argument('--directory',type=Path,required=True)

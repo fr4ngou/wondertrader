@@ -19,6 +19,7 @@
 
 #include "../WTSTools/WTSLogger.h"
 #include "../WTSTools/WTSDataFactory.h"
+#include <algorithm>
 
 
 WTSDataFactory g_dataFact;
@@ -101,16 +102,112 @@ bool WtDtMgr::init(WTSVariant* cfg, WtEngine* engine, bool bForceCache /* = fals
 	return initStore(cfg->get("store"));
 }
 
+void WtDtMgr::init_trading_day(uint32_t day, bool closed)
+{
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
+	if (!_reader)
+		return;
+	if (closed)
+		_reader->onTradingDayEnd(day);
+	else
+		_reader->onTradingDayBegin(day);
+}
+
+void WtDtMgr::begin_trading_day(uint32_t day)
+{
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
+	if (!_reader || _bar_day == day)
+		return;
+	_bar_day = day;
+	_reader->onTradingDayBegin(day);
+	if (_bars_cache)
+		_bars_cache->clear();
+	if (_rt_tick_map)
+		_rt_tick_map->clear();
+	if (_ticks_adjusted)
+		_ticks_adjusted->clear();
+
+	// Restore existing subscription caches before the new day can publish its first bar.
+	for (auto& entry : _bar_requests)
+	{
+		auto& req = entry.second;
+		req.lastInput = req.lastOutput = 0;
+		req.needsHistory = true;
+		auto slice = get_kline_slice(req.code.c_str(), req.period, req.times, req.count);
+		if (slice)
+			slice->release();
+	}
+}
+
+void WtDtMgr::end_trading_day(uint32_t day)
+{
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
+	if (_reader)
+		_reader->onTradingDayEnd(day);
+}
+
+bool WtDtMgr::has_trading_day_close_bars(uint32_t day, uint32_t closeTime)
+{
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
+	return !_reader || _reader->hasTradingDayCloseBars(day, closeTime);
+}
+
+void WtDtMgr::on_minute_end(uint32_t uDate, uint32_t uTime, uint32_t endTDate)
+{
+	std::vector<NotifyItem> pending;
+	{
+		std::lock_guard<std::recursive_mutex> lock(_mtx_data);
+		if (!_reader)
+			return;
+		struct DeferGuard
+		{
+			bool& flag;
+			~DeferGuard() { flag = false; }
+		} defer{ _defer_bar_notifies };
+		_defer_bar_notifies = true;
+		_reader->onMinuteEnd(uDate, uTime, endTDate);
+		pending.swap(_bar_notifies);
+	}
+	if (pending.empty())
+		return;
+
+	WTSLogger::debug("All bars updated, on_bar will be triggered");
+	for (NotifyItem& item : pending)
+	{
+		_engine->on_bar(item._code, item._period, item._times, &item._newBar);
+	}
+}
+
+bool WtDtMgr::reload_adjustment_factors()
+{
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
+	if (!_rollover || !_reader || !_reader->reloadAdjustmentFactors())
+		return false;
+	if (_ticks_adjusted)
+		_ticks_adjusted->clear();
+	for (auto& entry : _bar_requests)
+	{
+		auto& req = entry.second;
+		if (req.code.empty() || (req.code.back() != SUFFIX_QFQ && req.code.back() != SUFFIX_HFQ))
+			continue;
+		if (_bars_cache)
+			_bars_cache->remove(entry.first);
+		req.lastInput = 0;
+		req.needsHistory = true;
+	}
+	return true;
+}
+
 void WtDtMgr::on_all_bar_updated(uint32_t updateTime)
 {
-	if (_bar_notifies.empty())
+	if (_defer_bar_notifies || _bar_notifies.empty())
 		return;
 
 	WTSLogger::debug("All bars updated, on_bar will be triggered");
 
-	for (const NotifyItem& item : _bar_notifies)
+	for (NotifyItem& item : _bar_notifies)
 	{
-		_engine->on_bar(item._code, item._period, item._times, item._newBar);
+		_engine->on_bar(item._code, item._period, item._times, &item._newBar);
 	}
 
 	_bar_notifies.clear();
@@ -126,19 +223,36 @@ IHotMgr* WtDtMgr::get_hot_mgr()
 	return _engine->get_hot_mgr(); 
 }
 
+WtDtMgr::ClockSnapshotGuard::ClockSnapshotGuard(WtDtMgr& m)
+	: mgr(m), prev(m._clock_snapshot)
+{
+	uint32_t date = 0, minTime = 0, secs = 0;
+	if (mgr._engine)
+		mgr._engine->get_clock_snapshot(date, minTime, secs);
+	mgr._clock_snapshot = { true, date, minTime, secs };
+}
+
+WtDtMgr::ClockSnapshotGuard::~ClockSnapshotGuard()
+{
+	mgr._clock_snapshot = prev;
+}
+
 uint32_t WtDtMgr::get_date() 
 { 
-	return _engine->get_date(); 
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
+	return _clock_snapshot.active ? _clock_snapshot.date : _engine->get_date(); 
 }
 
 uint32_t WtDtMgr::get_min_time()
 { 
-	return _engine->get_min_time(); 
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
+	return _clock_snapshot.active ? _clock_snapshot.minTime : _engine->get_min_time(); 
 }
 
 uint32_t WtDtMgr::get_secs() 
 { 
-	return _engine->get_secs(); 
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
+	return _clock_snapshot.active ? _clock_snapshot.secs : _engine->get_secs(); 
 }
 
 void WtDtMgr::reader_log(WTSLogLevel ll, const char* message)
@@ -148,6 +262,7 @@ void WtDtMgr::reader_log(WTSLogLevel ll, const char* message)
 
 void WtDtMgr::on_bar(const char* code, WTSKlinePeriod period, WTSBarStruct* newBar)
 {
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
 	std::string key_pattern = fmt::format("{}-{}", code, period);
 
 	char speriod;
@@ -176,6 +291,22 @@ void WtDtMgr::on_bar(const char* code, WTSKlinePeriod period, WTSBarStruct* newB
 		_bar_notifies.emplace_back(NotifyItem(code, speriod, times, newBar));
 	}
 
+	// An unavailable history load cannot remove a subscription. Start a series from
+	// live data and allow a larger get_kline_slice to rehydrate the window later.
+	if (_rollover && _bars_cache)
+	{
+		for (const auto& entry : _bar_requests)
+		{
+			const auto& req = entry.second;
+			if (req.code != code || req.period != period || _bars_cache->get(entry.first))
+				continue;
+			auto data = WTSKlineData::create(code, 0);
+			data->setPeriod(period, req.times);
+			data->setClosed(true);
+			_bars_cache->add(entry.first, data, false);
+		}
+	}
+
 	//然后再处理非基础周期
 	if (_bars_cache == NULL || _bars_cache->size() == 0)
 		return;
@@ -184,13 +315,45 @@ void WtDtMgr::on_bar(const char* code, WTSKlinePeriod period, WTSBarStruct* newB
 
 	for (auto it = _bars_cache->begin(); it != _bars_cache->end(); it++)
 	{
-		const char* key = it->first.c_str();
-		if(memcmp(key, key_pattern.c_str(), key_pattern.size()) != 0)
+		const auto& key = it->first;
+		if (key.compare(0, key_pattern.size(), key_pattern) != 0
+			|| key.size() <= key_pattern.size() || key[key_pattern.size()] != '-')
 			continue;
 
 		WTSKlineData* kData = (WTSKlineData*)it->second;
 		if(kData->times() != 1)
 		{
+			auto request = _rollover ? _bar_requests.find(key) : _bar_requests.end();
+			if (request != _bar_requests.end())
+			{
+				auto& state = request->second;
+				auto stamp = [period](const WTSBarStruct& bar) { return period == KP_DAY ? uint64_t(bar.date) : bar.time; };
+				const auto input = stamp(*newBar);
+				WTSBarStruct* closed = nullptr;
+				if (input > state.lastInput)
+				{
+					g_dataFact.updateKlineData(kData, newBar, sInfo, _align_by_section);
+					state.lastInput = input;
+					if (kData->size() && kData->isClosed())
+						closed = kData->at(-1);
+				}
+				else
+				{
+					// The snapshot already aggregated this input. Preserve the event for
+					// an already completed bucket without counting its input a second time.
+					auto& bars = kData->getDataRef();
+					auto bar = std::lower_bound(bars.begin(), bars.end(), input,
+						[&](const WTSBarStruct& row, uint64_t value) { return stamp(row) < value; });
+					if (bar != bars.end() && stamp(*bar) == input)
+						closed = &*bar;
+				}
+				if (closed && stamp(*closed) > state.lastOutput)
+				{
+					state.lastOutput = stamp(*closed);
+					_bar_notifies.emplace_back(NotifyItem(code, speriod, times * kData->times(), closed));
+				}
+				continue;
+			}
 			g_dataFact.updateKlineData(kData, newBar, sInfo, _align_by_section);
 			if (kData->isClosed())
 			{
@@ -205,7 +368,9 @@ void WtDtMgr::on_bar(const char* code, WTSKlinePeriod period, WTSBarStruct* newB
 		else
 		{
 			//如果是强制缓存的一倍周期，直接压到缓存队列里
-			kData->getDataRef().emplace_back(*newBar);
+			if (!_rollover || !kData->size()
+				|| (period == KP_DAY ? kData->at(-1)->date < newBar->date : kData->at(-1)->time < newBar->time))
+				kData->getDataRef().emplace_back(*newBar);
 			_bar_notifies.emplace_back(NotifyItem(code, speriod, times, newBar));
 		}
 	}
@@ -216,6 +381,7 @@ void WtDtMgr::handle_push_quote(const char* stdCode, WTSTickData* newTick)
 	if (newTick == NULL)
 		return;
 
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
 	if (_rt_tick_map == NULL)
 		_rt_tick_map = DataCacheMap::create();
 
@@ -236,6 +402,7 @@ void WtDtMgr::handle_push_quote(const char* stdCode, WTSTickData* newTick)
 
 WTSTickData* WtDtMgr::grab_last_tick(const char* code)
 {
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
 	if (_rt_tick_map == NULL)
 		return NULL;
 
@@ -249,6 +416,7 @@ WTSTickData* WtDtMgr::grab_last_tick(const char* code)
 
 double WtDtMgr::get_adjusting_factor(const char* stdCode, uint32_t uDate)
 {
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
 	if (_reader)
 		return _reader->getAdjFactorByDate(stdCode, uDate);
 
@@ -271,6 +439,8 @@ uint32_t WtDtMgr::get_adjusting_flag()
 
 WTSTickSlice* WtDtMgr::get_tick_slice(const char* stdCode, uint32_t count, uint64_t etime /* = 0 */)
 {
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
+	ClockSnapshotGuard snap(*this);
 	if (_reader == NULL)
 		return NULL;
 
@@ -299,14 +469,24 @@ WTSTickSlice* WtDtMgr::get_tick_slice(const char* stdCode, uint32_t count, uint6
 		//先读取全部tick数据
 		double factor = _engine->get_exright_factor(stdCode, NULL);
 		WTSTickSlice* slice = _reader->readTickSlice(pureStdCode.c_str(), 999999, etime);
+		if (!slice)
+			return nullptr;
+		if (!slice->get_block_counts() || slice->empty())
+		{
+			slice->release();
+			return nullptr;
+		}
 		std::vector<WTSTickStruct> ayTicks;
 		ayTicks.resize(slice->size());
 		std::size_t offset = 0;
 		for (std::size_t bIdx = 0; bIdx < slice->get_block_counts(); bIdx++)
 		{
-			memcpy(&ayTicks[0] + offset, slice->get_block_addr(bIdx), slice->get_block_size(bIdx) * sizeof(WTSTickStruct));
-			offset += slice->get_block_size(bIdx);
+			const auto size = slice->get_block_size(bIdx);
+			if (size)
+				memcpy(ayTicks.data() + offset, slice->get_block_addr(bIdx), size * sizeof(WTSTickStruct));
+			offset += size;
 		}
+		slice->release();
 
 		//缓存的数据做一个复权处理
 		for (WTSTickStruct& tick : ayTicks)
@@ -348,30 +528,20 @@ WTSTickSlice* WtDtMgr::get_tick_slice(const char* stdCode, uint32_t count, uint6
 
 	auto& ticks = hisTick->getDataRef();
 
-	WTSTickStruct* pTick = std::lower_bound(&ticks.front(), &ticks.back(), eTick, [](const WTSTickStruct& a, const WTSTickStruct& b) {
-		if (a.action_date != b.action_date)
-			return a.action_date < b.action_date;
-		else
-			return a.action_time < b.action_time;
-	});
-
-	uint32_t eIdx = pTick - &ticks.front();
-
-	//如果光标定位的tick时间比目标时间打, 则全部回退一个
-	if (pTick->action_date > eTick.action_date || pTick->action_time > eTick.action_time)
-	{
-		pTick--;
-		eIdx--;
-	}
-
-	uint32_t cnt = min(eIdx + 1, count);
-	uint32_t sIdx = eIdx + 1 - cnt;
-	WTSTickSlice* slice = WTSTickSlice::create(stdCode, &ticks.front() + sIdx, cnt);
-	return slice;
+	if (ticks.empty())
+		return nullptr;
+	auto end = std::upper_bound(ticks.data(), ticks.data() + ticks.size(), eTick,
+		[](const WTSTickStruct& a, const WTSTickStruct& b) {
+			return a.action_date != b.action_date ? a.action_date < b.action_date : a.action_time < b.action_time;
+		});
+	uint32_t cnt = min(static_cast<uint32_t>(end - ticks.data()), count);
+	return cnt ? WTSTickSlice::create(stdCode, end - cnt, cnt) : nullptr;
 }
 
 WTSOrdQueSlice* WtDtMgr::get_order_queue_slice(const char* stdCode, uint32_t count, uint64_t etime /* = 0 */)
 {
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
+	ClockSnapshotGuard snap(*this);
 	if (_reader == NULL)
 		return NULL;
 
@@ -380,6 +550,8 @@ WTSOrdQueSlice* WtDtMgr::get_order_queue_slice(const char* stdCode, uint32_t cou
 
 WTSOrdDtlSlice* WtDtMgr::get_order_detail_slice(const char* stdCode, uint32_t count, uint64_t etime /* = 0 */)
 {
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
+	ClockSnapshotGuard snap(*this);
 	if (_reader == NULL)
 		return NULL;
 
@@ -388,6 +560,8 @@ WTSOrdDtlSlice* WtDtMgr::get_order_detail_slice(const char* stdCode, uint32_t co
 
 WTSTransSlice* WtDtMgr::get_transaction_slice(const char* stdCode, uint32_t count, uint64_t etime /* = 0 */)
 {
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
+	ClockSnapshotGuard snap(*this);
 	if (_reader == NULL)
 		return NULL;
 
@@ -396,6 +570,8 @@ WTSTransSlice* WtDtMgr::get_transaction_slice(const char* stdCode, uint32_t coun
 
 WTSKlineSlice* WtDtMgr::get_kline_slice(const char* stdCode, WTSKlinePeriod period, uint32_t times, uint32_t count, uint64_t etime /* = 0 */)
 {
+	std::lock_guard<std::recursive_mutex> lock(_mtx_data);
+	ClockSnapshotGuard snap(*this);
 	if (_reader == NULL)
 		return NULL;
 
@@ -419,13 +595,21 @@ WTSKlineSlice* WtDtMgr::get_kline_slice(const char* stdCode, WTSKlinePeriod peri
 	fmtutil::format_to(key, "{}-{}-{}", stdCode, (uint32_t)period, times);
 
 	WTSKlineData* kData = (WTSKlineData*)_bars_cache->get(key);
-	//如果缓存里的K线条数大于请求的条数, 则直接返回
-	if (kData == NULL || kData->size() < count)
+	// A fallback series assembled from notifications has not passed the Reader's
+	// history checks, even after its length reaches a strategy's requested count.
+	auto request = _rollover ? _bar_requests.find(key) : _bar_requests.end();
+	if (kData == NULL || kData->size() < count || (request != _bar_requests.end() && request->second.needsHistory))
 	{
 		uint32_t realCount = times==1 ? count: (count*times + times);
 		WTSKlineSlice* rawData = _reader->readKlineSlice(stdCode, period, realCount, etime);
+		uint64_t lastInput = 0;
 		if (rawData != NULL && rawData->size() > 0)
 		{
+			if (_rollover)
+			{
+				const auto& last = *rawData->at(-1);
+				lastInput = period == KP_DAY ? last.date : last.time;
+			}
 			if(times != 1)
 			{
 				kData = g_dataFact.extractKlineData(rawData, period, times, sInfo, true, _align_by_section);
@@ -447,12 +631,22 @@ WTSKlineSlice* WtDtMgr::get_kline_slice(const char* stdCode, WTSKlinePeriod peri
 		}
 		else
 		{
+			if (rawData)
+				rawData->release();
 			return NULL;
 		}
 
 		if (kData)
 		{
 			_bars_cache->add(key, kData, false);
+			if (_rollover && count)
+			{
+				auto inserted = _bar_requests.emplace(key, BarRequest{stdCode, period, times, count});
+				auto& state = inserted.first->second;
+				state.count = std::max(state.count, count);
+				state.lastInput = lastInput;
+				state.needsHistory = false;
+			}
 			if(times != 1)
 				WTSLogger::debug("{} bars of {} resampled every {} bars: {} -> {}", 
 					PERIOD_NAME[period], stdCode, times, realCount, kData->size());

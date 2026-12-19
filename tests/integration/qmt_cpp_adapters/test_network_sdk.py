@@ -197,7 +197,7 @@ class TestNetwork(unittest.TestCase):
             self.assertFalse(old.exists())
             identity = issue(pair,csr,old)
             with self.assertRaisesRegex(ValueError,'exceeds'):
-                issue(pair,csr,base/'bad.pem',download=True)
+                issue(pair,csr,base/'bad.pem',binding='unpaired')
             new = base/'rotated'
             csr2 = initialize(new,reuse_id=identity)
             with self.assertRaisesRegex(ValueError,'already registered'):

@@ -1,0 +1,2 @@
+spdlog 1.8.5 944d0bd7c763ac721398dca2bb0f3b5ed16f67cef36810ede5061f35a543b4b8 https://codeload.github.com/gabime/spdlog/tar.gz/refs/tags/v1.8.5
+nanomsg 1.2.1 2e6c20dbfcd4882e133c819ac77501e9b323cb17ae5b3376702c4446261fbc23 https://codeload.github.com/nanomsg/nanomsg/tar.gz/refs/tags/1.2.1

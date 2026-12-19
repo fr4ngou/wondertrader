@@ -2,9 +2,12 @@ from pathlib import Path
 import sys
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent))
-from qmt_online import run
+for parent in HERE.parents:
+    if (parent / 'strategies' / 'host' / '__init__.py').is_file():
+        sys.path.insert(0, str(parent))
+        break
+from strategies.host.__main__ import forward_script_online
 
 
 if __name__ == '__main__':
-    run(HERE)
+    sys.exit(forward_script_online(HERE))

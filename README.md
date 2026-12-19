@@ -133,11 +133,7 @@
 * `wtpy`
 	- `github`地址：<https://github.com/wondertrader/wtpy>
 	- `gitee`地址：<https://gitee.com/wondertrader/wtpy>
-* `wtpy`获取地址：<https://pypi.org/project/wtpy/>
-    `wtpy`可以直接在`python3.8`以上的版本安装
-    ``` shell
-    pip install wtpy --upgrade
-    ```
+* 本工程使用[自编译 WT 原生库和配套 wtpy](docs/wt-native-build.md)。Windows 在工程根目录依次运行 `scripts/setup.cmd` 和 `scripts/build.cmd`。请勿用 PyPI 版本覆盖工程版。
 
 #### `WonderTrader`延伸项目
 * 将`wtpy`作为底层回测引擎的强化学习框架`Wt4ElegantRL`

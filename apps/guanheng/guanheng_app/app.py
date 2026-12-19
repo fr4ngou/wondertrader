@@ -39,7 +39,7 @@ from .security_catalog import SecurityCatalog
 from .security_routes import router as security_router
 from .live_strategy_performance import LiveStrategyPerformanceOwner
 from .live_strategy_routes import router as live_strategy_router
-from .ui_origin import LoopbackHostMiddleware
+from .ui_origin import LoopbackHostMiddleware, require_ui_origin, ui_control_allowed
 from .strategy_target_history_routes import router as strategy_target_history_router
 
 UNMIGRATED_REASON = "该观衡只读功能正在接入WonderTrader公开结果"
@@ -89,7 +89,7 @@ async def _capture_live_observations(application):
 
 
 def create_app(settings=None, market_client_factory=None, static_directory=None, watchlist_owner_factory=None, *,
-               management=None, strategy_preflight=None, strategy_config_version=None, deployment_status=None,
+               management=None, runtime_probe=None, strategy_config_version=None, deployment_status=None,
                authentication=None, access_middleware=None, account_equity_file=None):
     """构造只读消费者；生命周期只拥有Web读池、个人自选和独立观察读取。"""
     configured = settings if settings is not None else ConsoleSettings.load()
@@ -224,11 +224,9 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
         application.include_router(management)
     application.include_router(watchlist_router())
     application.include_router(workspace_routes.router(configured))
-    preflight = strategy_preflight
-    if preflight is None and os.environ.get("GUANHENG_MANAGER_URL"):
-        preflight = manager_bridge.preflight
+    # 直接通过通用宿主启动，不再经管理器策略预检接口
     application.include_router(run_control_router(configured, native_monitor,
-        preflight=preflight,
+        runtime_probe=runtime_probe,
         internal_authorize=manager_bridge.authorize_internal, runs_root=configured.runs_root,
         config_version=strategy_config_version, authenticated=access_middleware is not None))
     application.include_router(backtest_router(configured.backtest_archive_root))
@@ -300,11 +298,9 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
         if panels is None:
             raise HTTPException(404, '尚未配置 WT 监控')
         if panel == 'logs':
-            from .wt_run_control import is_local
-            from .ui_origin import require_ui_origin
             require_ui_origin(request, '运行日志仅接受同源请求')
-            if not is_local(request):
-                raise HTTPException(403, '请在本机查看运行日志')
+            if not ui_control_allowed(request):
+                raise HTTPException(403, '请登录观衡或使用本机页面查看运行日志')
         if panel not in PANELS.get(scope, {}) or (scope == 'portfolio' and member):
             raise HTTPException(422, '未知 WT 视图')
         deadline = monotonic() + 2
@@ -351,7 +347,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
             account=dict(ability(account, "尚未接入账户"), direct=application.state.qmt_account is not None),
             watchlist=ability(application.state.watchlist_owner and application.state.watchlist_owner.capability().get('editable'), "自选不可编辑"),
             backtest=ability(configured.backtest_archive_root and configured.strategy_root, "尚未配置回测"),
-            strategy=ability(native_monitor and native_monitor.control_enabled() and preflight is not None,
+            strategy=ability(native_monitor and native_monitor.control_enabled() and bool(configured.runs_root),
                              "需要观衡管理器与已授权的 WT 监控服务"))
         access['strategy']['managed'] = native_monitor is not None
         return {"read_only":True,"permissions":access,"features":{

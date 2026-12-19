@@ -31,6 +31,10 @@ extern "C"
 
 	EXPORT_FLAG void		register_ext_data_loader(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader, FuncLoadAdjFactors fctLoader, FuncLoadRawTicks tickLoader);
 
+	// 在 config_porter 之前注册，barSize 必须为当前封装使用的 WTSBarStruct 字节数。
+	EXPORT_FLAG bool		register_ext_data_loader_v2(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader,
+								FuncLoadAdjFactors fctLoader, FuncLoadRawTicks tickLoader, FuncLoadBarsByRange rangeLoader, uint32_t barSize);
+
 	EXPORT_FLAG void		feed_raw_bars(WTSBarStruct* bars, WtUInt32 count);
 
 	EXPORT_FLAG void		feed_raw_ticks(WTSTickStruct* ticks, WtUInt32 count);
@@ -103,6 +107,8 @@ extern "C"
 	EXPORT_FLAG	WtUInt32 	cta_get_time();
 
 	EXPORT_FLAG	WtUInt32	cta_get_bars(CtxHandler cHandle, const char* stdCode, const char* period, WtUInt32 barCnt, bool isMain, FuncGetBarsCallback cb);
+
+	EXPORT_FLAG bool cta_reload_adjustment_factors(CtxHandler cHandle);
 
 	EXPORT_FLAG	WtUInt32	cta_get_ticks(CtxHandler cHandle, const char* stdCode, WtUInt32 tickCnt, FuncGetTicksCallback cb);
 
@@ -250,6 +256,8 @@ extern "C"
 	EXPORT_FLAG	WtUInt32 	hft_get_secs();
 
 	EXPORT_FLAG	WtUInt32	hft_get_bars(CtxHandler cHandle, const char* stdCode, const char* period, WtUInt32 barCnt, FuncGetBarsCallback cb);
+
+	EXPORT_FLAG bool hft_reload_adjustment_factors(CtxHandler cHandle);
 
 	EXPORT_FLAG	WtUInt32	hft_get_ticks(CtxHandler cHandle, const char* stdCode, WtUInt32 tickCnt, FuncGetTicksCallback cb);
 

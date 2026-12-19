@@ -106,12 +106,14 @@ def test_public_auth_limits_preserve_local_login(tmp_path):
     assert session.origin == auth.origin
 
 
-def test_managed_remote_backtest_requires_session_and_csrf(tmp_path, monkeypatch):
+def test_managed_remote_controls_require_session_and_csrf(tmp_path, monkeypatch):
     from uuid import uuid4
     from fastapi.testclient import TestClient
     from guanheng_app.app import create_app
     from guanheng_app.backtest_jobs import BacktestJobs
     from guanheng_app.settings import ConsoleSettings
+    from guanheng_app.strategy_control import StrategyControl
+    from guanheng_app.strategy_groups import Groups
     from guanheng_manager.user_auth import auth_routes, UserAccessMiddleware
 
     origin = 'https://guanheng.test'
@@ -129,11 +131,19 @@ def test_managed_remote_backtest_requires_session_and_csrf(tmp_path, monkeypatch
 
     monkeypatch.setattr(BacktestJobs, 'start', lambda self, job, body: mark('submit', job))
     monkeypatch.setattr(BacktestJobs, 'cancel', lambda self, job: mark('cancel', job))
+    monkeypatch.setattr(Groups, 'primary', lambda self: 'demo')
+    monkeypatch.setattr(Groups, 'save', lambda self, group, revision, body: mark('save', group))
+    monkeypatch.setattr(StrategyControl, 'submit', lambda self, body, session: mark(body.action, body.group_id))
     job = str(uuid4())
     path = '/v1/ui/backtest-jobs/' + job
     body = {'strategy': 'dual_thrust_etf', 'start': '2019-01-02', 'end': '2019-01-08'}
+    groups_path = '/v1/ui/strategy-control/groups'
+    group = {'name': 'Demo group', 'strategy': 'dual_thrust_etf'}
+    operation = {'group_id': 'demo', 'action': 'start', 'operation_id': str(uuid4()), 'strategy': 'dual_thrust_etf'}
+    repair = '/v1/ui/market-observation/data-repair'
     with TestClient(app, base_url=origin, client=('192.0.2.10', 50123)) as client:
         assert client.put(path, json=body, headers={'Origin': origin}).status_code == 401
+        assert client.get(groups_path).status_code == 401
         challenge = client.get('/v1/auth/challenge').json()
         login = client.post('/v1/auth/login', json={'username': OPERATOR, 'password': PASSWORD},
                             headers={'Origin': origin, 'X-Guanheng-CSRF': challenge['csrf']})
@@ -141,10 +151,22 @@ def test_managed_remote_backtest_requires_session_and_csrf(tmp_path, monkeypatch
         headers = {'Origin': origin, 'X-Guanheng-CSRF': login.json()['csrf']}
         assert client.put(path, json=body, headers={'Origin': origin}).status_code == 403
         assert client.put(path, json=body, headers={**headers, 'Origin': 'https://other.test'}).status_code == 403
-        assert client.get('/v1/ui/strategy-control/groups', headers=headers).status_code == 403
+        assert client.get(groups_path).json() == {'slots': [], 'groups': {}}
+        assert client.put(groups_path + '/demo', json=group, headers={'Origin': origin}).status_code == 403
+        assert client.post('/v1/ui/strategy-control', json=operation,
+                           headers=headers | {'Origin': 'https://other.test'}).status_code == 403
+        assert client.post(repair, headers={'Origin': origin}).status_code == 403
+        assert not calls
+        assert client.put(groups_path + '/demo', json=group, headers=headers).json() == {'key': 'demo'}
+        assert client.post('/v1/ui/strategy-control', json=operation, headers=headers).json() == {'key': 'demo'}
         assert client.put(path, json=body, headers=headers).json() == {'key': job}
         assert client.post('/v1/ui/backtest-tasks/' + job + '/cancel', json={}, headers=headers).json() == {'key': job}
-        assert calls == [('submit', job), ('cancel', job)]
+        assert calls == [('save', 'demo'), ('start', 'demo'), ('submit', job), ('cancel', job)]
+        with monkeypatch.context() as patch:
+            patch.setattr(app.state, 'observation_owner', SimpleNamespace(trigger_repair=lambda: {'accepted': True}))
+            repair_result = client.post(repair, headers=headers)
+        assert repair_result.status_code == 202
+        assert repair_result.json() == {'accepted': True}
 
 
 def test_gateway_observation_uses_elapsed_time_when_wall_clock_changes(monkeypatch):
@@ -239,7 +261,7 @@ def test_public_proxy_and_local_login(tmp_path):
         assert call(local_port, status, session=local)['username'] == OPERATOR
         assert call(proxy_port, status, session=remote, extra=public_host)['username'] == OPERATOR
         assert call(local_port, status, session=local)['management_available'] is True
-        assert call(proxy_port, status, session=remote, extra=public_host)['management_available'] is False
+        assert call(proxy_port, status, session=remote, extra=public_host)['management_available'] is True
         call(local_port, status, session=remote, expect=401)
         call(proxy_port, status, session=local, extra=public_host, expect=401)
         call(local_port, status, session=local, extra=public_host, expect=400)
@@ -257,13 +279,21 @@ def test_public_proxy_and_local_login(tmp_path):
         call(proxy_port, '/v1/ui/watchlists/default', {}, remote, method='PUT', origin=origin,
              extra=public_host | {'X-Forwarded-Proto': 'http'}, expect=422)
         assert b'Guanheng Web' in call(proxy_port, '/management?tab=security', extra=public_host)
-        for path in ('/admin/', '/admin/api/config', '/management/unknown', '/internal/server-ready'):
+        for path in ('/management/unknown', '/internal/server-ready', '/admin/api/system/ticket'):
             call(proxy_port, path, session=remote, extra=public_host, expect=404)
+        call(proxy_port, '/admin/api/status', extra=public_host, expect=401)
+        call(proxy_port, '/admin/api/status', session=remote, extra=public_host)
         settings = call(local_port, '/admin/api/config', session=local)
         assert settings['config']['public_origin'] == origin
         assert settings['web_restart_required'] is False
-        saved = call(local_port, '/admin/api/config', {'version': settings['version'], 'config': {'public_origin': ''}},
-                     local, method='PUT')
+        assert call(proxy_port, '/admin/api/config', session=remote, extra=public_host) == settings
+        groups = '/v1/ui/strategy-control/groups'
+        assert call(proxy_port, groups, session=remote, origin=origin, extra=public_host) == call(
+            local_port, groups, session=local)
+        update = {'version': settings['version'], 'config': {'public_origin': ''}}
+        call(proxy_port, '/admin/api/config', update, remote, method='PUT', origin=origin,
+             extra=public_host | {'X-Guanheng-CSRF': ''}, expect=403)
+        saved = call(proxy_port, '/admin/api/config', update, remote, method='PUT', origin=origin, extra=public_host)
         assert saved['web_restart_required'] is True
         call(proxy_port, '/v1/auth/logout-all', {}, remote, origin=origin, extra=public_host)
         call(local_port, status, session=local, expect=401)
@@ -276,49 +306,30 @@ def test_public_proxy_and_local_login(tmp_path):
 
 
 def test_strategy_generation_advances_until_loaded_web_settings_change(tmp_path, monkeypatch):
-    from guanheng_manager.preflight import Conflict
     from guanheng_manager.server import application, control
     from guanheng_manager.service import Manager
-    from fastapi import HTTPException
     from guanheng_app import app as web
 
     adapter_imports()
     store = Store(tmp_path)
     version = initialize_settings(store)
     manager = Manager(store, private_root(tmp_path, True), mock=True, server_version=version)
-    for key in manager.web_env(version):
-        monkeypatch.delenv(key, raising=False)
+    for key, value in manager.web_env(version).items():
+        monkeypatch.setenv(key, value)
     monkeypatch.setattr(web, 'create_app', lambda **kwargs: kwargs)
-    monkeypatch.setattr(manager.preflight, 'submit', lambda payload: payload['config_version'])
     callbacks = application(manager)
-    active_version, preflight = callbacks['strategy_config_version'], callbacks['strategy_preflight']
+    assert 'strategy_preflight' not in callbacks
+    active_version = callbacks['strategy_config_version']
     assert active_version() == version
     saved = control(manager, 'PUT', '/api/config', {'config': {'theme': 'dark'}, 'version': version})
     assert saved == {'version': version + 1, 'web_restart_required': False}
-    assert active_version() == preflight({'config_version': version + 1}, monotonic() + 3) == version + 1
-    with pytest.raises(HTTPException, match='受管配置已变化，请重新预览'):
-        preflight({'config_version': version}, monotonic() + 3)
-
-    def rejected_submission(payload):
-        raise payload['error']
-
-    monkeypatch.setattr(manager.preflight, 'submit', rejected_submission)
-    for error, detail in (
-        (Conflict('账户持仓或资金变化，请重新预览'), '账户持仓或资金变化，请重新预览'),
-        (Conflict('仿真账户可分配资金不足'), '仿真账户可分配资金不足'),
-        (OSError('private path'), '策略授权或目标核对失败，请重新预览'),
-    ):
-        with pytest.raises(HTTPException) as refused:
-            preflight({'config_version': version + 1, 'error': error}, monotonic() + 3)
-        assert refused.value.status_code == 409 and refused.value.detail == detail
+    assert active_version() == version + 1
 
     saved = control(manager, 'PUT', '/api/config', {
         'config': {'backtest_archive_root': str(tmp_path / 'other')}, 'version': version + 1})
     assert saved == {'version': version + 2, 'web_restart_required': True}
     assert control(manager, 'GET', '/api/config', {})['web_restart_required'] is True
     assert active_version() is None
-    with pytest.raises(HTTPException, match='重启 Guanheng Server'):
-        preflight({'config_version': version + 2}, monotonic() + 3)
     assert application(manager)['strategy_config_version']() == version + 2
 
 

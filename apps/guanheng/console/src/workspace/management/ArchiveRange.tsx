@@ -3,13 +3,14 @@ import { useQuery } from '@tanstack/react-query'
 import { type Action, change, read } from './api'
 
 const states = {
-  queued: '等待归档窗口或下一批', running: '正在同步', paused: '已暂停，等待下次归档窗口',
+  queued: '已排队，等待采集器处理', running: '正在同步', paused: '已暂停，等待继续同步',
   cancelled: '已停止', completed: '已完成', partial: '部分待补', failed: '执行失败',
 }
 type Job = {
   id: string; state?: keyof typeof states; stop_requested?: boolean; start: number; end: number; symbol_count: number
-  total: number; checked: number; failed: number; suspended_count?: number
+  total: number; checked: number; failed: number; suspended_count?: number; no_data_count?: number
   failures: string[]; error_counts?: Record<string, number>; reason?: string
+  retained_on_empty_count?: number; retained_on_empty?: string[]
 }
 
 export function ArchiveRange({ act, disabled }: { act: Action; disabled: boolean }) {
@@ -24,7 +25,7 @@ export function ArchiveRange({ act, disabled }: { act: Action; disabled: boolean
   const stateLabel = job?.state ? (busy && job.stop_requested ? '已提交停止请求，等待当前查询返回' : states[job.state]) : ''
   return <section className="surface-card">
     <h2>区间补数</h2>
-    <p className="mgmt-note">按上海交易日同步不复权 K 线，含起止日。盘后每日归档优先，工作日 09:00 暂停。</p>
+    <p className="mgmt-note">按上海交易日同步不复权 K 线，含起止日。交易日 09:00 暂停，盘后归档优先。休市日全天可补历史。</p>
     <form className="mgmt-form" onSubmit={event => {
       event.preventDefault()
       const data = new FormData(event.currentTarget)
@@ -72,12 +73,16 @@ export function ArchiveRange({ act, disabled }: { act: Action; disabled: boolean
       </div>
     </form>
     {query.isError ? <p role="alert">暂时无法读取区间任务。</p> : job?.state && <>
-      <p>{job.start} – {job.end} · {job.symbol_count} 只 · {stateLabel} · 已检查 {job.checked} / {job.total} 项 · 停牌 {job.suspended_count ?? 0} 项 · 待补 {job.failed} 项</p>
+      <p>{job.start} – {job.end} · {job.symbol_count} 只 · {stateLabel} · 已检查 {job.checked} / {job.total} 项 · 停牌 {job.suspended_count ?? 0} 项 · 无数据 {job.no_data_count ?? 0} 项 · 待补 {job.failed} 项</p>
       {job.reason && <p role="alert">{job.reason}</p>}
       {Object.entries(job.error_counts ?? {}).map(([code, count]) =>
         <p key={code}>{code === 'source_incomplete' ? '来源数据不完整' : code} · {count} 项</p>)}
       {!!job.failures.length && <details><summary>待补示例（最多 20 项）</summary>
         {job.failures.map(item => <p key={item}>{item}</p>)}</details>}
+      {!!job.retained_on_empty_count && <details>
+        <summary>QMT 返回空，保留旧数据 {job.retained_on_empty_count.toLocaleString('zh-CN')} 项</summary>
+        {job.retained_on_empty?.map(item => <p key={item}>{item}</p>)}
+      </details>}
     </>}
   </section>
 }

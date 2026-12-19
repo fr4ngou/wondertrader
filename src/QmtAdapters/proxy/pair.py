@@ -84,6 +84,8 @@ def main():
     profile = json.loads(args.profile.read_text(encoding='utf-8-sig'))
     if profile.get('schema') != 'qmt.proxy-agent.v1':
         p.error('unsupported agent profile')
+    profile.pop('download_periods', None)
+    profile['operations'] = [op for op in profile['operations'] if op != 'PrepareHistory']
     interval_ms = profile.get("agent_tick_ms", 100)
     if type(interval_ms) is not int or interval_ms < 1:
         p.error("agent_tick_ms must be a positive integer")
@@ -136,7 +138,7 @@ def main():
         reconnect_grace=120,heartbeat_seconds=5,quote_poll_seconds=.05 if capture else .15,trade_report_poll_seconds=.15,
         quote_retention_batches=128 if capture else 512,quote_poll_count=512 if capture else 128,
         max_page_tokens=256,page_ttl_seconds=300,page_size=512,
-        clients={fingerprint:dict(client_id=client_id,bindings=bindings,writes_enabled=False,download='PrepareHistory' in profile['operations'])}))
+        clients={fingerprint:dict(client_id=client_id,bindings=bindings,writes_enabled=False)}))
     if generate(generated/'sdk') != 0:
         raise RuntimeError('failed to generate SDK')
     save('pair.json',build_manifest(generated, frozen_sha256))

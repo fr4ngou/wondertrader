@@ -61,6 +61,10 @@ public:
 
 	virtual bool loadRawHisBars(void* obj, const char* stdCode, WTSKlinePeriod period, FuncReadBars cb) override;
 
+	bool supportsBarsByRange() const override { return _ext_range_loader != nullptr; }
+	bool loadBarsByRange(void* obj, const char* stdCode, WTSKlinePeriod period,
+		uint64_t firstLabel, uint64_t lastLabel, FuncReadBars cb) override;
+
 	virtual bool loadAllAdjFactors(void* obj, FuncReadFactors cb) override;
 
 	virtual bool loadAdjFactors(void* obj, const char* stdCode, FuncReadFactors cb) override;
@@ -93,11 +97,17 @@ public:
 
 	void registerExecuterPorter(FuncExecInitCallback cbInit, FuncExecCmdCallback cbExec);
 
-	void		registerExtDataLoader(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader, FuncLoadAdjFactors fctLoader, FuncLoadRawTicks tickLoader = NULL)
+	bool registerExtDataLoader(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader, FuncLoadAdjFactors fctLoader,
+		FuncLoadRawTicks tickLoader = NULL, FuncLoadBarsByRange rangeLoader = nullptr)
 	{
+		// Reader 在初始化时锁定区间模式，旧入口也不能再移除正在使用的回调。
+		if ((rangeLoader || _ext_range_loader) && _data_mgr.loader())
+			return false;
 		_ext_fnl_bar_loader = fnlBarLoader;
 		_ext_raw_bar_loader = rawBarLoader;
 		_ext_adj_fct_loader = fctLoader;
+		_ext_range_loader = rangeLoader;
+		return true;
 	}
 
 	bool			createExtParser(const char* id);
@@ -262,6 +272,7 @@ private:
 	FuncLoadFnlBars		_ext_fnl_bar_loader;
 	FuncLoadRawBars		_ext_raw_bar_loader;
 	FuncLoadAdjFactors	_ext_adj_fct_loader;
+	FuncLoadBarsByRange	_ext_range_loader = nullptr;
 
 	void*			_feed_obj;
 	FuncReadBars	_feeder_bars;

@@ -7,7 +7,8 @@ from .state import PUBLIC_ACCESS_DEFAULTS, ROOT, read, write, _write
 
 FIELDS = ('wt_monitor_port', 'allow_group_control', 'storage_root', 'collection_enabled', 'strategy_root',
           'backtest_archive_root', 'theme', 'strategies', 'autostart_services', *PUBLIC_ACCESS_DEFAULTS)
-COLLECTION = {'archive_time': '16:00', 'archive_tick': False, 'contracts': ''}
+COLLECTION = {'archive_time': '22:00', 'archive_tick': False, 'contracts': ''}
+LEGACY_WRITER_CLOSE_TIME = 'writer_close_time'
 OBSERVATION = {'max_workers': 6, 'request_timeout_sec': 20, 'overlap_days': 7, 'tasks': {}}
 
 
@@ -72,13 +73,17 @@ def apply(store, values, previous, *, from_file=False):
                                             Path(before['storage_root']) / 'calendar/calendar.json'}:
             config['calendar_file'] = data_calendar(config['storage_root'], config['calendar_file'])
     writer, observer = updated['collection'], updated['observation']
+    if from_file and isinstance(writer, dict):
+        # 旧版可编辑配置保留 archive_time，收盘时间恢复由原生模板决定。
+        writer = {key: value for key, value in writer.items() if key != LEGACY_WRITER_CLOSE_TIME}
     if (not isinstance(writer, dict) or writer.keys() - COLLECTION.keys()
             or not isinstance(observer, dict) or 'data_root' in observer):
         raise ValueError('采集或观察设置无效')
-    writer = COLLECTION | writer
-    if not isinstance(writer['archive_time'], str) or not writer['archive_time'].strip():
-        raise ValueError('归档时间格式为 HH:MM')
-    parse_archive_time(writer['archive_time'])
+    writer = before['collection'] | writer
+    archive_time = writer['archive_time']
+    if not isinstance(archive_time, str) or not archive_time.strip():
+        raise ValueError('QMT 正式归档时间格式为 HH:MM')
+    writer['archive_time'] = parse_archive_time(archive_time, label='QMT 正式归档时间')[0]
     if type(writer['archive_tick']) is not bool or not isinstance(writer['contracts'], str):
         raise ValueError('行情归档参数无效')
     if writer['contracts'] and not Path(writer['contracts']).is_absolute():
@@ -90,10 +95,11 @@ def apply(store, values, previous, *, from_file=False):
     except (TypeError, AttributeError, KeyError) as exc:
         raise ValueError('市场观察参数无效') from exc
     derived = {}
-    if writer != before['collection']:
-        native = _existing(config['collection_config'])
+    native = _existing(config['collection_config'])
+    if writer != before['collection'] or LEGACY_WRITER_CLOSE_TIME in native:
         if not native.get('binaries') or not native.get('data_helper'):
             raise ValueError('请先编译并初始化观衡，生成 QuoteFactory 的程序路径，再保存采集设置')
+        native.pop(LEGACY_WRITER_CLOSE_TIME, None)
         derived['collection_config'] = native | writer
     if observer != before['observation']:
         derived['observation_config'] = data
@@ -105,9 +111,11 @@ def initialize_settings(store):
     if not store.settings_path.exists():
         save(store.settings_path, document(config))
     contents = read(store.settings_path)
-    if contents != document(config):
+    if contents != document(config) or LEGACY_WRITER_CLOSE_TIME in _existing(config['collection_config']):
         return apply(store, contents, version, from_file=True)
     # 已运行的服务仍使用原配置版本，新启动的服务使用独立程序目录。
-    if 'runtime_dir' not in read(store.config / str(version) / 'collection.json'):
+    published = store.config / str(version)
+    if ('runtime_dir' not in read(published / 'collection.json')
+            or 'session_file' not in read(published / 'market_data.json')):
         return store.publish(config, version)
     return version

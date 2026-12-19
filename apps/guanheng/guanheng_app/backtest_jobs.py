@@ -19,35 +19,12 @@ from . import backtest_replay
 from .backtest_shelf import is_shelved
 from .job_publication import RUNNING, atomic, completed, digest, now, owned_output, read, visible
 from .run_admission import Admission, problem
-from .strategy_manifest import CtaSlippage, Manifest, RunOptions
+from .strategy_manifest import CtaSlippage, Manifest, RunOptions, discover_strategies as discover
 
 
-DEMOS = {'dual_thrust_etf': 'cta', 'hft_if': 'hft'}
 STRATEGY_ID = r'^[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,63}$'
 BacktestState = Literal['accepted', 'running', 'publishing', 'completed', 'failed', 'cancelling', 'cancelled', 'unknown']
 TERMINAL = {'completed', 'failed', 'cancelled'}
-
-
-def discover(strategy_root):
-    # Only source directories, never a path supplied by a request or a generated run.
-    root = Path(strategy_root).resolve()
-    folders = {}
-    for pattern in ('*/strategy.json', '*/*/strategy.json'):
-        for path in sorted(root.glob(pattern)):
-            try:
-                if (path.resolve() != path or any(p.startswith('.') for p in path.relative_to(root).parts)
-                        or not path.is_file() or path.stat().st_size > 262144):
-                    continue
-                spec = read(path)
-                name = spec['id']
-                if not re.fullmatch(STRATEGY_ID, name) or not re.fullmatch(STRATEGY_ID, str(spec.get('version', 'v1'))):
-                    continue
-                if not re.fullmatch(r"[^\x00-\x1f\x7f]{1,80}", spec['name']):
-                    continue
-                folders[name] = None if name in folders else path.parent
-            except (KeyError, ValueError, TypeError, OSError, RuntimeError):
-                continue
-    return {k: v for k, v in folders.items() if v is not None}
 
 
 def demo_manifest(strategy_root, strategy, mode):
@@ -106,7 +83,7 @@ class BacktestJobs:
             manifest = demo_manifest(self.strategy_root, name, 'backtest')
         except (ValueError, OSError, KeyError, TypeError):
             return '请检查 strategy_root 下的策略清单和回测入口'
-        if manifest.data['backtest'].get('market_data', {}).get('mode') == 'wt_local' and (
+        if manifest.market_data.get('mode') == 'wt_local' and (
                 not self.settings.market_data_config or not Path(self.settings.market_data_config).is_file()):
             return '请配置策略的 WT 本地行情目录和交易日历'
         return None
@@ -187,35 +164,39 @@ class BacktestJobs:
 
     def _command(self, directory, manifest, body):
         extra = ['--settings', str(directory/'settings.json')]
-        if body.strategy in DEMOS:
-            # 两次并发回测各自拥有 WT 的相对路径配置、缓存和日志。
-            demos = directory/'work'/'wtpy_demos'
-            shutil.copytree(self.strategy_root/'wtpy_demos/common', demos/'common')
-            shutil.copytree(self.strategy_root/'wtpy_demos/storage', demos/'storage')
-            demo = DEMOS[body.strategy]
-            (demos/demo).mkdir()
-            strategy_file = 'DualThrust.py' if demo == 'cta' else 'HftStraDemo.py'
-            for filename in (manifest.entry, 'configbt.yaml', 'strategy.py', strategy_file, 'strategy.json'):
-                destination = demos/demo/filename
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(manifest.folder/filename, destination)
-            shutil.copyfile(self.strategy_root/'backtest_paths.py', demos.parent/'backtest_paths.py')
-            helper = self.strategy_root/'market_data.py'
-            if helper.is_file():
-                shutil.copyfile(helper, demos.parent/helper.name)
-            script = demos/demo/manifest.entry
-        else:
-            script = manifest.folder/manifest.entry
-        if (manifest.data['backtest'].get('market_data', {}).get('mode') == 'wt_local'
+        script = manifest.folder/manifest.entry
+        if (manifest.market_data.get('mode') == 'wt_local'
                 and self.settings.market_data_config):
             extra += ['--market-data-config', str(Path(self.settings.market_data_config).resolve())]
         worker = Path(__file__).with_name('backtest_worker.py')
-        return [sys.executable, '-B', str(worker), self.python, '-B', str(script),
+        if script.is_file():
+            entry_cmd = [self.python, '-B', str(script)]
+        else:
+            host_script = (Path(__file__).resolve().parents[3] / 'strategies/host/launch.py').resolve()
+            entry_cmd = [
+                self.python,
+                '-B',
+                str(host_script),
+                'backtest',
+                manifest.id,
+                '--strategy-root',
+                str(Path(self.settings.strategy_root).resolve()),
+            ]
+        return [sys.executable, '-B', str(worker), *entry_cmd,
                 '--start', body.start.isoformat(), '--end', body.end.isoformat(), *extra]
 
     def _launch(self, key, directory, manifest, body):
-        environment = dict(os.environ, GUANHENG_BACKTEST_ARCHIVE_ROOT=str(self.root),
-                           GUANHENG_BACKTEST_JOB_RECEIPT=str(directory/'archive.txt'), PYTHONIOENCODING='utf-8')
+        repo_root = str(Path(__file__).resolve().parents[3])
+        prev_py = os.environ.get('PYTHONPATH', '')
+        py_path = os.pathsep.join([p for p in (prev_py, repo_root) if p])
+        environment = dict(os.environ, PYTHONPATH=py_path,
+                           GUANHENG_BACKTEST_ARCHIVE_ROOT=str(self.root),
+                           GUANHENG_BACKTEST_JOB_RECEIPT=str(directory/'archive.txt'), PYTHONIOENCODING='utf-8',
+                           GUANHENG_BACKTEST_ADAPTER_PATH=str(Path(__file__).resolve().parents[3]/'src/QmtAdapters'))
+        if self.settings.qmt_market_client_config and self.settings.qmt_client_stubs:
+            environment.update(
+                GUANHENG_BACKTEST_QMT_CONFIG=str(Path(self.settings.qmt_market_client_config).resolve()),
+                GUANHENG_BACKTEST_QMT_STUBS=str(Path(self.settings.qmt_client_stubs).resolve()))
         try:
             self._run_worker(directory, manifest, body, environment)
         finally:

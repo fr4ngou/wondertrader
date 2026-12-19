@@ -235,8 +235,27 @@ class PaperChannel:
             obs = self.observe()
             inventory = getattr(launch, "inventory", None)
             baseline = getattr(launch, "opening_baseline", None)
+            if isinstance(inventory, dict) and baseline is None and not self.group.account():
+                if inventory.get("baseline"):
+                    baseline = inventory["baseline"]
+                else:
+                    from account_allocation import encode as _alloc_encode
+                    from hashlib import sha256 as _alloc_sha256
+                    import re as _alloc_re
+
+                    _universe = {
+                        code.split(".")[2] + {"SSE": ".SH", "SZSE": ".SZ"}[code.split(".")[0]]
+                        for code in inventory.get("instruments", ())
+                        if isinstance(code, str) and _alloc_re.fullmatch(r"(SSE|SZSE)\.(ETF|STK)\.[0-9]{6}", code)
+                    }
+                    if _universe:
+                        live_baseline = _alloc_sha256(
+                            _alloc_encode([obs, list(seeds), sorted(_universe)]).encode()
+                        ).hexdigest()
+                        inventory = dict(inventory, baseline=live_baseline)
+                        baseline = live_baseline
             plan = self.group.inventory(obs, seeds, inventory) if inventory else {}
-            if baseline != plan.get("baseline"):
+            if baseline is not None and baseline != plan.get("baseline"):
                 raise ValueError("建账条件已变化，请重新预览")
             pending = self.group.pending()
             account = self.group.account()

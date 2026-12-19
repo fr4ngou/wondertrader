@@ -2,16 +2,8 @@
 这是wondertrader的C++底层源码
 
 ## 开发环境
-+ Windows	
-	> `Visual Studio 2017` + `Windows 10`
-+ Linux	
-	> `Gcc v8.4.0` + `cmake 3.17.5`
 
-## 依赖库
-+ [boost 1.72](https://www.boost.org/)
-+ [rapidjson 1.0.2](https://github.com/Tencent/rapidjson)
-+ [spdlog 1.9.2](https://github.com/gabime/spdlog)
-+ [nanomsg 1.1.5](https://github.com/nanomsg/nanomsg)
+参见 [WT 原生构建与升级](../docs/wt-native-build.md)。Windows x64 使用 Visual Studio 2022 或更新的桌面 C++ 工具，Linux x86_64 使用支持 C++17 的 GCC。统一构建入口使用 CMake 3.24+ 和 Ninja，负责准备依赖、收集运行库和校验配套 Python 封装。
 
 ## 解决方案结构
 + ***Backtest***

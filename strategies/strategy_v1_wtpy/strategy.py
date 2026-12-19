@@ -81,19 +81,19 @@ class DateReplayStrategy(CheckedStrategy):
         funds = self.porter.funds()
         if self.porter.targets() or any((funds.net, funds.realized, funds.fees, funds.dynamic)):
             raise ValueError('新的八 ETF 回测需要初始空仓且无损益')
+        warmup = sum(day < self.start for day in self.sessions)
         for symbol, code in self.mapping.items():
             for series in (code, code + '-'):
-                context.stra_prepare_bars(series, 'd1', 2, isMain=series == code and symbol == '510300.SH')
-
-    def _bars(self, context, code):
-        # 多取一根识别前缀超出模型容量，避免 WT 只返回滚动尾部而重置策略历史。
-        count = EvaluationBudget().max_history_days + 1
-        return daily_bars(context, code, count)
+                context.stra_prepare_bars(series, 'd1', warmup, isMain=series == code and symbol == '510300.SH')
 
     def _market(self, context, day):
+        last = bisect_right(self.sessions, day)
+        if last > EvaluationBudget().max_history_days:
+            raise ValueError('回测日线前缀超过策略历史容量')
         labels, pairs, closes = None, {}, {}
         for symbol, code in self.mapping.items():
-            raw, front = self._bars(context, code), self._bars(context, code + '-')
+            raw = daily_bars(context, code, last)
+            front = daily_bars(context, code + '-', last)
             raw_dates = tuple(r.trading_day for r in raw)
             if (not raw_dates or raw_dates[-1] != day or raw_dates != tuple(sorted(set(raw_dates)))
                     or raw_dates != tuple(r.trading_day for r in front)
@@ -102,9 +102,6 @@ class DateReplayStrategy(CheckedStrategy):
             labels = raw_dates
             pairs[symbol] = (_digest(raw), raw, _digest(front), front)
             closes[code] = raw[-1].close
-            if getattr(self, 'replay', None):
-                self.replay.bar(context, code, day, raw[-1][1:5])
-        last = bisect_right(self.sessions, day)
         if labels != self.sessions[:last]:
             raise ValueError('WT 日线缺少交易日或含非交易日，请核对历史数据')
         if self.prefix and labels[:-1] != self.prefix:

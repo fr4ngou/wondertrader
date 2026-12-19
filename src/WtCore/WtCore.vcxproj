@@ -50,6 +50,7 @@
     <ClInclude Include="WtExecMgr.h" />
     <ClInclude Include="WtHelper.h" />
     <ClInclude Include="WtCtaTicker.h" />
+    <ClInclude Include="WtDaySessionTicker.h" />
     <ClInclude Include="CtaStraContext.h" />
     <ClInclude Include="WtDtMgr.h" />
     <ClInclude Include="WtCtaEngine.h" />
@@ -81,6 +82,7 @@
     <ClCompile Include="WtExecMgr.cpp" />
     <ClCompile Include="WtHelper.cpp" />
     <ClCompile Include="WtCtaTicker.cpp" />
+    <ClCompile Include="WtDaySessionTicker.cpp" />
     <ClCompile Include="WtDtMgr.cpp" />
     <ClCompile Include="WtLocalExecuter.cpp" />
     <ClCompile Include="CtaStraContext.cpp" />

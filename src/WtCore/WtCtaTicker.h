@@ -19,13 +19,13 @@ class WTSSessionInfo;
 class IDataReader;
 class WTSTickData;
 
-class WtCtaEngine;
+class WtEngine;
 //////////////////////////////////////////////////////////////////////////
 //生产时间步进器
 class WtCtaRtTicker
 {
 public:
-	WtCtaRtTicker(WtCtaEngine* engine) 
+	WtCtaRtTicker(WtEngine* engine)
 		: _engine(engine)
 		, _stopped(false)
 		, _date(0)
@@ -33,7 +33,6 @@ public:
 		, _next_check_time(0)
 		, _last_emit_pos(0)
 		, _cur_pos(0){}
-	~WtCtaRtTicker(){}
 
 public:
 	void	init(IDataReader* store, const char* sessionID);
@@ -48,10 +47,9 @@ public:
 
 private:
 	void	trigger_price(WTSTickData* curTick);
-
 private:
 	WTSSessionInfo*	_s_info;
-	WtCtaEngine*	_engine;
+	WtEngine*	_engine;
 	IDataReader*	_store;
 
 	uint32_t	_date;
@@ -63,7 +61,7 @@ private:
 	std::atomic<uint64_t>	_next_check_time;
 	std::atomic<uint32_t>	_last_emit_pos;
 
-	bool			_stopped;
+	std::atomic<bool> _stopped;
 	StdThreadPtr	_thrd;
 
 };

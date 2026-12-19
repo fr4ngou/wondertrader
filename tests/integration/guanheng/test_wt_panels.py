@@ -147,11 +147,10 @@ def test_native_filters_safe_update_and_conflicts(tmp_path):
     atomic(folder/'generated'/'marker.json', dict(marks=['s'], executers=['exec']))
     atomic(folder/'wt.json', dict(env=dict(name='cta', filters='filters.json')))
     run = 'a'*32
-    expected = tmp_path/'runs'/run/'expected.json'
-    expected.parent.mkdir(parents=True)
-    atomic(expected, dict(runtime_dir=str(folder)))
-    record = dict(action='start', group_id='one', run_id=run, registration_digest='known',
-                  descriptor_digest=sha256(expected.read_bytes()).hexdigest())
+    run_doc = tmp_path/'runs'/run/'run.json'
+    run_doc.parent.mkdir(parents=True)
+    atomic(run_doc, dict(run_id=run, runtime_dir=str(folder)))
+    record = dict(action='start', group_id='one', run_id=run, registration_digest='known')
     current = dict(group_id='one', state='stopped', run_id=run, settings=dict(instruments=['SSE.ETF.510300']))
     file = folder/'filters.json'
     def post(route, args, deadline):
@@ -184,7 +183,7 @@ def test_native_filters_safe_update_and_conflicts(tmp_path):
     assert exc.value.status_code == 403 and not file.exists()
     current['state'] = 'stopped'
     assert _filters(control, 'one', change)['saved']
-    assert not control.previews and read(file)['strategy_filters'] == {'s':{'action':'redirect','target':0}}
+    assert read(file)['strategy_filters'] == {'s':{'action':'redirect','target':0}}
     with pytest.raises(HTTPException) as exc:
         _filters(control, 'one', change)
     assert exc.value.status_code == 409

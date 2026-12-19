@@ -82,6 +82,7 @@ class Launch:
             if json.loads(marker.read_bytes()) != record:
                 raise ValueError('运行编号已被其他进程使用')
         values = {key: settings[key] for key in ('strategy', 'entry', 'instruments', 'benchmarks', 'parameters')}
+        self.group_id = expected.get('group_id')
         if 'portfolio_id' in settings:
             if settings['portfolio_id'] != expected['group_id']:
                 raise ValueError('预检与组合不符')
@@ -153,6 +154,21 @@ class Launch:
             raise ValueError('缺少预检确认的 Proxy 进程代次')
         self.changed = Event()
 
+    def locate(self, key):
+        path = (self.folder / self.cfg[key]).resolve()
+        # 仅迁移本仓库过去的默认目录。保留用户指定的其他位置和预检过的原始部署文件。
+        if key in ('sdk_library', 'parser_library', 'trader_library', 'dependency_dir'):
+            build = Path(__file__).resolve().parents[1] / 'build'
+            old = build / 'qmt-adapters/runtime'
+            if path.is_relative_to(old):
+                path = build / 'wt-native/runtime' / path.relative_to(old)
+        return path.resolve(strict=True)
+
+    def check_native(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src/QmtAdapters'))
+        from native_runtime import check_strategy
+        check_strategy(self.locate)
+
     def invalidate(self, message):
         self.changed.set()
         raise IdentityChanged(message)
@@ -175,17 +191,9 @@ class Launch:
         return info.process_generation
 
     def claim_account(self, stack):
-        if not self.enabled or self.expected["active_trade_route"] != "local_paper":
+        if not self.enabled:
             return
-        from contextlib import closing
-        import sqlite3
-        from runtime_paths import allocation_file, has_allocation
-        path = allocation_file(self.root.parent, self.expected)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        owner = stack.enter_context(closing(sqlite3.connect(path.with_name("writer.sqlite"), timeout=0)))
-        owner.execute("BEGIN IMMEDIATE")
-        if not self.allocation and has_allocation(self.root.parent, self.expected):
-            raise ValueError("此仿真账户已有分账，不能切回原生可写执行")
+        raise ValueError('旧版在线启动入口已停止支持可写执行，请改用 python -m strategies.host run')
 
     def bind_generated(self):
         check_recovery_dir(self.folder, self.runtime_dir, self.recovery_id)
@@ -232,7 +240,7 @@ def exit_host(code):
 
 
 class Heartbeat:
-    def __init__(self, launch, state_db, interval=5):
+    def __init__(self, launch, state_db, interval=5, *, keep_market_on_day_change=False):
         self.launch, self.db, self.interval = launch, state_db, interval
         self.target = launch.root/launch.run_id/'status.json'
         self.stop = Event()
@@ -241,6 +249,8 @@ class Heartbeat:
         self.channel = self.sdk = None
         self.native_started = self.drained = False
         self.channel_failed = False
+        self.keep_market_on_day_change = keep_market_on_day_change
+        self.account_day_changed = False
         self.cursor = 0
         self.lock = Lock()
         self.thread = Thread(target=self._loop, name='strategy-heartbeat', daemon=True)
@@ -272,10 +282,13 @@ class Heartbeat:
 
     def _channel_ready(self):
         day = self.channel.state()
+        if day == -3 and self.keep_market_on_day_change:
+            self.account_day_changed = True
+            return False
         if day < 0 and not self.stop.is_set():
             self.channel_failed = True
             self.stop.set()
-        return day > 0
+        return day > 0 and not self.account_day_changed
 
     def callback(self, fn, *args):
         if self.callback_lock.acquire(blocking=False):
@@ -360,6 +373,8 @@ class Heartbeat:
                                      else ('ready' if ready else 'unverified', None))
                 except Exception:
                     state, reason = 'unverified', None
+                if self.account_day_changed:
+                    state, reason = 'lost', 'trading_day_changed'
                 if self.launch.changed.is_set():
                     state, reason = 'identity_changed', None
                 self.update(trade_channel=state, trade_channel_reason=reason)

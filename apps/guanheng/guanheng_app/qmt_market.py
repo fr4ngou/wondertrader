@@ -316,7 +316,6 @@ class QmtMarket:
                         or version is not None and version != info.source_version):
                     raise ValueError('history version changed')
                 version = info.source_version
-                partial = partial or bool(info.gaps)
                 for row in page.bars:
                     stamp_ms = row.time * 1000
                     if not previous < stamp_ms < hi:
@@ -339,7 +338,7 @@ class QmtMarket:
         except (self.grpc.RpcError, TimeoutError, ValueError, OverflowError, OSError) as error:
             return empty_chart(symbol, period, self.error(error))
         native_source = MarketChartQmtProxySource(
-            dataset_version=version, content_id=version, coverage='Partial' if partial else 'Scanned',
+            dataset_version=version, content_id=version, coverage='Partial' if partial or not tail else 'Scanned',
             source_minute_boundary='unknown' if daily else 'right',
             chart_minute_boundary='source_date' if daily else 'source_label',
             timestamp_semantics='source_date' if daily else 'source_label')

@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 
 from ..reading import ReadCapacityError
-from ..ui_origin import require_ui_origin
+from ..ui_origin import require_ui_origin, ui_control_allowed
 from .contracts import API_PREFIX, UI_PREFIX, ExportQuery, ObservationError, SeriesQuery, USAGE
 from .simple_store import SimpleObservationReader
 
@@ -23,7 +23,7 @@ REQUEST_SECONDS = 15.0
 
 
 def _local_repair_request(request):
-    """写入口限本机直连。远程观察继续通过原只读前缀提供。"""
+    """无观衡会话中间件时，仅允许本机直连触发补齐。"""
     try:
         loopback = request.client is not None and ip_address(request.client.host).is_loopback
     except ValueError:
@@ -161,10 +161,10 @@ def make_router():
     @router.post(API_PREFIX + '/data-repair', status_code=202)
     @router.post(UI_PREFIX + '/data-repair', status_code=202)
     def request_repair(request: Request):
-        """受理同源本地补齐，任务在后台独立运行。"""
+        """受理同源补齐，任务在后台独立运行。"""
         require_ui_origin(request, '补齐命令只接收观衡同源请求')
-        if not _local_repair_request(request):
-            raise ObservationError('data_repair_local_only', '补齐命令只供本机观衡使用', 403)
+        if not ui_control_allowed(request, local_check=_local_repair_request):
+            raise ObservationError('data_repair_local_only', '请登录观衡或使用本机页面触发补齐', 403)
         if request.url.query or request.headers.get('content-length', '0') != '0' or request.headers.get('transfer-encoding'):
             raise ObservationError('invalid_data_repair_request', '补齐命令无需提供参数或正文', 422)
         owner = getattr(request.app.state, 'observation_owner', None)

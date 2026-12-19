@@ -42,10 +42,10 @@ def missing(name, store, config, mock):
         if native.get('contracts') and not native['contracts'].is_file():
             return 'unconfigured', '未找到采集白名单文件'
         names = ('QuoteFactory.exe', 'WtDataStorage.dll', 'ParserQmtProxy.dll', 'QmtProxySdk.dll') if os.name == 'nt' else (
-            'QuoteFactory', 'libParserQmtProxy.so')
+            'QuoteFactory', 'libWtDataStorage.so', 'libParserQmtProxy.so', 'libQmtProxySdk.so')
         for file in names:
             if not (native['binaries'] / file).is_file():
-                return 'unconfigured', f'缺少 {file}，请构建 adapters'
+                return 'unconfigured', f'缺少 {file}，请构建 native'
         client = store.connection(config, 'fullpush')
         if not client or not client.is_file():
             return 'unconfigured', '请在「上游网关连接」接入全推只读连接'

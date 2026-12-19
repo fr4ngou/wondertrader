@@ -80,8 +80,6 @@ message RuntimeInfo {
   int64 server_time_ms = 7;
   bool agent_ready = 8;
   repeated string operations = 9;
-  bool download_enabled = 10;
-  repeated string download_periods = 11;
   map<string, CalendarCoverage> calendar_coverage = 12;
   string instrument_version = 13;
   string calendar_version = 15;

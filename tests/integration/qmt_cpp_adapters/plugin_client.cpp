@@ -189,6 +189,7 @@ void recoveryProbe(const std::string& endpoint,const std::filesystem::path& path
     cfg->append("binding_id","offline-test");
     configureMockWrites(cfg.get());
     cfg->append("process_generation","mock-process");
+    cfg->append("keep_market_on_day_change",true);
     auto run = cfg->getString("run_id");
     std::string originalEntrust;
     for (int session = 0; session < 4; ++session)
@@ -215,6 +216,7 @@ void recoveryProbe(const std::string& endpoint,const std::filesystem::path& path
         {
             expect(sink.anonymous==1 && sink.owned==0, "initial snapshot must precede first ownership record");
             awaitRecovery([&]{return sink.lost==1;}, "late attribution did not close the stale session");
+            expect(qmtChannelState(run.c_str())==-2, "late attribution must still require restart");
             expect(!trader->isConnected() && !trader->makeEntrustID(order->getEntrustID(),64),
                    "stale attribution left writes open");
         }
@@ -238,8 +240,9 @@ void recoveryProbe(const std::string& endpoint,const std::filesystem::path& path
             expect(qmtChannelState(run.c_str())==20260105,"confirmed trading day unavailable");
             signal("rollover");
             awaitRecovery([&]{return sink.lost==1;}, "day change did not close the stale session");
-            expect(qmtChannelState(run.c_str())==-2,"stale trader still marked ready");
-            expect(sink.date==20260105 && trader->orderInsert(order.get())<0, "old WT session remained writable after rollover");
+            expect(qmtChannelState(run.c_str())==-3, "day change did not quarantine the managed account channel");
+            expect(sink.date==20260105 && trader->orderInsert(order.get())<0 && trader->orderAction(cancel.get())<0,
+                "old WT session remained writable after rollover");
         }
         else
         {

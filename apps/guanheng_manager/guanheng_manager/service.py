@@ -16,8 +16,7 @@ from uuid import uuid4
 from .availability import missing
 from .connections import Connections, RuntimeUnavailable, runtime, verify_runtime_role
 from .guardian import Guardian, loopback_http, observation_owner
-from .preflight import Conflict, Preflight
-from .state import ROOT, ROLES, SERVICES, _write, read, write
+from .state import Conflict, ROOT, ROLES, SERVICES, _write, read, write
 
 
 EXIT_PENDING = {'prepared', 'waiting', 'stopping'}
@@ -43,7 +42,6 @@ class Manager:
             from .mock import runtime_info
         self.runtime_info = runtime_info or runtime
         self.connections = Connections(store, self.runtime_info)
-        self.preflight = Preflight(store, self.runtime_info)
         self.manager_token = token(private, 'web-to-manager.token')
         self.web_token = token(private, 'manager-to-web.token')
         self.wake_token = token(private, 'wake.token')
@@ -135,15 +133,12 @@ class Manager:
             elif not activity['complete']:
                 self.drain_warning = 'Web 已暂停，活动清单待核实'
 
-    def _resume(self, intent, *, explicit=False):
+    def _resume(self, intent):
         web = self.web_status()
         if intent.get('web_drained') or intent.get('drain_requested'):
             if not web['pid']:
-                retry = explicit and web['state'] == 'circuit_open'
-                if intent['state'] == 'resuming' and (not web['desired'] or retry):
+                if intent['state'] == 'resuming' and not web['desired']:
                     self.guardian.start('web')
-                if web['state'] == 'circuit_open':
-                    self.drain_warning = 'Web 启动失败，请核实日志后手动启动 Web 以完成恢复'
                 return {'state': intent['state']}
             status = self.web('GET', '/internal/activity')
             if status['active_drain_id'] == intent['id']:
@@ -558,7 +553,7 @@ class Manager:
                 intent = intent | {'state': 'resuming'}
                 write(self.intent_file, intent, private=True)
                 try:
-                    return self._resume(intent, explicit=True)
+                    return self._resume(intent)
                 except Conflict:
                     raise
                 except UNAVAILABLE:

@@ -8,7 +8,7 @@
  * \brief 
  */
 #include "WtCtaTicker.h"
-#include "WtCtaEngine.h"
+#include "WtEngine.h"
 #include "../Includes/IDataReader.h"
 
 #include "../Share/CodeHelper.hpp"
@@ -23,8 +23,6 @@
 
 USING_NS_WTP;
 
-//////////////////////////////////////////////////////////////////////////
-//WtTimeTicker
 void WtCtaRtTicker::init(IDataReader* store, const char* sessionID)
 {
 	_store = store;
@@ -276,7 +274,10 @@ void WtCtaRtTicker::stop()
 {
 	_stopped = true;
 	if (_thrd)
+	{
 		_thrd->join();
+		_thrd.reset();
+	}
 }
 
 bool WtCtaRtTicker::is_in_trading() const 

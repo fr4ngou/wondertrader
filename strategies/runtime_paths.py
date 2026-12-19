@@ -66,12 +66,14 @@ def allocation_file(root, expected):
 
 
 def has_allocation(root, expected):
-    """失败的首次启动可能只留下空表，只有已确认建账才排斥原生可写执行。"""
+    """失败的首次启动可能只留下空文件或空表，只有已确认建账才排斥原生可写执行。"""
     path = allocation_file(root, expected)
     if not path.exists():
         return False
     try:
         with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=.5)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='account'").fetchone():
+                return False
             return db.execute('SELECT 1 FROM account WHERE id=1').fetchone() is not None
     except sqlite3.Error as exc:
         raise ValueError('无法核实仿真分账，请先核对账本') from exc

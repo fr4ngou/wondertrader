@@ -132,7 +132,7 @@ class SettingsForm:
             self.show_choice()
 
         watched = (self.values['pair'], self.editor.account, self.editor.environment,
-                   self.editor.backend, *self.editor.paper_values.values(), *self.editor.market.values(), *self.editor.periods.values())
+                   self.editor.backend, *self.editor.paper_values.values(), *self.editor.market.values())
         traces = [(var,var.trace_add('write', self.update_save_hint)) for var in watched]
         def release_traces(event):
             if event.widget == self.frame:

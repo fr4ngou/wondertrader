@@ -12,7 +12,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from project_support import qmt_manager_build as builder
-from qmt_build import build_runtime
+from project_support.wt_native_build import publish
+import qmt_build
 
 spec = importlib.util.spec_from_file_location('release_launch', ROOT / builder.DIST / 'launch.py')
 launcher = importlib.util.module_from_spec(spec)
@@ -131,31 +132,39 @@ class ManagerBuildTests(unittest.TestCase):
             self.assertEqual((old/'b.py').read_text(), 'first')
             launcher.verify(old)
 
-    def test_rebuild_replaces_runtime_and_failed_build_preserves_it(self):
+    def test_isolated_adapter_output_never_replaces_default_environment(self):
         with tempfile.TemporaryDirectory() as folder:
-            build = Path(folder)
-            (build/'sdk').mkdir()
-            sources = [build/'ParserQmtProxy.dll', build/'TraderQmtProxy.dll', build/'sdk/QmtProxySdk.dll']
+            root = Path(folder)
+            for name in ('Scripts/python.exe', 'bin/python'):
+                python = root / 'build/wtpy' / name
+                python.parent.mkdir(parents=True)
+                python.touch()
+            with patch.object(qmt_build, 'ROOT', root), patch.object(qmt_build.wt_native_build, 'main') as native:
+                with patch.object(sys, 'argv', ['qmt_build.py', 'adapters', '--output', str(root/'isolated')]):
+                    qmt_build.main()
+                native.assert_called_once_with(['--output', str(root/'isolated')])
+                with patch.object(sys, 'argv', ['qmt_build.py', 'adapters', '--collection']):
+                    qmt_build.main()
+                self.assertIn('--python', native.call_args.args[0])
 
-            def fake_build(release):
-                def run(command, *, check):
-                    output = Path(command[command.index('-RuntimeOutput') + 1])
-                    output.mkdir()
-                    (output/f'dependency-{release}.dll').write_text(release)
-                    for source in sources:
-                        source.write_text(release)
-                return run
-
-            for release in ('first', 'second'):
-                with patch('qmt_build.subprocess.run', side_effect=fake_build(release)):
-                    runtime = build_runtime(build, build)
-                self.assertEqual({path.name for path in runtime.iterdir()},
-                                 {path.name for path in sources} | {f'dependency-{release}.dll'})
-                self.assertTrue(all(path.read_text() == release for path in runtime.iterdir()))
-            with patch('qmt_build.subprocess.run', side_effect=subprocess.CalledProcessError(1, 'powershell')), \
-                    self.assertRaises(subprocess.CalledProcessError):
-                build_runtime(build, build)
-            self.assertEqual((runtime/'TraderQmtProxy.dll').read_text(), 'second')
+    def test_runtime_and_wheel_rollback_together(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            pairs = [(root / ('new-' + name), root / name) for name in ('runtime', 'wtpy', 'info')]
+            for new, old in pairs:
+                new.mkdir()
+                old.mkdir()
+                (new / 'version').write_text('new')
+                (old / 'version').write_text('old')
+            with self.assertRaisesRegex(ValueError, 'ABI'):
+                with publish(pairs):
+                    self.assertTrue(all((path/'version').read_text() == 'new' for _, path in pairs))
+                    raise ValueError('ABI mismatch')
+            self.assertTrue(all((path/'version').read_text() == 'old' for _, path in pairs))
+            with publish(pairs):
+                pass
+            self.assertEqual(set(root.iterdir()), {path for _, path in pairs})
+            self.assertTrue(all((path/'version').read_text() == 'new' for _, path in pairs))
 
     def test_runtime_integrity_rejects_modified_or_external_payload(self):
         with tempfile.TemporaryDirectory() as folder:

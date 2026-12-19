@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 import os
 import signal
+import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -20,13 +21,16 @@ def headless(app):
     announced = False
     while not stop.wait(.25):
         if not announced:
-            info = app.status()
-            if info['server']['state'] == 'ready':
-                if sys.stdout:
-                    print(app.web_url(), flush=True)
-                announced = True
-            elif info['server']['state'] in ('circuit_open', 'unconfigured'):
-                raise RuntimeError(info['server']['reason'] or '服务端启动失败')
+            try:
+                info = app.status()
+                if info['server']['state'] == 'ready':
+                    if sys.stdout:
+                        print(app.web_url(), flush=True)
+                    announced = True
+                elif info['server']['state'] == 'unconfigured':
+                    raise RuntimeError(info['server']['reason'] or '服务端启动失败')
+            except sqlite3.OperationalError:
+                continue  # Guardian 自行调度受管进程的重试。
     app.tray_exit()
 
 

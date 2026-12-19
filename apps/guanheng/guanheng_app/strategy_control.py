@@ -1,6 +1,8 @@
-"""Preview, durable idempotent strategy operations and current-run evidence."""
+"""Direct durable idempotent strategy operations, CLI run discovery and current-run evidence."""
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import datetime
+from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import re
@@ -14,7 +16,18 @@ from uuid import UUID, uuid4
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
-from .backtest_jobs import STRATEGY_ID, discover, demo_manifest, strategy_version
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from strategies.host.drivers import (  # noqa: E402
+    QmtProxyDriver,
+    load_deployment_config,
+    load_deployment_config_with_digest,
+    resolve_deployment_path,
+)
+from strategies.host.runner import extract_allocation_seeds  # noqa: E402
+
+from .backtest_jobs import STRATEGY_ID, demo_manifest, discover, strategy_version
 from .job_publication import atomic, digest, now, read
 from .native_wt_monitor import StartNotSent, registration_snapshot
 from .process_evidence import ProcessIdentityChanged, identity
@@ -29,13 +42,10 @@ WEB_RESTART_REQUIRED = 'Web 启动配置已变化，请从观衡启动器重启 
 GROUP_PATTERN = r'^[A-Za-z0-9_.+@-]{1,64}$'
 
 
-class PreviewRequest(RunOptions):
-    inventory_baseline: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    inventory_quantities: dict[str, dict[str, StrictInt]] = Field(default_factory=dict, max_length=16)
-    group_id: str = Field(pattern=GROUP_PATTERN)
-    tab_id: UUID
-    strategy: str | None = Field(default=None, pattern=STRATEGY_ID)
-    version: str | None = Field(default=None, max_length=64)
+def _mask_binding(value: str | None) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    return f'{value[:2]}…{value[-2:]}' if len(value) > 4 else '••••'
 
 
 class OperationRequest(BaseModel):
@@ -43,19 +53,39 @@ class OperationRequest(BaseModel):
     group_id: str = Field(pattern=GROUP_PATTERN)
     action: Literal['start', 'stop']
     operation_id: UUID
-    preview_id: UUID | None = None
-    tab_id: UUID | None = None
+    strategy: str | None = Field(default=None, pattern=STRATEGY_ID)
+    version: str | None = Field(default=None, max_length=64)
+    instruments: list[str] | None = None
+    benchmarks: list[str] | None = None
+    parameters: dict[str, bool | int | float | str | None] = Field(default_factory=dict)
+    inventory_baseline: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+    inventory_quantities: dict[str, dict[str, StrictInt]] = Field(default_factory=dict, max_length=16)
+    expected_execution_mode: Literal['read_only', 'local_paper', 'qmt_counter'] | None = None
+    expected_deployment_digest: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
     run_id: UUID | None = None
     force_after: UUID | None = None
 
     @model_validator(mode='after')
     def action_fields(self):
-        if (self.action == 'start' and self.preview_id is not None and self.tab_id is not None
-                and self.run_id is None and self.force_after is None):
+        if self.action == 'start':
+            if self.run_id is not None or self.force_after is not None:
+                raise ValueError('启动请求不得包含停止运行编号')
             return self
-        if self.action == 'stop' and self.run_id is not None and self.preview_id is None and self.tab_id is None:
+        if (
+            self.action == 'stop'
+            and self.run_id is not None
+            and self.strategy is None
+            and self.version is None
+            and self.instruments is None
+            and self.benchmarks is None
+            and not self.parameters
+            and self.inventory_baseline is None
+            and not self.inventory_quantities
+            and self.expected_execution_mode is None
+            and self.expected_deployment_digest is None
+        ):
             return self
-        raise ValueError('启动须提供预览和标签页编号，停止须提供本次运行编号')
+        raise ValueError('停止请求须提供本次运行编号且不得附带启动参数')
 
 
 def _timestamp(value):
@@ -81,20 +111,20 @@ class TargetConflict(ValueError):
 
 
 class StrategyControl:
-    def __init__(self, settings, monitor, admission, preflight, *, runs_root=None, config_version=None):
+    def __init__(self, settings, monitor, admission, runtime_probe=None, *, runs_root=None, config_version=None):
         self.settings, self.monitor, self.admission = settings, monitor, admission
-        self.preflight = preflight
+        self.runtime_probe = runtime_probe
         self.strategy_root = Path(settings.strategy_root)
         self.runs_root = Path(runs_root).resolve() if runs_root else None
         self.config_version = config_version
         self.group_lock = Lock()
         self.memory_lock = Lock()
-        self.previews = OrderedDict()
         self.sessions = OrderedDict()
         self.heartbeats = {}
         self.last_current = None
         self.dispatching = set()
         self.groups = None
+        self._driver = QmtProxyDriver(_REPO_ROOT)
 
     def for_group(self, group):
         if self.groups:
@@ -137,28 +167,214 @@ class StrategyControl:
             self.sessions[value] = monotonic() + 8 * 3600
             if len(self.sessions) > 256:
                 self.sessions.popitem(last=False)
-        response.set_cookie(SESSION, value, max_age=8 * 3600, httponly=True, samesite='strict',
-                            secure=request.url.scheme == 'https', path='/v1/ui/strategy-control')
+        response.set_cookie(
+            SESSION,
+            value,
+            max_age=8 * 3600,
+            httponly=True,
+            samesite='strict',
+            secure=request.url.scheme == 'https',
+            path='/v1/ui/strategy-control',
+        )
         return value
+
+    def inspect_static_deployment(self, manifest) -> tuple[dict | None, str | None]:
+        """读取 online.local.json 静态部署目标摘要（供页面卡片直接展示，不发起阻塞预检）。"""
+        try:
+            dep_path = resolve_deployment_path(
+                strategy_folder=manifest.folder,
+                strategy_root=self.strategy_root,
+            )
+            dep_cfg, dep_digest = load_deployment_config_with_digest(dep_path)
+        except (FileNotFoundError, OSError, ValueError):
+            return None, '请先配置本机 online.local.json'
+
+        raw_writable = bool(dep_cfg.get('enable_execution', False))
+        if getattr(manifest, 'read_only', False) and raw_writable:
+            return None, '此示例只用于观察，请关闭 online.local.json 中的 enable_execution'
+        writable = raw_writable and not getattr(manifest, 'read_only', False)
+        masked_binding = _mask_binding(dep_cfg.get('binding_id'))
+        declared_route = dep_cfg.get('trade_route') if dep_cfg.get('trade_route') in ('local_paper', 'qmt_counter') else None
+        if not writable:
+            exec_mode = 'read_only'
+            env = 'simulation' if declared_route == 'local_paper' else ('live' if declared_route == 'qmt_counter' else None)
+        else:
+            exec_mode = declared_route
+            env = 'simulation' if declared_route == 'local_paper' else ('live' if declared_route == 'qmt_counter' else None)
+        return dict(
+            enable_execution=writable,
+            execution_mode=exec_mode,
+            trade_route=declared_route,
+            binding_id=masked_binding,
+            account_environment=env,
+            deployment_digest=dep_digest,
+        ), None
+
+    def _compute_scope_runtime_base(self, values: dict) -> Path:
+        if self.runs_root is None:
+            raise problem(503, 'runs_unconfigured', '未配置策略运行状态目录 runs_root')
+        base = self.runs_root.parent / 'strategy-runtime'
+        if values.get('portfolio_uid'):
+            base = base / 'groups' / values['portfolio_uid']
+        return base / values['strategy']
+
+    def probe_deployment_target(
+        self,
+        manifest,
+        values: dict,
+        allocation_seeds: list[list[str]] | None,
+        *,
+        strict: bool = False,
+    ) -> dict:
+        """解析部署配置并在可能时向驱动探测实时五元组与恢复目录（不生成 expected.json）。
+
+        strict=False 用于页面只读展示（Proxy 离线时回退 unverified 不打挂界面）；
+        strict=True 用于启动提交与 WatchDog 登记，无法核验真实目标时严格 fail-closed。
+        """
+        try:
+            dep_path = resolve_deployment_path(
+                strategy_folder=manifest.folder,
+                strategy_root=self.strategy_root,
+            )
+            dep_cfg, dep_digest = load_deployment_config_with_digest(dep_path)
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            raise problem(409, 'deployment_missing', '请先配置本机 online.local.json') from exc
+
+        writable = bool(dep_cfg.get('enable_execution', False))
+        if getattr(manifest, 'read_only', False) and writable:
+            raise problem(422, 'read_only_strategy', '此示例只用于观察，请关闭在线交易执行')
+
+        scope_base = self._compute_scope_runtime_base(values)
+
+        if callable(self.runtime_probe):
+            probed = self.runtime_probe(manifest, dep_path, dep_cfg, values)
+            if isinstance(probed, dict):
+                exec_mode = probed.get('execution_mode') or ('read_only' if not writable else 'unverified')
+                if strict and writable and exec_mode == 'unverified':
+                    raise problem(503, 'proxy_probe_failed', '无法核验当前交易路由与账户身份，已阻断启动')
+                rec_id = probed.get('recovery_id') or sha256(f'{dep_digest}:{exec_mode}'.encode()).hexdigest()
+                pin = probed.get('automation_pin')
+                if pin is None and exec_mode in ('read_only', 'local_paper'):
+                    pin = digest([exec_mode, rec_id, dep_digest])
+                return dict(
+                    execution_mode=exec_mode,
+                    recovery_id=rec_id,
+                    runtime_dir=scope_base / rec_id,
+                    automation_pin=pin,
+                    writable=writable,
+                    deployment_digest=dep_digest,
+                    expected_identity=probed.get('expected_identity'),
+                )
+
+        # 若配置了连接证书包，尝试快速调用驱动的 GetRuntimeInfo 以解析精确 recovery_id 与路由身份
+        has_proxy_bundle = bool(dep_cfg.get('client') and dep_cfg.get('binding_id'))
+        if has_proxy_bundle:
+            try:
+                from contextlib import ExitStack, closing
+                import importlib.util
+                from tempfile import TemporaryDirectory
+
+                from strategies.host.drivers import IDENTITY_FIELDS, canonical_digest
+                from strategies.runtime_paths import ledger_digest, recovery_id as calc_recovery_id
+
+                client_path = self._driver.locate(dep_path, dep_cfg, 'client')
+                proxy_cfg, _client_id = self._driver._load_proxy_bundle(client_path)
+                stubs_path = self._driver.locate(dep_path, dep_cfg, 'stubs') if dep_cfg.get('stubs') else None
+                mock_sdk_file = (stubs_path / 'sdk/python_client.py') if stubs_path else None
+
+                with ExitStack() as probe_stack, TemporaryDirectory() as probe_dir:
+                    if mock_sdk_file and mock_sdk_file.is_file():
+                        spec = importlib.util.spec_from_file_location('_gh_probe_sdk', mock_sdk_file)
+                        mod = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(mod)
+                        resolved_client = Path(probe_dir) / 'client.json'
+                        resolved_client.write_text(json.dumps(proxy_cfg), encoding='utf-8')
+                        sdk = probe_stack.enter_context(closing(mod.Client(resolved_client)))
+                        from time import time as _time
+                        from types import SimpleNamespace
+
+                        req_obj = SimpleNamespace()
+                        before = _time()
+                        info = sdk.reference.GetRuntimeInfo(
+                            req_obj,
+                            timeout=min(getattr(sdk, 'timeout', 2.0), 3.0),
+                        )
+                        after = _time()
+                    else:
+                        sdk = self._driver._open_sdk(dep_path, dep_cfg, proxy_cfg, Path(probe_dir), probe_stack)
+                        info, before, after = self._driver._query_runtime_info(sdk, timeout=3.0)
+
+                expected, _, _ = self._driver.verify_runtime_info_response(
+                    info, before, after, dep_cfg, writable
+                )
+                identity_digest = canonical_digest([1, *(expected[k] for k in IDENTITY_FIELDS)])
+                scope_digest = ledger_digest(expected) if allocation_seeds else identity_digest
+                rec_id = calc_recovery_id(scope_digest, proxy_cfg)
+                exec_mode = expected['active_trade_route'] if writable else 'read_only'
+                pin = (
+                    digest([1, *(expected[k] for k in IDENTITY_FIELDS), rec_id, dep_digest])
+                    if exec_mode == 'local_paper'
+                    else (digest(['read_only', rec_id, dep_digest]) if exec_mode == 'read_only' else None)
+                )
+                return dict(
+                    execution_mode=exec_mode,
+                    recovery_id=rec_id,
+                    runtime_dir=scope_base / rec_id,
+                    automation_pin=pin,
+                    writable=writable,
+                    deployment_digest=dep_digest,
+                    expected_identity=expected,
+                )
+            except Exception:
+                pass
+
+        if strict and (has_proxy_bundle or writable):
+            raise problem(503, 'proxy_probe_failed', '无法连接 QMT Proxy 核验当前交易路由与账户身份，已阻断启动')
+
+        exec_mode = 'read_only' if not writable else 'unverified'
+        fallback_rec = sha256(f'fallback:{dep_digest}:{values["strategy"]}'.encode()).hexdigest()
+        pin = digest(['read_only', dep_digest]) if not writable else None
+        return dict(
+            execution_mode=exec_mode,
+            recovery_id=fallback_rec,
+            runtime_dir=scope_base / fallback_rec,
+            automation_pin=pin,
+            writable=writable,
+            deployment_digest=dep_digest,
+            expected_identity=None,
+        )
 
     def _operation_path(self, identifier):
         if self.admission.root is None:
             raise problem(503, 'control_unconfigured', '未配置启停操作记录目录')
-        return self.admission.root/'operations'/(UUID(identifier).hex + '.json')
+        return self.admission.root / 'operations' / (UUID(identifier).hex + '.json')
 
     def records(self):
         if self.admission.root is None:
             return []
         try:
             with self.admission.lock:
-                return [read(path) for path in (self.admission.root/'operations').glob('*.json')]
+                return [read(path) for path in (self.admission.root / 'operations').glob('*.json')]
         except (OSError, ValueError) as error:
             raise problem(503, 'operations_unverified', '无法核实已受理启停操作') from error
 
     @staticmethod
     def public(value):
-        return {key: value[key] for key in ('operation_id', 'action', 'group_id', 'run_id', 'state',
-                                            'message', 'accepted_at', 'updated_at', 'stop_timeout') if key in value}
+        return {
+            key: value[key]
+            for key in (
+                'operation_id',
+                'action',
+                'group_id',
+                'run_id',
+                'state',
+                'message',
+                'accepted_at',
+                'updated_at',
+                'stop_timeout',
+            )
+            if key in value
+        }
 
     def _record(self, value, **updates):
         result = dict(value, updated_at=now())
@@ -176,7 +392,7 @@ class StrategyControl:
     def _runtime(self, identifier, registration):
         if self.runs_root is None:
             return None, False, False
-        path = self.runs_root/identifier/'status.json'
+        path = self.runs_root / identifier / 'status.json'
         if path.resolve() != path:
             raise ValueError('Runtime status path changed')
         with self.memory_lock:
@@ -202,10 +418,9 @@ class StrategyControl:
         if previous:
             witnesses.append(previous[2])
         if not witnesses:
-            # WatchDog can restart before the first heartbeat. Its negative
-            # running flag alone cannot prove that a dispatched process exited.
-            if registration.get('pid') or (registration.get('snapshot', {}).get('digest')
-                                           and not registration.get('not_dispatched')):
+            if registration.get('pid') or (
+                registration.get('snapshot', {}).get('digest') and not registration.get('not_dispatched')
+            ):
                 return None, None, False
             return None, False, False
         pid, created = witnesses[0]
@@ -222,6 +437,13 @@ class StrategyControl:
                 raise TargetConflict('Runtime process identity has changed') from exc
             matches = False
         if registration.get('running') is False and not matches:
+            if report is not None and report.get('runtime_state') == 'failed':
+                failed_summary = {
+                    key: report[key]
+                    for key in ('runtime_state', 'execution_mode', 'initialization', 'error_code', 'message', 'heartbeat_at')
+                    if key in report
+                }
+                return failed_summary, False, False
             return None, False, False
         if report is None:
             if previous:
@@ -237,17 +459,179 @@ class StrategyControl:
                 raise TargetConflict('Runtime process incarnation changed')
             if previous and sequence < previous[0]:
                 raise ValueError('Runtime sequence or process incarnation changed')
-            observed = previous[1] if previous and previous[0] == sequence else monotonic() - max(0, time()-heartbeat)
-            self.heartbeats = {identifier: (sequence, observed, (pid, report['process_created']))}
-        summary = {key: report[key] for key in ('runtime_state', 'execution_mode', 'initialization', 'market',
-                                                'decision', 'trade_channel', 'trade_channel_reason',
-                                                'last_market_at', 'last_decision_at',
-                                                'heartbeat_at', 'sequence') if key in report}
+            observed = previous[1] if previous and previous[0] == sequence else monotonic() - max(0, time() - heartbeat)
+            self.heartbeats[identifier] = (sequence, observed, (pid, report['process_created']))
+            if len(self.heartbeats) > 64:
+                oldest = next(iter(self.heartbeats))
+                if oldest != identifier:
+                    self.heartbeats.pop(oldest, None)
+        summary = {
+            key: report[key]
+            for key in (
+                'runtime_state',
+                'execution_mode',
+                'initialization',
+                'market',
+                'decision',
+                'trade_channel',
+                'trade_channel_reason',
+                'last_market_at',
+                'last_decision_at',
+                'heartbeat_at',
+                'sequence',
+                'launch_source',
+                'error_code',
+                'message',
+            )
+            if key in report
+        }
         return summary, matches, monotonic() - observed < 15
 
+    def discover_all_live_cli_runs(self) -> list[dict]:
+        """不依赖 WatchDog 在线状态，全量扫描 <state_root>/strategy-runtime 下所有存活的 CLI 直跑进程。"""
+        if self.runs_root is None:
+            return []
+        rt_root = self.runs_root.parent / 'strategy-runtime'
+        if not rt_root.is_dir():
+            return []
+
+        candidates: list[Path] = []
+        candidates.extend(sorted(rt_root.glob('*/current-run.json')))
+        grp_root = rt_root / 'groups'
+        if grp_root.is_dir():
+            candidates.extend(sorted(grp_root.glob('*/*/current-run.json')))
+
+        seen_runs: set[str] = set()
+        live_runs: list[dict] = []
+        for ptr_path in candidates:
+            try:
+                if ptr_path.resolve() != ptr_path:
+                    continue
+                ptr = read(ptr_path)
+                if not isinstance(ptr, dict):
+                    continue
+                run_id = _run_identifier(ptr.get('run_id'))
+                if not run_id or run_id in seen_runs:
+                    continue
+                report, alive, fresh = self._runtime(run_id, {'running': False})
+            except (OSError, ValueError, KeyError, TypeError, TargetConflict):
+                continue
+            if not alive:
+                continue
+            seen_runs.add(run_id)
+            rt_state = (report or {}).get('runtime_state')
+            state = (
+                'starting'
+                if (fresh and rt_state == 'starting')
+                else (
+                    'running'
+                    if (fresh and rt_state != 'failed')
+                    else ('awaiting_report' if report is None else 'unknown')
+                )
+            )
+            live_runs.append(
+                dict(
+                    group_id=ptr.get('group_id'),
+                    run_id=run_id,
+                    state=state,
+                    observed_at=now(),
+                    launch_source=ptr.get('launch_source', 'cli'),
+                    strategy_id=ptr.get('strategy_id'),
+                    strategy_version=ptr.get('strategy_version'),
+                    execution_mode=ptr.get('execution_mode') or (report or {}).get('execution_mode'),
+                    settings=ptr.get('settings'),
+                    report=report,
+                    started_at=str(ptr.get('started_at') or ''),
+                )
+            )
+        return live_runs
+
+    def _discover_cli_run(self, group_id: str | None) -> dict | None:
+        """扫描 <state_root>/strategy-runtime 下属于当前策略组（或主组顶层单策略）的 CLI 直跑进程。"""
+        if self.runs_root is None:
+            return None
+        rt_root = self.runs_root.parent / 'strategy-runtime'
+        if not rt_root.is_dir():
+            return None
+
+        candidates: list[Path] = []
+        saved_row = self.groups.rows().get(group_id) if (self.groups and group_id) else None
+        if saved_row and isinstance(saved_row.get('uid'), str):
+            grp_dir = rt_root / 'groups' / saved_row['uid']
+            if grp_dir.is_dir():
+                candidates.extend(sorted(grp_dir.glob('*/current-run.json')))
+        is_primary = self.groups is None or not group_id or group_id == self.groups.primary()
+        if is_primary:
+            candidates.extend(sorted(rt_root.glob('*/current-run.json')))
+
+        best_live = None
+        best_stopped = None
+        for ptr_path in candidates:
+            try:
+                if ptr_path.resolve() != ptr_path:
+                    continue
+                ptr = read(ptr_path)
+                if not isinstance(ptr, dict):
+                    continue
+                ptr_group = ptr.get('group_id')
+                if ptr_group is not None and group_id is not None and ptr_group != group_id:
+                    continue
+                if ptr_group is None and not is_primary:
+                    continue
+                run_id = _run_identifier(ptr.get('run_id'))
+                if not run_id:
+                    continue
+                report, alive, fresh = self._runtime(run_id, {'running': False})
+            except (OSError, ValueError, KeyError, TypeError, TargetConflict):
+                continue
+
+            started_at = str(ptr.get('started_at') or '')
+            rt_state = (report or {}).get('runtime_state')
+            entry_info = dict(
+                run_id=run_id,
+                launch_source=ptr.get('launch_source', 'cli'),
+                strategy_id=ptr.get('strategy_id'),
+                strategy_version=ptr.get('strategy_version'),
+                execution_mode=ptr.get('execution_mode') or (report or {}).get('execution_mode'),
+                settings=ptr.get('settings'),
+                started_at=started_at,
+                report=report,
+            )
+            if alive:
+                entry_info['state'] = (
+                    'starting'
+                    if (fresh and rt_state == 'starting')
+                    else (
+                        'running'
+                        if (fresh and rt_state != 'failed')
+                        else ('awaiting_report' if report is None else 'unknown')
+                    )
+                )
+                if best_live is None or started_at >= best_live['started_at']:
+                    best_live = entry_info
+            elif ptr.get('launch_source') == 'cli' and (ptr_group == group_id or (ptr_group is None and is_primary)):
+                entry_info['state'] = 'stopped'
+                try:
+                    st_p = self.runs_root / run_id / 'status.json'
+                    entry_info['mtime'] = st_p.stat().st_mtime if st_p.is_file() else ptr_path.stat().st_mtime
+                except OSError:
+                    entry_info['mtime'] = 0.0
+                if report and report.get('runtime_state') == 'failed' and report.get('message'):
+                    entry_info['last_error'] = report['message']
+                if best_stopped is None or (entry_info['mtime'], started_at) >= (best_stopped['mtime'], best_stopped['started_at']):
+                    best_stopped = entry_info
+
+        return best_live or best_stopped
+
     def current_run(self, deadline, *, reconcile=True):
-        current = dict(group_id=self.monitor.bound_group() if self.monitor else None, run_id=None,
-                       state='unknown', observed_at=None, strategy_id=None, strategy_version=None)
+        current = dict(
+            group_id=self.monitor.bound_group() if self.monitor else None,
+            run_id=None,
+            state='unknown',
+            observed_at=None,
+            strategy_id=None,
+            strategy_version=None,
+        )
         try:
             registration = self._registration(deadline)
             current['group_id'] = registration['group_id']
@@ -259,44 +643,120 @@ class StrategyControl:
             elif snapshot is not None:
                 settings = snapshot['settings']
                 identifier = _run_identifier(snapshot.get('run_id'))
-                current.update(run_id=identifier, strategy_id=settings.get('strategy'),
-                               strategy_version=snapshot.get('strategy_version'), settings=settings)
+                current.update(
+                    run_id=identifier,
+                    strategy_id=settings.get('strategy'),
+                    strategy_version=snapshot.get('strategy_version'),
+                    settings=settings,
+                )
                 if identifier is not None:
                     try:
                         if 'digest' in snapshot:
-                            recorded = [row for row in self.records() if row and row['action'] == 'start'
-                                        and row['group_id'] == current['group_id'] and row['run_id'] == identifier]
+                            recorded = [
+                                row
+                                for row in self.records()
+                                if row
+                                and row['action'] == 'start'
+                                and row['group_id'] == current['group_id']
+                                and row['run_id'] == identifier
+                            ]
                             if len(recorded) != 1 or recorded[0].get('registration_digest') != snapshot['digest']:
                                 raise TargetConflict('WatchDog registration differs from the accepted run')
                         report, alive, fresh = self._runtime(identifier, registration)
                     except TargetConflict:
                         current['target_conflict'] = True
                         raise
-                    if running is False and alive is False:
+                    if report is not None and report.get('runtime_state') == 'failed':
+                        current['report'] = report
+                        if report.get('message'):
+                            current['last_error'] = report['message']
+                        if not alive:
+                            current['state'] = 'stopped'
+                    elif running is False and alive is False:
                         current['state'] = 'stopped'
                     elif running is True and report is None:
                         current['state'] = 'awaiting_report'
                     elif running is True and alive and fresh:
-                        current.update(state='running', report=report)
+                        current.update(
+                            state='starting' if report.get('runtime_state') == 'starting' else 'running',
+                            report=report,
+                            execution_mode=report.get('execution_mode'),
+                            launch_source=report.get('launch_source', 'watchdog'),
+                        )
                     elif report is not None:
                         current['last_report_at'] = report.get('heartbeat_at')
                 elif running is False:
-                    # Legacy owned registration can supply parameters for a new, uniquely named run.
                     current['state'] = 'stopped'
             elif running is True:
                 current['state'] = 'awaiting_report'
+
+            # 当 WatchDog 无活动运行进程时，合并检查 <state_root>/strategy-runtime 下的 CLI 直跑进程
+            if current['state'] in ('unregistered', 'stopped'):
+                cli_run = self._discover_cli_run(current['group_id'])
+                use_cli = False
+                if cli_run is not None:
+                    if cli_run['state'] != 'stopped' or current['state'] == 'unregistered' or not current.get('run_id'):
+                        use_cli = True
+                    else:
+                        try:
+                            wd_dir = self.runs_root / current['run_id']
+                            wd_st = wd_dir / 'status.json'
+                            wd_mtime = wd_st.stat().st_mtime if wd_st.is_file() else (wd_dir.stat().st_mtime if wd_dir.exists() else 0.0)
+                            use_cli = cli_run.get('mtime', 0.0) >= wd_mtime
+                        except OSError:
+                            use_cli = False
+                if use_cli:
+                    current.update(
+                        run_id=cli_run['run_id'],
+                        state=cli_run['state'],
+                        launch_source=cli_run['launch_source'],
+                        strategy_id=cli_run['strategy_id'],
+                        strategy_version=cli_run['strategy_version'],
+                        execution_mode=cli_run['execution_mode'],
+                        settings=cli_run['settings'],
+                    )
+                    if cli_run.get('report'):
+                        current['report'] = cli_run['report']
+                    if cli_run.get('last_error'):
+                        current['last_error'] = cli_run['last_error']
+
             with self.memory_lock:
                 self.last_current = dict(current)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, AttributeError):
-            with self.memory_lock:
-                if self.last_current and current['observed_at'] is None:
-                    current.update(self.last_current, observed_at=None)
-            current['state'] = 'unknown'
+            cli_fallback = None if current.get('target_conflict') else self._discover_cli_run(current['group_id'])
+            # WtMonSvr 失联时绝不用已退出的旧 CLI stopped 记录伪装为 stopped，仅在 CLI 进程仍活跃时采纳回退
+            if cli_fallback is not None and cli_fallback.get('state') != 'stopped':
+                current.update(
+                    run_id=cli_fallback['run_id'],
+                    state=cli_fallback['state'],
+                    observed_at=now(),
+                    launch_source=cli_fallback['launch_source'],
+                    strategy_id=cli_fallback['strategy_id'],
+                    strategy_version=cli_fallback['strategy_version'],
+                    execution_mode=cli_fallback['execution_mode'],
+                    settings=cli_fallback['settings'],
+                )
+                if cli_fallback.get('report'):
+                    current['report'] = cli_fallback['report']
+                if cli_fallback.get('last_error'):
+                    current['last_error'] = cli_fallback['last_error']
+            else:
+                with self.memory_lock:
+                    if self.last_current and current['observed_at'] is None:
+                        current.update(self.last_current, observed_at=None)
+                current['state'] = 'unknown'
         if reconcile:
             with self.admission.lock:
                 operations = self._reconcile_operations(current)
-            active = next((row for row in operations if row['group_id'] == current['group_id'] and row['state'] in ('accepted', 'running')), None)
-            if active and current['state'] in ('unregistered', 'stopped', 'awaiting_report', 'running'):
+            active = next(
+                (
+                    row
+                    for row in operations
+                    if row['group_id'] == current['group_id'] and row['state'] in ('accepted', 'running')
+                ),
+                None,
+            )
+            if active and current['state'] in ('unregistered', 'stopped', 'starting', 'awaiting_report', 'running'):
                 current['state'] = 'starting' if active['action'] == 'start' else 'stopping'
                 current['run_id'] = active['run_id']
         return current
@@ -304,22 +764,52 @@ class StrategyControl:
     def _reconcile_operations(self, current):
         pending = []
         records = self.records()
-        stops = {(r['group_id'], r['run_id']) for r in records if r and r['action'] == 'stop'
-                 and r['state'] != 'failed' and r.get('submitted')}
+        stops = {
+            (r['group_id'], r['run_id'])
+            for r in records
+            if r and r['action'] == 'stop' and r['state'] != 'failed' and r.get('submitted')
+        }
         for operation in records:
             if operation is None or operation['state'] in TERMINAL:
                 continue
             if operation['group_id'] == current['group_id']:
                 exact = current['run_id'] == operation['run_id']
                 target = current['state']
-                if exact and ((operation.get('submitted') and operation['action'] == 'start' and target in (
-                        'running', 'awaiting_report')) or (operation['action'] == 'stop' and target == 'stopped')):
+                report_failed = (current.get('report') or {}).get('runtime_state') == 'failed'
+                if exact and operation['action'] == 'start' and (report_failed or (current.get('last_error') and target == 'stopped')):
+                    self._record(operation, state='failed', message=current.get('last_error') or '策略启动失败，请核对运行日志')
+                    continue
+                if exact and (
+                    (
+                        operation.get('submitted')
+                        and operation['action'] == 'start'
+                        and target in ('running', 'awaiting_report')
+                        and not current.get('last_error')
+                        and not report_failed
+                    )
+                    or (operation['action'] == 'stop' and target == 'stopped')
+                ):
                     self._record(operation, state='succeeded', message=None)
                     continue
+                if exact and operation.get('submitted') and operation['action'] == 'start' and target == 'starting':
+                    pending.append(operation)
+                    continue
                 if operation['operation_id'] not in self.dispatching:
-                    if (exact and target == 'stopped' and operation['action'] == 'start'
-                            and (operation.get('acknowledged') or (operation['group_id'], operation['run_id']) in stops)):
-                        self._record(operation, state='failed', message='未确认启动成功，策略进程已退出')
+                    if (
+                        exact
+                        and target == 'stopped'
+                        and operation['action'] == 'start'
+                        and (
+                            operation.get('acknowledged')
+                            or current.get('last_error')
+                            or (operation['group_id'], operation['run_id']) in stops
+                        )
+                    ):
+                        self._record(
+                            operation,
+                            state='failed',
+                            message=current.get('last_error') or '未确认启动成功，策略进程已退出',
+                        )
                         continue
                     if operation['action'] == 'stop' and target != 'unknown' and not exact:
                         self._record(operation, state='failed', message='目标运行已切换，旧操作不再作用于当前进程')
@@ -336,7 +826,7 @@ class StrategyControl:
         return [self.public(row) for row in self.records() if row is not None and row['state'] not in TERMINAL]
 
     def _resolve(self, body, registration):
-        available = registration.get('settings', {})
+        available = registration.get('settings') or {}
         selected = body.strategy or available.get('strategy')
         if selected not in discover(self.strategy_root):
             raise problem(409, 'strategy_required', '请选择已登记的可执行策略')
@@ -348,11 +838,18 @@ class StrategyControl:
         requested_version = body.version or (registration.get('strategy_version') if body.strategy is None else None)
         if requested_version is not None and requested_version != version:
             raise problem(409, 'strategy_version_unavailable', '请求的策略版本当前不可执行', field='version')
-        overrides = body
         if body.strategy is None:
-            overrides = RunOptions(instruments=available.get('instruments') if body.instruments is None else body.instruments,
-                                   benchmarks=available.get('benchmarks') if body.benchmarks is None else body.benchmarks,
-                                   parameters=dict(available.get('parameters', {}), **body.parameters))
+            overrides = RunOptions(
+                instruments=available.get('instruments') if body.instruments is None else body.instruments,
+                benchmarks=available.get('benchmarks') if body.benchmarks is None else body.benchmarks,
+                parameters=dict(available.get('parameters', {}), **body.parameters),
+            )
+        else:
+            overrides = RunOptions(
+                instruments=body.instruments,
+                benchmarks=body.benchmarks,
+                parameters=body.parameters,
+            )
         try:
             values = manifest.settings(overrides)
         except ValueError as error:
@@ -367,109 +864,85 @@ class StrategyControl:
             raise ValueError('在线策略解释器无效，请检查 online_python')
         return python
 
-    def preview(self, body, session):
-        if not self.authorized(body.group_id):
-            raise problem(403, 'strategy_control_denied', '此实例未授权该组合启停')
-        with self.admission.lock:
-            self.admission.require_open()
-        current = self.current_run(monotonic() + 3)
-        manifest, version, values = self._resolve(body, current)
-        claim = dict(group_id=body.group_id, strategy_id=manifest.data['id'], strategy_version=version,
-                     config_version=self.version(), parameters_digest=digest(values))
-        if values["strategy"] == "dual_thrust_etf":
-            rows = [values, *values.get("members", [])]
-            if any(row["parameters"].get("initial_cash") for row in rows):
-                if any(not row["parameters"].get("initial_cash") for row in rows):
-                    raise problem(422, "missing_amount", "启用分账时每位成员都须填写初始资金")
-                if len({(tuple(r["instruments"]), r["parameters"]["period"]) for r in rows}) != 1:
-                    raise problem(422, "invalid_batch", "本地仿真分账示例要求成员使用相同标的与周期")
-                scope = values.get("portfolio_uid", body.group_id)
-                claim["allocation"] = [[scope + "/" + row.get("instance_name", values["strategy"]),
-                                        str(row["parameters"]["initial_cash"])] for row in rows]
-        if values["strategy"] == "resonance_v1" and values["parameters"].get("use_allocation"):
-            scope = values.get("portfolio_uid", body.group_id)
-            claim["allocation"] = [[scope + "/resonance_v1", str(values["parameters"]["capital"])]]
-        if "allocation" in claim:
-            claim["inventory"] = dict(instruments=values["instruments"], baseline=body.inventory_baseline,
-                                      quantities=body.inventory_quantities)
-        elif body.inventory_quantities or body.inventory_baseline:
-            raise problem(422, "invalid_inventory", "接管持仓需要启用分账")
-        blockers = []
-        if current['state'] not in ('unregistered', 'stopped'):
-            blockers.append('当前策略组状态须确认为未登记或已停止')
-        if not (manifest.folder/'online.local.json').is_file():
-            blockers.append('请先配置本机 online.local.json')
-        try:
-            self._python()
-        except ValueError as error:
-            blockers.append(str(error))
-        manager = {}
-        if self.restart_required(claim['config_version']):
-            blockers.append(WEB_RESTART_REQUIRED)
-        elif self.preflight is None or self.runs_root is None or claim['config_version'] is None:
-            blockers.append('管理器受管预检尚未配置')
-        else:
-            try:
-                manager = self.preflight(claim, monotonic() + 4)
-                expires = float(manager['expires_at'])
-                if not isinstance(manager['preflight_id'], str) or not (time() - 1 < expires < time() + 300):
-                    raise ValueError('Invalid manager preflight evidence')
-                reasons = manager.get('blocking_reasons', [])
-                if not isinstance(reasons, list) or not all(isinstance(item, str) for item in reasons):
-                    raise ValueError('Invalid manager preflight blockers')
-                blockers.extend(reasons)
-            except (OSError, ValueError, KeyError, TypeError, RuntimeError, HTTPException) as error:
-                manager = {}
-                blockers.append(self._preflight_error(error))
-        identifier = uuid4().hex
-        lifetime = min(60, max(0, float(manager['expires_at'])-time())) if manager else 60
-        previous = current.get('settings', {}).get('parameters', {}) if current.get('strategy_id') == manifest.data['id'] else {}
-        if not previous:
-            previous = manifest.settings(RunOptions())['parameters']
-        differences = {key: dict(previous=previous.get(key), value=value) for key, value in values['parameters'].items()
-                       if previous.get(key) != value}
-        target = manager.get('target') or {}
-        if not isinstance(target, dict):
-            target = {}
-        target = {key: target[key] for key in ('role', 'source_id', 'binding_id', 'active_trade_route', 'account_environment', 'view_relation')
-                  if isinstance(target.get(key), str)}
-        summary = dict(preview_id=identifier, group_id=body.group_id, version=version,
-                       configuration_version=claim['config_version'], parameters_digest=claim['parameters_digest'],
-                       expires_at=datetime.fromtimestamp(time()+lifetime, timezone.utc).isoformat(), blockers=blockers,
-                       parameter_differences=differences,
-                       preflight=dict(target=target, execution_mode=manager.get('execution_mode')), **values)
-        if "allocation" in claim:
-            summary["allocation"] = manager.get("allocation")
-            if session == "scheduler" and (summary["allocation"] or {}).get("baseline"):
-                blockers.append("请手动确认首次分账")
-            if not summary["allocation"] or manager.get("execution_mode") != "local_paper":
-                blockers.append("分账仅支持已核实资金的本地仿真执行")
-        with self.memory_lock:
-            while self.previews and next(iter(self.previews.values()))['expires'] < monotonic():
-                self.previews.popitem(last=False)
-            if len(self.previews) >= 256:
-                self.previews.popitem(last=False)
-            self.previews[identifier] = dict(session=session, tab_id=body.tab_id, body=body, claim=claim,
-                                             summary=summary, expires=monotonic() + lifetime,
-                                             pin=manager.get('automation_pin'), manager_id=manager.get('preflight_id'))
-        return summary
-
-    @staticmethod
-    def _preflight_error(error):
-        if isinstance(error, HTTPException):
-            detail = error.detail
-            if isinstance(detail, dict):
-                detail = detail.get('message')
-            if isinstance(detail, str) and detail:
-                return detail
-        return '管理器预检暂不可用，请重新预览'
-
-    def submit(self, body, session, *, automatic=False):
+    def submit(self, body, session=None, *, automatic=False, expected_automation_pin=None):
         key = body.operation_id.hex
         path = self._operation_path(key)
         request_data = body.model_dump(mode='json')
         if not self.authorized(body.group_id):
             raise problem(403, 'strategy_control_denied', '此实例未授权该组合启停')
+
+        with self.admission.lock:
+            previous = read(path)
+            if previous:
+                if request_data != previous['request']:
+                    raise problem(409, 'operation_key_conflict', '操作编号已用于其他请求')
+                return self.public(previous)
+
+        launch_plan = None
+        if body.action == 'start':
+            current = self.current_run(monotonic() + 3)
+            manifest, version, values = self._resolve(body, current)
+            if current['state'] not in ('unregistered', 'stopped'):
+                raise problem(409, 'group_running', '当前策略组状态须确认为未登记或已停止')
+            try:
+                python = self._python()
+            except ValueError as exc:
+                raise problem(409, 'python_unavailable', str(exc)) from exc
+            scope_prefix = values.get('portfolio_uid') or body.group_id
+            try:
+                allocation_seeds = extract_allocation_seeds(manifest, values, scope_prefix)
+            except ValueError as exc:
+                raise problem(422, 'invalid_allocation', str(exc), field='parameters') from exc
+            if allocation_seeds:
+                if body.inventory_quantities or body.inventory_baseline:
+                    values['inventory'] = dict(
+                        instruments=values['instruments'],
+                        baseline=body.inventory_baseline,
+                        quantities=body.inventory_quantities,
+                    )
+            elif body.inventory_quantities or body.inventory_baseline:
+                raise problem(422, 'invalid_inventory', '接管持仓需要启用分账')
+
+            target_info = self.probe_deployment_target(manifest, values, allocation_seeds, strict=True)
+            if (
+                body.expected_execution_mode is not None
+                and target_info['execution_mode'] != body.expected_execution_mode
+            ):
+                raise problem(
+                    409,
+                    'execution_target_changed',
+                    f"实际部署执行方式已变为 {target_info['execution_mode']}，与页面确认的 {body.expected_execution_mode} 不符，请刷新重新确认",
+                )
+            if (
+                body.expected_deployment_digest is not None
+                and target_info.get('deployment_digest') != body.expected_deployment_digest
+            ):
+                raise problem(
+                    409,
+                    'execution_target_changed',
+                    '本机部署配置 online.local.json 已在确认后发生变化，请刷新重新确认后再启动',
+                )
+            if (
+                expected_automation_pin is not None
+                and target_info.get('automation_pin') != expected_automation_pin
+            ):
+                raise problem(
+                    409,
+                    'automation_pin_changed',
+                    '账户或部署目标在定时启动前已变化，已阻断自动拉起',
+                )
+            if allocation_seeds and target_info['execution_mode'] in ('read_only', 'qmt_counter'):
+                raise problem(409, 'allocation_route_mismatch', '分账仅支持已开启交易执行的本地仿真路由')
+            launch_plan = dict(
+                manifest=manifest,
+                version=version,
+                values=values,
+                python=python,
+                target_info=target_info,
+                config_version=self.version(),
+                automatic=automatic,
+            )
+
         with self.admission.lock:
             previous = read(path)
             if previous:
@@ -479,45 +952,67 @@ class StrategyControl:
             existing = [row for row in self.pending() if row['group_id'] == body.group_id]
             if body.action == 'start':
                 self.admission.require_open()
-                version = self.version()
-                if self.restart_required(version):
+                version_num = self.version()
+                if self.restart_required(version_num):
                     raise problem(409, 'web_restart_required', WEB_RESTART_REQUIRED)
+                if self.runs_root is None:
+                    raise problem(503, 'runs_unconfigured', '未配置策略运行目录 runs_root')
                 if existing:
                     raise problem(409, 'operation_pending', '策略组仍有未决操作')
-                with self.memory_lock:
-                    preview = self.previews.get(body.preview_id.hex)
-                    if (preview is None or preview['expires'] <= monotonic() or preview['session'] != session
-                            or preview['tab_id'] != body.tab_id or preview['claim']['group_id'] != body.group_id
-                            or preview['claim']['config_version'] != version or preview['summary']['blockers']):
-                        raise problem(409, 'preview_invalid', '预览已过期、被使用或无法确认，请重新预览')
-                    self.previews.pop(body.preview_id.hex)
                 run = uuid4().hex
+                launch_plan['config_version'] = version_num
             else:
                 if any(row['action'] == 'stop' and row['state'] in ('accepted', 'running') for row in existing):
                     raise problem(409, 'operation_pending', '同组停止操作仍待核实')
-                preview, run = None, body.run_id.hex
+                run = body.run_id.hex
                 if body.force_after and not any(
-                        row['operation_id'] == body.force_after.hex and row['action'] == 'stop'
-                        and row['run_id'] == run and row.get('stop_timeout') for row in existing):
+                    row['operation_id'] == body.force_after.hex
+                    and row['action'] == 'stop'
+                    and row['run_id'] == run
+                    and row.get('stop_timeout')
+                    for row in existing
+                ):
                     raise problem(409, 'stop_not_timed_out', '本次运行没有对应的超时停止请求')
+                if body.force_after:
+                    accepted_start = any(
+                        r and r['action'] == 'start' and r['run_id'] == run and r['group_id'] == body.group_id
+                        for r in self.records()
+                    )
+                    if not accepted_start:
+                        cur_probe = self.current_run(monotonic() + 2, reconcile=False)
+                        if cur_probe.get('launch_source') == 'cli':
+                            raise problem(
+                                409,
+                                'cli_force_stop_unsupported',
+                                'CLI 直跑进程不支持远程强制结束，请在终端核实进程与在挂委托后手工处理',
+                            )
             if self.groups:
-                self.groups.submitted(body, preview, run, automatic)
-            item = self._record(dict(operation_id=key, group_id=body.group_id, action=body.action, run_id=run,
-                                     state='accepted', request=request_data, accepted_at=now(), submitted=False,
-                                     execution_mode=preview['summary']['preflight']['execution_mode'] if preview else None))
+                self.groups.submitted(body, launch_plan, run, automatic)
+            item = self._record(
+                dict(
+                    operation_id=key,
+                    group_id=body.group_id,
+                    action=body.action,
+                    run_id=run,
+                    state='accepted',
+                    request=request_data,
+                    accepted_at=now(),
+                    submitted=False,
+                    execution_mode=launch_plan['target_info']['execution_mode'] if launch_plan else None,
+                )
+            )
             self.dispatching.add(key)
-        # Graceful Server shutdown must allow an accepted WatchDog request to finish recording its outcome.
-        Thread(target=self._execute, args=(item, preview), daemon=False).start()
+        Thread(target=self._execute, args=(item, launch_plan), daemon=False).start()
         return self.public(item)
 
-    def _execute(self, item, preview):
+    def _execute(self, item, launch_plan):
         try:
             with self.group_lock:
                 with self.admission.lock:
                     item = self._record(item, state='running')
                 deadline = monotonic() + 10
                 if item['action'] == 'start':
-                    self._start(item, preview, deadline)
+                    self._start(item, launch_plan, deadline)
                 else:
                     self._stop(item, deadline)
                 current = self.current_run(deadline, reconcile=False)
@@ -529,8 +1024,12 @@ class StrategyControl:
                 item = read(self._operation_path(item['operation_id'])) or item
                 if item['state'] not in TERMINAL:
                     sent = bool(item.get('submitted')) and not isinstance(error, StartNotSent)
-                    self._record(item, state='unknown' if sent else 'failed', submitted=sent,
-                                 message=self._operation_error(error, sent))
+                    self._record(
+                        item,
+                        state='unknown' if sent else 'failed',
+                        submitted=sent,
+                        message=self._operation_error(error, sent),
+                    )
         finally:
             with self.admission.lock:
                 self.dispatching.discard(item['operation_id'])
@@ -538,50 +1037,75 @@ class StrategyControl:
     @staticmethod
     def _operation_error(error, submitted):
         if isinstance(error, HTTPException):
-            return StrategyControl._preflight_error(error)
+            detail = error.detail
+            if isinstance(detail, dict):
+                detail = detail.get('message')
+            if isinstance(detail, str) and detail:
+                return detail
         if submitted:
             return 'WatchDog 执行结果待核实，请按操作编号查询'
         if isinstance(error, StartNotSent):
             return str(error)
         if isinstance(error, LookupError) and str(error):
             return str(error)
-        return '未能核实策略状态或受管预检，请重新核对'
+        return '未能核实策略状态或启动条件，请重新核对'
 
-    def _start(self, item, preview, deadline):
+    def _start(self, item, launch_plan, deadline):
         current = self.current_run(deadline, reconcile=False)
         if current['state'] not in ('unregistered', 'stopped'):
             raise LookupError('策略组当前状态尚未核实为已停止')
-        if preview['expires'] <= monotonic():
-            raise LookupError('预览已过期，请重新预览')
-        manifest, version, values = self._resolve(preview['body'], current)
-        claim = preview['claim']
-        if claim['config_version'] != self.version() or version != claim['strategy_version'] or digest(values) != claim['parameters_digest']:
-            raise LookupError('策略配置或参数已变化，请重新预览')
-        python = self._python()
-        response = self.preflight(dict(claim, preflight_id=preview['manager_id'], operation_id=item['operation_id'],
-                                       run_id=item['run_id']), deadline)
-        if (response['run_id'] != item['run_id'] or response['descriptor_ref'] != f"{item['run_id']}/expected.json"
-                or not re.fullmatch(r'[a-f0-9]{64}', response['descriptor_digest'])):
-            raise LookupError('管理器的本次运行描述未核实')
-        recovery = response.get('recovery_id')
-        if not isinstance(recovery, str) or not re.fullmatch('[0-9a-f]{64}', recovery):
-            raise LookupError('本次运行的恢复标识未核实')
-        runtime = self.runs_root.parent / 'strategy-runtime'
-        if values.get('portfolio_id'):
-            runtime = runtime / 'groups' / values['portfolio_uid']
-        runtime = runtime / values['strategy'] / recovery
+        if launch_plan['config_version'] != self.version():
+            raise LookupError('策略配置已变化，请重新提交启动')
+
+        manifest = launch_plan['manifest']
+        version = launch_plan['version']
+        python = launch_plan['python']
+        target_info = launch_plan['target_info']
+        runtime = target_info['runtime_dir']
         if runtime.resolve() != runtime:
             raise LookupError('本次运行的恢复目录发生变化')
-        values = dict(values, runtime_dir=str(runtime), run_id=item['run_id'], strategy_version=version, config_version=claim['config_version'],
-                      parameters_digest=claim['parameters_digest'], descriptor_ref=response['descriptor_ref'],
-                      descriptor_digest=response['descriptor_digest'], runs_root=str(self.runs_root))
+
+        base_values = launch_plan['values']
+        params_digest = digest(base_values)
+        launch_target = dict(
+            deployment_digest=target_info['deployment_digest'],
+            execution_mode=target_info['execution_mode'],
+            recovery_id=target_info['recovery_id'],
+            automation_only=bool(launch_plan.get('automatic')),
+            **(
+                {'expected': target_info['expected_identity']}
+                if target_info.get('expected_identity')
+                else {}
+            ),
+        )
+        values = dict(
+            base_values,
+            **({'group_id': item['group_id']} if 'portfolio_id' not in base_values else {}),
+            **(
+                {'strategy_root': str(self.strategy_root.resolve())}
+                if getattr(manifest, 'uses_host_module', False)
+                else {}
+            ),
+            runtime_dir=str(runtime),
+            run_id=item['run_id'],
+            strategy_version=version,
+            config_version=launch_plan['config_version'],
+            parameters_digest=params_digest,
+            runs_root=str(self.runs_root),
+            launch_source='scheduler' if launch_plan.get('automatic') else 'watchdog',
+            launch_target=launch_target,
+        )
         _, registration_digest = registration_snapshot(item['group_id'], values)
+        (self.runs_root / item['run_id']).mkdir(parents=True, exist_ok=True)
         with self.admission.lock:
-            if claim['config_version'] != self.version():
-                raise LookupError('策略配置已变化，请重新预览')
-            self._record(item, submitted=True, descriptor_ref=values['descriptor_ref'],
-                         registration_digest=registration_digest,
-                         descriptor_digest=values['descriptor_digest'], parameters_digest=values['parameters_digest'])
+            if launch_plan['config_version'] != self.version():
+                raise LookupError('策略配置已变化，请重新提交启动')
+            self._record(
+                item,
+                submitted=True,
+                registration_digest=registration_digest,
+                parameters_digest=params_digest,
+            )
         self.monitor.start_selected(deadline, item['group_id'], manifest, values, python)
         with self.admission.lock:
             saved = read(self._operation_path(item['operation_id']))
@@ -593,8 +1117,6 @@ class StrategyControl:
         run = item['run_id']
         if current['run_id'] != run or current['group_id'] != item['group_id'] or current.get('target_conflict'):
             raise LookupError('目标运行无法核实或已切换，未发出停止请求，请刷新后重试')
-        # A lost WatchDog connection must not turn cached registration into kill authority.
-        # A run-scoped stop file is safe even for an orphan after a monitor restart.
         folder = self.runs_root / run if self.runs_root else None
         if folder and folder.resolve() != folder:
             raise LookupError('运行目录已变化，请核实目标')
@@ -602,11 +1124,11 @@ class StrategyControl:
             raise LookupError('无法核实本次运行目录，未发出停止请求')
         forced = (item.get('request') or {}).get('force_after')
         if forced:
-            request = read(folder/'stop-request.json')
+            request = read(folder / 'stop-request.json')
             if request != dict(run_id=run, operation_id=UUID(forced).hex):
                 raise LookupError('超时停止请求已变更，请重新核实')
         elif current['state'] != 'stopped':
-            atomic(folder/'stop-request.json', dict(run_id=run, operation_id=item['operation_id']))
+            atomic(folder / 'stop-request.json', dict(run_id=run, operation_id=item['operation_id']))
         with self.admission.lock:
             self._record(item, submitted=True)
         if current['state'] == 'stopped':
@@ -615,38 +1137,89 @@ class StrategyControl:
             until = min(deadline - 2, monotonic() + 3)
             while monotonic() < until:
                 try:
-                    report = read(folder/'status.json') or {}
-                    if (report.get('run_id') == run and report.get('stop_ready') is True
-                            and report.get('stop_operation_id') == item['operation_id']):
+                    report = read(folder / 'status.json') or {}
+                    if (
+                        report.get('run_id') == run
+                        and report.get('stop_ready') is True
+                        and report.get('stop_operation_id') == item['operation_id']
+                    ):
                         break
                 except (OSError, ValueError):
                     pass
-                sleep(.05)
+                sleep(0.05)
             else:
                 with self.admission.lock:
-                    self._record(item, submitted=True, state='unknown', stop_timeout=True,
-                                 message='停止超时，等待策略清理。未强制结束，请核实进程及在挂委托。')
+                    self._record(
+                        item,
+                        submitted=True,
+                        state='unknown',
+                        stop_timeout=True,
+                        message='停止超时，等待策略清理。未强制结束，请核实进程及在挂委托。',
+                    )
                 return
         verified = self.current_run(deadline, reconcile=False)
-        if (verified.get('observed_at') is None or verified.get('target_conflict')
-                or verified['run_id'] != run or verified['group_id'] != item['group_id']):
+        if (
+            verified.get('observed_at') is None
+            or verified.get('target_conflict')
+            or verified['run_id'] != run
+            or verified['group_id'] != item['group_id']
+        ):
             raise LookupError('无法复核正在停止的运行')
         if verified['state'] == 'stopped':
             return
-        witness = read(folder/'process.json') or read(folder/'status.json') or {}
+        witness = read(folder / 'process.json') or read(folder / 'status.json') or {}
         pid = witness.get('pid')
-        if (witness.get('run_id') != run or type(pid) is not int or pid <= 0
-                or not witness.get('process_created')
-                or identity(pid, expected_created=witness['process_created']) is None):
+        if (
+            witness.get('run_id') != run
+            or type(pid) is not int
+            or pid <= 0
+            or not witness.get('process_created')
+        ):
             raise LookupError('策略进程身份未通过复核')
-        accepted = next((r for r in self.records() if r and r['action'] == 'start'
-                         and r['run_id'] == run and r['group_id'] == item['group_id']), None)
-        self.monitor.control(deadline, item['group_id'], 'stop', expected_run=run,
-                             expected_digest=accepted.get('registration_digest') if accepted else None)
+        try:
+            still_alive = identity(pid, expected_created=witness['process_created'], raise_on_mismatch=True) is not None
+        except ProcessIdentityChanged as exc:
+            raise LookupError('策略进程身份已变化，拒绝向新进程发出停止信号') from exc
+        if not still_alive:
+            return
+
+        accepted = next(
+            (
+                r
+                for r in self.records()
+                if r and r['action'] == 'start' and r['run_id'] == run and r['group_id'] == item['group_id']
+            ),
+            None,
+        )
+        if verified.get('launch_source') == 'cli' and accepted is None:
+            # CLI 直跑进程在写出 stop_ready 后自行退出；绝不对 CLI 进程执行远程强杀，也不向未托管该运行的 WatchDog 发送 stopgrp
+            if forced:
+                raise LookupError('CLI 直跑进程不支持远程强制结束，请在终端核实进程与在挂委托后手工处理')
+            wait_until = min(deadline, monotonic() + 3)
+            while monotonic() < wait_until:
+                if identity(pid, expected_created=witness['process_created']) is None:
+                    return
+                sleep(0.05)
+            with self.admission.lock:
+                self._record(
+                    item,
+                    submitted=True,
+                    state='unknown',
+                    stop_timeout=True,
+                    message='CLI 进程已确认排空但尚未完成退出，请核实进程状态。',
+                )
+            return
+
+        self.monitor.control(
+            deadline,
+            item['group_id'],
+            'stop',
+            expected_run=run,
+            expected_digest=accepted.get('registration_digest') if accepted else None,
+        )
 
     def operation(self, operation_id):
         key = self._operation_path(operation_id.hex)
-        # Windows 不允许读句柄与同一文件的原子替换重叠。只在本地读写时持锁。
         with self.admission.lock:
             result = read(key)
         if result is None:

@@ -16,9 +16,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from .connections import RuntimeUnavailable
 from .guardian import RequestError
-from .preflight import Conflict
 from .service import EXIT_PENDING
-from .state import ROLES, SERVICES, defaults, encode, read, write
+from .state import Conflict, ROLES, SERVICES, defaults, encode, read, write
 
 
 ASSETS = Path(__file__).with_name('web')
@@ -202,29 +201,22 @@ class Handler(BaseHTTPRequestHandler):
                     data = self.server.window.index(data)
                 self.reply(200, data, mime)
                 return
-            if route in ('/internal/strategy-preflight', '/api/system/wake') and method == 'POST':
-                wake = route.endswith('/wake')
-                self.service_auth(app.wake_token if wake else app.manager_token)
-                if wake:
-                    if self.headers.get('Content-Length', '0') != '0':
-                        requested = self.body()
-                        if requested.keys() - {'web', 'wt_monitor'}:
-                            raise ValueError('仅可唤醒基础服务')
-                        with app.mutation:
-                            if app.closing.is_set():
-                                raise Conflict('管理器正在退出')
-                            for name, port in requested.items():
-                                if port != app.port_for(name) or app.intent().get('state') in EXIT_PENDING | {'resuming'}:
-                                    raise Conflict('管理器当前配置或退出状态不允许启动此服务')
-                            for name in requested:
-                                app.guardian.start(name)
-                    app.wake()
-                    self.reply(200, {'opened': True})
-                else:
+            if route == '/api/system/wake' and method == 'POST':
+                self.service_auth(app.wake_token)
+                if self.headers.get('Content-Length', '0') != '0':
+                    requested = self.body()
+                    if requested.keys() - {'web', 'wt_monitor'}:
+                        raise ValueError('仅可唤醒基础服务')
                     with app.mutation:
-                        if app.intent().get('state') in EXIT_PENDING | {'resuming', 'completed'}:
-                            raise Conflict('计划退出期间暂停策略预检')
-                        self.reply(200, app.preflight.submit(self.body()))
+                        if app.closing.is_set():
+                            raise Conflict('管理器正在退出')
+                        for name, port in requested.items():
+                            if port != app.port_for(name) or app.intent().get('state') in EXIT_PENDING | {'resuming'}:
+                                raise Conflict('管理器当前配置或退出状态不允许启动此服务')
+                        for name in requested:
+                            app.guardian.start(name)
+                app.wake()
+                self.reply(200, {'opened': True})
                 return
             self.origin_auth(method)
             if route == '/api/system/ticket' and method == 'POST':
@@ -306,6 +298,10 @@ def admin_action(app, method, route, body):
                         row['total_count'] = len(doc['symbols']) * (4 if doc.get('archive_tick') is True else 3)
                         row['completed_count'] = len(doc['finished'])
                         row['suspended_count'] = len(doc.get('suspended', ()))
+                        row['no_data_count'] = len(doc.get('no_data', ()))
+                    retained = doc.get('retained_on_empty', [])
+                    if isinstance(retained, list) and retained:
+                        row.update(retained_on_empty_count=len(retained), retained_on_empty=retained[:20])
                     if row['in_progress'] is True and (active is None or doc.get('archive_run') != active):
                         row.update(in_progress=False, interrupted=True)
                 except FileNotFoundError:
@@ -408,7 +404,7 @@ def admin_action(app, method, route, body):
             request = archive_request_path(collected)
             if request.exists():
                 raise Conflict('已登记一个待执行的归档补跑')
-            write(request, {'day': day})
+            write(request, {'day': day, 'id': token_urlsafe(18)})
             return {'requested': day}
         if method == 'POST' and route == '/api/observations/catalog':
             from .units import refresh_catalog

@@ -145,6 +145,39 @@ bool WtBtRunner::loadFinalHisBars(void* obj, const char* stdCode, WTSKlinePeriod
 	}
 }
 
+bool WtBtRunner::registerExtDataLoader(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader,
+	FuncLoadAdjFactors fctLoader, FuncLoadRawTicks tickLoader, bool bAutoTrans, FuncLoadBarsByRange rangeLoader)
+{
+	std::unique_lock<std::mutex> lock(_config_mtx, std::try_to_lock);
+	if (!lock.owns_lock() || (_cfg && (rangeLoader || _ext_range_loader)))
+		return false;
+
+	_ext_fnl_bar_loader = fnlBarLoader;
+	_ext_raw_bar_loader = rawBarLoader;
+	_ext_adj_fct_loader = fctLoader;
+	_ext_tick_loader = tickLoader;
+	_ext_range_loader = rangeLoader;
+	_loader_auto_trans = bAutoTrans && !rangeLoader;
+	return true;
+}
+
+bool WtBtRunner::loadBarsByRange(void* obj, const char* stdCode, WTSKlinePeriod period,
+	uint64_t firstLabel, uint64_t lastLabel, FuncReadBars cb, FuncReadSuspendedDays suspended)
+{
+	if (!_ext_range_loader || !cb || firstLabel > lastLabel)
+		return false;
+
+	const char* name;
+	switch (period)
+	{
+	case KP_DAY: name = "d1"; break;
+	case KP_Minute1: name = "m1"; break;
+	case KP_Minute5: name = "m5"; break;
+	default: return false;
+	}
+	return _ext_range_loader(stdCode, name, firstLabel, lastLabel, obj, cb, suspended);
+}
+
 bool WtBtRunner::loadAllAdjFactors(void* obj, FuncReadFactors cb)
 {
 	StdUniqueLock lock(_feed_mtx);
@@ -450,6 +483,12 @@ void WtBtRunner::init(const char* logProfile /* = "" */, bool isFile /* = true *
 
 void WtBtRunner::config(const char* cfgFile, bool isFile /* = true */)
 {
+	std::unique_lock<std::mutex> lock(_config_mtx, std::try_to_lock);
+	if (!lock.owns_lock())
+	{
+		WTSLogger::error("WtBtEngine is already configuring the data loader");
+		return;
+	}
 	if(_inited)
 	{
 		WTSLogger::error("WtBtEngine has already been inited");
@@ -466,7 +505,7 @@ void WtBtRunner::config(const char* cfgFile, bool isFile /* = true */)
 	//初始化事件推送器
 	initEvtNotifier(_cfg->get("notifier"));
 
-	_replayer.init(_cfg->get("replayer"), &_notifier, _ext_fnl_bar_loader != NULL ? this : NULL);
+	_replayer.init(_cfg->get("replayer"), &_notifier, _ext_fnl_bar_loader || _ext_range_loader ? this : nullptr);
 
 	WTSVariant* cfgEnv = _cfg->get("env");
 	const char* mode = cfgEnv->getCString("mocker");

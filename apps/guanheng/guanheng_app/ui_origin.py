@@ -1,4 +1,4 @@
-"""本机UI写入口的共同Origin政策；不承担用户认证或交易许可。"""
+"""UI 同源校验与已认证观衡会话、独立本机模式的共同访问判断。"""
 
 import re
 from urllib.parse import urlsplit
@@ -8,6 +8,18 @@ from starlette.responses import PlainTextResponse
 
 
 _LOOPBACK_HOST = re.compile(rb'(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?', re.IGNORECASE)
+
+
+def is_local(request):
+    return (request.client is not None
+            and request.client.host in ('127.0.0.1', '::1')
+            and request.url.hostname in ('localhost', '127.0.0.1', '::1'))
+
+
+def ui_control_allowed(request, *, local_check=is_local):
+    """受管入口使用登录会话，独立运行的应用保留原本机检查。"""
+    valid = getattr(request.state, 'user_session_valid', None)
+    return valid() if callable(valid) else local_check(request)
 
 
 class LoopbackHostMiddleware:

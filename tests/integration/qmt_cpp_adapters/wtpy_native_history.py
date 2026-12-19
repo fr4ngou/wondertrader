@@ -1,4 +1,4 @@
-"""单 ETF，使用官方 wtpy wheel 验证 CTA 外部历史加载和缓存行为。"""
+"""单 ETF，使用工程版 wtpy 验证 CTA 固定区间历史加载与缓存。"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta, timezone
@@ -21,7 +21,7 @@ DAYS = tuple(
 BACKTEST_DAY = DAYS[-1]
 WINDOW_START = DAYS[0]
 WINDOW_END = BACKTEST_DAY + timedelta(days=1)
-CASES = ("empty", "readonly", "disk20", "memory20")
+CASES = ("empty", "readonly", "disk20", "memory20", "local20")
 
 
 def day_label(day):
@@ -66,6 +66,36 @@ def native_bars(WTSBarStruct, rows):
     return values
 
 
+def legacy_loader_type():
+    """固定日线窗口仅用于验证 WT 传统回调和自动转储的兼容性。"""
+    from wtpy import WTSBarStruct
+    from wtpy.ExtModuleDefs import BaseExtDataLoader
+
+    class LegacyDailyLoader(BaseExtDataLoader):
+        def __init__(self, source, start, end, *, as_of):
+            super().__init__()
+            self.source, self.start, self.end, self.as_of = source, start, end, as_of
+            self.failures = {}
+
+        def load_final_his_bars(self, code, period, feeder):
+            return self.load_raw_his_bars(code, period, feeder)
+
+        def load_raw_his_bars(self, code, period, feeder):
+            if period != 'd1':
+                return False
+            result = self.source.query(code, period, self.start, self.end, as_of=self.as_of, verify=True)
+            if not result.complete:
+                self.failures[code, period] = result.gaps
+                return False
+            self.failures.pop((code, period), None)
+            if not result.bars:
+                return False
+            bars = native_bars(WTSBarStruct, [(day_label(bar.time.date()), bar.close) for bar in result.bars])
+            return feeder(bars, len(bars)) is not False
+
+    return LegacyDailyLoader
+
+
 def run_worker(args):
     import shutil
     import grpc
@@ -76,12 +106,11 @@ def run_worker(args):
 
     sys.path.insert(0, str(args.repo / 'src' / 'QmtAdapters'))
     from history.bars import HistorySource
-    from history.wtpy_loader import QmtHistoryLoader
 
     proof = porters(args.engine, Path(wtpy.__file__).parent)
     storage = Path.cwd() / "storage"
     storage.mkdir()
-    if args.case == "disk20":
+    if args.case in ("disk20", "local20"):
         # 文件包含直到回放当天收盘的 20 根。价格用 8 元区别于 RPC 的 4 元。
         path = storage / "his" / "day" / "SSE" / "510300.dsb"
         path.parent.mkdir(parents=True)
@@ -92,7 +121,9 @@ def run_worker(args):
         if len(helper.read_dsb_bars(str(path))) != 20:
             raise RuntimeError("回读 DSB 的本地日线数量不符")
 
-    class Loader(QmtHistoryLoader):
+    BaseLoader = legacy_loader_type()
+
+    class Loader(BaseLoader):
         def __init__(self, source):
             self.calls = []
             # 回测初始化时尚未到收盘；预载需要多供回放当天一根。
@@ -172,7 +203,8 @@ def run_worker(args):
         strategy = HistoryProbe(loader)
         engine_type = WtBtEngine if backtest else WtEngine
         engine = engine_type(EngineType.ET_CTA, logCfg=log_name)
-        engine.set_extended_data_loader(loader)
+        if args.case != "local20":
+            engine.set_extended_data_loader(loader)
         if backtest:
             config = dict(env=dict(mocker="cta"), replayer=dict(
                 basefiles=files, fees=str(base / "fees.json"), path=str(storage)))
@@ -215,10 +247,10 @@ def verify_missing_bars(loader_type, result_type):
     # 替身明确给出少量可读数据及覆盖缺口。feeder 若被调用，部分数据会进入原版 WT 缓存。
     source = SimpleNamespace(query=lambda *args, **kwargs: result_type(
         (object(),), 'qmt', False, 'mock', ((123, 456),)))
-    loader = loader_type(source, *bounds, as_of=cutoff)
+    loader = loader_type(source, as_of=cutoff)
     def fail_if_cached(*_args):
         raise AssertionError('partial history must never be passed to WT')
-    assert not loader.load_final_his_bars(WT_CODE, 'd1', fail_if_cached)
+    assert not loader.load_bars_by_range(WT_CODE, 'd1', *bounds, fail_if_cached)
     assert (WT_CODE, 'd1') in loader.failures
 
 
@@ -254,12 +286,10 @@ def run_suite(args):
             low, high = query.range.start_ms, query.range.end_ms
             result = pb.BarPage()
             result.info.source_version = "synthetic-etf-d1"
-            result.info.scanned.CopyFrom(query.range)
             for day in DAYS:
                 timestamp = midnight_ms(day)
                 if low <= timestamp < high:
                     if query.instrument.stock_code == "510050.SH" and day == BACKTEST_DAY and not self.download:
-                        result.info.gaps.add(start_ms=timestamp, end_ms=high)
                         continue
                     result.bars.add(time=timestamp // 1000,
                                     open=4, high=4, low=4, close=4, volume=100, amount=400)
@@ -322,6 +352,9 @@ def verify_probe(report):
         last = DAYS[-2] if report['engine'] == 'backtest' else DAYS[-1]
         if fallback != dict(source='qmt', complete=True, count=60, last_day=day_label(last)):
             raise ValueError(f'WT short-cache fallback failed: {fallback}')
+    if report["case"] == "local20":
+        assert not report["rpc"] and not report["loader_calls"]
+        assert reads[-1]["returned"] == 20 and reads[-1]["closes"] == [8.0]
     if report["case"] == "disk20" and not (0 < reads[-1]["returned"] <= 60):
         raise ValueError("磁盘用例没有读出可见的日线")
 

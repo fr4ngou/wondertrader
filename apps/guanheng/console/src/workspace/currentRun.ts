@@ -11,11 +11,13 @@ export type ExecutionMode = keyof typeof executionModeNames
 export type CurrentRun = {
   group_id: string | null
   run_id?: string | null
+  launch_source?: 'cli' | 'watchdog' | 'scheduler' | null
   target_conflict?: boolean
   state: keyof typeof runStateNames
   observed_at: string | null
   strategy_id?: string | null
   strategy_version?: string | null
+  last_error?: string | null
   settings?: {
     entry: string
     instruments: string[]
@@ -35,7 +37,8 @@ export type CurrentRun = {
 export function runLabel(run?: CurrentRun | null) {
   if (!run) return runStateNames.unknown
   const mode = run.execution_mode ?? run.report?.execution_mode
-  return [run.strategy_id, runStateNames[run.state] ?? runStateNames.unknown, mode && executionModeNames[mode]]
+  const source = run.launch_source === 'cli' ? '命令行直跑' : null
+  return [run.strategy_id, runStateNames[run.state] ?? runStateNames.unknown, mode && executionModeNames[mode], source]
     .filter(Boolean).join(' · ')
 }
 
@@ -51,6 +54,7 @@ const tradeChannelReasons = {
   cash_unknown: '账户可用资金未知',
   pending_order: '有未结委托或命令结果待核对',
   reconciliation_failed: '账户或成交回报尚未核对通过',
+  trading_day_changed: '交易日已切换，行情继续运行，交易通道等待重启对账',
 }
 
 export function tradeChannelLabel(report: CurrentRun['report']) {

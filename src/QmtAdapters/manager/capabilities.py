@@ -12,7 +12,6 @@ from .setup import ADAPTER, BASE_PROFILE
 MARKET = {'GetSnapshot': '行情快照', 'SetSymbols': '订阅证券', 'PollQuotes': '读取推送',
           'QueryBars': '历史 K 线', 'QueryTicks': '历史 Tick', 'QueryAdjustmentFactors': '复权因子',
           'GetInstrument': '证券资料', 'ListInstruments': '证券目录', 'GetTradingDays': '交易日历'}
-PERIODS = {'1m': '1 分钟', '5m': '5 分钟', '1d': '日线'}
 
 
 @lru_cache(maxsize=1)
@@ -21,7 +20,7 @@ def _account_template():
     return json.loads((ADAPTER/'proxy/account-reports.readonly.example.json').read_bytes())
 
 
-def compose(base, market, periods, account, environment, paper=None):
+def compose(base, market, account, environment, paper=None):
     """保留配对的行情口径和私有参数；新实例重新绑定登录会话及运行时读写开关。"""
     value = copy.deepcopy(base)
     value.pop('interactive_user_sid', None)
@@ -32,8 +31,6 @@ def compose(base, market, periods, account, environment, paper=None):
     if paper is not None:
         value['paper_broker'] = paper_config.settings(paper)
         account, environment = paper_config.BINDING, 'simulation'
-    if periods and 'QueryBars' not in market:
-        raise ValueError('历史补数需要勾选「历史 K 线」。')
     if 'QueryBars' in market and 'GetTradingDays' not in market:
         raise ValueError('查询历史 K 线需要勾选「交易日历」。')
     if ('SetSymbols' in market) != ('PollQuotes' in market):
@@ -43,9 +40,7 @@ def compose(base, market, periods, account, environment, paper=None):
     template = _account_template()
     operations = set(value['operations']) - MARKET.keys() - {'PrepareHistory'} - set(WRITE_OPERATIONS)
     operations.update(market)
-    value['download_periods'] = list(periods)
-    if periods:
-        operations.add('PrepareHistory')
+    value.pop('download_periods', None)
     old_binding = value.pop('trade_binding', None)
     old_currency = value.pop('account_binding', None)
     value['writes_enabled'] = False
@@ -83,7 +78,7 @@ def business_profile(base, account_id, binding_id='', *, environment='live'):
         raise ValueError('000000 仅为示例，请填写本机 QMT 的资金账号')
     if environment not in ('live', 'simulation'):
         raise ValueError('账户环境必须为 live 或 simulation')
-    value = compose(base, set(MARKET.keys()), list(PERIODS.keys()), clean_account, environment, paper=None)
+    value = compose(base, set(MARKET.keys()), clean_account, environment, paper=None)
     value.pop('paper_broker', None)
     if clean_binding:
         updated_binding = dict(value['trade_binding'], binding_id=clean_binding, strategy_name=clean_binding)
@@ -107,7 +102,6 @@ def describe_static_capabilities(profile):
         'account_id': binding.get('account_id') or account.get('account_id') or '',
         'market_operations': [op for op in MARKET if op in op_set],
         'market_labels': [label for op, label in MARKET.items() if op in op_set],
-        'download_periods': list(prof.get('download_periods') or ()) if 'PrepareHistory' in op_set else [],
         'trade_operations': trade_ops,
         'account_operations': acct_ops,
         'writes_enabled': bool(prof.get('writes_enabled')),
@@ -129,14 +123,6 @@ class CapabilityEditor:
             var = tk.BooleanVar(master=page)
             ttk.Checkbutton(market, text=title, variable=var).grid(row=i//4, column=i%4, sticky='w', padx=8)
             self.market[key] = var
-        downloads = ttk.Frame(page)
-        downloads.pack(fill='x')
-        ttk.Label(downloads, text='允许缺 K 线时下载').pack(side='left', padx=(0,8))
-        self.periods = {}
-        for key, title in PERIODS.items():
-            var = tk.BooleanVar(master=page)
-            ttk.Checkbutton(downloads, text=title, variable=var).pack(side='left')
-            self.periods[key] = var
         account = ttk.LabelFrame(page, text='资金、持仓、委托与成交回报', padding=7)
         account.pack(fill='x', pady=6)
         self.backend = tk.StringVar(master=page,value='QMT 柜台')
@@ -176,8 +162,6 @@ class CapabilityEditor:
         ops = self.base['operations']
         for key, var in self.market.items():
             var.set(key in ops)
-        for key, var in self.periods.items():
-            var.set('PrepareHistory' in ops and key in self.base.get('download_periods', []))
         binding = self.base.get('trade_binding') or {}
         paper = self.base.get('paper_broker')
         self.backend.set('本地仿真' if paper is not None else 'QMT 柜台')
@@ -192,5 +176,5 @@ class CapabilityEditor:
             paper = {key:var.get().strip() for key,var in self.paper_values.items()}
             paper['t0_etfs'] = [code.strip().upper() for code in paper['t0_etfs'].replace('，',',').split(',') if code.strip()]
         return compose(self.base, [k for k,v in self.market.items() if v.get()],
-                       [k for k,v in self.periods.items() if v.get()], self.account.get().strip(),
+                       self.account.get().strip(),
                        self.environment.get(), paper)

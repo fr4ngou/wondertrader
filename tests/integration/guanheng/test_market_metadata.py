@@ -68,7 +68,7 @@ def test_qmt_minute_windows_use_trading_calendar_and_keep_all_rpc_pages(monkeypa
         offset = int(cursor or 0)
         end = offset + request.query.page_size
         return SimpleNamespace(bars=rows[offset:end], info=SimpleNamespace(
-            source_version="a" * 64, gaps=not rows, next_page_token=str(end) if end < len(rows) else ""))
+            source_version="a" * 64, next_page_token=str(end) if end < len(rows) else ""))
 
     def bars_request(*, query, **kwargs):
         return SimpleNamespace(query=SimpleNamespace(range=SimpleNamespace(**query["range"]),

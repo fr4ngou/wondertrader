@@ -15,9 +15,9 @@ from cryptography import x509
 from google.protobuf.json_format import ParseDict, ParseError
 from qmt.proxy.v1 import history_pb2 as hist
 from qmt.proxy.v1 import reference_pb2 as ref
-from history.bars import MAX_BATCH_DAYS, MAX_BATCH_ROWS, MAX_CLOSED_BATCH, ROWS_PER_DAY, from_day
+from history.bars import MAX_BATCH_DAYS, MAX_CLOSED_BATCH, from_day
 from proxy.activity import Activity
-from proxy.collection_profile import STOCK_OR_ETF, collection_symbols
+from proxy.collection_profile import HISTORY_BUSY, STOCK_OR_ETF, collection_symbols
 from proxy.identity import registered
 from shm.channel import SourceError, SourceQueueFull
 
@@ -54,18 +54,16 @@ def business_day(ms):
 
 
 def read_bar_series(packet, codes):
-    check(isinstance(packet, dict) and 'columns' in packet, 'FAILED_PRECONDITION')
-    columns = packet['columns']
+    check(isinstance(packet, dict) and packet.get('history_version') == 2, 'FAILED_PRECONDITION')
+    columns = packet.get('columns')
     series = packet.get('bars')
     check(isinstance(columns, (list, tuple)) and tuple(columns) == BAR_COLUMNS
           and isinstance(series, dict) and series.keys() == set(codes), 'DATA_LOSS')
     result = {}
     for code, rows in series.items():
-        if rows is None:
-            result[code] = None
-            continue
-        check(isinstance(rows, list) and all(isinstance(row, (list, tuple)) and len(row) == len(columns)
-              and type(row[0]) is int and row[0] > 0 and row[0] % 1000 == 0 for row in rows), 'DATA_LOSS')
+        valid = isinstance(rows, list) and all(isinstance(row, (list, tuple)) and len(row) == len(columns)
+                and type(row[0]) is int and row[0] > 0 and row[0] % 1000 == 0 for row in rows)
+        check(valid, 'DATA_LOSS')
         result[code] = [dict(zip(columns, row)) for row in rows]
     return result
 
@@ -80,27 +78,6 @@ def continuous_bars(rows, period):
         opening, high, low, close = (row[key] for key in ('open', 'high', 'low', 'close'))
         check(0 < low <= min(opening, close) <= max(opening, close) <= high, 'DATA_LOSS')
     return rows
-
-
-def scan_gaps(rows, days, period, start, end, *, as_of):
-    """沪深连续竞价时段和闭合日线。停牌/无记录的预期时点保守标为缺口。"""
-    actual = {bar['time_ms'] for bar in rows}
-    intervals = []
-    size = {'1d': 86400000, '1m': 60000, '5m': 300000}[period]
-    close_offset = 15 * 3600000 if period == '1d' else 0
-    for day in days:
-        midnight = int(datetime.strptime(str(day), '%Y%m%d').replace(tzinfo=SH).timestamp()) * 1000
-        slots = [midnight] if period == '1d' else (
-            midnight + minute * 60000 for begin, finish in ((570,690),(780,900))
-            for minute in range(begin + size // 60000, finish + 1, size // 60000))
-        for ts in slots:
-            if start <= ts < end and ts + close_offset <= as_of and ts not in actual:
-                to = min(ts + size, end)
-                if intervals and intervals[-1]['end_ms'] == ts:
-                    intervals[-1]['end_ms'] = to
-                else:
-                    intervals.append(dict(start_ms=ts, end_ms=to))
-    return intervals
 
 
 def append_wire_bar(bars, row):
@@ -144,16 +121,11 @@ class Services:
         self.catalog_lock = threading.Lock()
         self.catalog = None  # (SHM 代次与上海日期，目录版本，已核验的证券集合)
         self.collection_history = threading.Lock()  # 采集来源每次只推进一个历史查询。
-        self.download_periods = (
-            frozenset(profile.get('download_periods', []))
-            if 'PrepareHistory' in profile.get('operations', []) else frozenset()
-        )
         self.activity = Activity()
         self.credential_expiry = {}  # 每个已登记 UUID 的当前证书截止；授权及撤销每次另查。
         self.ca_expiry = None        # 本实例握手使用的配对 CA，运行代内固定。
         self.pages = Pages(cfg['max_page_tokens'], cfg['page_ttl_seconds'])
         self.catalog_pages = Pages(min(16, cfg['max_page_tokens']), cfg['page_ttl_seconds'])
-        self.prepare_locks = [threading.Lock() for _ in range(cfg['workers'])]
 
     def principal(self, ctx):
         certs = ctx.auth_context().get('x509_pem_cert', ())
@@ -200,9 +172,7 @@ class Services:
                     writable = trade_mode.enabled(self.trade_db, self.cfg['source_id'])
         if not writable:
             operations -= {'PlaceLimitOrder', 'CancelOrder'}
-        periods = sorted(self.download_periods) if principal.get('download') is True else []
-        if not periods:
-            operations.discard('PrepareHistory')
+        operations.discard('PrepareHistory')  # 旧配对配置可继续加载。
         now = time.time_ns() // 1_000_000
         event = getattr(self.channel, 'ready', None)
         info = ref.RuntimeInfo(
@@ -210,7 +180,7 @@ class Services:
             role='business' if self.collection_symbols is None else 'collection',
             source_id=self.cfg['source_id'], process_generation=self.runtime_generation,
             server_time_ms=now, agent_ready=bool(event and event.is_set()),
-            operations=sorted(operations), download_enabled=bool(periods), download_periods=periods)
+            operations=sorted(operations))
         if 'ListInstruments' in operations:
             info.capabilities.append('list_instruments')
             catalog = self.catalog
@@ -340,6 +310,18 @@ class Services:
         args = dict(exchange=req.exchange, first_day=req.first_day, last_day=req.last_day)
         return ParseDict(self.trading_days(args, self.deadline(ctx)), ref.TradingDays())
 
+    def bar_calendars(self, codes):
+        calendar = self.cfg.get('runtime_calendar')
+        if not calendar:
+            return {}
+        return {market: dict(version=calendar['version'], bounds=calendar['calendar_coverage'][market],
+                             holidays=calendar['calendar_weekday_closures'][market])
+                for market in {code[-2:] for code in codes}}
+
+    def acquire_collection_history(self, ctx):
+        if not self.collection_history.acquire(blocking=False):
+            ctx.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, HISTORY_BUSY)
+
     def history(self, op, req, ctx, principal, page_type, field):
         query = req if op == 'QueryAdjustmentFactors' else req.query
         code, start, end = query.instrument.stock_code, query.range.start_ms, query.range.end_ms
@@ -360,48 +342,30 @@ class Services:
         else:
             deadline = self.deadline(ctx)
             args = dict(code=code, start_ms=start, end_ms=end)
-            gaps = []
             if op == 'QueryBars':
                 check(req.period in PERIODS and req.adjustment in ADJUST)
-                args.update(period=PERIODS[req.period], adjustment=ADJUST[req.adjustment])
-                lock = self.prepare_locks[hash((code,req.period)) % len(self.prepare_locks)]
-                check(lock.acquire(timeout=max(0., deadline-time.monotonic())), 'DEADLINE_EXCEEDED')
-                try:
-                    days = self.trading_days(dict(exchange=code[-2:], first_day=business_day(start),
-                        last_day=business_day(end-1)), deadline)['days']
-                    # 首次读取和补数回读使用相同的闭合时点，避免盘中把正在形成的 K 线当作缺口。
-                    as_of = int(time.time() * 1000)
-                    rows = continuous_bars(self.read_range(op, args, deadline), args['period'])
-                    gaps = scan_gaps(rows, days, args['period'], start, end, as_of=as_of)
-                    if gaps and principal.get('download') is True and args['period'] in self.download_periods:
-                        download_start, download_end = gaps[0]['start_ms'], gaps[-1]['end_ms']
-                        self.channel.call('PrepareHistory', dict(
-                            args, start_ms=download_start, end_ms=download_end), deadline)
-                        rows = continuous_bars(self.read_range(op, args, deadline), args['period'])
-                        gaps = scan_gaps(rows, days, args['period'], start, end, as_of=as_of)
-                finally:
-                    lock.release()
+                args.update(period=PERIODS[req.period], adjustment=ADJUST[req.adjustment],
+                            calendars=self.bar_calendars([code]))
+                args['as_of_ms'] = time.time_ns() // 1_000_000
+                rows = continuous_bars(self.read_range(op, args, deadline), args['period'])
             else:
                 rows = self.read_range(op, args, deadline)
-            version = hashlib.sha256(json.dumps([self.cfg['source_id'], args, rows, gaps], sort_keys=True,
+            version_args = {name: value for name, value in args.items() if name not in ('as_of_ms', 'calendars')}
+            version = hashlib.sha256(json.dumps([self.cfg['source_id'], version_args, rows], sort_keys=True,
                 separators=(',', ':'), allow_nan=False).encode()).hexdigest()
-            logging.info("SHM %s %s [%d,%d) rows=%d gaps=%d version=%s", op, code, start, end, len(rows), len(gaps), version)
-            data, offset = (rows, gaps, version), 0
-        rows, gaps, version = data
+            logging.info("SHM %s %s [%d,%d) rows=%d version=%s", op, code, start, end, len(rows), version)
+            data, offset = (rows, version), 0
+        rows, version = data
         stop = min(offset + size, len(rows))
-        def timestamp(row):
-            if field == 'factors':
-                return int(datetime.strptime(str(row['effective_day']), '%Y%m%d').replace(tzinfo=SH).timestamp())*1000
-            return row['time_ms']
-        lo = start if offset == 0 else timestamp(rows[offset])
-        hi = end if stop == len(rows) else min(end, max(timestamp(rows[stop]), timestamp(rows[stop-1])+1))
         page = page_type()
         page.info.source_version = version
-        page.info.scanned.start_ms, page.info.scanned.end_ms = lo, hi
-        for gap in gaps:
-            a,b = max(lo, gap['start_ms']), min(hi, gap['end_ms'])
-            if a < b:
-                page.info.gaps.add(start_ms=a,end_ms=b)
+        if field != 'bars':
+            def timestamp(row):
+                return (row['time_ms'] if field == 'ticks'
+                        else int(datetime.strptime(str(row['effective_day']), '%Y%m%d').replace(tzinfo=SH).timestamp())*1000)
+            page.info.scanned.start_ms = start if offset == 0 else timestamp(rows[offset])
+            page.info.scanned.end_ms = (end if stop == len(rows)
+                                        else min(end, max(timestamp(rows[stop]), timestamp(rows[stop-1])+1)))
         for row in rows[offset:stop]:
             if field == 'bars':
                 append_wire_bar(page.bars, row)
@@ -417,9 +381,7 @@ class Services:
             reply = self.channel.call(op, args, deadline)
             if op == 'QueryBars':
                 code = args['code']
-                rows = read_bar_series(reply, [code])[code]
-                check(rows is not None, 'DATA_LOSS')
-                return rows
+                return read_bar_series(reply, [code])[code]
             return reply
         except SourceQueueFull:
             # 队列拥塞不代表历史回复过大；拆分只会放大排队请求。
@@ -446,7 +408,7 @@ class Services:
                 mid = int(datetime(split.year, split.month, split.day, tzinfo=SH).timestamp()) * 1000
                 left = self._batch_bars(codes, dict(args, end_ms=mid), deadline)[codes[0]]
                 right = self._batch_bars(codes, dict(args, start_ms=mid), deadline)[codes[0]]
-                return {codes[0]: None if left is None or right is None else left + right}
+                return {codes[0]: left + right}
             middle = len(codes) // 2
             return (self._batch_bars(codes[:middle], args, deadline)
                     | self._batch_bars(codes[middle:], args, deadline))
@@ -457,119 +419,86 @@ class Services:
     @rpc
     def QueryBarsBatch(self, req, ctx, principal):
         check('QueryBars' in self.cfg['channel']['profile']['operations'], 'PERMISSION_DENIED')
+        frozen = hist.QueryBarsBatchRequest()
+        frozen.CopyFrom(req)
+        frozen.ClearField('page_token')
+        key = (principal['client_id'], 'QueryBarsBatch', frozen.SerializeToString(deterministic=True))
+        if req.page_token:
+            data, offset = self.pages.read(req.page_token, key)
+        else:
+            data, offset = self.load_bar_batch(req, ctx), 0
+        rows, version = data
+        size = min(req.page_size or self.cfg['page_size'], self.cfg['page_size'])
+        page = hist.QueryBarsBatchResponse()
+        page.info.source_version = version
+        item = None
+        count = 0
+        while offset < len(rows):
+            code, row = rows[offset]
+            if row is not None and count == size:
+                break
+            if item is None or item.instrument.stock_code != code:
+                item = page.results.add()
+                item.instrument.stock_code = code
+            if row is not None:
+                append_wire_bar(item.bars, row)
+                count += 1
+            offset += 1
+        if offset < len(rows):
+            page.info.next_page_token = self.pages.retain(key, data, offset)
+        return page
+
+    def load_bar_batch(self, req, ctx):
         codes = [item.stock_code for item in req.instruments]
         check(1 <= len(codes) <= MAX_CLOSED_BATCH and len(set(codes)) == len(codes)
               and req.period in PERIODS and req.adjustment in ADJUST)
         check(all(re.fullmatch(r'[0-9]{6}\.(SH|SZ)', code) for code in codes))
         start, end = req.range.start_ms, req.range.end_ms
         check(0 < start < end and req.as_of_ms >= 0)
-        try:
-            first, last = (datetime.fromtimestamp(stamp / 1000, SH).date() for stamp in (start, end - 1))
-        except OSError as error:
-            raise SourceError('INVALID_ARGUMENT') from error
+        first, last = (datetime.fromtimestamp(stamp / 1000, SH).date() for stamp in (start, end - 1))
         period = PERIODS[req.period]
         check((last - first).days < MAX_BATCH_DAYS[period])
         now = datetime.now(SH)
         observed_at = int(now.timestamp() * 1000)
-        cutoff = min(req.as_of_ms or observed_at, observed_at)
         collection = self.collection_symbols is not None
         if collection:
             check(req.adjustment == hist.ADJUSTMENT_RAW)
-            check(now.weekday() >= 5 or now.hour >= 15 or now.hour < 9, 'FAILED_PRECONDITION')
-            check(self.collection_history.acquire(blocking=False), 'RESOURCE_EXHAUSTED')
+            self.acquire_collection_history(ctx)
         try:
             deadline = self.deadline(ctx)
-            if collection:
-                self.authorize_collection(set(codes), deadline)
-            days = {exchange: self.trading_days(dict(exchange=exchange, first_day=business_day(start),
-                    last_day=business_day(end-1)), deadline)['days'] for exchange in sorted({code[-2:] for code in codes})}
-            check(sum(len(days[code[-2:]]) for code in codes) * ROWS_PER_DAY[period] <= MAX_BATCH_ROWS)
-            args = dict(period=period, adjustment=ADJUST[req.adjustment], start_ms=start, end_ms=end)
-            rows = self._batch_bars(codes, dict(args, as_of_ms=cutoff), deadline)
-            response = hist.QueryBarsBatchResponse()
-            for code in codes:
-                item = response.results.add()
-                item.instrument.stock_code = code
-                try:
-                    check(rows[code] is not None, 'DATA_LOSS')
-                    values = continuous_bars(rows[code], args['period'])
-                except SourceError as error:
-                    item.error_code = error.code
-                    continue
-                gaps = scan_gaps(values, days[code[-2:]], args['period'], start, end, as_of=cutoff)
-                info = item.page.info
-                info.scanned.start_ms, info.scanned.end_ms = start, end
-                info.source_version = hashlib.sha256(json.dumps(
-                    [self.cfg['source_id'], dict(args, code=code), values, gaps],
-                    sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
-                for gap in gaps:
-                    info.gaps.add(**gap)
-                for row in values:
-                    append_wire_bar(item.page.bars, row)
+            self.authorize_collection(set(codes), deadline)
+            args = dict(period=period, adjustment=ADJUST[req.adjustment], start_ms=start, end_ms=end,
+                        as_of_ms=min(req.as_of_ms or observed_at, observed_at), calendars=self.bar_calendars(codes))
+            bars = self._batch_bars(codes, args, deadline)
+            # 空证券也保留一条位置记录，但不消耗本页 K 线额度。
+            rows = [(code, row) for code in codes for row in (continuous_bars(bars[code], period) or [None])]
+            version = hashlib.sha256(json.dumps([self.cfg['source_id'], period, args['adjustment'], start, end, rows],
+                sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
             logging.info("SHM QueryBarsBatch %s [%d,%d) symbols=%d", period, start, end, len(codes))
-            return response
+            return rows, version
         finally:
             if collection:
                 self.collection_history.release()
 
     @rpc
     def QueryDailySuspensions(self, req, ctx, principal):
-        operations = self.cfg['channel']['profile']['operations']
-        check('QueryBars' in operations and 'GetTradingDays' in operations, 'PERMISSION_DENIED')
-        codes = [instrument.stock_code for instrument in req.instruments]
-        check(1 <= len(codes) <= MAX_CLOSED_BATCH and len(set(codes)) == len(codes)
-              and all(re.fullmatch(r'[0-9]{6}\.(SH|SZ)', code) for code in codes))
+        check('QueryBars' in self.cfg['channel']['profile']['operations'], 'PERMISSION_DENIED')
+        code = req.instrument.stock_code
         first, last = req.first_day, req.last_day
-        check(19900101 <= first <= last <= 21991231)
+        check(re.fullmatch(r'[0-9]{6}\.(SH|SZ)', code) and 19900101 <= first <= last <= 21991231)
         check((from_day(last) - from_day(first)).days < MAX_BATCH_DAYS['1d'])
-        now = datetime.now(SH)
-        today = int(now.strftime('%Y%m%d'))
-        collection = self.collection_symbols is not None
-        if collection:
-            check(now.weekday() >= 5 or now.hour >= 15 or now.hour < 9, 'FAILED_PRECONDITION')
-            check(self.collection_history.acquire(blocking=False), 'RESOURCE_EXHAUSTED')
-        try:
-            deadline = self.deadline(ctx)
-            if collection:
-                self.authorize_collection(set(codes), deadline)
-            days = {}
-            closed_through = today if now.hour >= 15 else int((now.date() - timedelta(days=1)).strftime('%Y%m%d'))
-            for exchange in sorted({code[-2:] for code in codes}):
-                days[exchange] = self.trading_days(
-                    dict(exchange=exchange, first_day=first, last_day=min(last, closed_through)), deadline
-                )['days'] if first <= closed_through else []
-            check(sum(len(days[code[-2:]]) for code in codes) <= MAX_BATCH_ROWS)
-            last_closed = max((day for group in days.values() for day in group), default=None)
-            if last_closed is None:
-                source = {code: [] for code in codes}
-            else:
-                source = self.channel.call(
-                    'QueryDailySuspensions', dict(codes=codes, first_day=first, last_day=last_closed), deadline)
-                check(isinstance(source, dict) and source.keys() == set(codes), 'DATA_LOSS')
-            response = hist.QueryDailySuspensionsResponse()
-            for code in codes:
-                instrument = response.results.add()
-                instrument.instrument.stock_code = code
-                rows = source[code]
-                observed = {}
-                if isinstance(rows, list):
-                    for row in rows:
-                        if (not isinstance(row, (list, tuple)) or len(row) != 2 or type(row[0]) is not int
-                                or not first <= row[0] <= last_closed or row[0] in observed
-                                or type(row[1]) is not int or row[1] not in (0, 1)):
-                            break
-                        observed[row[0]] = (hist.DAILY_SUSPENSION_SUSPENDED if row[1]
-                                            else hist.DAILY_SUSPENSION_NOT_SUSPENDED)
-                    else:
-                        for day in days[code[-2:]]:
-                            instrument.days.add(trading_day=day,
-                                                status=observed.get(day, hist.DAILY_SUSPENSION_UNKNOWN))
-                        continue
-                instrument.error_code = 'DATA_LOSS'
-            return response
-        finally:
-            if collection:
-                self.collection_history.release()
+        deadline = self.deadline(ctx)
+        self.authorize_collection({code}, deadline)
+        rows = self.channel.call('QueryDailySuspensions', dict(code=code, first_day=first, last_day=last), deadline)
+        check(isinstance(rows, list), 'DATA_LOSS')
+        response = hist.QueryDailySuspensionsResponse()
+        previous = first - 1
+        for row in rows:
+            check(isinstance(row, (list, tuple)) and len(row) == 2 and type(row[0]) is int
+                  and previous < row[0] <= last and type(row[1]) is int and row[1] in (0, 1), 'DATA_LOSS')
+            previous = row[0]
+            response.days.add(trading_day=row[0], suspended=bool(row[1]))
+        return response
 
     @rpc
     def QueryBars(self, req, ctx, principal):
@@ -577,9 +506,7 @@ class Services:
             check(req.adjustment == hist.ADJUSTMENT_RAW)
             code = req.query.instrument.stock_code
             check(re.fullmatch(r'[0-9]{6}\.(SH|SZ)', code), 'PERMISSION_DENIED')
-            now = datetime.now(SH)
-            check(now.weekday() >= 5 or now.hour >= 15 or now.hour < 9, 'FAILED_PRECONDITION')
-            check(self.collection_history.acquire(blocking=False), 'RESOURCE_EXHAUSTED')
+            self.acquire_collection_history(ctx)
             try:
                 self.authorize_collection({code}, self.deadline(ctx))
                 return self.history('QueryBars', req, ctx, principal, hist.BarPage, 'bars')
@@ -595,8 +522,10 @@ class Services:
     def QueryAdjustmentFactors(self, req, ctx, principal):
         if self.collection_symbols is not None:
             check('QueryAdjustmentFactors' in self.cfg['channel']['profile']['operations'], 'PERMISSION_DENIED')
-            day = datetime.now(SH)
-            check(day.weekday() >= 5 or day.hour >= 15 or (day.hour, day.minute) < (9, 25),
-                  'FAILED_PRECONDITION')
-            self.authorize_collection({req.instrument.stock_code}, self.deadline(ctx))
+            self.acquire_collection_history(ctx)
+            try:
+                self.authorize_collection({req.instrument.stock_code}, self.deadline(ctx))
+                return self.history('QueryAdjustmentFactors', req, ctx, principal, hist.AdjustmentFactorPage, 'factors')
+            finally:
+                self.collection_history.release()
         return self.history('QueryAdjustmentFactors', req, ctx, principal, hist.AdjustmentFactorPage, 'factors')

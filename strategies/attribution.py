@@ -20,12 +20,22 @@ def changed_days(state_db, after):
         return [(_text(day), cursor) for day, cursor in rows]
 
 
+def _descriptor_path(run_folder):
+    for name in ('run.json', 'expected.json'):
+        candidate = run_folder / name
+        if candidate.exists():
+            if candidate.resolve(strict=True) != candidate:
+                raise ValueError('运行目录与描述路径不符')
+            return candidate
+    raise FileNotFoundError('缺少运行描述文件')
+
+
 def _publish_run(root, run, identity_digest, day, rows):
     folder = root / run / 'attribution'
-    expected = folder.parent / 'expected.json'
-    if folder.resolve() != folder or expected.resolve(strict=True) != expected:
+    if folder.resolve() != folder:
         raise ValueError('运行目录与描述路径不符')
-    descriptor = json.loads(expected.read_bytes())
+    descriptor_file = _descriptor_path(folder.parent)
+    descriptor = json.loads(descriptor_file.read_bytes())
     if (not isinstance(descriptor, dict) or descriptor.get('identity_digest') != identity_digest
             or descriptor.get('run_id') != run):
         raise ValueError('运行与本次账户身份不符')

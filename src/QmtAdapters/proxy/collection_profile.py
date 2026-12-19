@@ -2,8 +2,9 @@
 import re
 
 
-OPERATIONS = frozenset(('SetSymbols', 'PollQuotes', 'GetTradingDays', 'QueryBars', 'PrepareHistory'))
+OPERATIONS = frozenset(('SetSymbols', 'PollQuotes', 'GetTradingDays', 'QueryBars'))
 FACTORS = 'QueryAdjustmentFactors'
+HISTORY_BUSY = 'collection history query already in progress'
 RULES = {'markets': ['SH', 'SZ'], 'products': ['STOCK', 'ETF']}
 # 代码段只作形状核验，品种仍由终端的专属板块与合约资料共同确认。
 STOCK_OR_ETF = re.compile(
@@ -27,8 +28,8 @@ def collection_symbols(profile):
             raise ValueError('全推范围须为去重的沪深股票或 ETF 代码')
     else:
         raise ValueError('全推仅允许沪深股票及 ETF 规则')
-    operations = set(profile['operations'])
-    if (not (allowed - {'PrepareHistory'}) <= operations <= allowed | {FACTORS}
+    operations = set(profile['operations']) - {'PrepareHistory'}
+    if (not allowed <= operations <= allowed | {FACTORS}
             or any(key in profile for key in ('trade_binding', 'account_binding', 'paper_broker'))
             or profile.get('writes_enabled', False) is not False):
         raise ValueError('采集配对只允许全推与只读历史查询')
@@ -37,12 +38,11 @@ def collection_symbols(profile):
 
 def collection_profile(base, symbols=None):
     profile = {key: value for key, value in base.items()
-               if key not in ('trade_binding', 'account_binding', 'paper_broker', 'interactive_user_sid')}
+               if key not in ('trade_binding', 'account_binding', 'paper_broker', 'interactive_user_sid', 'download_periods')}
     scope = ({key: list(items) for key, items in RULES.items()} if symbols is None
              else {'symbols': sorted(symbols)})
     profile.update(collection=scope, writes_enabled=False,
                    operations=sorted(OPERATIONS | {FACTORS} | ({'ListInstruments'} if symbols is None else set())),
-                   download_periods=['1m', '5m', '1d'],
                    agent_slots=8, agent_tick_ms=20, shm_poll_ms=2, max_quote_events=32768)
     collection_symbols(profile)
     return profile

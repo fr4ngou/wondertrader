@@ -1,8 +1,13 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "id": "resonance_v1",
+  "version": "resonance-regime-v1",
   "name": "八 ETF 共振",
   "engine": "cta",
+  "entrypoint": {
+    "online": "online:Online",
+    "backtest": "strategy:DateReplayStrategy"
+  },
   "instruments": [
     "SSE.ETF.510300",
     "SSE.ETF.510050",
@@ -17,25 +22,31 @@
   "benchmarks": [
     "SSE.ETF.510300"
   ],
-  "backtest": {
-    "start": "2024-09-09",
-    "end": "2024-09-13",
-    "market_data": {
-      "mode": "wt_local",
-      "adjustment": "none",
-      "allow_sample_data": false,
-      "require_complete": true,
-      "analysis_adjustment": "front_ratio"
-    }
+  "execution": {
+    "multi_instance": false,
+    "position_policy": "strict",
+    "required_capabilities": [
+      "quote_tick",
+      "history_kline"
+    ]
   },
-  "online": {
-    "use_allocation": {"label": "本地仿真分账（以策略资金为初始本金，盈利可再投入）", "type": "boolean", "default": false},
-    "market_data": {
+  "market_data": {
+    "online": {
       "mode": "wt_local",
       "adjustment": "none",
       "allow_sample_data": false,
       "require_complete": true,
-      "analysis_adjustment": "front_ratio"
+      "analysis_adjustment": "front_ratio",
+      "warmup_days": 365
+    },
+    "backtest": {
+      "mode": "wt_local",
+      "adjustment": "none",
+      "allow_sample_data": false,
+      "require_complete": true,
+      "analysis_adjustment": "front_ratio",
+      "start": "2024-09-09",
+      "end": "2024-09-13"
     }
   },
   "parameters": {
@@ -53,9 +64,38 @@
     },
     "budget_fraction": {
       "label": "目标资金比例",
+      "type": "number",
       "default": 0.8,
       "min": 0,
       "max": 0.95
+    },
+    "use_allocation": {
+      "label": "本地仿真分账（以策略资金为初始本金，盈利可再投入）",
+      "type": "boolean",
+      "default": false,
+      "modes": [
+        "online"
+      ]
     }
-  }
+  },
+  "constraints": [
+    {
+      "rule": "gt",
+      "left": "capital",
+      "right": "fee_reserve",
+      "message": "策略资金须大于预留费用，预算比例须大于零且不超过 0.95"
+    },
+    {
+      "rule": "gt_const",
+      "left": "budget_fraction",
+      "value": 0,
+      "message": "策略资金须大于预留费用，预算比例须大于零且不超过 0.95"
+    },
+    {
+      "rule": "lte_const",
+      "left": "budget_fraction",
+      "value": 0.95,
+      "message": "策略资金须大于预留费用，预算比例须大于零且不超过 0.95"
+    }
+  ]
 }

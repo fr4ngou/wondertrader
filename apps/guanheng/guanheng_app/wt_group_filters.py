@@ -11,9 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from .job_publication import atomic, digest, read
 from .native_wt_monitor import OWNER
 from .run_admission import problem
-from .ui_origin import require_ui_origin
+from .ui_origin import require_ui_origin, ui_control_allowed
 from .wt_monitor_panels import _name
-from .wt_run_control import is_local, local_write
+from .wt_run_control import require_control_write
 
 TYPES = ('strategy_filters', 'code_filters', 'executer_filters')
 
@@ -79,15 +79,21 @@ def _inspect(control, group_id, deadline):
     if (current['group_id'] != group_id or not run or not re.fullmatch('[a-f0-9]{32}', run)
             or current['state'] not in ('running', 'stopped')):
         raise problem(409, 'filter_unknown', '须先核实受管组合的运行身份')
-    expected = control.runs_root/run/'expected.json'
-    if expected.resolve() != expected:
+    run_doc = control.runs_root/run/'run.json'
+    legacy_doc = control.runs_root/run/'expected.json'
+    descriptor_path = run_doc if run_doc.is_file() else legacy_doc
+    if descriptor_path.resolve() != descriptor_path:
         raise ValueError()
-    payload = expected.read_bytes()
-    record = next(r for r in control.records() if r and r['action'] == 'start' and
-                  r['group_id'] == group_id and r['run_id'] == run)
-    if record['descriptor_digest'] != sha256(payload).hexdigest():
+    payload = descriptor_path.read_bytes()
+    doc = json.loads(payload)
+    record = next((r for r in control.records() if r and r['action'] == 'start' and
+                   r['group_id'] == group_id and r['run_id'] == run), None)
+    if doc.get('run_id') != run:
         raise ValueError()
-    folder = Path(json.loads(payload)['runtime_dir'])
+    if record is not None and record.get('descriptor_digest'):
+        if descriptor_path == legacy_doc and record['descriptor_digest'] != sha256(payload).hexdigest():
+            raise ValueError()
+    folder = Path(doc['runtime_dir'])
     if (not folder.is_relative_to(control.runs_root.parent/'strategy-runtime') or folder.resolve() != folder
             or (folder/'wt.json').resolve() != folder/'wt.json'):
         raise ValueError()
@@ -103,10 +109,10 @@ def _inspect(control, group_id, deadline):
             raise ValueError()
         group = monitor._group(deadline)
         attrs = dict(monitor.auth, groupid=group_id)
-        watch = monitor._post('qrymon', attrs, deadline)['config']
-        snapshot = monitor._registered_snapshot(group, watch)
-        if (group.get('info') != OWNER or group['path'] != str(folder)
-                or snapshot['digest'] != record['registration_digest']):
+        watch = monitor._post('qrymon', attrs, deadline)['config'] or {}
+        snapshot = monitor._registered_snapshot(group, watch) if group else None
+        if (not group or group.get('info') != OWNER or group['path'] != str(folder)
+                or (record is not None and record.get('registration_digest') and (not snapshot or snapshot['digest'] != record['registration_digest']))):
             raise ValueError()
         stopped = (current['state'] == 'stopped' and group.get('running') is False and not group.get('pid')
                    and not watch.get('running') and not watch.get('pid') and not watch.get('guard')
@@ -120,7 +126,12 @@ def _inspect(control, group_id, deadline):
     if marker.resolve() != marker:
         raise ValueError()
     active = read(marker) or {}
-    instruments = [*current['settings']['instruments'], *snapshot.get('member_codes', [])]
+    member_codes = (
+        snapshot.get('member_codes', [])
+        if snapshot
+        else [code for member in (current.get('settings') or {}).get('members', []) for code in member.get('instruments', [])]
+    )
+    instruments = [*current['settings']['instruments'], *member_codes]
     actual, selected, options = _read_native(path, published, instruments)
     # DataMgr 可能仍保留上次登记的策略、执行器名单，禁止按旧名单改组。
     for kind, field in [('strategy_filters', 'marks'), ('executer_filters', 'executers')]:
@@ -150,8 +161,6 @@ def _filters(control, group, change=None):
                 raise problem(409, 'filter_changed', '组合或原生过滤器已更改，请重新读取')
             # 原生 cmtgrpfilters 直接截断文件。沿用它的格式，原子替换防止写入中断。
             atomic(path, _replacement(change, state['options']))
-            with control.memory_lock:
-                control.previews.clear()
         return {'saved': True}
     except (OSError, StopIteration, KeyError, TypeError, AttributeError, RuntimeError, ValueError):
         raise problem(409, 'filter_unverified', '原生配置、运行身份或自定义过滤规则无法安全核实') from None
@@ -164,9 +173,9 @@ def install_filters(app):
 
     @app.get(route)
     def read_filters(request: Request, response: Response, group_id: str = Query(min_length=1, max_length=128)):
-        require_ui_origin(request, '过滤器只允许本机同源读取')
-        if not is_local(request):
-            raise HTTPException(403, '请在本机查看过滤器')
+        require_ui_origin(request, '过滤器仅接受观衡同源请求')
+        if not ui_control_allowed(request):
+            raise HTTPException(403, '请登录观衡或使用本机页面查看过滤器')
         parent = request.app.state.strategy_control
         parent.session(request, response)
         response.headers['Cache-Control'] = 'no-store'
@@ -174,7 +183,7 @@ def install_filters(app):
 
     @app.put(route)
     def write_filters(request: Request, body: FilterChange, group_id: str = Query(min_length=1, max_length=128)):
-        local_write(request)
+        require_control_write(request)
         parent = request.app.state.strategy_control
         parent.session(request)
         return _filters(parent.for_group(group_id), group_id, body)

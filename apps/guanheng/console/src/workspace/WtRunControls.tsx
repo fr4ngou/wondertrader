@@ -11,18 +11,66 @@ import { ReplayProgress } from './ReplayProgress'
 import { taskStates, useBacktestTasks, type Job, type JobState } from './backtestTasks'
 import './run-controls.css'
 
-type Field = { label: string; type: 'integer' | 'number' | 'boolean' | 'string'; default: string | number | boolean; editable?: boolean; min?: number; max?: number }
-export type Choice = { multi_instance?: boolean; id: string; strategy_version?: string | null; name: string; unavailable: string | null; engine?: string; entry?: string; start?:string; end?:string; instruments?:string[]; benchmarks?:string[]; fixed_instruments?:boolean; parameters?:Record<string, Field> }
+type Field = {
+  label: string
+  type: 'integer' | 'number' | 'boolean' | 'string'
+  default: string | number | boolean
+  editable?: boolean
+  min?: number
+  max?: number
+  options?: (string | number)[]
+}
+
+export type DeploymentTarget = {
+  enable_execution?: boolean
+  execution_mode?: ExecutionMode | null
+  trade_route?: string | null
+  binding_id?: string | null
+  account_environment?: string | null
+  deployment_digest?: string | null
+}
+
+export type Choice = {
+  multi_instance?: boolean
+  read_only?: boolean
+  position_policy?: string
+  id: string
+  strategy_version?: string | null
+  name: string
+  unavailable: string | null
+  engine?: string
+  entry?: string
+  entrypoint?: string
+  start?: string
+  end?: string
+  instruments?: string[]
+  benchmarks?: string[]
+  fixed_instruments?: boolean
+  parameters?: Record<string, Field>
+  deployment_target?: DeploymentTarget | null
+}
 
 function savedValue(field: Field, saved: unknown) {
   if (field.editable === false) return undefined
+  if (field.options?.length && !field.options.includes(saved as never)) return undefined
   if (field.type === 'string' || field.type === 'boolean') return typeof saved === field.type ? saved : undefined
-  if (typeof saved !== 'number' || !Number.isFinite(saved) || field.type === 'integer' && !Number.isInteger(saved)
-    || field.min !== undefined && saved < field.min || field.max !== undefined && saved > field.max) return undefined
+  if (typeof saved !== 'number' || !Number.isFinite(saved) || (field.type === 'integer' && !Number.isInteger(saved))
+    || (field.min !== undefined && saved < field.min) || (field.max !== undefined && saved > field.max)) return undefined
   return saved
 }
 
-function RunFields({ item, backtest = false, research }: {item:Choice; backtest?:boolean; research?: ResearchParameters}) {
+function backtestValue(key: string, value: unknown) {
+  if (value == null) return '未记录'
+  if (typeof value === 'boolean') return value ? '是' : '否'
+  if (key === 'period' && typeof value === 'string') {
+    const match = /^([md])(\d+)$/.exec(value)
+    if (match) return `${match[2]} ${match[1] === 'm' ? '分钟' : '天'}`
+  }
+  if (key === 'barCnt' && typeof value === 'number') return `${value} 根`
+  return String(value)
+}
+
+function RunFields({ item, backtest = false, research }: { item: Choice; backtest?: boolean; research?: ResearchParameters }) {
   const fields = Object.entries(item.parameters ?? {})
   const replay = backtest ? research : undefined
   const missing = research ? fields.filter(([key, field]) => field.editable !== false && savedValue(field, research.values[key]) === undefined).map(([, field]) => field.label) : []
@@ -44,12 +92,18 @@ function RunFields({ item, backtest = false, research }: {item:Choice; backtest?
       <label>业绩基准（多个用逗号分隔）<input name="benchmarks" defaultValue={(replay?.benchmarks ?? item.benchmarks)?.join(', ')} /></label>
       {fields.map(([key, field]) => {
         const value = savedValue(field, research?.values[key]) ?? field.default
-        const allocationAmount = !backtest && (key === 'initial_cash' || (key === 'capital' && item.parameters?.use_allocation))
-        const step = field.type === 'integer' ? 1 : allocationAmount ? '0.01' : 'any'
+        const step = field.type === 'integer' ? 1 : 'any'
         return <label key={key}>{field.label}
-          {field.type === 'boolean' ? <input type="checkbox" name={key} disabled={field.editable === false} defaultChecked={value === true} /> :
+          {field.type === 'boolean' ? (
+            <input type="checkbox" name={key} disabled={field.editable === false} defaultChecked={value === true} />
+          ) : field.options?.length ? (
+            <select name={key} disabled={field.editable === false} defaultValue={String(value)}>
+              {field.options.map(opt => <option key={String(opt)} value={String(opt)}>{backtestValue(key, opt)}</option>)}
+            </select>
+          ) : (
             <input name={key} type={field.type === 'string' ? 'text' : 'number'} step={step}
-              required min={field.min} max={field.max} disabled={field.editable === false} defaultValue={String(value)} />}
+              required={field.type !== 'string' || Boolean(field.default)} min={field.min} max={field.max} disabled={field.editable === false} defaultValue={String(value)} />
+          )}
         </label>
       })}
       {backtest && item.engine === 'cta' && <>
@@ -60,16 +114,19 @@ function RunFields({ item, backtest = false, research }: {item:Choice; backtest?
   </>
 }
 
-function formOptions(item:Choice, data:FormData) {
-  if (!item.parameters) return {}
+function formOptions(item: Choice, data: FormData) {
+  if (!item.parameters) return { instruments: [] as string[], benchmarks: [] as string[], parameters: {} as Record<string, unknown> }
   const parameters = Object.fromEntries(Object.entries(item.parameters).map(([key, field]) => {
     if (field.editable === false) return [key, field.default]
     const raw = data.get(key)
-    return [key, field.type === 'boolean' ? raw === 'on' : field.type === 'string' ? raw : Number(raw)]
+    return [key, field.type === 'boolean' ? raw === 'on' : field.type === 'string' ? String(raw ?? '') : Number(raw)]
   }))
-  return {instruments:String(data.get('instrument')).split(/[,，]/).map(s => s.trim()).filter(Boolean),
-    benchmarks:String(data.get('benchmarks') ?? '').split(/[,，]/).map(s => s.trim()).filter(Boolean), parameters,
-    ...(data.has('slippage') ? {slippage:{value:Number(data.get('slippage')), unit:data.get('slippageUnit')}} : {})}
+  return {
+    instruments: String(data.get('instrument')).split(/[,，]/).map(s => s.trim()).filter(Boolean),
+    benchmarks: String(data.get('benchmarks') ?? '').split(/[,，]/).map(s => s.trim()).filter(Boolean),
+    parameters,
+    ...(data.has('slippage') ? { slippage: { value: Number(data.get('slippage')), unit: data.get('slippageUnit') } } : {}),
+  }
 }
 
 type SelectedStrategy = StrategyDefinition & { historyOnly?: boolean }
@@ -78,19 +135,27 @@ type Operation = {
   operation_id: string; action: 'start' | 'stop'; group_id: string; run_id?: string | null
   state: 'accepted' | 'running' | 'succeeded' | 'failed' | 'unknown'; message?: string
 }
-type Holding = {
-  symbol: string; quantity: number; sellable: number; remaining: number; remaining_sellable: number
-  parts: { member: string; quantity: number; sellable: number }[]
+
+type LocalStartDraft = {
+  group_id: string
+  strategy: string
+  version: string | null
+  entry?: string
+  instruments: string[]
+  benchmarks: string[]
+  parameters: Record<string, unknown>
+  parameter_differences: Record<string, { previous: unknown; value: unknown }>
+  deployment_target?: DeploymentTarget | null
+  reuse: boolean
+  requestPayload: {
+    strategy?: string
+    version?: string
+    instruments?: string[]
+    benchmarks?: string[]
+    parameters?: Record<string, unknown>
+  }
 }
-type Preview = {
-  allocation?: { required: number; available: number; new: string[]; baseline?: string; holdings?: Holding[] }
-  portfolio_name?: string; members?: { instance_name: string; instruments: string[]; parameters: Record<string, unknown> }[]
-  preview_id: string; expires_at: string; group_id: string; strategy: string; version: string | null
-  configuration_version: number | string | null; entry: string; instruments: string[]; benchmarks: string[]
-  parameters: Record<string, unknown>; parameter_differences?: Record<string, { previous: unknown; value: unknown }>
-  preflight?: { target?: { binding_id?: string; account_environment?: string; view_relation?: 'same' | 'different' | 'unknown' }; execution_mode?: ExecutionMode; blocking_reasons?: string[] }
-  blockers: string[]
-}
+
 export type ControlAccess = {
   enabled: boolean; start_enabled?: boolean; start_blocker?: string | null; stop_enabled?: boolean; group_id?: string | null
   strategies?: Choice[]; current_run?: CurrentRun | null
@@ -124,7 +189,8 @@ function allowedChoice<T extends Choice>(choices: T[] | undefined, selected?: Se
 }
 
 function ParameterList({ values }: { values: Record<string, unknown> }) {
-  return <dl className="run-summary-values">{Object.entries(values).map(([label, value]) => <div key={label}>
+  const entries = Object.entries(values).filter(([, value]) => value !== undefined)
+  return <dl className="run-summary-values">{entries.map(([label, value]) => <div key={label}>
     <dt>{label}</dt><dd>{value == null ? '未知' : typeof value === 'object' ? JSON.stringify(value) : String(value)}</dd>
   </div>)}</dl>
 }
@@ -144,17 +210,6 @@ type BacktestPreview = {
     instruments?: string[]; benchmarks?: string[]; parameters?: Record<string, unknown>
     slippage?: { value: number; unit: FormDataEntryValue | null }
   }
-}
-
-function backtestValue(key: string, value: unknown) {
-  if (value == null) return '未记录'
-  if (typeof value === 'boolean') return value ? '是' : '否'
-  if (key === 'period' && typeof value === 'string') {
-    const match = /^([md])(\d+)$/.exec(value)
-    if (match) return `${match[2]} ${match[1] === 'm' ? '分钟' : '天'}`
-  }
-  if (key === 'barCnt' && typeof value === 'number') return `${value} 根`
-  return String(value)
 }
 
 function BacktestParameters({ preview, research }: { preview: BacktestPreview; research?: ResearchParameters }) {
@@ -334,7 +389,6 @@ export function BacktestLauncher({ selectedStrategy, research, onClearResearch }
 }
 
 const operationStorageKey = 'guanheng.strategy.operation'
-let tabId: string | undefined
 function readOperation(groupId: string) {
   try { return sessionStorage.getItem(`${operationStorageKey}:${groupId}`) ?? sessionStorage.getItem(operationStorageKey) ?? undefined }
   catch { return undefined }
@@ -353,6 +407,10 @@ function forgetOperation(groupId: string, key: string) {
 }
 const operationStates = { accepted: '已接收', running: '执行中', succeeded: '已核实完成', failed: '失败', unknown: '待核实' } as const
 
+function formatEnvironment(env?: string | null) {
+  return env === 'simulation' ? '仿真' : env === 'live' ? '实盘' : env || undefined
+}
+
 export function GroupControl({ group, groupId, currentRun, selectedStrategy, refresh, definitionVersion = 0 }: {
   group?: string; groupId?: string; currentRun?: CurrentRun | null; selectedStrategy?: SelectedStrategy; refresh: () => void; definitionVersion?: number
 }) {
@@ -365,13 +423,10 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
   const inFlight = useRef(false)
   const [message, setMessage] = useState('')
   const [tracked, setTracked] = useState<{ groupId: string; id?: string }>()
-  const [pending, setPending] = useState<{ selection: string | undefined; viewKey: string; definitionVersion: number;
-    preview: Preview; inventoryPreview?: Preview; body: object }>()
-  const [editingInventory, setEditingInventory] = useState(false)
+  const [pending, setPending] = useState<{ selection: string | undefined; viewKey: string; definitionVersion: number; draft: LocalStartDraft }>()
   const [stoppingRun, setStoppingRun] = useState<string>()
   const [forceRequest, setForceRequest] = useState<string>()
   const [reuse, setReuse] = useState(false)
-  const [expired, setExpired] = useState<string>()
   const client = useQueryClient()
   const bound = groupId || access.data?.group_id || currentRun?.group_id || group
   const operationId = tracked?.groupId === bound ? tracked?.id : bound ? readOperation(bound) : undefined
@@ -414,76 +469,114 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
     && bound && access.data?.group_id === bound && !stopping)
   const timedOut = canStop && operationData?.action === 'stop' && operationData.state === 'unknown'
     && operationData.run_id === runId && operationData.stop_timeout ? operationData.operation_id : undefined
-  const preview = pending?.selection === selection && pending?.viewKey === viewKey && pending.definitionVersion === definitionVersion
-    && pending.preview.group_id === bound && stopped ? pending.preview : undefined
-  function clearPreview() { setPending(undefined); setEditingInventory(false) }
+  const draft = pending?.selection === selection && pending?.viewKey === viewKey && pending.definitionVersion === definitionVersion
+    && pending.draft.group_id === bound && stopped ? pending.draft : undefined
+
+  function clearPreview() { setPending(undefined) }
   useEffect(() => {
-    if (pending && !preview) {
+    if (pending && !draft) {
       clearPreview()
-      setMessage(pending.viewKey !== viewKey ? '查看账户已变化，请重新预览并核对执行账户。' : '策略或运行状态已变化，请重新预览。')
+      setMessage(pending.viewKey !== viewKey ? '查看账户已变化，请重新核对执行参数。' : '策略或运行状态已变化，请重新核对。')
     }
-  }, [pending, preview, viewKey])
-  useEffect(() => {
-    if (!preview) return
-    const timer = window.setTimeout(() => setExpired(preview.preview_id), Math.max(0, Date.parse(preview.expires_at) - Date.now()))
-    return () => window.clearTimeout(timer)
-  }, [preview])
+  }, [pending, draft, viewKey])
+
   const startChoice = reuse && canReuse ? undefined : selected
-  const expiry = preview && (!Number.isFinite(Date.parse(preview.expires_at)) || expired === preview.preview_id || Date.now() >= Date.parse(preview.expires_at))
-  const blockers = preview ? [...new Set([...(preview.blockers ?? []), ...(preview.preflight?.blocking_reasons ?? [])])] : []
-  const inventoryPreview = pending?.inventoryPreview ?? preview
-  const allocation = inventoryPreview?.allocation
-  const mode = preview?.preflight?.execution_mode
-  const target = preview?.preflight?.target
-  const environment = target?.account_environment === 'simulation' ? '仿真' : target?.account_environment === 'live' ? '实盘' : target?.account_environment || undefined
+  const staticTarget = draft?.deployment_target ?? selected?.deployment_target
+  const mode = staticTarget?.execution_mode
+  const environment = formatEnvironment(staticTarget?.account_environment)
 
   function setWorking(next: boolean) { inFlight.current = next; setBusy(next) }
-  async function prepare(data: FormData) {
+  function prepare(data: FormData) {
     if (inFlight.current || !canStart || !bound || (!startChoice && !(reuse && canReuse))) return
-    tabId ??= crypto.randomUUID()
-    const body = { group_id: bound, tab_id: tabId,
-      ...(startChoice ? { strategy: startChoice.id, version: startChoice.strategy_version ?? undefined, ...formOptions(startChoice, data) } : {}) }
-    await readPreview(body)
-  }
-  async function readPreview(body: object, inventoryDraft?: Preview) {
-    if (inFlight.current) return
-    setWorking(true)
     setMessage('')
-    try {
-      const result = await request<Preview>('strategy-control/preview', 'POST', body)
-      if (result.group_id !== bound) throw new Error('策略组已变化')
-      const preserveDraft = inventoryDraft && (!result.allocation?.holdings || result.blockers?.length || result.preflight?.blocking_reasons?.length)
-      setPending({ selection, viewKey, definitionVersion, body, preview: result, inventoryPreview: preserveDraft ? inventoryDraft : undefined })
-      setEditingInventory(Boolean(preserveDraft))
-    }
-    catch (e) { setMessage(e instanceof ActionRequestError ? e.message : '策略预览暂不可用，请重新预览。') }
-    finally { setWorking(false) }
-  }
-  function refreshInventory(data: FormData) {
-    if (!pending || !preview || !allocation?.baseline || expiry) return
-    const quantities: Record<string, Record<string, number>> = {}
-    for (const row of allocation.holdings ?? []) {
-      let total = 0
-      for (const { member } of row.parts) {
-        const quantity = Number(data.get(member + ':' + row.symbol))
-        total += quantity
-        if (quantity > 0) (quantities[member] ??= {})[row.symbol] = quantity
-      }
-      if (total > row.quantity) {
-        setMessage(row.symbol + ' 接管合计超过账户持仓，请修改数量。')
+    if (startChoice) {
+      if (startChoice.unavailable) {
+        setMessage(startChoice.unavailable)
         return
       }
+      const parsed = formOptions(startChoice, data)
+      const baselineParams = run?.strategy_id === startChoice.id && run?.settings?.parameters
+        ? run.settings.parameters
+        : Object.fromEntries(Object.entries(startChoice.parameters ?? {}).map(([k, f]) => [k, f.default]))
+      const differences = Object.fromEntries(
+        Object.entries(parsed.parameters)
+          .filter(([k, v]) => baselineParams[k] !== v)
+          .map(([k, v]) => [k, { previous: baselineParams[k], value: v }]),
+      )
+      setPending({
+        selection,
+        viewKey,
+        definitionVersion,
+        draft: {
+          group_id: bound,
+          strategy: startChoice.id,
+          version: startChoice.strategy_version ?? null,
+          entry: startChoice.entry,
+          instruments: parsed.instruments,
+          benchmarks: parsed.benchmarks,
+          parameters: parsed.parameters,
+          parameter_differences: differences,
+          deployment_target: startChoice.deployment_target,
+          reuse: false,
+          requestPayload: {
+            strategy: startChoice.id,
+            version: startChoice.strategy_version ?? undefined,
+            instruments: parsed.instruments,
+            benchmarks: parsed.benchmarks,
+            parameters: parsed.parameters,
+          },
+        },
+      })
+      return
     }
-    void readPreview({ ...pending.body, inventory_baseline: allocation.baseline, inventory_quantities: quantities }, inventoryPreview)
+    if (reuse && canReuse && run?.settings) {
+      const strategies = access.data?.strategies ?? []
+      const reuseChoice = strategies.find(c => c.id === run.strategy_id)
+      if (reuseChoice?.unavailable) {
+        setMessage(reuseChoice.unavailable)
+        return
+      }
+      setPending({
+        selection,
+        viewKey,
+        definitionVersion,
+        draft: {
+          group_id: bound,
+          strategy: run.strategy_id ?? '',
+          version: run.strategy_version ?? null,
+          entry: run.settings.entry,
+          instruments: run.settings.instruments,
+          benchmarks: run.settings.benchmarks,
+          parameters: run.settings.parameters,
+          parameter_differences: {},
+          deployment_target: reuseChoice?.deployment_target,
+          reuse: true,
+          requestPayload: {},
+        },
+      })
+    }
   }
+
   async function submit(action: 'start' | 'stop') {
     if (!bound || inFlight.current) return
-    if (action === 'start' && (editingInventory || !canStart || !preview || preview.group_id !== bound || expiry || Date.now() >= Date.parse(preview.expires_at)
-      || blockers.length || !mode || !tabId)) return
+    if (action === 'start' && (!canStart || !draft || draft.group_id !== bound)) return
     if (action === 'stop' && (!canStop || !runId || stoppingRun !== runId)) return
     if (action === 'stop' && forceRequest && forceRequest !== timedOut) return
     const operation_id = crypto.randomUUID()
-    const body = { operation_id, action, group_id: bound, ...(action === 'start' ? { preview_id: preview!.preview_id, tab_id: tabId } : { run_id: runId, force_after: forceRequest }) }
+    const body = action === 'start'
+      ? {
+        operation_id,
+        action,
+        group_id: bound,
+        ...(draft!.deployment_target?.execution_mode
+          ? { expected_execution_mode: draft!.deployment_target.execution_mode }
+          : {}),
+        ...(draft!.deployment_target?.deployment_digest
+          ? { expected_deployment_digest: draft!.deployment_target.deployment_digest }
+          : {}),
+        ...draft!.requestPayload,
+      }
+      : { operation_id, action, group_id: bound, run_id: runId, ...(forceRequest ? { force_after: forceRequest } : {}) }
     setWorking(true)
     setMessage('')
     keepOperation(bound, operation_id)
@@ -512,13 +605,32 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
     }
   }
 
+  const strategies = access.data?.strategies ?? []
+  const runningChoice = strategies.find(c => c.id === run?.strategy_id) ?? selected
+  const draftChoice = strategies.find(c => c.id === draft?.strategy) ?? selected
+
   return <section className="surface-card run-summary" aria-label="策略组控制">
     <h2>在线策略组</h2>
     <p role="status">{runLabel(run)}{run?.observed_at ? <small> · {absoluteChinaTime(run.observed_at)}</small> : null}</p>
+    {run?.launch_source === 'cli' && !stopped ? <p role="status">当前实例由命令行直接启动，可在此页面实时观察或发起排空停止。</p> : null}
+    {!stopped && run?.settings ? <details><summary>当前生效参数</summary>
+      <ParameterList values={{
+        交易标的: run.settings.instruments?.join('、'),
+        业绩基准: run.settings.benchmarks?.join('、') || '无',
+        ...Object.fromEntries(Object.entries(run.settings.parameters ?? {}).map(([k, v]) => [runningChoice?.parameters?.[k]?.label ?? k, backtestValue(k, v)])),
+      }} />
+    </details> : null}
+    {staticTarget && stopped ? <ParameterList values={{
+      执行方式: mode ? executionModeNames[mode] : (staticTarget.enable_execution ? '按本机部署路由执行' : executionModeNames.read_only),
+      策略属性: selected?.read_only ? '仅观察策略（只读）' : undefined,
+      执行账户绑定: staticTarget.binding_id ?? undefined,
+      执行环境: environment,
+    }} /> : null}
     {access.isError ? <p role="alert">暂时无法核验策略控制权限。<button onClick={() => void access.refetch()}>重新核实</button></p> : null}
     {!allowed && permissions?.strategy.reason ? <p>{permissions.strategy.reason}</p> : null}
     {access.data?.enabled === false && !canStop ? <p>当前监控配置为只读</p> : null}
     {stopped && access.data?.enabled && access.data.start_enabled === false ? <p>{access.data.start_blocker || '当前未开放新启动。'} <Link to="/operations">查看系统状态</Link></p> : null}
+    {run?.last_error && (!operationData || operationData.message !== run.last_error) ? <p role="alert">{run.last_error}</p> : null}
     {run && !stopped && (!runId || run.target_conflict) ? <p role="alert">
       {run.target_conflict ? '运行登记与当前目标冲突' : '缺少可核实的运行编号'}，请在 WatchDog 核对策略组及进程后停止。
     </p> : null}
@@ -529,56 +641,26 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
       {operation.isError || operationData?.state === 'unknown' ? <button onClick={() => void operation.refetch()}>核对原操作</button> : null}
     </div> : null}
     {message ? <p role="alert">{message}</p> : null}
-    {preview && !watching ? <section className="run-confirmation" aria-label="策略启动预览">
+    {draft && !watching ? <section className="run-confirmation" aria-label="策略启动预览">
       <h3>确认启动参数</h3>
-      {allocation && <section aria-label="本地仿真分账">
-        <h4>本地仿真分账</h4>
-        {!pending?.inventoryPreview && <p>本次新增分配 {allocation.required / 1000} 元 · 可分配 {allocation.available / 1000} 元</p>}
-        <p>按成员登记顺序分配成交。已有成员沿用账本，停止策略不会收回本金。</p>
-        {allocation.holdings && <form key={inventoryPreview?.preview_id} className="bt-run-form"
-          onChange={() => setEditingInventory(true)}
-          onSubmit={e => { e.preventDefault(); refreshInventory(new FormData(e.currentTarget)) }}>
-          <fieldset disabled={busy || !!expiry}>
-            <legend>首次接管持仓（股 / 份）</legend>
-            <p>初始资金只分现金。接管市值另计入期初权益，可卖量按成员顺序分配。未选的份额留在账户。</p>
-            {allocation.holdings.map(row => <div key={row.symbol}>
-              <strong>{row.symbol} · 持有 {row.quantity} · 可卖 {row.sellable}</strong>
-              {!row.parts.length ? <span> · 范围外，全部留在账户</span> : row.quantity === 0
-                ? <span> · 已确认无持仓</span> : <>
-                  {row.parts.map(part => <label key={part.member}>
-                    {part.member.split('/').pop()} 接管
-                    <input type="number" min={0} max={row.quantity} step={1} required
-                      name={part.member + ':' + row.symbol} defaultValue={part.quantity}
-                      aria-label={row.symbol + ' ' + part.member.split('/').pop() + ' 接管数量'} />
-                    {!editingInventory && <span>其中可卖 {part.sellable}</span>}
-                  </label>)}
-                  {!editingInventory && <p>账户留存 {row.remaining} · 其中可卖 {row.remaining_sellable}</p>}
-                </>}
-            </div>)}
-            {editingInventory && <button type="submit">重新核对持仓分配</button>}
-          </fieldset>
-        </form>}
-        <ParameterList values={Object.fromEntries([{ instance_name: preview.strategy, parameters: preview.parameters },
-          ...(preview.members ?? [])].map(m => [m.instance_name, String(m.parameters.initial_cash ?? m.parameters.capital) + ' 元']))} />
-      </section>}
-      {preview.members?.map(member => <details key={member.instance_name}>
-        <summary>{member.instance_name} {member.instruments.join(', ')}</summary>
-        <ParameterList values={member.parameters} /></details>)}
-      {target?.view_relation === 'different' && <p role="alert">执行账户与当前查看账户不同。请核对执行账户绑定和交易路由。</p>}
-      {target?.view_relation === 'unknown' && <p>暂时无法核实查看账户与执行账户是否一致。</p>}
-      {mode === 'qmt_counter' && <p role="alert">柜台环境来自配对配置，尚未由券商核实。此策略可能发送真实委托。</p>}
-      <ParameterList values={{ 策略: preview.strategy, 版本: preview.version, 启动脚本: preview.entry, 配置版本: preview.configuration_version,
-        交易标的: preview.instruments?.join('、'), 业绩基准: preview.benchmarks?.join('、') || '无',
-        执行方式: mode && executionModeNames[mode], 执行账户绑定: target?.binding_id || undefined, 执行环境: environment,
+      {mode === 'qmt_counter' && <p role="alert">当前部署路由为券商柜台执行，策略启动对账通过后可能发送真实委托。</p>}
+      <ParameterList values={{
+        策略: draft.strategy,
+        版本: draft.version,
+        启动脚本: draft.entry,
+        交易标的: draft.instruments?.join('、'),
+        业绩基准: draft.benchmarks?.join('、') || '无',
+        执行方式: mode ? executionModeNames[mode] : (draft.deployment_target?.enable_execution ? '按本机部署路由执行' : undefined),
+        执行账户绑定: draft.deployment_target?.binding_id ?? undefined,
+        执行环境: formatEnvironment(draft.deployment_target?.account_environment),
         查看账户: account?.label,
-        ...Object.fromEntries(Object.entries(preview.parameters).map(([key, value]) =>
-          [selected?.parameters?.[key]?.label ?? key, backtestValue(key, value)])) }} />
-      {preview.parameter_differences && Object.keys(preview.parameter_differences).length ? <details><summary>参数差异</summary>
-        <ParameterList values={Object.fromEntries(Object.entries(preview.parameter_differences).map(([key, change]) =>
-          [selected?.parameters?.[key]?.label ?? key, `原值 ${backtestValue(key, change.previous)} → 本次 ${backtestValue(key, change.value)}`]))} /></details> : null}
-      {blockers.length ? <ul role="alert">{blockers.map(blocker => <li key={blocker}>{blocker}</li>)}</ul> : null}
-      <p>{expiry ? '预览已过期，请重新预览。' : `确认有效至 ${absoluteChinaTime(preview.expires_at)}`}</p>
-      <div className="run-actions"><button disabled={busy || editingInventory || !canStart || !!expiry || !!blockers.length || !mode} onClick={() => void submit('start')}>确认启动策略组</button>
+        ...Object.fromEntries(Object.entries(draft.parameters).map(([key, value]) =>
+          [draftChoice?.parameters?.[key]?.label ?? key, backtestValue(key, value)])),
+      }} />
+      {Object.keys(draft.parameter_differences).length ? <details><summary>参数差异</summary>
+        <ParameterList values={Object.fromEntries(Object.entries(draft.parameter_differences).map(([key, change]) =>
+          [draftChoice?.parameters?.[key]?.label ?? key, `原值 ${backtestValue(key, change.previous)} → 本次 ${backtestValue(key, change.value)}`]))} /></details> : null}
+      <div className="run-actions"><button disabled={busy || !canStart} onClick={() => void submit('start')}>确认启动策略组</button>
         <button disabled={busy} onClick={clearPreview}>取消预览</button></div>
     </section> : stoppingRun && stoppingRun === runId ? <section className="run-confirmation" aria-label="确认停止策略组">
       <h3>停止本次运行</h3><p>{runId}</p><p>进程退出后请核对账户未完成委托。 <Link to="/orders?status=working">查看在挂委托</Link></p>
@@ -588,15 +670,15 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
         <button disabled={busy} onClick={() => { setStoppingRun(undefined); setForceRequest(undefined) }}>{forceRequest ? '继续等待' : '继续运行'}</button></div>
     </section> : canStop ? <button disabled={busy} onClick={() => { setForceRequest(timedOut); setStoppingRun(runId ?? undefined) }}>
       {timedOut ? '强制结束策略进程' : '停止策略组'}</button> : null}
-      {stopped ? <form className="bt-run-form" hidden={Boolean(preview && !watching)}
-        onSubmit={event => { event.preventDefault(); void prepare(new FormData(event.currentTarget)) }}>
-        <fieldset disabled={busy || !canStart}><legend>待启动参数</legend>
-          {research ? <button type="button" onClick={() => setOnlineResearch?.(undefined)}>取消带入报告参数</button> : null}
-          {canReuse ? <label><input type="checkbox" checked={reuse} onChange={e => setReuse(e.target.checked)} />复用已有登记</label> : null}
-          {startChoice ? <RunFields key={selection + (research?.report ?? '')} item={startChoice} research={research} /> : !reuse && <p>所选策略版本没有可用在线入口。</p>}
-        </fieldset>
-        <button disabled={busy || !canStart || Boolean(startChoice?.unavailable) || !startChoice && !(reuse && canReuse)}>预览启动</button>
-        {startChoice?.unavailable ? <p>{startChoice.unavailable}</p> : null}
-      </form> : null}
+    {stopped ? <form className="bt-run-form" hidden={Boolean(draft && !watching)}
+      onSubmit={event => { event.preventDefault(); prepare(new FormData(event.currentTarget)) }}>
+      <fieldset disabled={busy || !canStart}><legend>待启动参数</legend>
+        {research ? <button type="button" onClick={() => setOnlineResearch?.(undefined)}>取消带入报告参数</button> : null}
+        {canReuse ? <label><input type="checkbox" checked={reuse} onChange={e => setReuse(e.target.checked)} />复用已有登记</label> : null}
+        {startChoice ? <RunFields key={selection + (research?.report ?? '')} item={startChoice} research={research} /> : !reuse && <p>所选策略版本没有可用在线入口。</p>}
+      </fieldset>
+      <button disabled={busy || !canStart || Boolean(startChoice?.unavailable) || (!startChoice && !(reuse && canReuse))}>预览启动</button>
+      {startChoice?.unavailable ? <p>{startChoice.unavailable}</p> : null}
+    </form> : null}
   </section>
 }

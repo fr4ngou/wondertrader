@@ -19,7 +19,8 @@ from proxy.generate import generate
 generated = tempfile.TemporaryDirectory()
 assert generate(Path(generated.name)) == 0
 sys.path.insert(0,generated.name)
-from proxy.services import Services, scan_gaps
+from proxy.collection_profile import HISTORY_BUSY
+from proxy.services import SH, Services
 from shm.channel import Channel, SourceError, SourceQueueFull
 from unittest.mock import Mock, patch
 from qmt.proxy.v1 import history_pb2 as h, history_pb2_grpc as g
@@ -47,14 +48,42 @@ class Fixture:
         self.rows = [(stamp,2,4,1,3,5,15) for stamp in (1704240000000,1704326400000)]
     def call(self, op, args, deadline):
         # 原 QMT 线程在此替身上即构造和调用 Source 的线程。
-        source = Source(self,dict(operations=['QueryBars','GetTradingDays','PrepareHistory'],
-            calendar_coverage={'SH':[20240101,20241231]},bar_volume_scale=100,
-            download_periods=['1d']),dict(get_trading_calendar=lambda *a: ['20240103','20240104'], download_history_data=self.download))
+        source = Source(self,dict(operations=['QueryBars','GetTradingDays'],
+            calendar_coverage={'SH':[20240101,20241231]},bar_volume_scale=100),dict(get_trading_calendar=lambda *a: ['20240103','20240104'], download_history_data=self.download))
         return source.call(op,args)
 
 class TestHistory(unittest.TestCase):
+    def test_fullpush_history_allows_prior_day_queries_during_work_hours(self):
+        channel = Fixture()
+        code = '510300.SH'
+        closes = (20261001, 20261002)
+        legacy = dict(calendar_coverage=dict(SH=(20260101, 20261231), SZ=(20260101, 20261231)),
+                      calendar_weekday_closures=dict(SH=closes, SZ=closes))
+        cfg = dict(page_size=512, page_ttl_seconds=2, max_page_tokens=3, rpc_timeout_seconds=5, source_id='test',
+                   channel={'profile': dict(legacy, operations=['QueryBars'])})
+        service = Services(channel, cfg)
+        service.collection_symbols = {code}
+        service.authorize_collection = Mock()
+        service.history = Mock(return_value=h.BarPage())
+        service._batch_bars = Mock(return_value={code: []})
+        fields = dict(period=h.BAR_PERIOD_DAY, adjustment=h.ADJUSTMENT_RAW)
+        bounds = dict(start_ms=1790697600000, end_ms=1790784000000)
+        single = h.QueryBarsRequest(query=dict(instrument=dict(stock_code=code), range=bounds), **fields)
+        batch = h.QueryBarsBatchRequest(instruments=[dict(stock_code=code)], range=bounds, **fields)
+        context, principal = Mock(time_remaining=lambda: 5), {'client_id': 'fixture'}
+        cfg['runtime_calendar'] = dict(legacy, version='reviewed')
+        for method, request in ((Services.QueryBars, single), (Services.QueryBarsBatch, batch)):
+            for day in (1, 9):  # 国庆休市日和正常交易日的上海时间 11:00。
+                now = datetime(2026, 10, day, 3, tzinfo=timezone.utc)
+                with self.subTest(rpc=method.__name__, date=now):
+                    service.authorize_collection.reset_mock()
+                    with patch('proxy.services.datetime', wraps=datetime) as clock:
+                        clock.now.return_value = now.astimezone(SH)
+                        method.__wrapped__(service, request, context, principal)
+                    service.authorize_collection.assert_called_once()
+
     def test_batch_history_lock_is_collection_only(self):
-        cfg = dict(workers=1, page_ttl_seconds=2, max_page_tokens=3, source_id='test', rpc_timeout_seconds=5,
+        cfg = dict(workers=1, page_size=512, page_ttl_seconds=2, max_page_tokens=3, source_id='test', rpc_timeout_seconds=5,
                    channel={'profile': {'operations': ['QueryBars']}})
         service = Services(Fixture(), cfg)
         service.trading_days = Mock(return_value={'days': []})
@@ -62,14 +91,16 @@ class TestHistory(unittest.TestCase):
         req = h.QueryBarsBatchRequest(instruments=[{'stock_code': '510300.SH'}], period=h.BAR_PERIOD_DAY,
                                       adjustment=h.ADJUSTMENT_RAW,
                                       range={'start_ms': 1704211200000, 'end_ms': 1704384000000})
-        call = lambda: Services.QueryBarsBatch.__wrapped__(service, req, Mock(time_remaining=lambda: 5), {})
+        context = Mock(time_remaining=lambda: 5)
+        context.abort.side_effect = RuntimeError('RPC aborted')
+        call = lambda: Services.QueryBarsBatch.__wrapped__(service, req, context, {'client_id': 'fixture'})
         with service.collection_history:
             self.assertEqual(call().results[0].instrument.stock_code, '510300.SH')
             service.collection_symbols = {'510300.SH'}
-            with patch('proxy.services.datetime', wraps=datetime) as clock:
-                clock.now.return_value = datetime(2026, 12, 20, 16, tzinfo=timezone.utc)
-                with self.assertRaisesRegex(SourceError, 'RESOURCE_EXHAUSTED'):
-                    call()
+            with self.assertRaisesRegex(RuntimeError, 'RPC aborted'):
+                call()
+            self.assertTrue(service.collection_history.locked())
+            context.abort.assert_called_once_with(grpc.StatusCode.RESOURCE_EXHAUSTED, HISTORY_BUSY)
         self.assertEqual(service._batch_bars.call_count, 1)
 
     def test_local_queue_full_does_not_split_but_oversized_source_frames_do(self):
@@ -98,12 +129,12 @@ class TestHistory(unittest.TestCase):
         self.assertEqual(service.read_range('QueryTicks',args,deadline),[1,2,3,4])
         self.assertEqual(channel.call.call_count,3)
 
-    def test_gaps_download_pages(self):
+    def test_download_once_and_read_frozen_pages(self):
         calls = Fixture()
         cfg = dict(workers=1,page_size=1,page_ttl_seconds=2,max_page_tokens=3,source_id='test',rpc_timeout_seconds=5)
-        cfg['channel'] = {'profile': {'operations': ['PrepareHistory'], 'download_periods': ['1d']}}
+        cfg['channel'] = {'profile': {'operations': ['QueryBars']}}
         service = Services(calls,cfg)
-        principal = dict(client_id='fixture', download=False)
+        principal = dict(client_id='fixture')
         service.principal = lambda ctx: principal
         server = grpc.server(ThreadPoolExecutor(max_workers=2))
         g.add_HistoryServiceServicer_to_server(service,server)
@@ -115,15 +146,6 @@ class TestHistory(unittest.TestCase):
                 req = h.QueryBarsRequest(period=h.BAR_PERIOD_DAY,adjustment=h.ADJUSTMENT_RAW)
                 req.query.instrument.stock_code = '510300.SH'
                 req.query.range.start_ms, req.query.range.end_ms = 1704211200000, 1704384000000
-                res = stub.QueryBars(req, timeout=2)
-                self.assertTrue(res.info.gaps)
-                self.assertEqual(calls.downloads,0)
-                principal['download'] = True
-                req.period = h.BAR_PERIOD_MINUTE
-                minute = stub.QueryBars(req, timeout=2)
-                self.assertTrue(minute.info.gaps)
-                self.assertEqual(calls.downloads, 0)
-                req.period = h.BAR_PERIOD_DAY
                 first = stub.QueryBars(req, timeout=2)
                 self.assertEqual((calls.downloads,len(first.bars),first.bars[0].time,first.bars[0].volume),(1,1,1704240000,500))
                 req.query.page_token = first.info.next_page_token
@@ -136,18 +158,6 @@ class TestHistory(unittest.TestCase):
                 self.assertTrue(all(k['subscribe'] is False and k['fill_data'] is False for k in calls.calls))
         finally:
             server.stop(0).wait()
-
-    def test_scans_only_closed_minute_and_daily_bars(self):
-        midnight = 1704211200000
-        open_ms = midnight + (9 * 60 + 30) * 60000
-        for period, size in [('1m', 60000), ('5m', 300000), ('1d', 15 * 3600000)]:
-            with self.subTest(period=period):
-                start = midnight if period == '1d' else open_ms + size
-                close = midnight + size if period == '1d' else start
-                self.assertEqual(scan_gaps([], [20240103], period, start, start + 1, as_of=close - 1), [])
-                self.assertEqual(scan_gaps([], [20240103], period, start, start + 1, as_of=close),
-                                 [{'start_ms': start, 'end_ms': start + 1}])
-
 
 if __name__ == '__main__':
     unittest.main()

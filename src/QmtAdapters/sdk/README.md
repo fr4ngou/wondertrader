@@ -19,7 +19,7 @@ $client = '<本实例的私有目录>'
 & python $tool client-init --directory $client
 ```
 
-将客户端的 `client.csr` 交给 Proxy 管理员。日常推荐在 QMT Proxy 管理器的「对外接入与证书」中粘贴 CSR 签发，也可在 Proxy 机命令行签发并登记实例 ID 与权限。示例仅授予行情和历史读取。需要补历史时，可在源配对具备该能力的条件下加 `--download`。授权访问账户时指定 `--binding <当前配对的 binding_id>`，该客户端可以查询此账户并订阅回报。新签发证书默认只读（`writes_enabled=false`）；需要下单或撤单的策略客户端须在 QMT Proxy 管理器中显式授予该证书的交易写入权限。观衡、采集与行情研究客户端只需只读权限，纯行情客户端签发时留空账户绑定。私钥和账户绑定均留在生成材料的那台机器。配对目录内 `ca.key` 属于签发方，读权限与服务器私钥同级。
+将客户端的 `client.csr` 交给 Proxy 管理员。日常推荐在 QMT Proxy 管理器的「对外接入与证书」中粘贴 CSR 签发，也可在 Proxy 机命令行签发并登记实例 ID 与权限。示例授予行情查询，历史 K 线查询自动由 QMT 下载并读取。授权访问账户时指定 `--binding <当前配对的 binding_id>`，该客户端可以查询此账户并订阅回报。新签发证书默认只读（`writes_enabled=false`）；需要下单或撤单的策略客户端须在 QMT Proxy 管理器中显式授予该证书的交易写入权限。观衡、采集与行情研究客户端只需只读权限，纯行情客户端签发时留空账户绑定。私钥和账户绑定均留在生成材料的那台机器。配对目录内 `ca.key` 属于签发方，读权限与服务器私钥同级。
 
 ```powershell
 & python .\src\QmtAdapters\qmt_proxy.py client-issue --pair '<私有配对目录>' --csr '<收到的client.csr>' --out '<颁发证书.pem>'
@@ -76,9 +76,11 @@ finally:
 
 业务 Proxy 和全推 Proxy 都提供 `client.history.QueryBarsBatch(request, timeout=client.timeout)`。可用 `history.bars.HistorySource(client).query_batch(codes, period, start, end)` 传入 WT 标准证券代码和带时区的起止时间。每批最多 16 只证券，共用周期、时间窗口与复权口径。1 分钟、5 分钟和日线每批分别最多跨 90、366 和 731 个上海自然日（日线约两年）。每批按交易日估算最多 10,000 根，单个交易日按 240、48、1 根估算。更新 Proxy 和全推 Agent 后再使用扩大后的窗口。业务端支持原有复权选项。全推端仅提供原价，沿用原有证券范围和查询时段限制。
 
-批量接口只读 QMT 本地缓存，每只证券单独返回覆盖缺口。需要下载历史时使用单标的 `QueryBars`。Agent 将整批代码传给同一次 `ContextInfo.get_market_data_ex()`。
+单查和批查在 Agent 的同一次请求里同步下载后读取 K 线。成功时以 QMT 返回的实际记录为准，允许部分记录和空结果。实际下载、读取或数据校验失败通过 gRPC 状态报告。两者的 `response.info` 使用相同的 `BarPageInfo`。批查的 `page_size` 按整个页面的 K 线根数计，续页沿用请求参数和 `page_token`。Python `HistorySource.query_batch` 自动续页并按证券合并。
 
-`HistoryService.QueryDailySuspensions` 按证券和日期查询历史全天停牌，业务与全推通道共用，沿用配对的历史 K 线和交易日历权限。请求使用北京时间 `YYYYMMDD`，含首尾，每批最多 16 只证券、731 个自然日。Agent 一次批量读取 QMT 的日线停牌标记，Proxy 只返回已结束的交易日及状态。该接口不下载历史、也不返回填充的 K 线。Python 可用 `HistorySource(client).query_daily_suspensions(codes, first_day, last_day)` 读取，结果以 WT 证券代码和日期索引，值为 `True`（停牌）、`False`（未停牌）或 `None`（未知）。升级时同步更新 Proxy、SDK 协议桩，并在管理器原地更新配对后安装新版 Agent。
+`HistoryService.QueryDailySuspensions` 查询一只证券的日线停牌标记。请求用北京时间 `YYYYMMDD` 指定起止范围（含首尾，最多 731 个自然日）。Agent 用 `fill_data=True` 取得停牌标记，Proxy 只返回实际日期和布尔值 `suspended`。需要判断日期是否为交易日时，调用方可使用 `GetTradingDays`。Python 用 `HistorySource(client).query_daily_suspensions(code, first_day, last_day)` 返回按实际日期索引的状态。
+
+更新 Proxy、SDK 协议桩与采集端。用管理器原地刷新配对，安装新版 Agent 后再启动查询。
 
 Agent 的共享内存回包对单只和批量使用同一格式。`columns` 只在回包中出现一次，`bars` 按证券代码保存数值行数组。共享内存中的 `time_ms` 保留 QMT 的原始毫秒值。
 

@@ -22,6 +22,10 @@ def run(argv):
             sys.argv.extend(['--static-directory', static])
         return main()
     if name == 'wt_monitor':
+        from .connections import adapter_imports
+        adapter_imports()
+        from native_runtime import check_wheel
+        check_wheel('WtMsgQue')
         from wtpy.monitor import WtMonSvr
         return WtMonSvr(deploy_dir=strategies).run(host='127.0.0.1', port=int(port))
     if name == 'observation':

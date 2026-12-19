@@ -16,6 +16,5 @@
   },
   "bar_volume_scale": 100,
   "tick_volume_scale": 100,
-  "max_quote_events": 8192,
-  "download_periods": []
+  "max_quote_events": 8192
 }

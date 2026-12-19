@@ -11,6 +11,8 @@
 #include "WtHftEngine.h"
 #include "TraderAdapter.h"
 #include "WtHelper.h"
+#include <memory>
+#include <type_traits>
 
 #include "../Includes/WTSContractInfo.hpp"
 #include "../Includes/IBaseDataMgr.h"
@@ -418,6 +420,19 @@ std::string HftStraBaseCtx::stra_get_rawcode(const char* stdCode)
 	return _engine->get_rawcode(stdCode);
 }
 
+namespace
+{
+	template<class Fetch>
+	auto getOwnedSlice(WtHftEngine& engine, Fetch fetch)
+	{
+		using Slice = std::remove_pointer_t<decltype(fetch())>;
+		auto guard = engine.lock_data();
+		auto release = [](Slice* slice) { slice->release(); };
+		std::unique_ptr<Slice, decltype(release)> raw(fetch(), release);
+		return std::unique_ptr<Slice, decltype(release)>(Slice::createOwned(raw.get()), release);
+	}
+}
+
 WTSKlineSlice* HftStraBaseCtx::stra_get_bars(const char* stdCode, const char* period, uint32_t count)
 {
 	thread_local static char basePeriod[2] = { 0 };
@@ -426,49 +441,64 @@ WTSKlineSlice* HftStraBaseCtx::stra_get_bars(const char* stdCode, const char* pe
 	if (strlen(period) > 1)
 		times = strtoul(period + 1, NULL, 10);
 
-	WTSKlineSlice* ret = _engine->get_kline_slice(_context_id, stdCode, basePeriod, count, times);
+	auto ret = getOwnedSlice(*_engine, [&] {
+		return _engine->get_kline_slice(_context_id, stdCode, basePeriod, count, times);
+	});
 
 	if (ret)
 		_engine->sub_tick(id(), stdCode);
 
-	return ret;
+	return ret.release();
+}
+
+bool HftStraBaseCtx::reload_adjustment_factors()
+{
+	return _engine->reload_adjustment_factors();
 }
 
 WTSTickSlice* HftStraBaseCtx::stra_get_ticks(const char* stdCode, uint32_t count)
 {
-	WTSTickSlice* ticks = _engine->get_tick_slice(_context_id, stdCode, count);
+	auto ticks = getOwnedSlice(*_engine, [&] {
+		return _engine->get_tick_slice(_context_id, stdCode, count);
+	});
 
 	if (ticks)
 		_engine->sub_tick(id(), stdCode);
-	return ticks;
+	return ticks.release();
 }
 
 WTSOrdDtlSlice* HftStraBaseCtx::stra_get_order_detail(const char* stdCode, uint32_t count)
 {
-	WTSOrdDtlSlice* ret = _engine->get_order_detail_slice(_context_id, stdCode, count);
+	auto ret = getOwnedSlice(*_engine, [&] {
+		return _engine->get_order_detail_slice(_context_id, stdCode, count);
+	});
 
 	if (ret)
 		_engine->sub_order_detail(id(), stdCode);
-	return ret;
+	return ret.release();
 }
 
 WTSOrdQueSlice* HftStraBaseCtx::stra_get_order_queue(const char* stdCode, uint32_t count)
 {
-	WTSOrdQueSlice* ret = _engine->get_order_queue_slice(_context_id, stdCode, count);
+	auto ret = getOwnedSlice(*_engine, [&] {
+		return _engine->get_order_queue_slice(_context_id, stdCode, count);
+	});
 
 	if (ret)
 		_engine->sub_order_queue(id(), stdCode);
-	return ret;
+	return ret.release();
 }
 
 
 WTSTransSlice* HftStraBaseCtx::stra_get_transaction(const char* stdCode, uint32_t count)
 {
-	WTSTransSlice* ret = _engine->get_transaction_slice(_context_id, stdCode, count);
+	auto ret = getOwnedSlice(*_engine, [&] {
+		return _engine->get_transaction_slice(_context_id, stdCode, count);
+	});
 
 	if (ret)
 		_engine->sub_transaction(id(), stdCode);
-	return ret;
+	return ret.release();
 }
 
 
@@ -769,10 +799,10 @@ void HftStraBaseCtx::load_userdata()
 	if (root.HasParseError())
 		return;
 
-	for (auto& m : root.GetObject())
+	for (auto m = root.MemberBegin(); m != root.MemberEnd(); ++m)
 	{
-		const char* key = m.name.GetString();
-		const char* val = m.value.GetString();
+		const char* key = m->name.GetString();
+		const char* val = m->value.GetString();
 		_user_datas[key] = val;
 	}
 }

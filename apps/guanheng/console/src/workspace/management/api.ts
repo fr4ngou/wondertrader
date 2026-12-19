@@ -33,8 +33,9 @@ export type Settings = {
 }
 export type Receipt = {
   day: string | number; state: string; retry?: boolean; in_progress?: boolean; interrupted?: boolean
-  failures?: Record<string, string>; completed_count?: number; suspended_count?: number; total_count?: number; updated_at?: string
+  failures?: Record<string, string>; completed_count?: number; suspended_count?: number; no_data_count?: number; total_count?: number; updated_at?: string
   auto_retry_count?: number | null; auto_retry_limit?: number | null; next_auto_retry_at_ms?: number | null
+  retained_on_empty_count?: number; retained_on_empty?: string[]
 }
 export const loginHint = '请重新登录观衡。'
 export class SessionRequired extends Error {}

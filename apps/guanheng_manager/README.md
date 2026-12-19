@@ -18,7 +18,7 @@
 - Windows 启动器使用原生固定小窗口，不监听端口。Server 默认使用本机 18120。双击托盘图标或重复启动会激活已有窗口。关闭窗口保留托盘。要改 Server 端口，先停止服务端，保存新端口后再启动。
 - 系统管理的「运行总览」支持逐项或一键启停 QuoteFactory、市场观察和 WtMonSvr。首次部署默认只启动 Server。可在「系统设置」指定随 Server 启动的服务。已有 WT 调度按其自身设置执行。
 - 只重启 Server 时，独立服务和策略继续运行，守护暂时中断。恢复后核实进程身份再接管。要完全停机，请先在 Web 停止基础服务，再从托盘退出。停止 WtMonSvr 或批量停止前会核对回测、在线策略、归档和在途操作。无法核实时保留相关进程。
-- 重新部署前按完整停机顺序操作，再运行 `scripts\build.cmd guanheng`。无需停止 QMT 或 QMT Proxy。
+- 首次迁移到工程版 wtpy 请按[原生构建与升级](../../docs/wt-native-build.md)完成安装。之后仅更新观衡时按完整停机顺序操作，再运行 `scripts\build.cmd guanheng`，无需停止 QMT 或 QMT Proxy。
 
 ### 服务端口与启动日志
 
@@ -28,7 +28,7 @@
 
 ## 只维护一份服务端配置
 
-`scripts\setup.cmd` 和 `scripts\build.cmd guanheng` 在 `build/guanheng-manager` 首次生成 `guanheng.json`。启动器和 Web 共用这份配置。可在 Web 修改，或先停止 Server 再手工改文件。保存后重启受影响的服务。更新业务连接、策略目录或回测根目录后还要重启 Server。
+依次执行 `scripts\setup.cmd` 和 `scripts\build.cmd`，在 `build/guanheng-manager` 首次生成 `guanheng.json`。启动器和 Web 共用这份配置。可在 Web 修改，或先停止 Server 再手工改文件。保存后重启受影响的服务。更新业务连接、策略目录或回测根目录后还要重启 Server。
 
 | 配置项 | 对应位置 |
 | --- | --- |
@@ -44,13 +44,13 @@
 
 ### 通过 A 的公网 HTTPS 访问 B
 
-A 提供公网 HTTPS，B 主动建立 SSH 反向隧道。B 的本机浏览器仍可独立登录和管理服务。部署步骤、证书续期和故障排查见[观衡公网 HTTPS 接入](../../docs/guanheng-remote-access.md)。公网会话使用 `Secure` Cookie，「退出全部会话」同时撤销两个入口的会话。
+A 提供公网 HTTPS，B 主动建立 SSH 反向隧道。登录后，公网和本机浏览器均可操作策略与系统管理。公网会话使用 `Secure` Cookie，「退出全部会话」同时撤销两个入口的会话。部署步骤、证书续期和故障排查见[观衡公网 HTTPS 接入](../../docs/guanheng-remote-access.md)。
 
 ## 登录 WtMonSvr 和登记策略组
 
 启动 WtMonSvr 后，打开 [WT 原生控制台](http://127.0.0.1:8080/console/index.html)（改过端口时用实际端口）。使用本机 `build/guanheng-manager/defaults/wt-login.json` 里的 `loginid` 和 `password` 原值登录，无需手动转换。请勿分享此文件。观衡 Web 日常使用无需另行登录该控制台。
 
-升级旧版时先停止 WtMonSvr 并退出启动器，再执行 `scripts\build.cmd guanheng`。初始化会为旧版自动创建的账号更新登录格式，保留用户名、原密码和原有启停授权。若本机密码被手工改过，初始化会提示核对，不会重置密码。外部登记的登录材料保持原样，未指定 `password_format` 时仍按原生 API 入参使用。
+升级旧版时先停止相关服务并退出启动器，再按[升级步骤](../../docs/wt-native-build.md)构建。初始化会为旧版自动创建的账号更新登录格式，保留用户名、原密码和原有启停授权。若本机密码被手工改过，初始化会提示核对，不会重置密码。外部登记的登录材料保持原样，未指定 `password_format` 时仍按原生 API 入参使用。
 
 在「系统管理 → WT 策略服务」设置「允许观衡启停在线策略组」（`allow_group_control`）。新部署默认开启。关闭前先处理需要停止的在线策略，保存后重启 Guanheng Server。该开关仅控制观衡发起的启停操作，不会自动启动或停止策略，也不修改账号角色或 QMT Proxy 交易权限。
 
@@ -87,17 +87,21 @@ A 提供公网 HTTPS，B 主动建立 SSH 反向隧道。B 的本机浏览器仍
 
 采集切换时在旧宿主关闭采集和自启，核对独占锁及 Writer 已退出。随后迁移 `work`、`history`、历史按日清单和归档回执。确认最后已归档日期后，在新宿主登记全推只读凭据和存储根目录。用 “行情采集” 观察采集、归档与缺数状态。
 
-在「行情采集」选择存储目录、归档时间和是否归档 Tick。初始化会自动发现原生组件。缺少组件时运行 `scripts/build.cmd adapters`。每天首次启动 Writer 前，采集服务通过全推连接分页查询 `ListInstruments`。如需限缩范围，在「自选采集清单」填写 WT 合约表绝对路径。固定白名单需要自行更新，范围变更在下次生成交易日清单时生效。
+在「行情采集」选择存储目录、归档时间和是否归档 Tick。初始化会自动发现原生组件。缺少组件时运行 `scripts/build.cmd native`。每天首次启动 Writer 前，采集服务通过全推连接分页查询 `ListInstruments`。如需限缩范围，在「自选采集清单」填写 WT 合约表绝对路径。固定白名单需要自行更新，范围变更在下次生成交易日清单时生效。
 
 Windows 新部署的行情根目录默认为 `D:\market-data`，可在「行情采集」调整。QuoteFactory 的程序和运行配置在工程的 `build/quote-factory`。
 
 遇到「清单待重试」或怀疑漏采，在工程根目录执行 `build\wtpy\Scripts\python.exe scripts\check-catalog.py <全推只读客户端的client.json路径>`。命令查询当前目录，显示沪深股票和 ETF 数量、排除日期及样例，不会改写已冻结的清单。对比当天 `work/manifests/YYYYMMDD.json` 的 `symbols` 和 `excluded` 时，注意自选范围和当天后续的证券目录变化。若报 `DATA_LOSS`，可在全推 Proxy 日志按 `ListInstruments` 查找失败批次。握手成功仅表示通道已连接，实际增量 Tick 计数见行情根目录下 `work/capture-status/YYYYMMDD.log` 的 `data` 行，计数在原生采集进程重启后重新开始。
 
-交易日按上海时间 08:00 开始冻结当日证券清单并同步复权因子，09:00 起启动 Writer。若 15:00 后才启动采集，服务会等到 `archive_time`，在核实没有活动 Writer 后按当天清单从全推 Proxy 核对 K 线。此方式无法恢复 Tick。工作日 09:00 到归档时间提交的补跑请求或手工「区间补数」任务排队等候（跨过 09:00 早盘边界时自动保存批次断点暂停）。已发布日期的单日复核进度单独记录在 `history/qmt-retry-YYYYMMDD.json`，全部成功才更新原回执；手工区间任务进度与失败统计单独记录在 `work/archive-range.json`。
+采集服务启动先核对已发布的交易日历和全推 Proxy，定位上个交易日并按落盘进度恢复归档和复权因子。交易日按上海时间 08:00 开始冻结当日证券清单，09:00 至 15:00 期间满足启动条件即优先启动 QuoteFactory，补数随后分批续跑。QuoteFactory 使用原生 `statemonitor.yaml` 的 `proctime`，默认 `16:00`。当天收盘标记和缓存清理确认后，采集服务停止 QuoteFactory 子进程。`archive_time` 默认 `22:00`，已有部署沿用已保存的值。到时采集服务通过全推 Proxy 按当天清单查询 QMT 的日线、1 分钟线和 5 分钟线，发布正式 DSB。[采集与归档流程](../../docs/qmt-market-collection.md#采集服务启动与恢复)
+
+盘中合成 K 线供策略实时读取。若 15:00 后才启动采集，服务在归档窗口核实没有活动 Writer 后查询同一批历史 K 线，Tick 依赖 Writer 当天采集的原始数据。以前交易日的手工补数盘中也可排队执行。当天仍按 `archive_time` 归档，手工和自动归档由同一个采集服务串行执行。已发布日期可手工复核，进度保存在 `history/qmt-retry-YYYYMMDD.json`。QMT 返回空且正式 DSB 仍有旧记录时，回执会标记差异并保留原记录。手工区间任务进度、失败统计和差异样例记录在 `work/archive-range.json`。
 
 “统一交易日历”使用包含 `source`、`version`、`calendar_coverage` 和 `calendar_weekday_closures` 的版本文件。沪深各自列出覆盖区间 `[首日, 末日]` 与工作日休市清单，使用整数 `YYYYMMDD`。在新版本日历上线前保留现有版本，以便核验历史采集。初始化在行情数据根下创建 `calendar/calendar.json` 与 `factors` 目录。更新、发布和回滚见[全推运行说明](../../docs/qmt-market-collection.md)。
 
 ## 停止与排查
+
+受管进程启动失败或异常退出后，Guardian 默认从 2 秒开始指数退避，最长等待 5 分钟，随后继续重试。启动器或 Server 重启后继续使用已保存的等待时间。手工停止会取消自动重试。对于身份未能确认的已登记进程，Guardian 保留原登记，继续核对进程身份。
 
 市场观察的“就绪”表示当前受管进程持续写入心跳。各数据源的更新时间和采集结果请在市场观察页查看。停止时先完成正在提交的数据，取消排队任务，未返回的外部请求最多再等 5 秒，迟到结果不会写入观察库。Windows 下同步回收观察进程派生的查询子进程。
 

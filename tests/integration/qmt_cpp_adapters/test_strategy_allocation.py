@@ -172,26 +172,38 @@ def test_profits_available_and_no_cross_spending(tmp_path):
         )
 
 
-def test_exclusive_owner_and_empty_database(tmp_path):
+def test_exclusive_owner_and_empty_database(tmp_path, monkeypatch):
     from contextlib import ExitStack
     from types import SimpleNamespace
-    import sqlite3
+    from host.account_locks import AccountBusyError, AccountWriteLock
     from online_runtime import Launch
     from runtime_paths import allocation_file, has_allocation
 
+    monkeypatch.setenv("GUANHENG_ACCOUNT_LOCK_ROOT", str(tmp_path / "locks"))
     current = SimpleNamespace(
         enabled=True, expected=ID, root=tmp_path / "runs", allocation=None
     )
-    with ExitStack() as stack:
+    # 旧入口禁止可写启动，只读观察允许通过
+    with pytest.raises(ValueError, match="strategies.host run"), ExitStack() as stack:
         Launch.claim_account(current, stack)
-        with pytest.raises(sqlite3.OperationalError), ExitStack() as other:
-            Launch.claim_account(current, other)
-    with closing(Allocation(allocation_file(tmp_path, ID), ID, fees)) as group:
+    with ExitStack() as stack:
+        Launch.claim_account(SimpleNamespace(enabled=False, expected=ID, root=tmp_path / "runs", allocation=None), stack)
+
+    # V2 用户级账户排他锁互斥与空库/分账拦截
+    with ExitStack() as stack:
+        lock = stack.enter_context(AccountWriteLock(ID, run_id="1" * 32, strategy_id="s1"))
+        with pytest.raises(AccountBusyError), ExitStack() as other:
+            other.enter_context(AccountWriteLock(ID, run_id="2" * 32, strategy_id="s2"))
+        lock.verify_allocation_mode(allocation_enabled=False, state_root=tmp_path)
+    alloc_path = allocation_file(tmp_path, ID)
+    alloc_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(Allocation(alloc_path, ID, fees)) as group:
         assert not has_allocation(tmp_path, ID)
         group.start({"A": "1000"}, snapshot)
     assert has_allocation(tmp_path, ID)
     with pytest.raises(ValueError, match="已有分账"), ExitStack() as stack:
-        Launch.claim_account(current, stack)
+        lock = stack.enter_context(AccountWriteLock(ID, run_id="3" * 32, strategy_id="s1"))
+        lock.verify_allocation_mode(allocation_enabled=False, state_root=tmp_path)
     assert not has_allocation(tmp_path, dict(ID, paper_ledger_generation="other"))
 
 

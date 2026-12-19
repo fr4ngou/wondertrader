@@ -1,53 +1,11 @@
-"""生成 QMT Proxy 服务和管理器，或构建 WonderTrader 的三个 QMT 原生库。"""
+"""生成 QMT Proxy 服务和管理器，保留原生构建命令别名。"""
 import argparse
 import os
 from pathlib import Path
-import shutil
-import subprocess
-from tempfile import mkdtemp
 
-from project_support import qmt_build_deps, qmt_manager_build
+from project_support import qmt_manager_build, wt_native_build
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def build_runtime(build, deps, regression_probes=False, collection=False):
-    """先组装新的依赖和插件，完整后替换可部署目录。调用者持有构建锁。"""
-    runtime = build / 'runtime'
-    temporary = Path(mkdtemp(prefix='.runtime-', dir=build))
-    stage = temporary / 'next'
-    previous = temporary / 'previous'
-    published = False
-    try:
-        command = ['powershell.exe', '-NoProfile', '-File', str(ROOT/'src/QmtAdapters/compile-windows.ps1'),
-                   '-DependencyPrefix', str(deps), '-BuildDirectory', str(build), '-RuntimeOutput', str(stage)]
-        if regression_probes:
-            command.append('-RegressionProbes')
-        if collection:
-            command.append('-Collection')
-        subprocess.run(command, check=True)
-        binaries = ['ParserQmtProxy.dll', 'TraderQmtProxy.dll', 'sdk/QmtProxySdk.dll']
-        if collection:
-            binaries.extend(['QuoteFactory.exe', 'WtDataStorage.dll'])
-        for source in (build/path for path in binaries):
-            shutil.copy2(source, stage/source.name)
-
-        if runtime.exists():
-            runtime.rename(previous)
-        try:
-            stage.rename(runtime)
-            published = True
-        except OSError:
-            if previous.exists():
-                try:
-                    previous.rename(runtime)
-                except OSError as rollback_error:
-                    raise RuntimeError(f'旧运行包保留在 {previous}，自动恢复失败') from rollback_error
-            raise
-    finally:
-        if published or not previous.exists():
-            shutil.rmtree(temporary, ignore_errors=True)
-    return runtime
 
 
 def main():
@@ -59,10 +17,10 @@ def main():
     proxy.add_argument('--index-url', help='从指定镜像下载锁定的依赖，失败时重试 PyPI')
     proxy.add_argument('--no-zip', action='store_true', help='直接生成可运行目录，不创建 ZIP')
     adapters = commands.add_parser('adapters')
-    adapters.add_argument('--output', type=Path, default=ROOT/'build/qmt-adapters')
+    adapters.add_argument('--output', type=Path, default=ROOT/'build/wt-native')
     adapters.add_argument('--dependency-prefix', type=Path)
     adapters.add_argument('--regression-probes', action='store_true')
-    adapters.add_argument('--collection', action='store_true', help='同时构建同版本的 QuoteFactory 和 WT Writer')
+    adapters.add_argument('--collection', action='store_true', help='兼容参数，完整构建已包含采集组件')
     args = parser.parse_args()
     if args.target in ('qmt-proxy', 'manager'):
         try:
@@ -71,12 +29,14 @@ def main():
         except FileExistsError as error:
             proxy.error(str(error))
         return
-    if os.name != 'nt':
-        parser.error('adapters requires Windows x64 and Visual Studio C++ Build Tools')
-    build = args.output.resolve()
-    with qmt_build_deps.native_build_lock(build):
-        deps = qmt_build_deps.dependency_prefix(build, args.dependency_prefix)
-        print(build_runtime(build, deps, args.regression_probes, args.collection))
+    # 原有 --collection 和 --regression-probes 均已包含在全量目标中。
+    options = ['--output', str(args.output)]
+    if args.dependency_prefix:
+        options += ['--dependency-prefix', str(args.dependency_prefix)]
+    python = ROOT / ('build/wtpy/Scripts/python.exe' if os.name == 'nt' else 'build/wtpy/bin/python')
+    if args.output.resolve() == (ROOT / 'build/wt-native').resolve() and python.is_file():
+        options += ['--python', str(python)]
+    wt_native_build.main(options)
 
 
 if __name__ == '__main__':

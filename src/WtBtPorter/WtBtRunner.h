@@ -9,6 +9,7 @@
  */
 #pragma once
 #include "PorterDefs.h"
+#include <mutex>
 #include "../WtBtCore/EventNotifier.h"
 #include "../WtBtCore/HisDataReplayer.h"
 #include "../Includes/WTSMarcos.h"
@@ -47,6 +48,10 @@ public:
 
 	virtual bool loadRawHisBars(void* obj, const char* stdCode, WTSKlinePeriod period, FuncReadBars cb) override;
 
+	bool supportsBarsByRange() const override { return _ext_range_loader != nullptr; }
+	bool loadBarsByRange(void* obj, const char* stdCode, WTSKlinePeriod period,
+		uint64_t firstLabel, uint64_t lastLabel, FuncReadBars cb, FuncReadSuspendedDays suspended) override;
+
 	virtual bool loadAllAdjFactors(void* obj, FuncReadFactors cb) override;
 
 	virtual bool loadAdjFactors(void* obj, const char* stdCode, FuncReadFactors cb) override;
@@ -57,6 +62,8 @@ public:
 	{
 		return _loader_auto_trans;
 	}
+
+	std::string rangeHistoryError() const { return _replayer.rangeHistoryError(); }
 
 	void feedRawBars(WTSBarStruct* bars, uint32_t count);
 	void feedRawTicks(WTSTickStruct* ticks, uint32_t count);
@@ -76,14 +83,9 @@ public:
 		_cb_evt = cbEvt;
 	}
 
-	void		registerExtDataLoader(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader, FuncLoadAdjFactors fctLoader, FuncLoadRawTicks tickLoader, bool bAutoTrans = true)
-	{
-		_ext_fnl_bar_loader = fnlBarLoader;
-		_ext_raw_bar_loader = rawBarLoader;
-		_ext_adj_fct_loader = fctLoader;
-		_ext_tick_loader = tickLoader;
-		_loader_auto_trans = bAutoTrans;
-	}
+	bool	registerExtDataLoader(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader,
+		FuncLoadAdjFactors fctLoader, FuncLoadRawTicks tickLoader, bool bAutoTrans = true,
+		FuncLoadBarsByRange rangeLoader = nullptr);
 
 	uint32_t	initCtaMocker(const char* name, int32_t slippage = 0, bool hook = false, bool persistData = true, bool bIncremental = false, bool isRatioSlp = false);
 	uint32_t	initHftMocker(const char* name, bool hook = false);
@@ -192,7 +194,8 @@ private:
 	FuncLoadRawBars			_ext_raw_bar_loader;//原始K线加载器
 	FuncLoadAdjFactors		_ext_adj_fct_loader;//复权因子加载器
 	FuncLoadRawTicks		_ext_tick_loader;	//tick加载器
-	bool					_loader_auto_trans;	//是否自动转储
+	FuncLoadBarsByRange		_ext_range_loader = nullptr;
+	bool					_loader_auto_trans = false;	//是否自动转储
 
 	CtaMocker*		_cta_mocker;
 	SelMocker*		_sel_mocker;
@@ -212,6 +215,7 @@ private:
 	FuncReadTicks	_feeder_ticks;
 	FuncReadFactors	_feeder_fcts;
 	StdUniqueMutex	_feed_mtx;
-	WTSVariant* _cfg;
+	WTSVariant* _cfg = nullptr;
+	std::mutex _config_mtx;
 };
 

@@ -5,7 +5,8 @@ from hashlib import sha256
 from time import monotonic, sleep
 from uuid import uuid4
 
-from .collection import _archive_window, _calendar, _clock, _native, _read_manifest, _today, locations
+from .collection import (HISTORY_TURN_SECONDS, _archive_calendar, _archive_window, _calendar, _clock, _native,
+                         _read_manifest, _today, archive_allowed, locations)
 from .connections import RuntimeUnavailable, adapter_imports, runtime, verify_runtime_role
 from .state import encode, lease, read, write
 
@@ -117,7 +118,7 @@ def submit(cfg, body):
     periods = list(dict.fromkeys(periods))
     job = dict(id=uuid4().hex, start=first, end=last, periods=periods, overwrite=overwrite,
                symbol_count=len(symbols), total=len(days)*len(symbols)*len(periods), checked=0,
-               failed=0, failures=[], error_counts={}, suspended_count=0, suspended={}, state='queued')
+               failed=0, failures=[], error_counts={}, suspended_count=0, no_data_count=0, suspended={}, state='queued')
     plan = dict(id=job['id'], days=days, symbols=symbols, calendar=calendar['version'],
                 periods=periods, overwrite=overwrite, windows=list(archive_windows(days, periods)))
     job['plan_hash'] = sha256(encode(plan)).hexdigest()
@@ -129,10 +130,12 @@ def submit(cfg, body):
     return job
 
 
-def process(cfg, native, stop):
+def process(cfg, native, stop, *, calendar=None, should_yield=None):
     import grpc
     from history.bars import HistorySource, archive_batches
-    from proxy.collection_archive import ArchiveLockBusy, Dsb, EXCHANGE, SUSPENDED, publication_lease, sync_batch
+    from proxy.collection_archive import (ArchiveLockBusy, Dsb, EXCHANGE, NO_DATA, SUSPENDED, SUSPENSION_EVIDENCE_VERSION,
+                                          WAITING, check_retained_bars_on_empty, has_legacy_suspensions,
+                                          history_query_busy, publication_lease, sync_batch)
     from sdk.python_client import Client
 
     work, _, archive = locations(cfg)
@@ -140,17 +143,18 @@ def process(cfg, native, stop):
     if job.get('state') not in ACTIVE:
         return
     marker = work / 'archive-range-stop.json'
-    deadline = monotonic() + 25
-
-    def pause():
-        return stop() or not _archive_window(_clock(), native) or marker.is_file()
+    deadline = monotonic() + HISTORY_TURN_SECONDS
+    now = _clock()
+    if calendar is None:
+        calendar = _archive_calendar(cfg, now)
+    before_automatic = not _archive_window(now, native, calendar)
 
     def defer(reason):
         job['state'] = 'queued'
         job['reason'] = reason
         _checkpoint(work, job)
 
-    if check_cancel(work) or pause():
+    if check_cancel(work) or stop():
         return
     try:
         plan_path = work / 'archive-range-plan.json'
@@ -161,6 +165,19 @@ def process(cfg, native, stop):
                 or 'windows' not in plan or plan.get('id') != job['id']
                 or plan.get('overwrite') != job['overwrite'] or plan.get('periods') != job['periods']):
             raise ValueError('区间补数计划已损坏，请重新提交')
+
+        last_day = plan['days'][-1]
+
+        def pause():
+            current = _clock()
+            return (stop() or marker.is_file() or not archive_allowed(last_day, current, native, calendar, manual=True)
+                    or (before_automatic and _archive_window(current, native, calendar)))
+
+        def yield_batch():
+            return pause() or bool(should_yield and should_yield()) or monotonic() >= deadline
+
+        if pause():
+            return
         try:
             info = runtime(cfg['client_config'], cfg['client_stubs'])
         except RuntimeUnavailable as error:
@@ -177,6 +194,12 @@ def process(cfg, native, stop):
             defer('全推 Agent 未就绪，等待恢复')
             return
         job.pop('reason', None)
+        # 区间任务按批次偏移续跑。旧停牌项须重新检查，已发布的数据仍由覆盖设置控制。
+        if has_legacy_suspensions(job):
+            job.update(checked=0, failed=0, failures=[], error_counts={}, suspended_count=0, no_data_count=0,
+                       suspended={}, retained_on_empty_count=0, retained_on_empty=[])
+            job.pop('batch_results', None)
+        job['suspension_evidence_version'] = SUSPENSION_EVIDENCE_VERSION
         job.update(source=info['source_id'], state='running')
         archive.mkdir(exist_ok=True, parents=True)
         codec = Dsb(native['data_helper'])
@@ -191,33 +214,54 @@ def process(cfg, native, stop):
                 symbol = item.split('/')[0]
                 suspension_cache[f'{EXCHANGE[symbol[-2:]]}.{symbol[:6]}', int(day)] = True
         job.setdefault('suspended_count', 0)
+        job.setdefault('no_data_count', 0)
         try:
             with closing(Client(cfg['client_config'])) as sdk, publication_lease(archive):
                 source = HistorySource(sdk)
                 for period, days, symbols in batches:
                     if check_cancel(work):
                         return
-                    if pause() or monotonic() >= deadline:
+                    if yield_batch():
                         job['state'] = 'paused' if pause() else 'queued'
                         break
-                    results = list(sync_batch(codec, source, archive, symbols, period, days,
-                                              overwrite=job['overwrite'], should_stop=pause,
-                                              cancelled=marker.is_file, interrupt_on_rpc=True,
-                                              suspension_cache=suspension_cache))
-                    if len(results) != len(symbols) * len(days):
-                        job['state'] = 'paused'
+                    progress = {(symbol, day): error for symbol, day, error in job.get('batch_results', ())}
+                    if any(symbol not in symbols or day not in days for symbol, day in progress):
+                        raise ValueError('区间补数批次进度与计划不符，请重新提交')
+                    try:
+                        for symbol, day, error, _ in sync_batch(
+                                codec, source, archive, symbols, period, days, overwrite=job['overwrite'],
+                                should_stop=yield_batch, cancelled=marker.is_file, interrupt_on_rpc=True,
+                                suspension_cache=suspension_cache, progress=progress.copy()):
+                            progress[symbol, day] = error
+                    finally:
+                        if progress:
+                            job['batch_results'] = [[symbol, day, error] for (symbol, day), error in sorted(progress.items())]
+                    if len(progress) != len(symbols) * len(days) or any(error in WAITING for error in progress.values()):
+                        job['state'] = 'paused' if pause() else 'queued'
                         break
-                    for symbol, day, error, _ in results:
+                    for (symbol, day), error in sorted(progress.items()):
+                        if error in (SUSPENDED, NO_DATA):
+                            try:
+                                if check_retained_bars_on_empty(codec, archive, symbol, period, day):
+                                    job['retained_on_empty_count'] = job.get('retained_on_empty_count', 0) + 1
+                                    examples = job.setdefault('retained_on_empty', [])
+                                    if len(examples) < 20:
+                                        examples.append(f'{day} {symbol}/{period}')
+                            except (OSError, ValueError) as exc:
+                                error = type(exc).__name__
                         if error == SUSPENDED:
                             job['suspended_count'] += 1
                             suspended.setdefault(str(day), []).append(f'{symbol}/{period}')
+                        elif error == NO_DATA:
+                            job['no_data_count'] += 1
                         elif error:
                             job['failed'] += 1
                             counts = job.setdefault('error_counts', {})
                             counts[error] = counts.get(error, 0) + 1
                             if len(job['failures']) < 20:
                                 job['failures'].append(f'{day} {symbol}/{period} {error}')
-                    job['checked'] += len(results)
+                    job['checked'] += len(progress)
+                    job.pop('batch_results', None)
                     if not _checkpoint(work, job):
                         return
                 else:
@@ -230,6 +274,9 @@ def process(cfg, native, stop):
             return
         except grpc.RpcError as error:
             code = error.code()
+            if history_query_busy(error):
+                defer('全推历史查询锁暂时占用，等待下一轮调度')
+                return
             if code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
                 defer(f'全推历史查询暂时中断（{code.name}），等待自动重试')
                 return

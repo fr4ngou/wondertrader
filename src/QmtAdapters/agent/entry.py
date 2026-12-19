@@ -43,6 +43,8 @@ def _dispatch(req):
         if trade:
             # SDK 最迟进入时刻同时受原业务命令和这次 SHM/RPC 的剩余预算约束。
             args = dict(args, expires_ms=min(args['expires_ms'], req['expires_ms']))
+        elif req['op'] == 'QueryBars':
+            args = dict(args, expires_ms=req['expires_ms'])
         value = _native.call(req['op'], args)
         if len(canonical(value)) + 1024 > _settings['max_frame']:
             raise SourceFault('RESOURCE_EXHAUSTED')

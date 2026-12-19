@@ -17,9 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/guanheng_mana
 
 from guanheng_manager.connections import adapter_imports
 from guanheng_manager.http import ManagerServer, portable
-from guanheng_manager.preflight import Conflict, Preflight
 from guanheng_manager.service import Manager
-from guanheng_manager.state import SERVICES, Store, private_root, read, write
+from guanheng_manager.state import Conflict, SERVICES, Store, private_root, read, write
 
 
 def port():
@@ -86,12 +85,14 @@ def test_ticket_origin_controllers_and_resumable_exit(running):
     assert request(server, 'GET', '/api/status', headers={'Cookie': 'ghm_session=' + session})[0] == 403
     assert request(server, 'GET', '/api/status', headers=authed | {'Origin': 'http://127.0.0.1:1'})[0] == 403
     assert request(server, 'GET', '/api/diagnostics', headers=authed)[2].startswith(b'PK')
-    path = '/internal/strategy-preflight'
-    assert request(server, 'POST', path, {}, authed)[0] == 403
-    assert request(server, 'POST', path, {}, {'Authorization': 'Bearer ' + app.manager_token,
-                                               'Sec-Fetch-Site': 'same-origin'})[0] == 403
-    assert request(server, 'POST', path, {}, {'Authorization': 'Bearer ' + app.web_token})[0] == 403
-    assert request(server, 'POST', path, {}, {'Authorization': 'Bearer ' + app.manager_token})[0] == 400
+    # 策略预检内部接口已下线，唤醒接口仍执行严格的独立服务令牌鉴权与浏览器请求头隔离
+    assert request(server, 'POST', '/internal/strategy-preflight', {}, {'Authorization': 'Bearer ' + app.manager_token})[0] in (400, 403, 404)
+    wake_path = '/api/system/wake'
+    assert request(server, 'POST', wake_path, {}, authed)[0] == 403
+    assert request(server, 'POST', wake_path, {}, {'Authorization': 'Bearer ' + app.wake_token,
+                                                   'Sec-Fetch-Site': 'same-origin'})[0] == 403
+    assert request(server, 'POST', wake_path, {}, {'Authorization': 'Bearer ' + app.web_token})[0] == 403
+    assert request(server, 'POST', wake_path, {'invalid': 1}, {'Authorization': 'Bearer ' + app.wake_token})[0] == 400
 
     flags = app.store.root / 'cache/mock-activity.json'
     write(flags, {'backtest_tasks': [{'run_id': 'work-1'}]})
@@ -147,7 +148,7 @@ def test_resume_after_web_exit_still_checks_wt(running, monkeypatch):
     assert app.intent()['web_drained']
 
 
-def test_config_atomic_publication_and_preflight_single_run(tmp_path):
+def test_config_atomic_publication_and_retired_preflight_cleanup(tmp_path):
     store = Store(tmp_path)
     version, config = store.current()
     assert version == 1
@@ -168,9 +169,9 @@ def test_config_atomic_publication_and_preflight_single_run(tmp_path):
     client_id = 'a' * 32
     destination = tmp_path / 'connections' / 'strategy' / client_id
     destination.mkdir(parents=True)
-    write(destination / 'client.json', {'ca_file':'ca.pem','client_id_file':'client.id'})
-    (destination/'ca.pem').write_text('mock')
-    (destination/'client.id').write_text('mock-client')
+    write(destination / 'client.json', {'ca_file': 'ca.pem', 'client_id_file': 'client.id'})
+    (destination / 'ca.pem').write_text('mock')
+    (destination / 'client.id').write_text('mock-client')
     deployment = {'enable_execution': True, 'binding_id': 'account-alpha', 'client': str(destination / 'client.json')}
     write(strategy / 'online.local.json', deployment)
     config |= {'wt_credentials_file': str(wt), 'strategy_root': str(strategies),
@@ -179,58 +180,10 @@ def test_config_atomic_publication_and_preflight_single_run(tmp_path):
     version = store.publish(config, version)
     assert 'connections' not in portable(config)['data'] and 'wt_credentials_file' not in portable(config)['data']
     assert read(store.config / str(version) / 'guanheng.local.json')['runs_root'] == str(tmp_path / 'runs')
-
-    epoch = [1]
-
-    def runtime_info(_path, _stubs):
-        return {'source_id': 'src-alpha', 'agent_ready': True, 'role': 'business',
-                'api_version': 2, 'process_generation': 'proxy', 'capabilities': ['bound_commands'],
-                'account': {'binding_id': 'account-alpha', 'active_trade_route': 'local_paper',
-                            'route_epoch': epoch[0], 'paper_ledger_generation': 'generation',
-                            'route_committed': True, 'writes_enabled': True}}
-
-    initial = {'group_id': 'alpha', 'strategy_id': 'sample', 'strategy_version': 'v1',
-               'config_version': version, 'parameters_digest': '0' * 64}
-    manager = Preflight(store, runtime_info)
-    for field in ('client', 'binding_id'):
-        write(strategy / 'online.local.json', {k: v for k, v in deployment.items() if k != field})
-        assert manager.submit(initial)['blocking_reasons']
-    write(strategy / 'online.local.json', deployment)
-    for override in ({'api_version': 3}, {'process_generation': ''}, {'capabilities': []}):
-        invalid = Preflight(store, lambda *args: runtime_info(*args) | override)
-        assert invalid.submit(initial)['blocking_reasons']
-    accepted = manager.submit(initial)
-    assert not accepted['blocking_reasons'] and 'account-alpha' not in str(accepted)
-    paper = initial | {'preflight_id': accepted['preflight_id'], 'operation_id': 'op', 'run_id': 'run'}
-    epoch[0] += 1
-    with pytest.raises(Conflict):
-        manager.submit(paper)
-    new = manager.submit(initial)
-    paper['preflight_id'] = new['preflight_id']
-    result = manager.submit(paper)
-    descriptor = (tmp_path / 'runs' / result['descriptor_ref']).read_bytes()
-    assert result['descriptor_digest'] == sha256(descriptor).hexdigest()
-    assert json.loads(descriptor)['route_epoch'] == 2
-    runtime = Path(json.loads(descriptor)['runtime_dir'])
-    assert runtime == tmp_path/'strategy-runtime'/'sample'/result['recovery_id']
-    assert json.loads(descriptor)['process_generation'] == 'proxy'
-    # A bad former account must block its own preview, without blocking a different ledger.
-    generated = runtime/'generated'
-    generated.mkdir(parents=True)
-    (generated/'qmt-identity').write_text('mismatch')
-    assert manager.submit(initial)['blocking_reasons']
-    epoch[0] += 1
-    assert not manager.submit(initial)['blocking_reasons']
-    other = manager.submit(initial)
-    another = manager.submit(paper | {'preflight_id': other['preflight_id'], 'operation_id':'op2', 'run_id':'run2'})
-    assert another['recovery_id'] != result['recovery_id']
-    other = manager.submit(initial)
-    manager.runtime_info = lambda *args: runtime_info(*args) | {'process_generation':'restarted'}
-    with pytest.raises(Conflict):
-        manager.submit(paper | {'preflight_id': other['preflight_id'], 'operation_id':'op3', 'run_id':'run3'})
-    assert Preflight(store, runtime_info).submit(paper) == result
-    with pytest.raises(Conflict):
-        manager.submit(paper | {'operation_id': 'duplicate', 'run_id': 'different'})
+    Manager(store, private_root(tmp_path, mock=True), mock=True)
+    with store.connect() as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert 'confirmed_runs' not in tables
 
 
 def test_local_key_and_csr_activation(tmp_path):
@@ -404,6 +357,35 @@ def test_guardian_keeps_stop_timeout_and_unverifiable_process(tmp_path, monkeypa
     assert watch.snapshot()['web']['state'] == 'stopped'
 
 
+def test_guardian_resumes_past_five_failures_and_retries_at_most_every_five_minutes(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from guanheng_manager import guardian
+
+    private = private_root(tmp_path, True)
+    write(private / 'services.json', {'collection': {'wanted': True, 'failures': 5}}, private=True)
+    spec = Mock(side_effect=sqlite3.OperationalError('service unavailable'))
+    watch = guardian.Guardian(tmp_path, private, spec, Mock(), [])
+    watch.tuning['guardian_max_seconds'] = 1800  # Older tuning files may request a longer cap.
+    clock = Mock(return_value=1000.0)
+    monkeypatch.setattr(guardian, 'monotonic', clock)
+    monkeypatch.setattr(guardian, 'time', clock)
+
+    for attempt, delay in enumerate((64, 128, 256, 300, 300), start=1):
+        watch.tick('collection')
+        state = watch.snapshot()['collection']
+        assert state['state'] == 'backoff' and state['failures'] == attempt + 5
+        assert state['retry_in_seconds'] == delay
+        watch = guardian.Guardian(tmp_path, private, spec, Mock(), [])
+        clock.return_value += delay - 1
+        watch.tick('collection')
+        assert spec.call_count == attempt
+        clock.return_value += 1
+
+    assert watch.stop('collection')
+    watch.tick('collection')
+    assert spec.call_count == 5
+
+
 def test_windows_process_identity_checks_liveness_after_low_access_identity_probe(tmp_path, monkeypatch):
     import ctypes
     from ctypes import wintypes
@@ -495,7 +477,8 @@ def test_deployed_backtests_use_shared_market_paths_and_configurable_archive(tmp
     assert generated['backtest_archive_root'] == str(archive)
     assert generated['market_data_config'] == str(folder / 'market_data.json')
     assert read(folder / 'market_data.json') == {
-        'storage_root': config['storage_root'], 'calendar_file': config['calendar_file'], 'version': version}
+        'storage_root': config['storage_root'], 'calendar_file': config['calendar_file'],
+        'session_file': str(Path(__file__).resolve().parents[3] / 'dist/common/sessions.json'), 'version': version}
 
 
 def test_windows_default_market_data_is_outside_the_build_tree(tmp_path, monkeypatch):
@@ -656,7 +639,9 @@ def test_initialize_preserves_connections_and_explicit_overrides(tmp_path):
     _, config = store.current()
     assert store.connection(config, 'fullpush') == client / 'client.json'
     assert config['collection_enabled']
-    assert read(Path(config['collection_config']))['data_helper'] == str(helper)
+    collection = read(Path(config['collection_config']))
+    assert collection['data_helper'] == str(helper)
+    assert 'writer_close_time' not in collection and collection['archive_time'] == '22:00'
     assert read(Path(config['observation_config']))['data_root'] == str(tmp_path / 'observations')
     credentials = read(Path(config['wt_credentials_file']))
     assert credentials['password_format'] == 'console' and len(credentials['password']) >= 32
@@ -671,6 +656,50 @@ def test_initialize_preserves_connections_and_explicit_overrides(tmp_path):
     assert not store.current()[1]['collection_enabled']
     assert read(custom) == {'custom': True}
     assert read(Path(config['wt_credentials_file'])) == credentials
+
+
+def test_native_runtime_upgrade_keeps_the_old_published_writer(tmp_path):
+    from guanheng_manager.initialize import ROOT, provision
+
+    store = Store(tmp_path)
+    version, config = store.current()
+    helper = tmp_path / 'helper'
+    old = dict(binaries=str(ROOT / 'build/qmt-adapters/runtime'), data_helper=str(helper), archive_time='21:45')
+    write(tmp_path / 'custom.json', dict(loginid='mock', password='mock', group_id='mock'))
+    config.update(wt_credentials_file=str(tmp_path / 'custom.json'))
+    store.publish(config, version, derived={'collection_config': old})
+    previous = Path(store.current()[1]['collection_config'])
+    version = provision(store, helper, None)
+    upgraded = Path(store.current()[1]['collection_config'])
+    assert previous != upgraded and read(previous) == old
+    assert read(upgraded) == dict(old, binaries=str(ROOT / 'build/wt-native/runtime'))
+    assert provision(store, helper, None) == version
+
+
+def test_collection_schedule_upgrade_preserves_existing_archive_time(tmp_path):
+    from guanheng_manager.configuration import apply, document, initialize_settings
+
+    adapter_imports()
+    store = Store(tmp_path)
+    version, config = store.current()
+    legacy = tmp_path / 'writer.json'
+    write(legacy, dict(binaries=str(tmp_path), data_helper=str(tmp_path / 'helper'),
+                       archive_time='21:45', writer_close_time='16:20'))
+    store.publish(config | {'collection_config': str(legacy)}, version)
+    settings = document(store.current()[1])
+    settings['collection']['writer_close_time'] = '16:20'
+    write(store.settings_path, settings)
+    version = initialize_settings(store)
+    assert 'writer_close_time' not in read(store.settings_path)['collection']
+    assert read(store.settings_path)['collection']['archive_time'] == '21:45'
+    upgraded = Path(store.current()[1]['collection_config'])
+    assert upgraded != legacy and 'writer_close_time' not in read(upgraded)
+    assert read(legacy)['writer_close_time'] == '16:20'
+    assert initialize_settings(store) == version
+
+    apply(store, {'collection': {'archive_time': '21:55'}}, version)
+    writer = read(Path(store.current()[1]['collection_config']))
+    assert 'writer_close_time' not in writer and writer['archive_time'] == '21:55'
 
 
 @pytest.mark.parametrize('enabled', [False, True])
@@ -882,43 +911,3 @@ def test_stopped_local_monitor_requires_empty_native_registry(tmp_path, monkeypa
         db.execute("INSERT INTO schedules VALUES ('external')")
         db.commit()
         assert app.activity(intent)['wt_unknown']
-
-
-def test_allocation_confirmation_rechecks_cash_and_identity(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    engine = Preflight(Store(tmp_path))
-    claim = dict(group_id="demo", strategy_id="dual_thrust_etf", strategy_version="v1",
-                 config_version=1, parameters_digest="a"*64, allocation=[["demo/A", "1000"]])
-    evidence = SimpleNamespace(identity=dict(active_trade_route="local_paper"), enabled=True,
-                               client="test", manifest_digest="m", entry_digest="e", deployment_digest="d")
-    monkeypatch.setattr(engine, "inspect", lambda _: (dict(active_trade_route="local_paper"), [], evidence))
-    balances = iter([1000000, 999999])
-    monkeypatch.setattr(engine, "check_allocation", lambda *_: dict(required=1000000, available=next(balances)))
-    reply = engine.submit(claim)
-    assert not reply["blocking_reasons"]
-    submit = dict(claim, preflight_id=reply["preflight_id"], operation_id="start", run_id="one")
-    with pytest.raises(Conflict, match="失效"):
-        engine.submit(dict(submit, allocation=[["demo/A","1"]]))
-    with pytest.raises(Conflict, match="不足"):
-        engine.submit(submit)
-    assert not (tmp_path/"runs/one/expected.json").exists()
-
-
-def test_inventory_confirmation_binds_plan_and_rechecks_baseline(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    engine = Preflight(Store(tmp_path))
-    inventory = dict(instruments=["SSE.ETF.510300"], baseline="b"*64, quantities={"demo/A":{"510300.SH":200}})
-    claim = dict(group_id="demo", strategy_id="dual_thrust_etf", strategy_version="v1",
-                 config_version=1, parameters_digest="a"*64, allocation=[["demo/A","1000"]], inventory=inventory)
-    evidence = SimpleNamespace(identity=dict(active_trade_route="local_paper"), enabled=True,
-                               client="test", manifest_digest="m", entry_digest="e", deployment_digest="d")
-    monkeypatch.setattr(engine, "inspect", lambda _: (dict(active_trade_route="local_paper"), [], evidence))
-    versions = iter(["b"*64, "c"*64])
-    monkeypatch.setattr(engine, "check_allocation", lambda *_: dict(required=1, available=2, baseline=next(versions)))
-    reply = engine.submit(claim)
-    submit = dict(claim, preflight_id=reply["preflight_id"], operation_id="start", run_id="one")
-    with pytest.raises(Conflict, match="失效"):
-        engine.submit(dict(submit, inventory=dict(inventory, quantities={})))
-    with pytest.raises(Conflict, match="变化"):
-        engine.submit(submit)
-    assert not (tmp_path/"runs/one/expected.json").exists()

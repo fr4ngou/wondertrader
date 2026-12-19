@@ -35,6 +35,9 @@
     <ClCompile Include="WtDataReader.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="WtRangeReader.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
     <ClCompile Include="WtDataWriter.cpp">
       <Filter>源文件</Filter>
     </ClCompile>

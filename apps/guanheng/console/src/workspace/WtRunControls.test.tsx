@@ -7,12 +7,17 @@ import { BacktestLauncher, GroupControl } from './WtRunControls'
 import { WorkspaceAccess } from './workspaceAccess'
 
 const hft = { strategy_id: 'hft_if', strategy_version: '1.0', display_name: 'IF 示例', description: '高频示例', historical_versions: [] }
-const runner = { id: 'hft_if', strategy_version: '1.0', name: 'IF 示例', engine: 'hft', entry: 'custom_bt.py', unavailable: null,
+const runner = {
+  id: 'hft_if', strategy_version: '1.0', name: 'IF 示例', engine: 'hft', entry: 'custom_bt.py', unavailable: null,
   start: '2021-01-04', end: '2021-01-04', instruments: ['CFFEX.IF.HOT'], benchmarks: [],
-  parameters: { freq: { label: '间隔', type: 'integer', default: 10 } } }
+  parameters: { freq: { label: '间隔', type: 'integer', default: 10 } },
+  deployment_target: { enable_execution: false, execution_mode: 'read_only', binding_id: 'ab…12', account_environment: 'simulation' },
+}
 const observed_at = '2026-12-01T02:00:00Z'
-const baseControl = { enabled: true, start_enabled: true, stop_enabled: true, group_id: 'new-group',
-  strategies: [runner], current_run: { group_id: 'new-group', run_id: null, state: 'unregistered', observed_at } }
+const baseControl = {
+  enabled: true, start_enabled: true, stop_enabled: true, group_id: 'new-group',
+  strategies: [runner], current_run: { group_id: 'new-group', run_id: null, state: 'unregistered', observed_at },
+}
 const group_id = baseControl.group_id
 function Address() { return <output>{useLocation().search}</output> }
 function show(node: React.ReactNode, path = '/') {
@@ -21,12 +26,6 @@ function show(node: React.ReactNode, path = '/') {
   return client
 }
 afterEach(() => { cleanup(); sessionStorage.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
-
-function preview(blockers: string[] = []) {
-  return { preview_id: 'preview', group_id: 'new-group', strategy: 'hft_if', version: '1.0', configuration_version: 'build',
-    expires_at: new Date(Date.now() + 60_000).toISOString(), entry: 'run.py', instruments: ['CFFEX.IF.HOT'], benchmarks: [],
-    parameters: { freq: 12 }, blockers, preflight: { execution_mode: 'read_only', target: { binding_id: 'ab…12', account_environment: 'simulation' } } }
-}
 
 test('新建回测继承已选版本，确认前只预览，完成后打开回执指定的报告', async () => {
   const submit = vi.fn()
@@ -47,31 +46,38 @@ test('新建回测继承已选版本，确认前只预览，完成后打开回�
   expect(confirmation.queryByText('行情来源')).toBeNull()
   expect(submit).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: '确认运行回测' }))
-  await waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith({ strategy: 'hft_if', strategy_version: '1.0',
-    start: '2021-01-04', end: '2021-01-04', instruments: ['CFFEX.IF.HOT'], benchmarks: [], parameters: { freq: 12 } }))
+  await waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith({
+    strategy: 'hft_if', strategy_version: '1.0',
+    start: '2021-01-04', end: '2021-01-04', instruments: ['CFFEX.IF.HOT'], benchmarks: [], parameters: { freq: 12 },
+  }))
   expect(await screen.findByText('?run=' + 'a'.repeat(32))).toBeVisible()
   cache.clear()
 })
 
-test('回测预览按清单展示行情和参数，修改滑点后提交原生单位和原始参数', async () => {
+test('清单 options 枚举渲染为下拉框，回测预览展示行情和参数并提交原生滑点单位', async () => {
   const submit = vi.fn()
   const strategy = { ...hft, strategy_id: 'dual_thrust_etf', display_name: 'ETF 示例' }
-  const cta = { ...runner, id: strategy.strategy_id, engine: 'cta', market_data: { mode: 'sample_csv' }, instruments: ['SSE.ETF.510300'],
+  const cta = {
+    ...runner, id: strategy.strategy_id, engine: 'cta', market_data: { mode: 'sample_csv' }, instruments: ['SSE.ETF.510300'],
     parameters: {
-      period: { label: 'K 线周期', type: 'string', default: 'm5' },
+      period: { label: 'K 线周期', type: 'string', default: 'm5', options: ['m1', 'm5', 'd1'] },
       barCnt: { label: '每次读取 K 线数', type: 'integer', default: 50 },
       days: { label: '突破计算窗口（根）', type: 'integer', default: 30 },
       isForStk: { label: '股票交易模式', type: 'boolean', default: true, editable: false },
-    } }
+    },
+  }
   vi.stubGlobal('fetch', vi.fn(async (path, options) => {
     if (path.endsWith('/backtest-jobs')) return Response.json([cta])
     if (options.method === 'PUT') submit(JSON.parse(options.body))
     return Response.json({ state: 'running' })
   }))
-  const research = { strategy: 'dual_thrust_etf@1.0', report: 'old', start: runner.start, end: runner.end,
-    values: { period: 'm5', barCnt: 50, days: 30, isForStk: false } }
+  const research = {
+    strategy: 'dual_thrust_etf@1.0', report: 'old', start: runner.start, end: runner.end,
+    values: { period: 'm5', barCnt: 50, days: 30, isForStk: false },
+  }
   const cache = show(<BacktestLauncher selectedStrategy={strategy} research={research} />)
-  await screen.findByLabelText('K 线周期')
+  const periodSelect = await screen.findByLabelText('K 线周期')
+  expect(periodSelect.tagName).toBe('SELECT')
   fireEvent.click(screen.getByRole('button', { name: '预览回测参数' }))
   const confirmation = screen.getByRole('region', { name: '回测参数预览' })
   for (const text of ['行情来源', '本地示例行情', '0 跳', 'K 线周期', '5 分钟', '每次读取 K 线数', '50 根', '突破计算窗口（根）', '30', '股票交易模式', '是']) {
@@ -81,14 +87,17 @@ test('回测预览按清单展示行情和参数，修改滑点后提交原生�
   fireEvent.click(within(confirmation).getByText('与报告参数比较'))
   expect(within(confirmation).getByText('报告 否 → 本次 是')).toBeVisible()
   fireEvent.click(screen.getByRole('button', { name: '返回修改' }))
+  fireEvent.change(screen.getByLabelText('K 线周期'), { target: { value: 'm1' } })
   fireEvent.change(screen.getByLabelText('模拟滑点'), { target: { value: '3' } })
   fireEvent.change(screen.getByLabelText('滑点单位'), { target: { value: 'bps' } })
   fireEvent.click(screen.getByRole('button', { name: '预览回测参数' }))
   expect(screen.getByText('万分之 3')).toBeVisible()
   fireEvent.click(screen.getByRole('button', { name: '确认运行回测' }))
-  await waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith({ strategy: cta.id, strategy_version: '1.0',
+  await waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith({
+    strategy: cta.id, strategy_version: '1.0',
     start: runner.start, end: runner.end, instruments: cta.instruments, benchmarks: [], slippage: { value: 3, unit: 'bps' },
-    parameters: { period: 'm5', barCnt: 50, days: 30, isForStk: true } }))
+    parameters: { period: 'm1', barCnt: 50, days: 30, isForStk: true },
+  }))
   cache.clear()
 })
 
@@ -108,26 +117,26 @@ test('取消任务前需要确认，使用地址中的任务编号并显示服�
   cache.clear()
 })
 
-test('取消在线预览保留报告参数；再次预览使用编辑值，确认仅发送预览编号', async () => {
-  const readPreview = vi.fn(), sent = vi.fn(), refresh = vi.fn(), clearResearch = vi.fn()
+test('静态展示部署目标，本地确认后直接提交启动参数（无远端预检往返），取消保留表单与报告带入值', async () => {
+  const sent = vi.fn(), refresh = vi.fn(), clearResearch = vi.fn()
   vi.stubGlobal('fetch', vi.fn(async (path, options) => {
-    if (path.endsWith('/preview')) { readPreview(JSON.parse(options.body)); return Response.json(preview()) }
-    if (options.method === 'POST') { sent(JSON.parse(options.body)); return Response.json({ group_id, action: 'start', state: 'accepted' }) }
-    if (path.includes('/operations/')) return Response.json({ group_id, action: 'start', state: 'succeeded' })
+    if (options?.method === 'POST') { sent(JSON.parse(options.body)); return Response.json({ group_id, action: 'start', state: 'accepted' }) }
+    if (String(path).includes('/operations/')) return Response.json({ group_id, action: 'start', state: 'succeeded' })
     return Response.json(baseControl)
   }))
-  const cache = show(<WorkspaceAccess.Provider value={{ directAccount: false, accountGeneration: 0,
-    onlineResearch: { strategy: 'hft_if@1.0', report: 'saved', start: '', end: '', values: { freq: 11 } }, setOnlineResearch: clearResearch }}>
+  const cache = show(<WorkspaceAccess.Provider value={{
+    directAccount: false, accountGeneration: 0,
+    onlineResearch: { strategy: 'hft_if@1.0', report: 'saved', start: '', end: '', values: { freq: 11 } }, setOnlineResearch: clearResearch,
+  }}>
     <GroupControl selectedStrategy={hft} refresh={refresh} />
   </WorkspaceAccess.Provider>)
-  const preflight = await screen.findByRole('button', { name: '预览启动' })
-  await waitFor(() => expect(preflight).toBeEnabled())
+  const previewBtn = await screen.findByRole('button', { name: '预览启动' })
+  await waitFor(() => expect(previewBtn).toBeEnabled())
+  expect(screen.getByText('ab…12')).toBeVisible()
   expect(screen.getByLabelText('间隔')).toHaveValue(11)
   fireEvent.change(screen.getByLabelText('间隔'), { target: { value: '12' } })
-  fireEvent.click(preflight)
-  expect(await screen.findByText('ab…12')).toBeVisible()
-  expect(readPreview).toHaveBeenCalledWith({ group_id: 'new-group', tab_id: expect.any(String), strategy: 'hft_if', version: '1.0',
-    parameters: { freq: 12 }, instruments: ['CFFEX.IF.HOT'], benchmarks: [] })
+  fireEvent.click(previewBtn)
+  expect(await screen.findByRole('heading', { name: '确认启动参数' })).toBeVisible()
   fireEvent.click(screen.getByRole('button', { name: '取消预览' }))
   expect(sent).not.toHaveBeenCalled()
   expect(clearResearch).not.toHaveBeenCalled()
@@ -135,38 +144,82 @@ test('取消在线预览保留报告参数；再次预览使用编辑值，确�
   fireEvent.click(screen.getByRole('button', { name: '预览启动' }))
   fireEvent.click(await screen.findByRole('button', { name: '确认启动策略组' }))
   await waitFor(() => expect(refresh).toHaveBeenCalledOnce())
-  expect(sent).toHaveBeenCalledExactlyOnceWith({ action: 'start', group_id: 'new-group', operation_id: expect.any(String),
-    preview_id: 'preview', tab_id: readPreview.mock.calls[0][0].tab_id })
+  expect(sent).toHaveBeenCalledExactlyOnceWith({
+    action: 'start', group_id: 'new-group', operation_id: expect.any(String),
+    expected_execution_mode: 'read_only',
+    strategy: 'hft_if', version: '1.0', instruments: ['CFFEX.IF.HOT'], benchmarks: [], parameters: { freq: 12 },
+  })
   expect(await screen.findByText('启动 · 已核实完成')).toBeVisible()
   expect(clearResearch).toHaveBeenCalledOnce()
   cache.clear()
 })
 
-test('预检阻断后不提交启动', async () => {
-  const fetchMock = vi.fn(async (path) => path.endsWith('/preview')
-    ? Response.json(preview(['执行身份已变更'])) : Response.json(baseControl))
-  vi.stubGlobal('fetch', fetchMock)
+test('实盘柜台部署目标展示风险提示，启动失败回显宿主 status.json 错误原因', async () => {
+  const counterRunner = {
+    ...runner,
+    deployment_target: { enable_execution: true, execution_mode: 'qmt_counter', binding_id: 'gj…99', account_environment: 'live' },
+  }
+  vi.stubGlobal('fetch', vi.fn(async (path, options) => {
+    if (options?.method === 'POST') return Response.json({ group_id, action: 'start', state: 'accepted' })
+    if (String(path).includes('/operations/')) {
+      return Response.json({ group_id, action: 'start', state: 'failed', message: '目标资金账户已有可写策略在运行中' })
+    }
+    return Response.json({ ...baseControl, strategies: [counterRunner] })
+  }))
   const cache = show(<GroupControl selectedStrategy={hft} refresh={() => {}} />)
-  const preflight = await screen.findByRole('button', { name: '预览启动' })
-  await waitFor(() => expect(preflight).toBeEnabled())
-  fireEvent.click(preflight)
-  expect(await screen.findByText('执行身份已变更')).toBeVisible()
-  expect(screen.getByRole('button', { name: '确认启动策略组' })).toBeDisabled()
-  expect(fetchMock).toHaveBeenCalledTimes(2)
+  const previewBtn = await screen.findByRole('button', { name: '预览启动' })
+  await waitFor(() => expect(previewBtn).toBeEnabled())
+  fireEvent.click(previewBtn)
+  expect(await screen.findByText(/可能发送真实委托/)).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: '确认启动策略组' }))
+  expect(await screen.findByText('启动 · 失败')).toBeVisible()
+  expect(screen.getByText('目标资金账户已有可写策略在运行中')).toBeVisible()
   cache.clear()
 })
 
-test('组合定义变更使当前预览失效', async () => {
-  vi.stubGlobal('fetch', vi.fn(async (path: string) => path.endsWith('/preview') ? Response.json(preview()) : Response.json(baseControl)))
+test('命令行直跑实例在观衡页面展示生效参数与直跑标识，并可发起排空停止', async () => {
+  const writes = vi.fn()
+  vi.stubGlobal('fetch', vi.fn(async (path, options) => {
+    if (options?.method === 'POST') { writes(JSON.parse(options.body)); return Response.json({ group_id, action: 'stop', state: 'accepted' }) }
+    if (String(path).includes('/operations/')) return Response.json({ group_id, action: 'stop', state: 'succeeded' })
+    return Response.json({
+      ...baseControl,
+      start_enabled: false,
+      current_run: {
+        group_id: 'new-group',
+        run_id: 'cli-run-01',
+        launch_source: 'cli',
+        strategy_id: 'hft_if',
+        strategy_version: '1.0',
+        execution_mode: 'local_paper',
+        state: 'running',
+        observed_at,
+        settings: { entry: 'run.py', instruments: ['SSE.ETF.510300'], benchmarks: [], parameters: { freq: 15 } },
+      },
+    })
+  }))
+  const cache = show(<GroupControl selectedStrategy={hft} refresh={() => {}} />)
+  expect(await screen.findByText(/命令行直跑/)).toBeVisible()
+  fireEvent.click(screen.getByText('当前生效参数'))
+  expect(screen.getByText('15')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: '停止策略组' }))
+  fireEvent.click(screen.getByRole('button', { name: '确认停止策略组' }))
+  expect(await screen.findByText('停止 · 已核实完成')).toBeVisible()
+  expect(writes).toHaveBeenCalledExactlyOnceWith({ action: 'stop', group_id: 'new-group', operation_id: expect.any(String), run_id: 'cli-run-01' })
+  cache.clear()
+})
+
+test('组合定义变更使当前本地确认预览失效', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json(baseControl)))
   function Workspace() {
     const [version, setVersion] = useState(0)
     return <><button onClick={() => setVersion(1)}>模拟组合变更</button>
       <GroupControl selectedStrategy={hft} definitionVersion={version} refresh={() => {}} /></>
   }
   const cache = show(<Workspace />)
-  const preflight = await screen.findByRole('button', { name: '预览启动' })
-  await waitFor(() => expect(preflight).toBeEnabled())
-  fireEvent.click(preflight)
+  const previewBtn = await screen.findByRole('button', { name: '预览启动' })
+  await waitFor(() => expect(previewBtn).toBeEnabled())
+  fireEvent.click(previewBtn)
   expect(await screen.findByRole('button', { name: '确认启动策略组' })).toBeEnabled()
   fireEvent.click(screen.getByRole('button', { name: '模拟组合变更' }))
   expect(screen.queryByRole('button', { name: '确认启动策略组' })).toBeNull()
@@ -177,8 +230,8 @@ test('组合定义变更使当前预览失效', async () => {
 test('停止提交已核实的运行编号，丢失响应后仅查询原操作', async () => {
   const writes = vi.fn(), reads = vi.fn()
   vi.stubGlobal('fetch', vi.fn(async (path, options) => {
-    if (options.method === 'POST') { writes(JSON.parse(options.body)); throw new TypeError('lost') }
-    if (path.includes('/operations/')) { reads(path); return Response.json({ group_id, action: 'stop', state: 'succeeded' }) }
+    if (options?.method === 'POST') { writes(JSON.parse(options.body)); throw new TypeError('lost') }
+    if (String(path).includes('/operations/')) { reads(path); return Response.json({ group_id, action: 'stop', state: 'succeeded' }) }
     return Response.json({ ...baseControl, current_run: { ...baseControl.current_run, state: 'running', run_id: 'run-1' } })
   }))
   const cache = show(<GroupControl refresh={() => {}} />)
@@ -192,10 +245,14 @@ test('停止提交已核实的运行编号，丢失响应后仅查询原操作',
 
 const operationKey = 'guanheng.strategy.operation'
 const disabled = { enabled: false, reason: '管理器暂不可用' }
-const noStart = { directAccount: false, accountGeneration: 0,
-  permissions: { strategy: disabled, account: disabled, watchlist: disabled, backtest: disabled } }
-const running = { ...baseControl, start_enabled: false,
-  current_run: { ...baseControl.current_run, state: 'running', run_id: 'active' } }
+const noStart = {
+  directAccount: false, accountGeneration: 0,
+  permissions: { strategy: disabled, account: disabled, watchlist: disabled, backtest: disabled },
+}
+const running = {
+  ...baseControl, start_enabled: false,
+  current_run: { ...baseControl.current_run, state: 'running', run_id: 'active' },
+}
 
 test('其他组合的回执不显示，也不阻止当前组合预览', async () => {
   sessionStorage.setItem(`${operationKey}:${group_id}`, 'incorrect')
@@ -220,17 +277,17 @@ test.each(['unknown', 'missing', 'network', 'starting'])('停止权限独立于�
   sessionStorage.setItem(operationKey, 'previous')
   const post = vi.fn()
   vi.stubGlobal('fetch', vi.fn(async (path, options) => {
-    if (options.method === 'POST') {
+    if (options?.method === 'POST') {
       post(JSON.parse(options.body))
       return Response.json({ group_id, action: 'stop', state: 'succeeded' })
     }
-    if (path.endsWith('/operations/previous')) {
+    if (String(path).endsWith('/operations/previous')) {
       if (scenario === 'missing') return Response.json({}, { status: 404 })
       if (scenario === 'network') throw new TypeError('offline')
       return Response.json(scenario === 'starting' ? { group_id, action: 'start', state: 'running', run_id: 'active' }
         : { group_id, action: 'stop', state: 'unknown', run_id: 'active' })
     }
-    if (path.includes('/operations/')) return Response.json({ group_id, action: 'stop', state: 'succeeded' })
+    if (String(path).includes('/operations/')) return Response.json({ group_id, action: 'stop', state: 'succeeded' })
     return Response.json(scenario === 'starting' ? { ...running, current_run: { ...running.current_run, state: 'starting' } } : running)
   }))
   const cache = show(<WorkspaceAccess.Provider value={noStart}><GroupControl refresh={() => {}} /></WorkspaceAccess.Provider>)
@@ -247,11 +304,11 @@ test.each(['unknown', 'missing', 'network', 'starting'])('停止权限独立于�
 test('停止提交 503 后原操作查无记录，保留错误并允许重新核实后再停', async () => {
   const post = vi.fn()
   vi.stubGlobal('fetch', vi.fn(async (path, options) => {
-    if (options.method === 'POST') {
+    if (options?.method === 'POST') {
       post()
       return Response.json({ detail: { message: '服务暂不可用' } }, { status: 503 })
     }
-    if (path.includes('/operations/')) return Response.json({}, { status: 404 })
+    if (String(path).includes('/operations/')) return Response.json({}, { status: 404 })
     return Response.json(running)
   }))
   const cache = show(<GroupControl refresh={() => {}} />)
@@ -273,17 +330,21 @@ test.each([{ run_id: null }, { run_id: 'active', target_conflict: true }])('目�
   cache.clear()
 })
 
-test('切换查看账户时丢弃预览，参数差异使用清单名称与原值', async () => {
-  vi.stubGlobal('fetch', vi.fn(async path => Response.json(path.endsWith('/preview')
-    ? { ...preview(), parameter_differences: { freq: { previous: 10, value: 12 } } } : baseControl)))
+test('切换查看账户时丢弃本地确认预览，参数差异使用清单名称与默认值比较', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json(baseControl)))
   const client = new QueryClient()
   const tree = (id: string) => <QueryClientProvider client={client}><MemoryRouter>
-    <WorkspaceAccess.Provider value={{ directAccount: true, accountGeneration: 1, account: {
-      scope_id: id, status: 'ready', label: id, trading_day: '2026-12-01', environment: 'simulation', observed_at,
-    } }}><GroupControl selectedStrategy={hft} refresh={() => {}} /></WorkspaceAccess.Provider>
+    <WorkspaceAccess.Provider value={{
+      directAccount: true, accountGeneration: 1, account: {
+        scope_id: id, status: 'ready', label: id, trading_day: '2026-12-01', environment: 'simulation', observed_at,
+      },
+    }}><GroupControl selectedStrategy={hft} refresh={() => {}} /></WorkspaceAccess.Provider>
   </MemoryRouter></QueryClientProvider>
   const view = render(tree('账户 A'))
-  fireEvent.click(await screen.findByRole('button', { name: '预览启动' }))
+  const previewBtn = await screen.findByRole('button', { name: '预览启动' })
+  await waitFor(() => expect(previewBtn).toBeEnabled())
+  fireEvent.change(screen.getByLabelText('间隔'), { target: { value: '12' } })
+  fireEvent.click(previewBtn)
   fireEvent.click(await screen.findByText('参数差异'))
   expect(screen.getByText('原值 10 → 本次 12')).toBeVisible()
   expect(screen.getByText('账户 A')).toBeVisible()
@@ -294,7 +355,7 @@ test('切换查看账户时丢弃预览，参数差异使用清单名称与原�
 })
 
 test('回测提交 503 保留服务端原因与预览，不轮询不存在的任务', async () => {
-  const fetchMock = vi.fn(async (path, options) => options.method === 'PUT'
+  const fetchMock = vi.fn(async (_path, options) => options?.method === 'PUT'
     ? Response.json({ detail: { message: '回测服务已暂停' } }, { status: 503 })
     : Response.json([runner]))
   vi.stubGlobal('fetch', fetchMock)
@@ -316,11 +377,11 @@ test('清理超时后只有单独确认强制结束才提交原操作编号', as
   sessionStorage.setItem(operationKey, 'original')
   const post = vi.fn()
   vi.stubGlobal('fetch', vi.fn(async (path, options) => {
-    if (options.method === 'POST') {
+    if (options?.method === 'POST') {
       post(JSON.parse(options.body))
       return Response.json({ group_id, action: 'stop', state: 'succeeded' })
     }
-    if (path.endsWith('/operations/original')) return Response.json({
+    if (String(path).endsWith('/operations/original')) return Response.json({
       action: 'stop', operation_id: 'original', group_id: running.group_id, run_id: 'active',
       state: 'unknown', stop_timeout: true,
     })
@@ -358,8 +419,10 @@ test('任务默认限于当前策略版本，切换全部后按任务所属策�
     { key: 'other', strategy: 'dual_thrust_etf', strategy_version: '2.0', state: 'completed' },
   ])))
   const ability = { enabled: true, reason: null }
-  const client = show(<WorkspaceAccess.Provider value={{ directAccount: false, accountGeneration: 0,
-    permissions: { strategy: ability, backtest: ability, watchlist: ability, account: ability } }}>
+  const client = show(<WorkspaceAccess.Provider value={{
+    directAccount: false, accountGeneration: 0,
+    permissions: { strategy: ability, backtest: ability, watchlist: ability, account: ability },
+  }}>
     <BacktestLauncher selectedStrategy={hft} />
   </WorkspaceAccess.Provider>)
   expect(await screen.findByText(/hft_if/)).toBeVisible()
@@ -367,54 +430,4 @@ test('任务默认限于当前策略版本，切换全部后按任务所属策�
   fireEvent.change(screen.getByLabelText('范围'), { target: { value: 'all' } })
   expect(screen.getByRole('link', { name: /dual_thrust_etf/ })).toHaveAttribute('href', '/backtests?job=other&strategy=dual_thrust_etf%402.0')
   client.clear()
-})
-
-test('首次接管只允许分配范围内持仓，修改后必须重新核对才能启动', async () => {
-  const requests = vi.fn()
-  let blocked = true
-  const strategy = { ...hft, strategy_id: 'dual_thrust_etf' }
-  const member = 'demo/dual_thrust_etf'
-  const baseline = 'b'.repeat(64)
-  vi.stubGlobal('fetch', vi.fn(async (path, options) => {
-    if (!path.endsWith('/preview')) return Response.json({ ...baseControl,
-      strategies: [{ ...runner, id: strategy.strategy_id, engine: 'cta', instruments: ['SSE.ETF.510300'] }] })
-    const body = JSON.parse(options.body)
-    requests(body)
-    const quantity = body.inventory_quantities?.[member]?.['510300.SH'] ?? 0
-    if (quantity && blocked) {
-      blocked = false
-      return Response.json({ ...preview(['暂时无法核实持仓']), preview_id: 'blocked' })
-    }
-    return Response.json({ ...preview(), preview_id: String(quantity), strategy: strategy.strategy_id,
-      preflight: { execution_mode: 'local_paper' }, parameters: { initial_cash: 1000 },
-      allocation: { required: 1000000, available: 2000000, baseline, holdings: [
-        { symbol: '510300.SH', quantity: 300, sellable: 100, remaining: 300 - quantity,
-          remaining_sellable: quantity ? 0 : 100, parts: [{ member, quantity, sellable: quantity ? 100 : 0 }] },
-        { symbol: '000001.SZ', quantity: 200, sellable: 200, remaining: 200, parts: [] },
-      ] } })
-  }))
-  const cache = show(<GroupControl selectedStrategy={strategy} refresh={() => {}} />)
-  const start = await screen.findByRole('button', { name: '预览启动' })
-  await waitFor(() => expect(start).toBeEnabled())
-  fireEvent.click(start)
-  const input = await screen.findByLabelText('510300.SH dual_thrust_etf 接管数量')
-  expect(screen.getByText(/范围外，全部留在账户/)).toBeVisible()
-  fireEvent.change(input, { target: { value: '200' } })
-  expect(screen.getByRole('button', { name: '确认启动策略组' })).toBeDisabled()
-  fireEvent.click(screen.getByRole('button', { name: '重新核对持仓分配' }))
-  expect(await screen.findByText('暂时无法核实持仓')).toBeVisible()
-  expect(screen.getByLabelText('510300.SH dual_thrust_etf 接管数量')).toHaveValue(200)
-  expect(screen.getByRole('button', { name: '确认启动策略组' })).toBeDisabled()
-  fireEvent.click(screen.getByRole('button', { name: '重新核对持仓分配' }))
-  expect(await screen.findByText('账户留存 100 · 其中可卖 0')).toBeVisible()
-  expect(requests.mock.calls[1][0]).toMatchObject({ inventory_baseline: baseline,
-    inventory_quantities: { [member]: { '510300.SH': 200 } } })
-  expect(requests.mock.calls[2][0]).toEqual(requests.mock.calls[1][0])
-  expect(screen.getByRole('button', { name: '确认启动策略组' })).toBeEnabled()
-  fireEvent.change(await screen.findByLabelText('510300.SH dual_thrust_etf 接管数量'), { target: { value: '100' } })
-  expect(screen.getByRole('button', { name: '确认启动策略组' })).toBeDisabled()
-  fireEvent.click(screen.getByRole('button', { name: '取消预览' }))
-  fireEvent.click(await screen.findByRole('button', { name: '预览启动' }))
-  expect(await screen.findByRole('button', { name: '确认启动策略组' })).toBeEnabled()
-  cache.clear()
 })

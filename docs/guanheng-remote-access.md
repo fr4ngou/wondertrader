@@ -48,7 +48,7 @@ Get-NetTCPConnection -State Listen -LocalPort 18120,18121 |
 Invoke-RestMethod 'http://127.0.0.1:18120/v1/auth/setup'
 ```
 
-核对两个端口都只监听 `127.0.0.1`，登录状态返回 `configured: true`。本机 HTTP 与公网 HTTPS 各自建立会话，共用观衡账号。公网的「系统管理」提供「登录与安全」，服务和连接管理使用 B 的本机入口。
+核对两个端口都只监听 `127.0.0.1`，登录状态返回 `configured: true`。本机 HTTP 与公网 HTTPS 各自建立会话，共用观衡账号。登录后两边的观衡 Web 均可管理策略组、发起回测、查看日志，以及配置和启停受管服务。写操作均校验当前会话、同源请求和会话防伪标记。管理器内部服务接口使用独立的本机端口。
 
 ## 2. 建立 SSH 反向隧道
 
@@ -255,9 +255,10 @@ HTTP-01 的签发和续期验证都需要 Let's Encrypt 从公网访问该域名
 curl -fsS https://guanheng.example.com/v1/auth/setup
 curl -sS -o /dev/null -w '%{http_code}\n' https://guanheng.example.com/v1/auth/session
 curl -sS -o /dev/null -w '%{http_code}\n' https://guanheng.example.com/admin/api/status
+curl -sS -o /dev/null -w '%{http_code}\n' https://guanheng.example.com/internal/server-ready
 ```
 
-预期依次为 `configured: true`、`401`、`404`。B 的本机页面应能独立登录并打开系统管理。重启 B 或断开一次隧道后，检查计划任务重连和公网登录状态。
+预期依次为 `configured: true`、`401`、`401`、`404`。分别登录公网 HTTPS 与 B 的本机 HTTP，在策略页检查组合列表，在系统管理检查运行总览、上游网关、行情采集、WT 策略服务和日志。使用模拟账户验证改参以及启停策略。重启 B 或断开一次隧道后，检查计划任务重连和公网登录状态。
 
 | 现象 | 检查位置 |
 | --- | --- |

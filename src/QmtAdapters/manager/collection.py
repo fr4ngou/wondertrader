@@ -8,15 +8,15 @@ EXCHANGE = {'SH': 'SSE', 'SZ': 'SZSE'}
 DEFAULT_ARCHIVE_TIME = '16:00'
 
 
-def parse_archive_time(value=DEFAULT_ARCHIVE_TIME):
+def parse_archive_time(value=DEFAULT_ARCHIVE_TIME, *, label='盘后归档时间'):
     text = (value or DEFAULT_ARCHIVE_TIME).strip()
     match = re.fullmatch(r'([01][0-9]|2[0-3]):([0-5][0-9])', text)
     if not match:
-        raise ValueError('盘后归档时间格式必须为 HH:MM（例如 16:00）')
+        raise ValueError(f'{label}格式必须为 HH:MM（例如 16:00）')
     hour, minute = int(match.group(1)), int(match.group(2))
     hhmm = hour * 100 + minute
     if not (1530 <= hhmm <= 2359):
-        raise ValueError('盘后归档时间必须设在 15:30–23:59 之间（避开交易时段及收盘刷盘窗口）')
+        raise ValueError(f'{label}必须设在 15:30–23:59 之间（避开交易时段及收盘刷盘窗口）')
     return f'{hour:02d}:{minute:02d}', hour, minute, hhmm
 
 

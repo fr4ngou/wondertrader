@@ -9,42 +9,60 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
-from .backtest_jobs import BacktestJobs, BacktestRequest, BacktestState, discover, TERMINAL, demo_manifest, strategy_version
+from .backtest_jobs import (
+    TERMINAL,
+    BacktestJobs,
+    BacktestRequest,
+    BacktestState,
+    demo_manifest,
+    discover,
+    strategy_version,
+)
 from .backtest_shelf import router as shelf_router
 from .job_publication import now
 from .run_admission import Admission, problem
-from .strategy_control import OperationRequest, PreviewRequest, StrategyControl, WEB_RESTART_REQUIRED
+from .strategy_control import WEB_RESTART_REQUIRED, OperationRequest, StrategyControl
 from .strategy_groups import Definition, Groups
-from .ui_origin import require_ui_origin
+from .ui_origin import require_ui_origin, ui_control_allowed
 
 
-def is_local(request):
-    return (request.client is not None and request.client.host in ('127.0.0.1', '::1')
-            and request.url.hostname in ('localhost', '127.0.0.1', '::1'))
-
-
-def local_write(request):
+def require_control_write(request):
     try:
-        require_ui_origin(request, '运行控制仅接受本机同源页面')
+        require_ui_origin(request, '运行控制仅接受观衡同源页面')
     except HTTPException as error:
         raise problem(403, 'origin_denied', str(error.detail)) from None
-    if not is_local(request) or request.headers.get('origin') is None:
-        raise problem(403, 'loopback_required', '请在观衡所在机器的本机页面操作')
+    if request.headers.get('origin') is None or not ui_control_allowed(request):
+        raise problem(403, 'loopback_required', '请登录观衡并从同源页面操作，或使用本机页面')
 
 
-def router(settings, monitor, *, preflight=None, internal_authorize=None, control_root=None,
-           runs_root=None, config_version=None, authenticated=False):
+def router(
+    settings,
+    monitor,
+    *,
+    runtime_probe=None,
+    internal_authorize=None,
+    control_root=None,
+    runs_root=None,
+    config_version=None,
+    authenticated=False,
+):
     runs_root = runs_root or os.environ.get('GUANHENG_RUNS_ROOT')
     if not control_root and runs_root:
-        control_root = Path(runs_root).parent/'.web-control'
+        control_root = Path(runs_root).parent / '.web-control'
     if not control_root and settings.backtest_archive_root:
-        control_root = Path(settings.backtest_archive_root)/'.control'
+        control_root = Path(settings.backtest_archive_root) / '.control'
     if not control_root and settings.native_wt_monitor_config:
-        control_root = Path(settings.native_wt_monitor_config).parent/'.guanheng-control'
+        control_root = Path(settings.native_wt_monitor_config).parent / '.guanheng-control'
     admission = Admission(control_root)
     jobs = BacktestJobs(settings, admission)
-    strategy = StrategyControl(settings, monitor, admission, preflight,
-                               runs_root=runs_root, config_version=config_version)
+    strategy = StrategyControl(
+        settings,
+        monitor,
+        admission,
+        runtime_probe,
+        runs_root=runs_root,
+        config_version=config_version,
+    )
 
     groups = Groups(strategy)
 
@@ -92,25 +110,29 @@ def router(settings, monitor, *, preflight=None, internal_authorize=None, contro
 
     def authorize_backtest(request):
         if not authenticated:
-            local_write(request)
+            require_control_write(request)
             return
-        # The managed server's access middleware owns the session, Origin and CSRF checks.
         valid = getattr(request.state, 'user_session_valid', None)
         if not callable(valid) or not valid():
             raise problem(401, 'session_required', '请重新登录观衡')
 
-    def choices(mode):
+    def choices(mode, controller: StrategyControl | None = None):
         result = []
+        active_ctrl = controller or strategy
         for key in discover(jobs.strategy_root):
             try:
                 manifest = demo_manifest(jobs.strategy_root, key, mode)
                 item = manifest.describe()
             except (OSError, TypeError, KeyError, ValueError):
                 continue
-            reason = jobs.availability(key) if mode == 'backtest' else None
-            if mode == 'online' and not (manifest.folder/'online.local.json').is_file():
-                reason = '请先配置本机 online.local.json'
-            result.append(dict(item, strategy_version=strategy_version(manifest), unavailable=reason))
+            extra: dict = {}
+            if mode == 'backtest':
+                reason = jobs.availability(key)
+            else:
+                target_summary, reason = active_ctrl.inspect_static_deployment(manifest)
+                if target_summary is not None:
+                    extra['deployment_target'] = target_summary
+            result.append(dict(item, strategy_version=strategy_version(manifest), unavailable=reason, **extra))
         return result
 
     @ui.get('/backtest-jobs')
@@ -138,22 +160,25 @@ def router(settings, monitor, *, preflight=None, internal_authorize=None, contro
     @ui.get('/strategy-control/groups')
     def group_definitions(request: Request, response: Response):
         response.headers['Cache-Control'] = 'no-store'
-        if not is_local(request):
-            raise problem(403, 'local_only', '仅限本机操作')
-        require_ui_origin(request, '仅限本机同源操作')
+        if not ui_control_allowed(request):
+            raise problem(403, 'local_only', '请登录观衡或使用本机页面')
+        require_ui_origin(request, '组合目录仅接受观衡同源请求')
         try:
             return groups.public()
         except (OSError, ValueError, RuntimeError, KeyError):
             raise problem(503, 'monitor_unavailable', '无法核对 WT 监控授权') from None
 
     def change(group, revision, request, body=None):
-        local_write(request)
+        require_control_write(request)
         strategy.session(request)
         try:
             return groups.save(group, revision, body)
         except (OSError, KeyError, RuntimeError, TypeError, ValueError) as exc:
-            raise problem(409, 'invalid_group', str(exc) if isinstance(exc, ValueError)
-                          else '无法核实组合、清单或调度状态') from None
+            raise problem(
+                409,
+                'invalid_group',
+                str(exc) if isinstance(exc, ValueError) else '无法核实组合、清单或调度状态',
+            ) from None
 
     @ui.put('/strategy-control/groups/{group}')
     def save_group(group: str, body: Definition, request: Request):
@@ -166,8 +191,8 @@ def router(settings, monitor, *, preflight=None, internal_authorize=None, contro
     @ui.get('/strategy-control')
     def control_enabled(request: Request, response: Response, group_id: str | None = None):
         response.headers['Cache-Control'] = 'no-store'
-        if is_local(request):
-            require_ui_origin(request, '运行控制仅接受本机同源页面')
+        if ui_control_allowed(request):
+            require_ui_origin(request, '运行控制仅接受观衡同源页面')
             strategy.session(request, response)
         group = group_id or groups.primary()
         selected = groups.select(group)
@@ -179,21 +204,20 @@ def router(settings, monitor, *, preflight=None, internal_authorize=None, contro
         except HTTPException:
             open_for_start = False
         version = selected.version()
-        return dict(enabled=enabled, group_id=group, strategies=choices('online'),
-                    start_enabled=enabled and preflight is not None and strategy.runs_root is not None
-                    and version is not None and open_for_start,
-                    start_blocker=WEB_RESTART_REQUIRED if selected.restart_required(version) else None,
-                    stop_enabled=enabled, current_run=current)
-
-    @ui.post('/strategy-control/preview')
-    def preview(body: PreviewRequest, request: Request, response: Response):
-        local_write(request)
-        response.headers['Cache-Control'] = 'no-store'
-        return groups.select(body.group_id).preview(body, strategy.session(request, response))
+        restart_needed = selected.restart_required(version)
+        return dict(
+            enabled=enabled,
+            group_id=group,
+            strategies=choices('online', selected),
+            start_enabled=enabled and strategy.runs_root is not None and not restart_needed and open_for_start,
+            start_blocker=WEB_RESTART_REQUIRED if restart_needed else None,
+            stop_enabled=enabled,
+            current_run=current,
+        )
 
     @ui.post('/strategy-control')
     def submit(body: OperationRequest, request: Request):
-        local_write(request)
+        require_control_write(request)
         return groups.select(body.group_id).submit(body, strategy.session(request))
 
     @ui.get('/strategy-control/operations/{operation_id}')
@@ -225,16 +249,27 @@ def router(settings, monitor, *, preflight=None, internal_authorize=None, contro
         try:
             deadline = monotonic() + 3
             currents = [controller.current_run(deadline) for controller in groups.all()]
+            seen_run_ids = {item.get('run_id') for item in currents if item.get('run_id')}
+            for live_cli in strategy.discover_all_live_cli_runs():
+                if live_cli['run_id'] not in seen_run_ids:
+                    currents.append(live_cli)
+                    seen_run_ids.add(live_cli['run_id'])
             with admission.lock:
                 operations = strategy.pending()
         except (HTTPException, ValueError, OSError):
             currents, operations, complete = [dict(state='unknown', group_id=None)], [], False
         local_complete = complete and not any(row['state'] == 'unknown' for row in (*operations, *backtests))
         complete = local_complete and all(item['state'] != 'unknown' for item in currents)
-        return dict(active_strategies=[item for item in currents if item['state'] not in ('stopped', 'unregistered')],
-                    backtest_tasks=backtests, pending_operations=operations, complete=complete,
-                    observed_at=now(), active_drain_id=drain.get('active_drain_id'),
-                    drain_started_at=drain.get('drain_started_at'), local_complete=local_complete)
+        return dict(
+            active_strategies=[item for item in currents if item['state'] not in ('stopped', 'unregistered')],
+            backtest_tasks=backtests,
+            pending_operations=operations,
+            complete=complete,
+            observed_at=now(),
+            active_drain_id=drain.get('active_drain_id'),
+            drain_started_at=drain.get('drain_started_at'),
+            local_complete=local_complete,
+        )
 
     @internal.get('/activity')
     def activity_manifest(request: Request):
@@ -248,7 +283,7 @@ def router(settings, monitor, *, preflight=None, internal_authorize=None, contro
     def cancel_drain(identifier: UUID, request: Request):
         return activity(request, 'DELETE', identifier.hex)
 
-    ui.include_router(shelf_router(jobs, local_write))
+    ui.include_router(shelf_router(jobs, require_control_write))
     routes.include_router(ui)
     routes.include_router(internal)
     return routes

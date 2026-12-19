@@ -13,7 +13,10 @@ from eight_etf_cta import ROOT, Market, SH, write_history, write_market_config
 sys.path.insert(0, str(ROOT/'strategies/strategy_v1_wtpy'))
 from wtpy import WTSBarStruct
 from launch_settings import effective_settings
-from native_history import FactorHistoryLoader, FactorInput, RawDaily, factor_archive, saved_calendar
+from history.bars import Bar, day_number, from_day
+from history.factors import SNAPSHOT, adjust_prices
+from native_history import EtfLiveHistoryLoader, FactorInput, factor_archive, saved_calendar
+from proxy.exchange_calendar import load_calendar
 from online import Online, wt_symbol, SYMBOLS
 from online_guard import ExecutionGuard, check_recovery
 from run import Journal
@@ -36,16 +39,15 @@ class MockDataHelper:
         self.series[path] = as_rows(bars)
         return True
 
-    def read_dsb_bars(self, path):
-        return SimpleNamespace(ndarray=self.series[path])
-
-
 class Context:
-    def __init__(self, loader):
-        self.loader = loader
+    def __init__(self, helper, storage, calendar, first, factors):
+        self.helper, self.storage, self.calendar = helper, storage, calendar
+        self.first, self.factors = first, factors
         self.sent = []
         self.positions = {}
         self.requests = set()
+        self.query_count = 0
+        self.tick_codes = {}
 
     def stra_get_date(self):
         return int(now.strftime('%Y%m%d'))
@@ -57,13 +59,33 @@ class Context:
         assert flag == 0
         return 0
 
+    def stra_sub_ticks(self, code):
+        self.tick_codes[code.rstrip('-+')] = code
+
     def stra_get_bars(self, code, period, count):
+        self.stra_sub_ticks(code)
         assert period == 'd1'
         self.requests.add(code)
+        self.query_count += 1
+        raw = code.rstrip('-+')
+        exchange, _, product_code = raw.partition('.')
+        _, symbol = product_code.split('.')
+        path = self.storage/'history/his/day'/exchange/(symbol+'.dsb')
+        through = now.date() - timedelta(days=now.hour < 15)
+        target = [day_number(day) for day in self.calendar(self.first, through)]
+        by_date = {r['date']: r for r in self.helper.series.get(str(path), ())}
+        if any(day not in by_date for day in target):
+            return None
+        transform = (adjust_prices(self.factors[exchange][product_code], forward=code.endswith('-'))
+                     if code != raw else lambda bar: bar)
         rows = []
-        if self.loader.load_final_his_bars(code, period, lambda bars, _size: rows.extend(as_rows(bars))):
-            return SimpleNamespace(ndarray=rows[-count:])
-        return None
+        for day in target[-count:]:
+            row = by_date[day]
+            bar = transform(Bar(datetime.combine(from_day(day), time.min, SH),
+                                *(row[k] for k in ('open', 'high', 'low', 'close', 'volume', 'turnover'))))
+            rows.append(dict(date=day, open=bar.open, high=bar.high, low=bar.low,
+                             close=bar.close, volume=bar.volume, turnover=bar.amount))
+        return SimpleNamespace(ndarray=rows)
 
     def stra_get_position(self, code):
         return self.positions.get(code, 0)
@@ -87,7 +109,7 @@ class Account:
 def main():
     global now
     market, helper, account = Market(), MockDataHelper(), Account()
-    with TemporaryDirectory() as tmp, sqlite3.connect(':memory:') as db, patch('wtpy.wrapper.WtDataHelper', lambda: helper):
+    with TemporaryDirectory() as tmp, sqlite3.connect(':memory:') as db:
         folder = Path(tmp)
         journal = Journal(db)
         settings = effective_settings()
@@ -95,14 +117,12 @@ def main():
         instruments = settings['instruments']
         today = now.date()
         first = today - timedelta(days=365)
-        shared, storage = write_market_config(folder, first, today, instruments, dict(online='mock', backtest='mock'))
-        calendar, _ = saved_calendar(json.loads(shared.read_bytes())['calendar_file'])
-        archive = RawDaily(storage/'history', calendar)
+        next_day = today + timedelta(days=1)
+        shared, storage = write_market_config(folder, first, next_day, instruments, dict(online='mock', backtest='mock'))
+        calendar_doc = load_calendar(json.loads(shared.read_bytes())['calendar_file'])
+        calendar, _ = saved_calendar(calendar_doc)
         factors = FactorInput(factor_archive(storage), instruments, int(today.strftime('%Y%m%d')))
-        loader = FactorHistoryLoader(archive, datetime.combine(first, time.min, SH),
-                                     datetime.combine(today + timedelta(days=1), time.min, SH),
-                                     as_of=lambda: now, document=factors.document)
-        ctx = Context(loader)
+        ctx = Context(helper, storage, calendar, first, factors.document)
 
         def strategy():
             return Online(settings['parameters'], ExecutionGuard(account, calendar=calendar), journal, clock=lambda: now)
@@ -115,7 +135,9 @@ def main():
         missing = strategy()
         tick(missing)
         assert '缺少' in missing.last_error and not ctx.sent
-        assert any('已闭合的完整日线窗口' in reason for reason in loader.failures.values())
+        attempts = ctx.query_count
+        tick(missing)
+        assert ctx.query_count == attempts
         market.omit = None
         write_history(helper, WTSBarStruct, market, storage, instruments, first, today)
         st = strategy()
@@ -123,7 +145,7 @@ def main():
         tick(st)
         st.calculate(ctx)
         assert ctx.requests == {code + suffix for code in instruments for suffix in ('', '-')}
-        assert not loader.failures
+        assert set(ctx.tick_codes.values()) == set(instruments)
         assert not ctx.sent and not journal.read()
         now += timedelta(minutes=1)
         st.execution_enabled = True
@@ -258,7 +280,56 @@ def main():
             assert attempts[0][0] == '510300.SH' and attempts[0][1] == {'test': 0}
             assert len(attempts) == 2 and attempts[1][0] != '510300.SH' and attempts[1][1]['test'] > 0
             group.close()
-        print('PASS 八 ETF 在线 CTA：只读、实算目标、未结冻结、券商成交、持仓和重启')
+        # 模拟 WT 次日清空读取状态后重新获取因子，仍使用同一个策略对象与持仓账。
+        overnight = strategy()
+        loader = EtfLiveHistoryLoader(None, as_of=lambda: now, calendar=calendar_doc,
+                                      factors=factors, factor_day=lambda: now.date())
+        overnight.factor_check = loader.ensure_session
+        tick(overnight)
+        assert overnight.market_day == today
+        journal_before = journal.read()
+        snapshot = storage/'factors'/SNAPSHOT
+        revision = json.loads(snapshot.read_bytes())
+        code = wt_symbol('510500.SH')
+        delayed = json.loads(snapshot.read_bytes())
+        delayed['records'][code]['through'] = day_number(today)
+        snapshot.write_text(json.dumps(delayed))
+        received = {}
+
+        def feed(code, dates, factors):
+            received[code] = list(zip(dates, factors))
+
+        now = datetime.combine(next_day, time(10, 0, 2), SH)
+        assert loader.load_adj_factors(feeder=feed)
+        assert received[code][-1][0] < day_number(next_day)
+        ctx.factors = factors.document
+        write_history(helper, WTSBarStruct, market, storage, instruments, first, next_day)
+        overnight.on_session_begin(ctx, day_number(next_day))
+        assert not overnight.ticks and overnight.market is None
+        tick(overnight)
+        assert overnight.market is None and '尚未同步' in overnight.last_error
+
+        def reload_factors():
+            assert loader.load_adj_factors(feeder=feed)
+            ctx.factors = factors.document
+            return True
+
+        ctx.stra_reload_adjustment_factors = Mock(return_value=False)
+        revision['records'][code]['events'].append([day_number(next_day), 2.])
+        snapshot.write_text(json.dumps(revision))
+        now += timedelta(minutes=1)
+        tick(overnight)
+        ctx.stra_reload_adjustment_factors.assert_called_once()
+        assert overnight.market is None and '尚未重新加载' in overnight.last_error
+
+        ctx.stra_reload_adjustment_factors.side_effect = reload_factors
+        now += timedelta(minutes=1)
+        tick(overnight)
+        assert ctx.stra_reload_adjustment_factors.call_count == 2
+        assert received[code][-1] == (day_number(next_day), 4.)
+        assert overnight.market_day == next_day and not overnight.last_error
+        assert ctx.positions == {code: 11100} and journal.read() == journal_before and len(ctx.sent) == 1
+        print('PASS 八 ETF 在线 CTA：只读、实算目标、未结冻结、持仓、跨日因子更新和账户恢复')
 
 if __name__ == '__main__':
     main()

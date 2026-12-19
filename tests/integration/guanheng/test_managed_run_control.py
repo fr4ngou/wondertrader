@@ -53,13 +53,13 @@ def workspace(tmp_path, script='pass'):
                            backtest_python=sys.executable)
 
 
-def browser(settings, tmp_path, monitor=None, preflight=None, *, config_version=2):
+def browser(settings, tmp_path, monitor=None, runtime_probe=None, *, config_version=2):
     def authorize(request):
         if request.headers.get('authorization') != AUTH['authorization'] or 'origin' in request.headers:
             raise HTTPException(403, 'manager identity required')
 
     application = FastAPI()
-    application.include_router(router(settings, monitor, preflight=preflight, internal_authorize=authorize,
+    application.include_router(router(settings, monitor, runtime_probe=runtime_probe, internal_authorize=authorize,
                                       runs_root=tmp_path/'runs', config_version=config_version))
     return TestClient(application, base_url='http://localhost', client=('127.0.0.1', 50123))
 
@@ -93,41 +93,31 @@ class WatchDog:
         self.running = False
 
 
-def test_stale_preview_after_compatible_update_and_explicit_restart_required(tmp_path, monkeypatch):
+def test_restart_required_blocks_direct_start_and_retired_preview_returns_404(tmp_path, monkeypatch):
     from guanheng_app.strategy_control import WEB_RESTART_REQUIRED
 
     monkeypatch.setenv('GUANHENG_CONFIG_VERSION', '2')
     version = [2]
-    calls = []
-
-    def preflight(payload, _):
-        calls.append(payload['config_version'])
-        return dict(preflight_id='verified', expires_at=time()+30, execution_mode='read_only')
-
     monitor = WatchDog()
-    with browser(workspace(tmp_path), tmp_path, monitor, preflight, config_version=lambda: version[0]) as client:
+    with browser(workspace(tmp_path), tmp_path, monitor, config_version=lambda: version[0]) as client:
         client.get(CONTROL)
-        body = dict(group_id=GROUP, tab_id=uuid4().hex, strategy='dual_thrust_etf', version='v1')
-        old = client.post(CONTROL+'/preview', json=body, headers=ORIGIN).json()
-        assert old['configuration_version'] == 2 and not old['blockers']
-        version[0] = 3
-        start = dict(action='start', group_id=GROUP, operation_id=uuid4().hex,
-                     preview_id=old['preview_id'], tab_id=body['tab_id'])
-        assert client.post(CONTROL, json=start, headers=ORIGIN).status_code == 409
-        fresh = client.post(CONTROL+'/preview', json=body, headers=ORIGIN).json()
-        assert fresh['configuration_version'] == 3 and not fresh['blockers']
+        # 旧两阶段 /preview 接口已下线
+        assert client.post(CONTROL+'/preview', json={'group_id': GROUP}, headers=ORIGIN).status_code in (404, 405)
         version[0] = None
         status = client.get(CONTROL).json()
         assert not status['start_enabled'] and status['stop_enabled']
         assert status['start_blocker'] == WEB_RESTART_REQUIRED
-        blocked = client.post(CONTROL+'/preview', json=body, headers=ORIGIN).json()
-        assert blocked['blockers'] == [WEB_RESTART_REQUIRED]
-        assert monitor.commands == [] and calls == [2, 3]
+        start = dict(action='start', group_id=GROUP, operation_id=uuid4().hex, strategy='dual_thrust_etf', version='v1')
+        blocked = client.post(CONTROL, json=start, headers=ORIGIN)
+        assert blocked.status_code == 409
+        assert blocked.json()['detail']['message'] == WEB_RESTART_REQUIRED
+        assert monitor.commands == []
 
 
-def test_previews_bind_session_tab_and_fresh_manager_identity(tmp_path, monkeypatch):
+def test_direct_start_session_idempotency_cli_discovery_and_error_echo(tmp_path, monkeypatch):
     from guanheng_app import strategy_control
     from guanheng_app.job_publication import read
+
     def acknowledge(_):
         if not monitor.snapshot or not monitor.running:
             return
@@ -136,68 +126,94 @@ def test_previews_bind_session_tab_and_fresh_manager_identity(tmp_path, monkeypa
         if request:
             atomic(folder/'status.json', dict(run_id=request['run_id'], pid=123, process_created='mock',
                    sequence=1, heartbeat_at=time(), stop_ready=True, stop_operation_id=request['operation_id']))
+
     monkeypatch.setattr(strategy_control, 'sleep', acknowledge)
-    monkeypatch.setattr(strategy_control, 'identity', lambda _, **kwargs: dict(pid=123, created='mock') if monitor.running else None)
+    live_pids = {}
+    monkeypatch.setattr(
+        strategy_control,
+        'identity',
+        lambda pid, **kwargs: (
+            dict(pid=123, created='mock')
+            if (pid == 123 and monitor.running)
+            else (dict(pid=pid, created=live_pids[pid]) if pid in live_pids else None)
+        ),
+    )
     settings = workspace(tmp_path)
     monitor = WatchDog()
-    manager_calls = []
-    route = ['verified']
 
-    def preflight(payload, _deadline):
-        manager_calls.append(payload)
-        if 'run_id' not in payload:
-            return dict(preflight_id='initial', expires_at=int(time())+30, target={'role': 'strategy'},
-                        execution_mode='read_only', blocking_reasons=[])
-        if route[0] == 'changed':
-            raise HTTPException(409, '交易路由已变化')
-        folder = tmp_path/'runs'/payload['run_id']
-        folder.mkdir(parents=True)
-        runtime = tmp_path/'strategy-runtime'/payload['strategy_id']/('e'*64)
-        atomic(folder/'expected.json', dict(run_id=payload['run_id'], runtime_dir=str(runtime)))
-        return dict(run_id=payload['run_id'], recovery_id='e'*64, descriptor_ref=payload['run_id']+'/expected.json',
-                    descriptor_digest=sha256((folder/'expected.json').read_bytes()).hexdigest())
-
-    with browser(settings, tmp_path, monitor, preflight) as client, browser(
-            settings, tmp_path, monitor, preflight) as other:
+    with browser(settings, tmp_path, monitor) as client, browser(settings, tmp_path, monitor) as other:
         assert client.get(CONTROL).json()['current_run']['state'] == 'unregistered'
-        other.get(CONTROL)
-        preview_body = dict(group_id=GROUP, tab_id=uuid4().hex, strategy='dual_thrust_etf', version='v1')
-
-        def preview():
-            result = client.post(CONTROL+'/preview', json=preview_body, headers=ORIGIN)
-            assert result.status_code == 200
-            record = result.json()
-            assert record['blockers'] == [] and record['preflight']['target'] == {'role': 'strategy'}
-            return dict(action='start', group_id=GROUP, operation_id=uuid4().hex,
-                        preview_id=record['preview_id'], tab_id=preview_body['tab_id'])
-
-        first = preview()
-        assert monitor.commands == []
-        assert other.post(CONTROL, json=first, headers=ORIGIN).status_code == 409
-        assert client.post(CONTROL, json=first | {'tab_id': uuid4().hex}, headers=ORIGIN).status_code == 409
+        first = dict(action='start', group_id=GROUP, operation_id=uuid4().hex,
+                     strategy='dual_thrust_etf', version='v1', parameters={'days': 12})
+        # 未建立本机控制会话的客户端拒绝提交写操作
+        assert other.post(CONTROL, json=first, headers=ORIGIN).status_code == 403
         assert client.post(CONTROL, json=first, headers=ORIGIN).status_code == 200
         result = eventually(client, CONTROL+'/operations/'+first['operation_id'], {'succeeded'})
-        assert manager_calls[-1]['config_version'] == 2
+        # 相同 operation_id 幂等返回同一记录；不同请求复用同一 operation_id 返回 409
         assert client.post(CONTROL, json=first, headers=ORIGIN).json() == result
+        assert client.post(CONTROL, json=first | {'parameters': {'days': 15}}, headers=ORIGIN).status_code == 409
         assert monitor.commands == [('start', result['run_id'])]
+        atomic(tmp_path/'runs'/result['run_id']/'status.json', dict(
+            run_id=result['run_id'], pid=123, process_created='mock', sequence=1, heartbeat_at=time()))
+
         stop = dict(action='stop', group_id=GROUP, operation_id=uuid4().hex, run_id=result['run_id'])
         assert client.post(CONTROL, json=stop, headers=ORIGIN).status_code == 200
         eventually(client, CONTROL+'/operations/'+stop['operation_id'], {'succeeded'})
-        second = preview()
-        route[0] = 'changed'
+        live_pids.pop(123, None)
+
+        # 验证异步启动失败时从 runs/<run_id>/status.json 精准回显具体失败原因
+        orig_start = monitor.start_selected
+
+        def fail_on_startup(_deadline, group, _manifest, descriptor, _python):
+            orig_start(_deadline, group, _manifest, descriptor, _python)
+            monitor.running = False
+            atomic(tmp_path/'runs'/descriptor['run_id']/'status.json', dict(
+                run_id=descriptor['run_id'], pid=456, process_created='failed-proc',
+                sequence=1, heartbeat_at=time(), runtime_state='failed',
+                error_code='account_busy', message='账户锁已被另一策略组占用 (group_id=combo_a)'))
+
+        monitor.start_selected = fail_on_startup
+        second = dict(action='start', group_id=GROUP, operation_id=uuid4().hex,
+                      strategy='dual_thrust_etf', version='v1')
         assert client.post(CONTROL, json=second, headers=ORIGIN).status_code == 200
         refused = eventually(client, CONTROL+'/operations/'+second['operation_id'], {'failed'})
-        assert refused['message'] == '交易路由已变化'
-        assert monitor.commands == [('start', result['run_id']), ('stop', result['run_id'])]
-        route[0] = 'verified'
-        third = preview()
-        assert client.post(CONTROL, json=third, headers=ORIGIN).status_code == 200
-        latest = eventually(client, CONTROL+'/operations/'+third['operation_id'], {'succeeded'})
-        assert latest['run_id'] != result['run_id']
-        stale = stop | {'operation_id': uuid4().hex}
-        assert client.post(CONTROL, json=stale, headers=ORIGIN).status_code == 200
-        eventually(client, CONTROL+'/operations/'+stale['operation_id'], {'failed'})
-        assert monitor.commands[-1] == ('start', latest['run_id'])
+        assert 'combo_a' in refused['message']
+
+        # 验证 CLI 直跑进程通过 current-run.json 在观衡可见并可经 stop-request.json -> stop_ready 优雅停止
+        cli_run = uuid4().hex
+        live_pids[789] = 'cli-birth'
+        cli_scope = tmp_path/'strategy-runtime/dual_thrust_etf'
+        cli_scope.mkdir(parents=True, exist_ok=True)
+        (tmp_path/'runs'/cli_run).mkdir(parents=True, exist_ok=True)
+        atomic(cli_scope/'current-run.json', dict(
+            run_id=cli_run, pid=789, process_created='cli-birth', launch_source='cli',
+            strategy_id='dual_thrust_etf', strategy_version='v1', execution_mode='local_paper',
+            started_at='2026-12-19T01:00:00+00:00',
+            settings=dict(entry='run.py', instruments=['SSE.ETF.510300'], benchmarks=[], parameters={'days': 20}),
+        ))
+        atomic(tmp_path/'runs'/cli_run/'process.json', dict(run_id=cli_run, pid=789, process_created='cli-birth'))
+        atomic(tmp_path/'runs'/cli_run/'status.json', dict(
+            run_id=cli_run, pid=789, process_created='cli-birth', sequence=1,
+            heartbeat_at=time(), runtime_state='running', execution_mode='local_paper', launch_source='cli'))
+        discovered = client.get(CONTROL).json()['current_run']
+        assert discovered['state'] == 'running' and discovered['run_id'] == cli_run
+        assert discovered['launch_source'] == 'cli' and discovered['settings']['parameters']['days'] == 20
+
+        def cli_acknowledge(_):
+            req = read(tmp_path/'runs'/cli_run/'stop-request.json')
+            if req:
+                atomic(tmp_path/'runs'/cli_run/'status.json', dict(
+                    run_id=cli_run, pid=789, process_created='cli-birth', sequence=2,
+                    heartbeat_at=time(), runtime_state='stopping', stop_ready=True,
+                    stop_operation_id=req['operation_id']))
+                live_pids.pop(789, None)
+
+        monkeypatch.setattr(strategy_control, 'sleep', cli_acknowledge)
+        cli_stop = dict(action='stop', group_id=GROUP, operation_id=uuid4().hex, run_id=cli_run)
+        assert client.post(CONTROL, json=cli_stop, headers=ORIGIN).status_code == 200
+        eventually(client, CONTROL+'/operations/'+cli_stop['operation_id'], {'succeeded'})
+        # WatchDog 未被误发 stopgrp（仅记录此前的那次 WatchDog stop）
+        assert [c for c in monitor.commands if c[0] == 'stop'] == [('stop', result['run_id'])]
 
 
 def test_start_failures_and_lost_reply_are_distinct(tmp_path, monkeypatch):
@@ -238,24 +254,12 @@ def test_start_failures_and_lost_reply_are_distinct(tmp_path, monkeypatch):
             raise AssertionError(route)
         return {}
 
-    def preflight(payload, _deadline):
-        if 'run_id' not in payload:
-            return dict(preflight_id='initial', expires_at=int(time())+30, blocking_reasons=[])
-        folder = tmp_path/'runs'/payload['run_id']
-        folder.mkdir(parents=True)
-        runtime = tmp_path/'strategy-runtime'/payload['strategy_id']/('e'*64)
-        atomic(folder/'expected.json', dict(run_id=payload['run_id'], runtime_dir=str(runtime)))
-        return dict(run_id=payload['run_id'], recovery_id='e'*64, descriptor_ref=payload['run_id']+'/expected.json',
-                    descriptor_digest=sha256((folder/'expected.json').read_bytes()).hexdigest())
-
     monitor._post = post
-    with browser(settings, tmp_path, monitor, preflight) as client:
+    with browser(settings, tmp_path, monitor) as client:
+        client.get(CONTROL)
         for fault in ('registration', 'early exit', 'lost reply'):
-            preview = dict(group_id=GROUP, tab_id=uuid4().hex, strategy='dual_thrust_etf', version='v1')
-            record = client.post(CONTROL+'/preview', json=preview, headers=ORIGIN).json()
-            assert record['blockers'] == []
             start = dict(action='start', group_id=GROUP, operation_id=uuid4().hex,
-                         preview_id=record['preview_id'], tab_id=preview['tab_id'])
+                         strategy='dual_thrust_etf', version='v1')
             assert client.post(CONTROL, json=start, headers=ORIGIN).status_code == 200
             expected = 'unknown' if fault == 'lost reply' else 'failed'
             eventually(client, CONTROL+'/operations/'+start['operation_id'], {expected})
@@ -493,7 +497,7 @@ def test_local_replay_uses_published_market_paths(tmp_path, monkeypatch):
     settings = workspace(tmp_path).model_copy(update={'market_data_config': str(config)})
     manifest_file = Path(settings.strategy_root)/'wtpy_demos/cta/strategy.json'
     data = json.loads(manifest_file.read_bytes())
-    data['backtest']['market_data'] = dict(mode='wt_local', adjustment='none')
+    data['market_data']['backtest'] = dict(mode='wt_local', adjustment='none', start='2019-01-02', end='2019-01-08')
     atomic(manifest_file, data)
     jobs = BacktestJobs(settings)
     body = BacktestRequest(**BODY)
@@ -506,9 +510,9 @@ def test_local_replay_uses_published_market_paths(tmp_path, monkeypatch):
     assert '--client' not in command and '--stubs' not in command
     checked = {}
     monkeypatch.setattr(market_data, '_configure_replay',
-                        lambda _engine, _manifest, _values, _args, _output, config, _assets: checked.update(config))
+                        lambda _engine, _manifest, _values, _args, _output, config, _assets, _stack: checked.update(config))
     market_data.configure_backtest(None, manifest.data, values, SimpleNamespace(
-        market_data_config=path, start=None), work)
+        market_data_config=path, start=None), work, stack=None)
     assert checked['storage_root'] == storage and checked['calendar'] == {'version': 'mock'}
     assert str(storage) not in (work/'run-settings.json').read_text()
 
@@ -539,18 +543,19 @@ def test_native_close_summary_is_independent_of_page_and_capital(tmp_path):
 def test_group_crud_members_and_discovery(tmp_path):
     import json
     from guanheng_app.backtest_jobs import discover
+    from strategies.host.manifest import resolve_saved_group
     settings = workspace(tmp_path)
     root = Path(settings.strategy_root)
     custom = root/'another'
     custom.mkdir()
     spec = json.loads((root/'wtpy_demos/cta/strategy.json').read_bytes())
+    for fname in ('DualThrust.py', 'strategy.py', 'runBT.py', 'run.py'):
+        (custom/fname).touch()
     atomic(custom/'strategy.json', dict(spec, id='another'))
-    (custom/'runBT.py').touch()
-    (custom/'run.py').touch()
     assert 'another' in discover(root)
     group_url = CONTROL + '/groups/' + GROUP
-    with browser(settings, tmp_path, WatchDog(), lambda *_: dict(preflight_id='p', expires_at=time()+20,
-                 execution_mode='read_only', automation_pin='pinned', target={}, blocking_reasons=[])) as client:
+    with browser(settings, tmp_path, WatchDog()) as client:
+        client.get(CONTROL)
         assert 'another' in [m['id'] for m in client.get(CONTROL).json()['strategies']]
         assert 'another' in [m['id'] for m in client.get(UI+'/backtest-jobs').json()]
         body = dict(strategy='dual_thrust_etf', name='dual', guard=True,
@@ -560,10 +565,9 @@ def test_group_crud_members_and_discovery(tmp_path):
         assert client.put(group_url, json=body, headers=ORIGIN).status_code == 200
         assert client.put(group_url, json=body, headers=ORIGIN).status_code == 409
         row = client.get(CONTROL+'/groups').json()['groups'][GROUP]
-        preview = client.post(CONTROL+'/preview', json=dict(group_id=GROUP, tab_id=uuid4().hex,
-                              strategy=body['strategy']), headers=ORIGIN).json()
-        assert preview['members'][0]['parameters']['days'] == 2
-        assert preview['members'][0]['instance_name'] == 'another'
+        _, _, resolved_grp = resolve_saved_group(tmp_path, root, GROUP)
+        assert resolved_grp['members'][0]['parameters']['days'] == 2
+        assert resolved_grp['members'][0]['instance_name'] == 'another'
         assert client.put(group_url, json=dict(body, revision=row['revision'], name='new'), headers=ORIGIN).status_code == 200
         assert client.delete(group_url+'?revision='+row['revision'], headers=ORIGIN).status_code == 409
         rev = client.get(CONTROL+'/groups').json()['groups'][GROUP]['revision']
@@ -574,27 +578,50 @@ def test_group_crud_members_and_discovery(tmp_path):
     assert 'another' not in discover(root)
 
 
-def test_automation_rechecks_pin_and_never_repeats(tmp_path, monkeypatch):
+def test_automation_rechecks_pin_and_blocks_qmt_counter(tmp_path, monkeypatch):
     from datetime import datetime
     from guanheng_app.strategy_groups import Definition
     settings = workspace(tmp_path)
     dog = WatchDog()
     pin = ['initial']
-    def preflight(*_):
-        return dict(preflight_id='ok', expires_at=time()+40, execution_mode='local_paper',
-                    automation_pin=pin[0], target={}, blocking_reasons=[])
-    with browser(settings, tmp_path, dog, preflight) as client:
+    mode_box = ['local_paper']
+
+    def probe(*_args):
+        return dict(execution_mode=mode_box[0], automation_pin=pin[0] if mode_box[0] != 'qmt_counter' else None)
+
+    with browser(settings, tmp_path, dog, probe) as client:
+        client.get(CONTROL)
         base = client.app.state.strategy_control
         groups = base.groups
         spec = Definition(strategy='dual_thrust_etf', name='etf', guard=True, start='09:30', stop='15:30')
         groups.save(GROUP, '', spec)
+
+        # 安全红线：qmt_counter 实盘可写模式严禁启用定时或守护自动拉起
+        mode_box[0] = 'qmt_counter'
+        blocked_live = client.post(
+            CONTROL,
+            headers=ORIGIN,
+            json=dict(action='start', group_id=GROUP, operation_id=uuid4().hex, strategy='dual_thrust_etf'),
+        )
+        assert blocked_live.status_code == 409
+        assert blocked_live.json()['detail']['code'] == 'manual_only'
+
+        mode_box[0] = 'local_paper'
         rev = groups.rows()[GROUP]['revision']
         run = uuid4().hex
         current = dict(state='stopped', run_id=run, group_id=GROUP)
         monkeypatch.setattr(base, 'current_run', lambda *_: current)
         calls = []
         monkeypatch.setattr(base, 'submit', lambda op, *_, **kwargs: calls.append(op.action))
-        arm = dict(run=run, seen=False, pin='initial', config=2, created=time(), retried=False, settings={})
+        arm = dict(
+            run=run,
+            seen=False,
+            pin='initial',
+            config=2,
+            created=time(),
+            retried=False,
+            settings=dict(instruments=['SSE.ETF.510300'], benchmarks=['SSE.ETF.510300'], parameters={}),
+        )
         groups.event(GROUP, rev, arm=arm)
         groups.tick(datetime(2026,12,13,9,30))
         assert not calls
@@ -711,55 +738,60 @@ def test_secondary_controller_dispatch_and_activity(tmp_path, monkeypatch):
             raise AssertionError(route)
         return {}
     monkeypatch.setattr(NativeWtMonitor, '_post', post)
-    def preflight(payload, _deadline):
-        assert payload['group_id'] == 'second'
-        if 'run_id' not in payload:
-            return dict(preflight_id='init', expires_at=int(time())+30, execution_mode='read_only')
-        return dict(run_id=payload['run_id'], recovery_id='e'*64, descriptor_ref=payload['run_id']+'/expected.json',
-                    descriptor_digest='f'*64)
-    with browser(workspace(tmp_path), tmp_path, monitor, preflight) as client:
+    with browser(workspace(tmp_path), tmp_path, monitor) as client:
         client.get(CONTROL)
         group_url = CONTROL+'/groups/second'
         body = dict(strategy='dual_thrust_etf', name='second')
         assert client.put(group_url, json=body, headers=ORIGIN).status_code == 200
-        tab = uuid4().hex
-        preview = client.post(CONTROL+'/preview', json=dict(group_id='second', strategy=body['strategy'],
-                              tab_id=tab), headers=ORIGIN).json()
+        rev = client.get(CONTROL+'/groups').json()['groups']['second']['revision']
         operation = uuid4().hex
-        assert client.post(CONTROL, headers=ORIGIN, json=dict(group_id='second', tab_id=tab,
-             action='start', operation_id=operation, preview_id=preview['preview_id'])).status_code == 200
+        assert client.post(CONTROL, headers=ORIGIN, json=dict(
+            group_id='second', action='start', operation_id=operation, strategy=body['strategy'],
+        )).status_code == 200
         eventually(client, CONTROL+'/operations/'+operation, {'succeeded'})
         assert calls == ['second']
         assert client.get(CONTROL).json()['current_run']['state'] == 'unregistered'
         assert client.get(CONTROL+'?group_id=second').json()['current_run']['state'] == 'awaiting_report'
         assert [s['group_id'] for s in client.get('/internal/activity', headers=AUTH).json()['active_strategies']] == ['second']
-        assert client.delete(group_url+'?revision='+preview['group_revision'], headers=ORIGIN).status_code == 409
+        assert client.delete(group_url+'?revision='+rev, headers=ORIGIN).status_code == 409
 
 
-def test_allocation_preview_binds_group_and_blocks_wrong_route(tmp_path):
+def test_allocation_start_binds_group_and_blocks_wrong_route(tmp_path):
     settings = workspace(tmp_path)
-    mode = ["local_paper"]
-    claims = []
+    mode = ['local_paper']
 
-    def preflight(payload, _deadline):
-        claims.append(payload)
-        return dict(preflight_id="test", expires_at=int(time())+30, execution_mode=mode[0],
-                    allocation=dict(required=200000000, available=300000000, new=["A"]),
-                    blocking_reasons=[])
+    def probe(*_args):
+        return dict(execution_mode=mode[0], automation_pin='pin')
 
-    with browser(settings, tmp_path, WatchDog(), preflight) as client:
+    dog = WatchDog()
+    with browser(settings, tmp_path, dog, probe) as client:
         client.get(CONTROL)
-        body = dict(group_id=GROUP, tab_id=uuid4().hex, strategy="dual_thrust_etf",
-                    version="v1", parameters={"initial_cash":200000})
-        result = client.post(CONTROL+"/preview", json=body, headers=ORIGIN).json()
-        assert result["blockers"] == []
-        assert claims[-1]["allocation"] == [[GROUP+"/dual_thrust_etf", "200000"]]
-        assert result["allocation"]["required"] == 200000000
-        choices = {GROUP + "/dual_thrust_etf": {"510300.SH": 200}}
-        body.update(inventory_baseline="b"*64, inventory_quantities=choices)
-        assert not client.post(CONTROL+"/preview", json=body, headers=ORIGIN).json()["blockers"]
-        assert claims[-1]["inventory"] == dict(instruments=result["instruments"], baseline="b"*64, quantities=choices)
-        bad = dict(body, inventory_quantities={"A":{"510300.SH":True}})
-        assert client.post(CONTROL+"/preview", json=bad, headers=ORIGIN).status_code == 422
-        mode[0] = "qmt_counter"
-        assert client.post(CONTROL+"/preview", json=body, headers=ORIGIN).json()["blockers"]
+        choices = {GROUP + '/dual_thrust_etf': {'510300.SH': 200}}
+        bad = dict(
+            action='start',
+            group_id=GROUP,
+            operation_id=uuid4().hex,
+            strategy='dual_thrust_etf',
+            version='v1',
+            parameters={'initial_cash': 200000},
+            inventory_quantities={'A': {'510300.SH': True}},
+        )
+        assert client.post(CONTROL, json=bad, headers=ORIGIN).status_code == 422
+
+        mode[0] = 'qmt_counter'
+        wrong_route = dict(
+            action='start',
+            group_id=GROUP,
+            operation_id=uuid4().hex,
+            strategy='dual_thrust_etf',
+            version='v1',
+            parameters={'initial_cash': 200000},
+            inventory_baseline='b'*64,
+            inventory_quantities=choices,
+        )
+        assert client.post(CONTROL, json=wrong_route, headers=ORIGIN).status_code == 409
+
+        mode[0] = 'local_paper'
+        good = dict(wrong_route, operation_id=uuid4().hex)
+        assert client.post(CONTROL, json=good, headers=ORIGIN).status_code == 200
+        eventually(client, CONTROL+'/operations/'+good['operation_id'], {'succeeded'})

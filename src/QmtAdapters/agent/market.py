@@ -10,9 +10,10 @@ from datetime import datetime, timedelta, timezone
 _SH = timezone(timedelta(hours=8))
 _BAR = ('time', 'open', 'high', 'low', 'close', 'volume', 'amount')
 _BAR_REPLY_COLUMNS = ('time_ms',) + _BAR[1:]
-_SUSPENSION_FIELDS = ('time', 'suspendFlag', 'volume')
+_SUSPENSION_FIELDS = ('time', 'suspendFlag')
 _PERIOD = {'1d': 86400000, '1m': 60000, '5m': 300000}
 _BATCH_DAYS = {'1d': 731, '1m': 90, '5m': 366}
+_BATCH_ROWS = {'1d': 1, '1m': 240, '5m': 48}
 
 
 class SourceFault(Exception):
@@ -121,12 +122,10 @@ class Source:
             return {}
         if operation == 'QueryDailySuspensions':
             # 与批量 K 线一样继承配对已有的历史行情权限。
-            require(all(op in self.cfg['operations'] for op in ('QueryBars', 'GetTradingDays')), 'PERMISSION_DENIED')
+            require('QueryBars' in self.cfg['operations'], 'PERMISSION_DENIED')
             return self.daily_suspensions(args)
         require(operation in self.cfg['operations'], 'PERMISSION_DENIED')
-        single_history = ('QueryBars', 'PrepareHistory', 'QueryAdjustmentFactors')
-        if (self.collection is not None and operation in single_history
-                and not (operation == 'QueryBars' and 'codes' in args)):
+        if self.collection is not None and operation == 'QueryAdjustmentFactors':
             self._authorize_collection({symbol(args['code'])})
         return self.handlers()[operation](args)
 
@@ -134,7 +133,7 @@ class Source:
         return {'QueryBars': self.bars, 'QueryTicks': self.ticks, 'QueryAdjustmentFactors': self.factors,
                 'GetInstrument': self.instrument, 'ListInstruments': self.list_instruments,
                 'GetTradingDays': self.calendar, 'GetSnapshot': self.snapshot,
-                'PrepareHistory': self.prepare, 'SetSymbols': self.subscribe, 'PollQuotes': self.poll}
+                'SetSymbols': self.subscribe, 'PollQuotes': self.poll}
 
     def calendar_log(self, method, market, rows, bounds):
         if (method, market) not in self.calendar_logs:
@@ -327,70 +326,79 @@ class Source:
         return (dict(zip(columns, row)) for row in frame.itertuples(index=False, name=None))
 
     def daily_suspensions(self, args):
-        codes, first, last = args['codes'], args['first_day'], args['last_day']
-        require(isinstance(codes, list) and 1 <= len(codes) <= 16 and type(first) is int and type(last) is int
-                and 19900101 <= first <= last <= 21991231)
+        code = symbol(args['code'])
+        first, last = args['first_day'], args['last_day']
+        require(type(first) is int and type(last) is int and 19900101 <= first <= last <= 21991231)
         lower, upper = source_day(first), source_day(last)
         require((upper - lower).days < _BATCH_DAYS['1d'])
-        wanted = {symbol(code) for code in codes}
-        require(len(wanted) == len(codes))
         if self.collection is not None:
-            self._authorize_collection(wanted)
-        frames = self.market_data(codes, '1d', 'none', _SUSPENSION_FIELDS, int(lower.timestamp() * 1000),
+            self._authorize_collection({code})
+        frames = self.market_data([code], '1d', 'none', _SUSPENSION_FIELDS, int(lower.timestamp() * 1000),
                                   int((upper + timedelta(days=1)).timestamp() * 1000) - 1000, fill_data=True)
-        result = {}
-        for code in codes:
-            try:
-                frame = frames.get(code)
-                rows = {}  # 只传观察到的标志，缺记录由 Proxy 标为未知。
-                if frame is not None:
-                    for row in self.frame_rows(frame, _SUSPENSION_FIELDS):
-                        day = calendar_date(row['time'])
-                        if not first <= day <= last:
-                            continue
-                        flag = row['suspendFlag']
-                        require(day not in rows, 'DATA_LOSS')
-                        rows[day] = None
-                        if not isinstance(flag, bool) and flag in (0, 1):
-                            # 停牌行有成交量时证据冲突，不能用来跳过归档。
-                            if flag == 0 or float(row['volume']) == 0:
-                                rows[day] = int(flag)
-                result[code] = sorted((day, flag) for day, flag in rows.items() if flag is not None)
-            except (SourceFault, AttributeError, KeyError, TypeError, ValueError, OverflowError):
-                result[code] = None
-        return result
+        frame = frames.get(code)
+        rows = {}
+        if frame is not None:
+            for row in self.frame_rows(frame, _SUSPENSION_FIELDS):
+                day = calendar_date(row['time'])
+                flag = row['suspendFlag']
+                if first <= day <= last and not isinstance(flag, bool) and flag in (0, 1):
+                    require(day not in rows, 'DATA_LOSS')
+                    rows[day] = int(flag)
+        return sorted(rows.items())
 
     def bars(self, args):
         code, period, adj = symbol(args['code']), args['period'], args['adjustment']
         start, end = args['start_ms'], args['end_ms']
-        require(period in _PERIOD and adj in ('none', 'front', 'back', 'front_ratio', 'back_ratio'))
+        require(0 < start < end and period in _PERIOD and adj in ('none', 'front', 'back', 'front_ratio', 'back_ratio'))
         now = int(time.time() * 1000)
-        query_start = int(day_start(local_time(start)).timestamp()*1000) if period == '1d' else start
         batch = 'codes' in args
+        codes = args['codes'] if batch else [code]
+        cutoff = args.get('as_of_ms', now)
+        require(isinstance(codes, list) and 1 <= len(codes) <= 16 and type(cutoff) is int and cutoff >= 0)
+        wanted = {symbol(item) for item in codes}
+        require(codes[0] == code and len(wanted) == len(codes))
+        if self.collection is not None:
+            require(adj == 'none')
+            self._authorize_collection(wanted)
+        earliest, latest = local_time(start), local_time(end - 1)
+        first_day, last_day = day_number(earliest), day_number(latest)
+        calendars = args.get('calendars', {})
         if batch:
-            codes = args['codes']
-            cutoff = args.get('as_of_ms', now)
-            require(isinstance(codes, list) and 1 <= len(codes) <= 16 and 0 < start < end and type(cutoff) is int and cutoff >= 0
-                    and (local_time(end - 1).date() - local_time(start).date()).days < _BATCH_DAYS[period])
-            wanted = {symbol(item) for item in codes}
-            require(codes[0] == code and len(wanted) == len(codes))
-            if self.collection is not None:
-                require(adj == 'none')
-                self._authorize_collection(wanted)
+            require((latest.date() - earliest.date()).days < _BATCH_DAYS[period])
+            dates = {market: self.calendar(dict(exchange=market, first_day=first_day, last_day=last_day,
+                                                calendar=calendars.get(market)))['days']
+                     for market in {item[-2:] for item in codes}}
+            require(sum(len(dates[item[-2:]]) for item in codes) * _BATCH_ROWS[period] <= 10000)
         else:
-            codes, cutoff = [code], now
+            calendar = calendars.get(code[-2:])
+            bounds = calendar['bounds'] if calendar else self.cfg['calendar_coverage'][code[-2:]]
+            require(bounds[0] <= first_day <= last_day <= bounds[1], 'FAILED_PRECONDITION')
+        cutoff = min(cutoff, now)
+        query_start = int(day_start(earliest).timestamp() * 1000) if period == '1d' else start
+        download_end = min(end, cutoff + 1)
+        if period == '1d':
+            closed = local_time(cutoff)
+            boundary = day_start(closed) + timedelta(days=closed.hour >= 15)
+            download_end = min(end, int(boundary.timestamp() * 1000))
+        if download_end > query_start:
+            first = local_time(query_start).strftime('%Y%m%d%H%M%S')
+            last = local_time(download_end - 1).strftime('%Y%m%d%H%M%S')
+            for item in codes:
+                self.check_history_deadline(args)
+                self.api['download_history_data'](item, period, first, last)
+        self.check_history_deadline(args)
         frames = self.market_data(codes, period, adj, _BAR, query_start, end)
         result = {}
         for item in codes:
-            try:
-                frame = frames.get(item)
-                rows = self.frame_rows(frame, _BAR) if frame is not None else ()
-                result[item] = self.bar_rows(rows, period, start, end, min(cutoff, now))
-            except (SourceFault, AttributeError, KeyError, TypeError, ValueError, OverflowError):
-                if not batch:
-                    raise
-                result[item] = None
-        return dict(columns=_BAR_REPLY_COLUMNS, bars=result)
+            frame = frames.get(item)
+            rows = self.frame_rows(frame, _BAR) if frame is not None else ()
+            result[item] = self.bar_rows(rows, period, start, end, cutoff)
+        return dict(history_version=2, columns=_BAR_REPLY_COLUMNS, bars=result)
+
+    @staticmethod
+    def check_history_deadline(args):
+        expires = args.get('expires_ms')
+        require(expires is None or int(time.time() * 1000) < expires, 'DEADLINE_EXCEEDED')
 
     def bar_rows(self, source, period, start, end, now):
         rows = []
@@ -419,14 +427,6 @@ class Source:
         rows.sort(key=lambda row: row['effective_day'])
         require(len({v['effective_day'] for v in rows}) == len(rows), 'DATA_LOSS')
         return rows
-
-    def prepare(self, args):
-        code, period = symbol(args['code']), args['period']
-        require(period in self.cfg['download_periods'], 'FAILED_PRECONDITION')
-        require(args['end_ms'] > args['start_ms'])
-        self.api['download_history_data'](code, period,
-            local_time(args['start_ms']).strftime('%Y%m%d%H%M%S'), local_time(args['end_ms'] - 1).strftime('%Y%m%d%H%M%S'))
-        return {}
 
     def tick(self, code, row, scale):
         stamp = int(row['time'])

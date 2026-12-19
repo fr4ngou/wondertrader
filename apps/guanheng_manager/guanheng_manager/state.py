@@ -14,12 +14,18 @@ from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parents[3]
+WT_SESSIONS = ROOT / 'dist/common/sessions.json'
 SERVICES = ('wt_monitor', 'web', 'observation', 'collection')
+GUARDIAN_MAX_RETRY_SECONDS = 300
 ROLES = ('business', 'fullpush', 'strategy')
 IDENTIFIER = re.compile(r'[A-Za-z0-9_+-][A-Za-z0-9_.+-]{0,127}', re.ASCII)
 PUBLIC_ACCESS_DEFAULTS = {'public_origin': '', 'public_proxy_port': 18121}
 HTTPS_ORIGIN = re.compile(r'https://(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?/?', re.ASCII | re.I)
 DNS_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
+
+
+class Conflict(ValueError):
+    pass
 
 
 def identifier(value):
@@ -135,7 +141,7 @@ def defaults(root):
     return {
         'web_port': 18120, 'wt_monitor_port': 8080,
         **PUBLIC_ACCESS_DEFAULTS,
-        'guardian_base_seconds': 2, 'guardian_max_seconds': 60,
+        'guardian_base_seconds': 2, 'guardian_max_seconds': GUARDIAN_MAX_RETRY_SECONDS,
         'guardian_healthy_seconds': 60, 'theme': 'system',
         'autostart_services': ['web'],
         'web_python': str(build / 'guanheng/.venv' / py),
@@ -257,6 +263,7 @@ class Store:
         with self.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS versions (version INTEGER PRIMARY KEY, body BLOB NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id=1), version INTEGER NOT NULL)')
+            db.execute('DROP TABLE IF EXISTS confirmed_runs')
         if self.current(optional=True) is None:
             self.publish(defaults(root), 0)
 
@@ -275,6 +282,8 @@ class Store:
             raise RuntimeError('配置库与已发布配置不一致')
         data = json.loads(row[1])
         data.pop('manager_port', None)  # 旧版内部版本记录，原生启动器不再占用端口
+        if data.get('guardian_max_seconds', 60) == 60:  # 原来保存的默认值。
+            data['guardian_max_seconds'] = GUARDIAN_MAX_RETRY_SECONDS
         if 'allow_group_control' not in data:
             # 旧版本的实际授权只在已发布的监控配置里。升级时不扩大已有账号的权限。
             previous = self.config / str(row[0]) / 'native_wt_monitor_config.json'
@@ -380,4 +389,5 @@ class Store:
                                            'calendar_file': config['calendar_file'],
                                            'quote_factory_config': config['collection_config']})
         write(stage / 'market_data.json', {'version': version, 'storage_root': config['storage_root'],
-                                            'calendar_file': config['calendar_file']})
+                                            'calendar_file': config['calendar_file'],
+                                            'session_file': str(WT_SESSIONS)})

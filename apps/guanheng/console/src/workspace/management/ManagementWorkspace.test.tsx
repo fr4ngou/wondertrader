@@ -15,7 +15,7 @@ const status = {
 }
 const config = {
   version: 5, config: {
-    collection: { contracts: '', archive_time: '16:00', archive_tick: false }, collection_enabled: true,
+    collection: { contracts: '', archive_time: '22:00', archive_tick: false }, collection_enabled: true,
     observation: { max_workers: 3, request_timeout_sec: 20, overlap_days: 7, tasks: {} },
     strategies: {}, wt_monitor_port: 8080, allow_group_control: true, autostart_services: [], theme: 'system',
     strategy_root: 'strategies', backtest_archive_root: 'backtests',
@@ -35,7 +35,8 @@ function mount(path: string, authorized = true, interrupted = false, range = {})
     if (path === '/admin/api/collection/range') return Response.json(range)
     if (path === '/admin/api/collection/receipts') return Response.json({ receipts: [
       { day: '20261214', state: 'pending', in_progress: !interrupted, interrupted, failures: { '510300.SH/m1': 'source_incomplete' },
-        completed_count: 150, total_count: 300, auto_retry_count: 2, auto_retry_limit: 3 },
+        completed_count: 150, total_count: 300, auto_retry_count: 2, auto_retry_limit: 3,
+        retained_on_empty_count: 1, retained_on_empty: ['510300.SH/d1'] },
       { day: '20261213', state: 'pending', in_progress: false, completed_count: 299, total_count: 300,
         auto_retry_count: 3, auto_retry_limit: 3, failures: { '159915.SZ/m1': 'DATA_LOSS' } },
     ] })
@@ -142,9 +143,24 @@ test('行情采集显示归档进度，缺项明细默认收起', async () => {
   const details = within(current).getByText('1 项待补').closest('details')
   expect(details).not.toHaveAttribute('open')
   expect(details).toHaveTextContent('510300.SH/m1 QMT 数据不完整')
+  const retained = within(current).getByText('QMT 返回空，保留旧数据 1 项').closest('details')
+  expect(retained).not.toHaveAttribute('open')
+  expect(retained).toHaveTextContent('510300.SH/d1')
   expect(within(current).getByText('150 / 300')).toBeVisible()
   expect(within(current).getByText('2 / 3')).toBeVisible()
   expect(screen.getByText('已达上限，可手工补数')).toBeVisible()
+})
+
+test('行情采集保存独立的 QMT 归档时间', async () => {
+  const fetch = mount('/management?tab=collection')
+  const archive = await screen.findByLabelText('QMT 正式归档时间')
+  expect(screen.queryByLabelText('QuoteFactory 收盘处理时间')).not.toBeInTheDocument()
+  expect(archive).toHaveValue('22:00')
+  fireEvent.change(archive, { target: { value: '22:30' } })
+  fireEvent.click(screen.getByRole('button', { name: '保存设置' }))
+  await waitFor(() => expect(fetch.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(true))
+  const payload = fetch.mock.calls.find(([, init]) => init?.method === 'PUT')![1]!.body
+  expect(JSON.parse(String(payload)).config.collection).toEqual({ ...config.config.collection, archive_time: '22:30' })
 })
 
 test('归档中断时保留上次进度，回执不显示正在归档', async () => {
@@ -201,12 +217,14 @@ test('区间补数默认只补缺失，三个周期共用日期与证券清单',
 
 test('区间补数按全部失败原因计数，明细仅展示样本', async () => {
   mount('/management?tab=collection', true, false, {
-    state: 'partial', failed: 52, suspended_count: 3, failures: ['510300.SH/d1 source_incomplete'],
+    state: 'partial', failed: 52, suspended_count: 3, no_data_count: 7, failures: ['510300.SH/d1 source_incomplete'],
     error_counts: { source_incomplete: 50, UNAVAILABLE: 2 },
+    retained_on_empty_count: 1, retained_on_empty: ['20261016 510300.SH/d1'],
   })
   expect(await screen.findByText('来源数据不完整 · 50 项')).toBeVisible()
   expect(screen.getByText('UNAVAILABLE · 2 项')).toBeVisible()
-  expect(screen.getByText(/停牌 3 项 · 待补 52 项/)).toBeVisible()
+  expect(screen.getByText(/停牌 3 项 · 无数据 7 项 · 待补 52 项/)).toBeVisible()
+  expect(screen.getByText('QMT 返回空，保留旧数据 1 项').closest('details')).toHaveTextContent('20261016 510300.SH/d1')
 })
 
 test('未选周期时先校验不弹确认框，停止任务后立即刷新为已提交停止状态', async () => {

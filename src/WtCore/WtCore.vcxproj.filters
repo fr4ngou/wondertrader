@@ -57,6 +57,9 @@
     <ClInclude Include="CtaStraBaseCtx.h">
       <Filter>CTA</Filter>
     </ClInclude>
+    <ClInclude Include="WtDaySessionTicker.h">
+      <Filter>Common</Filter>
+    </ClInclude>
     <ClInclude Include="WtCtaTicker.h">
       <Filter>CTA</Filter>
     </ClInclude>
@@ -175,6 +178,9 @@
     </ClCompile>
     <ClCompile Include="CtaStraBaseCtx.cpp">
       <Filter>CTA</Filter>
+    </ClCompile>
+    <ClCompile Include="WtDaySessionTicker.cpp">
+      <Filter>Common</Filter>
     </ClCompile>
     <ClCompile Include="WtCtaTicker.cpp">
       <Filter>CTA</Filter>

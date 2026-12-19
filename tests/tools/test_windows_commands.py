@@ -61,8 +61,34 @@ class WindowsCommandsTest(unittest.TestCase):
         generated = ('--output', win.BUILD / 'qmt-stubs')
         self.assertEqual([call.args[-2:] for call in run.call_args_list],
                          [generated, ('qmt-proxy', '--no-zip'), (win.MANAGER, '--check'),
-                          generated, (win.ROOT / 'scripts/guanheng_manager.py', 'initialize'),
-                          ('adapters', '--collection')])
+                          ('--python', win.WT), generated, (win.ROOT / 'scripts/guanheng_manager.py', 'initialize')])
+
+    def test_native_aliases_and_profile_install_before_monitor_initialization(self):
+        win = self.commands
+        win.WT.parent.mkdir(parents=True)
+        win.WT.touch()
+        for name in ('native', 'native-core', 'adapters'):
+            with self.subTest(name=name), patch.object(win, 'run') as run:
+                win.build(name)
+                build, init = run.call_args_list
+                profile = ('--core',) if name == 'native-core' else ()
+                self.assertEqual(build.args[2:], (win.SUPPORT/'wt_native_build.py', '--python', win.WT, *profile))
+                self.assertEqual(init.args[-1], 'initialize')
+                run.reset_mock()
+                run.side_effect = ValueError('build failed')
+                with self.assertRaisesRegex(ValueError, 'build failed'):
+                    win.build(name)
+                self.assertEqual(run.call_count, 1)
+
+    def test_setup_does_not_load_wt_before_build(self):
+        win = self.commands
+        with patch.object(win, 'run') as run, patch.object(win, 'npm'), patch.object(win, 'sync_server'), \
+             patch.object(win, 'pip_environment', return_value={}), patch.object(win, 'setup_catalog'), \
+             patch.object(win.venv, 'EnvBuilder'), patch('sys.path', []):
+            win.setup()
+        for call in run.call_args_list:
+            self.assertNotIn('initialize', call.args)
+            self.assertNotIn('wtpy.monitor', str(call.args))
 
     def test_proxy_uses_configured_mirror_without_exposing_private_credentials(self):
         win = self.commands
@@ -98,6 +124,8 @@ class WindowsCommandsTest(unittest.TestCase):
         win.configure()
         with patch.object(win, 'run') as run:
             win.check()
+        self.assertEqual(run.call_args_list[0].args[-3:],
+                         (win.SUPPORT/'wt_native_verify.py', '--runtime', win.BUILD/'wt-native/runtime'))
         demos = [c for c in run.call_args_list if 'env' in c.kwargs]
         self.assertEqual([c.args[2].parent.name for c in demos], ['cta', 'hft'])
         for call in demos:

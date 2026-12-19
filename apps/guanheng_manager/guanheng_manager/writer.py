@@ -8,6 +8,11 @@ import sys
 from pathlib import Path
 
 
+def _library_path(cwd, original):
+    # glibc 优先使用 LD_LIBRARY_PATH。移除空项，避免其他目录中的旧 SDK 抢先于本次部署。
+    return os.pathsep.join([cwd, *(p for p in original.split(os.pathsep) if p and p != cwd)])
+
+
 def _exec_writer(owner, command):
     # 在独立 Python 进程中设置父进程退出信号，避免在多线程父进程的 fork 后运行 Python。
     if sys.platform == 'linux':
@@ -16,6 +21,8 @@ def _exec_writer(owner, command):
             raise OSError(ctypes.get_errno(), '无法设置 Writer 的父进程退出信号')
     if os.getppid() != owner:
         raise RuntimeError('采集进程已退出')
+    if sys.platform == 'linux':
+        os.environ['LD_LIBRARY_PATH'] = _library_path(os.getcwd(), os.environ.get('LD_LIBRARY_PATH', ''))
     os.execvp(command[0], command)
 
 

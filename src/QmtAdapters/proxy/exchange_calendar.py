@@ -17,6 +17,20 @@ def calendar_version(data):
     return sha256(encoded).hexdigest()
 
 
+def market_closed(day, calendar):
+    """周末直接休市，工作日须有覆盖当天的沪深休市记录。"""
+    if day.weekday() >= 5:
+        return True
+    date_code = day.year * 10000 + day.month * 100 + day.day
+    bounds = calendar.get('calendar_coverage', {})
+    holidays = calendar.get('calendar_weekday_closures', {})
+    for market in ('SH', 'SZ'):
+        first, last = bounds.get(market, (0, 0))
+        if not first <= date_code <= last or date_code not in holidays.get(market, ()):
+            return False
+    return True
+
+
 def load_calendar(path):
     path = Path(path)
     if path.stat().st_size > 1024 * 1024:

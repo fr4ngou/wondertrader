@@ -38,9 +38,9 @@ class Bar:
 class HistoryResult:
     bars: tuple[Bar, ...]  # 已闭合 K 线，按时间升序。
     source: str  # wt 或 qmt，整段使用同一来源。
-    complete: bool  # 请求范围或根数是否完整。
+    complete: bool  # 查询是否成功结束，或调用方要求的交易日历、根数校验是否通过。
     source_version: str | None = None  # QMT 本次冻结分页的来源版本。
-    gaps: tuple[tuple[int, int], ...] = ()  # QMT 报告的缺口，UTC 毫秒半开区间。
+    gaps: tuple[tuple[int, int], ...] = ()  # 调用端按需核对的缺口，UTC 毫秒半开区间。
 
 
 def qmt_code(code):
@@ -132,24 +132,37 @@ def append_bars(rows, values, period, start, end, as_of):
         rows.append(Bar(stamp, value.open, value.high, value.low, value.close, value.volume, value.amount))
 
 
+def missing_ranges(rows, expected, period, end):
+    actual = {bar.time for bar in rows}
+    step = PERIODS[period][1] or timedelta(days=1)
+    gaps = []
+    for stamp in expected:
+        if stamp in actual:
+            continue
+        start_ms, end_ms = milliseconds(stamp), milliseconds(min(stamp + step, end))
+        if gaps and gaps[-1][1] == start_ms:
+            gaps[-1] = (gaps[-1][0], end_ms)
+        else:
+            gaps.append((start_ms, end_ms))
+    return tuple(gaps)
+
+
 class HistorySource:
     def __init__(self, sdk):
         self.sdk = sdk
         self.batch_supported = True
         self.suspensions_supported = True
 
-    def query_daily_suspensions(self, codes, first_day, last_day):
-        """按 WT 代码和交易日返回 True（停牌）、False（未停牌）或 None（未知）。"""
+    def query_daily_suspensions(self, code, first_day, last_day):
+        """读取单只证券实际返回的日线停牌标记，以日期索引。"""
         import grpc
         from qmt.proxy.v1 import history_pb2 as pb
 
         rpc = getattr(self.sdk.history, 'QueryDailySuspensions', None)
         if not self.suspensions_supported or rpc is None:
             return {}
-        codes = tuple(codes)
-        symbols = [qmt_code(code) for code in codes]
         request = pb.QueryDailySuspensionsRequest(first_day=first_day, last_day=last_day,
-                                                  instruments=[{'stock_code': code} for code in symbols])
+                                                  instrument={'stock_code': qmt_code(code)})
         try:
             reply = rpc(request, timeout=self.sdk.timeout)
         except grpc.RpcError as error:
@@ -157,31 +170,23 @@ class HistorySource:
                 raise
             self.suspensions_supported = False
             return {}
-        if [item.instrument.stock_code for item in reply.results] != symbols:
-            raise ValueError('QMT suspension results do not match requested instruments')
-        flags = {pb.DAILY_SUSPENSION_UNKNOWN: None, pb.DAILY_SUSPENSION_NOT_SUSPENDED: False,
-                 pb.DAILY_SUSPENSION_SUSPENDED: True}
         result = {}
-        for code, item in zip(codes, reply.results):
-            by_day = {}
-            result[code] = by_day
-            if item.error_code:
-                continue
-            for row in item.days:
-                if (not first_day <= row.trading_day <= last_day or row.trading_day in by_day
-                        or row.status not in flags):
-                    raise ValueError('QMT returned invalid daily suspension status')
-                by_day[row.trading_day] = flags[row.status]
+        previous = first_day - 1
+        for row in reply.days:
+            if not previous < row.trading_day <= last_day:
+                raise ValueError('QMT returned invalid daily suspension dates')
+            result[row.trading_day] = row.suspended
+            previous = row.trading_day
         return result
 
     def query_closed_batch(self, codes, period, day):
-        """盘后只读缓存。返回 None 表示当前配对尚未支持批量查询。"""
+        """盘后读取已闭合 K 线。返回 None 表示当前配对尚未支持批量查询。"""
         start = datetime.combine(from_day(day), time.min, SHANGHAI)
         end = start + timedelta(days=1)
         return self.query_batch(codes, period, start, end, as_of=end)
 
     def query_batch(self, codes, period, start, end, *, as_of=None, adjustment='none'):
-        """批量读取同周期的缓存 K 线，按传入的 WT 证券代码返回覆盖与数据。"""
+        """批量读取同周期的 K 线，按传入的 WT 证券代码返回实际数据。"""
         import grpc
         from qmt.proxy.v1 import history_pb2 as pb
 
@@ -200,35 +205,56 @@ class HistorySource:
                                          adjustment=getattr(pb, ADJUSTMENTS[adjustment]), as_of_ms=milliseconds(cutoff))
         for symbol in symbols:
             request.instruments.add(stock_code=symbol)
-        try:
-            reply = rpc(request, timeout=self.sdk.timeout)
-        except grpc.RpcError as error:
-            if error.code() != grpc.StatusCode.UNIMPLEMENTED:
-                raise
-            self.batch_supported = False
-            return None
-        if [item.instrument.stock_code for item in reply.results] != symbols:
-            raise ValueError('QMT batch result does not match requested instruments')
-        results = {}
-        for code, item in zip(codes, reply.results):
-            if item.WhichOneof('result') == 'error_code' and item.error_code == 'DATA_LOSS':
-                results[code] = HistoryResult((), 'qmt', False)
-                continue
-            if not item.HasField('page'):
-                raise ValueError('QMT batch result has no coverage or error')
-            info = item.page.info
-            gaps = tuple((gap.start_ms, gap.end_ms) for gap in info.gaps)
-            if (not info.source_version or info.next_page_token
-                    or (info.scanned.start_ms, info.scanned.end_ms) != (lower, upper)
-                    or any(not lower <= left < right <= upper for left, right in gaps)):
-                raise ValueError('QMT returned invalid batch history coverage')
-            rows = []
-            append_bars(rows, item.page.bars, period, start, end, cutoff)
-            results[code] = HistoryResult(tuple(rows), 'qmt', not gaps, info.source_version, gaps)
-        return results
+        rows, seen, tokens = {symbol: [] for symbol in symbols}, [], set()
+        version = None
+        while True:
+            try:
+                reply = rpc(request, timeout=self.sdk.timeout)
+            except grpc.RpcError as error:
+                if request.page_token or error.code() != grpc.StatusCode.UNIMPLEMENTED:
+                    raise
+                self.batch_supported = False
+                return None
+            info = reply.info
+            if not info.source_version or (version is not None and info.source_version != version):
+                raise ValueError('QMT batch history source version is missing or changed')
+            version = info.source_version
+            previous = None
+            for item in reply.results:
+                symbol = item.instrument.stock_code
+                if symbol not in rows or symbol == previous:
+                    raise ValueError('QMT returned invalid batch history instruments')
+                if not seen or seen[-1] != symbol:
+                    if len(seen) >= len(symbols) or symbols[len(seen)] != symbol:
+                        raise ValueError('QMT batch instruments are out of order')
+                    seen.append(symbol)
+                elif not rows[symbol] or not item.bars:
+                    raise ValueError('QMT repeated an empty batch result')
+                append_bars(rows[symbol], item.bars, period, start, end, cutoff)
+                previous = symbol
+            token = info.next_page_token
+            if not token:
+                if seen != symbols:
+                    raise ValueError('QMT batch results omitted an instrument')
+                return {code: HistoryResult(tuple(rows[symbol]), 'qmt', True, version)
+                        for code, symbol in zip(codes, symbols)}
+            if not reply.results or token in tokens:
+                raise ValueError('QMT returned an invalid batch history page cursor')
+            tokens.add(token)
+            request.page_token = token
 
-    def query(self, code, period, start, end, *, as_of, adjustment='none'):
-        """拉取半开窗口中的已闭合 K 线，同次请求所有页共用一个来源版本。"""
+    def trading_days(self, exchange, first, last):
+        from qmt.proxy.v1 import reference_pb2 as ref
+
+        page = self.sdk.reference.GetTradingDays(
+            ref.TradingDaysRequest(exchange=exchange, first_day=first, last_day=last), timeout=self.sdk.timeout)
+        days = list(page.days)
+        if days != sorted(set(days)) or any(not first <= day <= last for day in days):
+            raise ValueError('QMT returned an invalid trading calendar')
+        return days
+
+    def query(self, code, period, start, end, *, as_of, adjustment='none', verify=False):
+        """拉取实际 K 线。严格加载器可按交易日历单独核对请求窗口。"""
         from qmt.proxy.v1 import history_pb2 as pb
 
         start, end, as_of = map(shanghai, (start, end, as_of))
@@ -250,31 +276,28 @@ class HistorySource:
         request.query.instrument.stock_code = symbol
         request.query.range.start_ms = milliseconds(start)
         request.query.range.end_ms = milliseconds(end)
-        rows, gaps, tokens = [], set(), set()
+        rows, tokens = [], set()
         version = None
-        scanned_through = request.query.range.start_ms
         while True:
             page = self.sdk.history.QueryBars(request, timeout=self.sdk.timeout)
             info = page.info
             if not info.source_version or (version is not None and version != info.source_version):
                 raise ValueError('QMT source version changed during history pagination')
             version = info.source_version
-            scanned = info.scanned
-            if not (request.query.range.start_ms <= scanned.start_ms <= scanned_through
-                    < scanned.end_ms <= request.query.range.end_ms):
-                raise ValueError('QMT returned discontinuous history coverage')
-            scanned_through = scanned.end_ms
-            gaps.update((gap.start_ms, gap.end_ms) for gap in info.gaps)
             append_bars(rows, page.bars, period, start, end, as_of)
             token = info.next_page_token
             if not token:
-                if scanned_through != request.query.range.end_ms:
-                    raise ValueError('QMT history coverage ended before the requested boundary')
-                return HistoryResult(tuple(rows), 'qmt', not gaps, version, tuple(sorted(gaps)))
-            if token in tokens:
-                raise ValueError('QMT history pagination repeated a token')
+                break
+            if not page.bars or token in tokens:
+                raise ValueError('QMT returned an invalid history page cursor')
             tokens.add(token)
             request.query.page_token = token
+        gaps = ()
+        if verify:
+            days = self.trading_days(symbol[-2:], day_number(start), day_number(end - timedelta(milliseconds=1)))
+            expected = (stamp for stamp in expected_recent(days, period, start, as_of) if stamp < end)
+            gaps = missing_ranges(rows, expected, period, end)
+        return HistoryResult(tuple(rows), 'qmt', not gaps, version, gaps)
 
     def get_bars(self, context, code, period, count, *, history_start, as_of=None):
         """WT 优先，根数不足时向 QMT 重查整段，保留原生策略的时钟。"""
@@ -299,20 +322,14 @@ class HistorySource:
                 if history_start <= stamp and close_time(stamp, period) <= as_of:
                     rows.append(Bar(stamp, float(row['open']), float(row['high']), float(row['low']),
                                     float(row['close']), float(row['volume']), float(row['turnover'])))
-        from qmt.proxy.v1 import reference_pb2 as ref
-
-        calendar = self.sdk.reference.GetTradingDays(ref.TradingDaysRequest(
-            exchange=symbol[-2:], first_day=day_number(history_start.date()), last_day=day_number(as_of.date())),
-            timeout=self.sdk.timeout)
-        days = list(calendar.days)
-        if days != sorted(set(days)) or any(
-                not day_number(history_start.date()) <= day <= day_number(as_of.date()) for day in days):
-            raise ValueError('QMT returned an invalid trading calendar')
+        days = self.trading_days(symbol[-2:], day_number(history_start), day_number(as_of))
         target = expected_recent(days, period, history_start, as_of, count)
         if len(target) == count and [bar.time for bar in rows] == target:
             return HistoryResult(tuple(rows), 'wt', True)
         if not target:
             return HistoryResult((), 'qmt', False)
-        result = self.query(code, period, target[0], target[-1] + timedelta(milliseconds=1), as_of=as_of)
+        end = target[-1] + timedelta(milliseconds=1)
+        result = self.query(code, period, target[0], end, as_of=as_of)
         complete = result.complete and len(target) == count and [bar.time for bar in result.bars] == target
-        return HistoryResult(result.bars, result.source, complete, result.source_version, result.gaps)
+        gaps = missing_ranges(result.bars, target, period, end)
+        return HistoryResult(result.bars, result.source, complete, result.source_version, gaps)

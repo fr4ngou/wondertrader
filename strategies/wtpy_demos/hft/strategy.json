@@ -1,45 +1,52 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "id": "hft_if",
   "name": "盘口策略（在线股票 / ETF，回测 IF）",
   "engine": "hft",
+  "entrypoint": "HftStraDemo:HftStraDemo",
   "instruments": [
     "CFFEX.IF.HOT"
   ],
+  "fixed_instruments": false,
   "benchmarks": [],
-  "backtest": {
-    "entry": "runBT.py",
-    "start": "2021-01-04",
-    "end": "2021-01-04",
-    "market_data": {
-      "mode": "sample_csv",
-      "allow_sample_data": true
-    }
-  },
-  "online": {
+  "execution": {
     "multi_instance": true,
-    "entry": "run.py",
-    "instruments": [
-      "SSE.ETF.510300"
-    ],
-    "market_data": {
+    "position_policy": "strict",
+    "required_capabilities": [
+      "quote_tick"
+    ]
+  },
+  "market_data": {
+    "online": {
+      "instruments": [
+        "SSE.ETF.510300"
+      ],
       "mode": "wt_local",
       "adjustment": "none",
       "allow_sample_data": false,
       "require_complete": true
+    },
+    "backtest": {
+      "mode": "sample_csv",
+      "allow_sample_data": true,
+      "start": "2021-01-04",
+      "end": "2021-01-04"
     }
   },
   "parameters": {
     "expsecs": {
       "label": "委托超时（秒）",
+      "type": "integer",
       "default": 5
     },
     "offset": {
       "label": "委托价格偏移（跳）",
+      "type": "integer",
       "default": 0
     },
     "freq": {
       "label": "入场间隔（秒）",
+      "type": "integer",
       "default": 10
     }
   }

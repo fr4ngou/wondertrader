@@ -170,7 +170,7 @@ export default function ManagementWorkspace() {
     if (['disabled', 'unconfigured'].includes(unit.state)) {
       return !showName && <Link to={'?tab=' + name} aria-label={'配置' + services[name]}>去配置</Link>
     }
-    const stop = unit.pid || (unit.desired && unit.state !== 'circuit_open')
+    const stop = unit.pid || unit.desired
     const label = stop ? (unit.pid ? '停止' : '取消启动') : '启动'
     const recovery = name === 'wt_monitor' && !stop && ['waiting', 'prepared'].includes(exit?.state ?? '')
     return <button disabled={busy || (pending && !recovery) || unit.state === 'stopping'} aria-label={label + services[name]}

@@ -1,4 +1,4 @@
-"""使用临时配对和本地 mock 启动正式 run.py，验证原版 Porter 及两只插件。"""
+"""使用临时配对和本地 mock 启动正式 run.py，验证自编译 Porter 及两只插件。"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -45,7 +45,6 @@ class Mock(Source, Market):
             return Market.QueryBars(self, request, context)
         page = bars.BarPage()
         page.info.source_version = 'mock-minutes'
-        page.info.scanned.CopyFrom(request.query.range)
         return page
 
     def PlaceLimitOrder(self, request, context):
@@ -88,6 +87,8 @@ def stage_launch(work, deployment, identity):
         shutil.copyfile(ROOT/name, work/name)
     sys.path.insert(0, str(ROOT/'strategies'))
     from online_runtime import FIELDS, digest, recovery_id
+    from history.factors import PROOF
+    from native_runtime import library
     entry, manifest = folder/'run.py', folder/'strategy.json'
     config = folder/'online.local.json'
     config.write_text(json.dumps(deployment))
@@ -97,6 +98,9 @@ def stage_launch(work, deployment, identity):
     run = uuid4().hex
     common = dict(run_id=run, strategy_version='mock', config_version=1, parameters_digest=digest(values))
     shared = stage_online_market(work, spec['instruments'], common['config_version'])
+    proof = work/'market-data/factors'/PROOF
+    reader_digest = sha256((Path(deployment['parser_library']).parent / library('WtDataStorage')).read_bytes()).hexdigest()
+    proof.write_text(json.dumps(dict(json.loads(proof.read_bytes()), reader=reader_digest)))
     expected = dict(**identity, **common, strategy_id=spec['id'], enable_execution=deployment['enable_execution'],
                     identity_digest=digest([1, *(identity[key] for key in FIELDS)]),
                     client_config=deployment['client'], market_data_config=str(shared),
@@ -141,7 +145,6 @@ def main(args):
             deployment = dict(client=str(work/'client.json'), binding_id='offline-test', source_id='offline',
                 sdk_library=str(args.sdk_library.resolve()), parser_library=str(args.parser_library.resolve()),
                 trader_library=str(args.trader_library.resolve()), stubs=stubs.name,
-                holidays=str(Path(__file__).resolve().parent/'fixtures/native_history/holidays.json'),
                 enable_execution=args.mock_executor)
             if args.dependency_dir:
                 deployment['dependency_dir'] = str(args.dependency_dir.resolve())
@@ -156,7 +159,7 @@ def main(args):
                     logs = [log]
                     while proc.poll() is None and monotonic()<deadline:
                         logs = list(work.rglob('*.log'))
-                        # 日线按交易时段内的首组完整 Tick 请求，启动验收不依赖当地时钟。
+                        # 启动预热日线，主周期缺少分钟线时仍可由八只原码 Tick 推进。
                         try:
                             state = read_status(status)
                         except (FileNotFoundError, CollectionStatusPending):
@@ -164,6 +167,8 @@ def main(args):
                         if (state.get('initialization')=='ready' and state.get('runtime_state')=='running'
                                 and state.get('trade_channel') == 'ready'
                                 and any('Trading channel ready' in f.read_text(errors='replace') for f in logs)
+                                and any('Adjusting factors of 8 contracts loaded via extended loader' in
+                                        f.read_text(errors='replace') for f in logs)
                                 and mock.sets and set.union(*mock.sets)==CODES
                                 and (not args.mock_executor or any('exec' in str(f.parent).lower() for f in logs))):
                             break
@@ -171,7 +176,11 @@ def main(args):
                     else:
                         raise RuntimeError(str([(str(f.relative_to(work)), f.read_text(errors='replace')[-1400:]) for f in logs]) + ' mock events ' +
                             repr((mock.sets, mock.queries, mock.host_queries)))
-                    assert not mock.dispatches and not mock.queries
+                    assert not mock.dispatches and mock.queries == {(s, bars.ADJUSTMENT_RAW) for s in CODES}
+                    config_path, = work.rglob('wt.json')
+                    native = json.loads(config_path.read_bytes())
+                    assert Path(native['basefiles']['session']) == ROOT/'dist/common/sessions.json'
+                    assert native['env']['product']['rollover'] and native['traders'][0]['keep_market_on_day_change']
                     if args.mock_executor:
                         mock.generation = 'new-proxy'
                         assert proc.wait(timeout=15) != 0

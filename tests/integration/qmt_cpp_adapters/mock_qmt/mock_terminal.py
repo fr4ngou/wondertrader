@@ -52,7 +52,11 @@ class Terminal:
 
     def get_market_data_ex(self, **args):
         codes = args['stock_code']
-        assert not args['subscribe'] and not args['fill_data']
+        assert not args['subscribe']
+        if 'suspendFlag' in args['fields']:
+            assert args['fill_data']
+            return {code: Frame([]) for code in codes}
+        assert not args['fill_data']
         period = args['period']
         self.reads.extend((code, period, args['dividend_type']) for code in codes)
         if self.missing:

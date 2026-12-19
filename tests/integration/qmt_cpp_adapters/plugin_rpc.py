@@ -201,7 +201,9 @@ class Source(MockTradeRuntime):
 def run(probe, parser_smoke=None, parser_library=None, trader_host=None, trader_library=None, dll_dirs=()):
     child_env = os.environ.copy()
     if os.name == 'nt':
-        directories = [probe.resolve().parent / 'sdk', *dll_dirs]
+        # 单独构建插件时 SDK 在 sdk/，完整运行包由 --dll-dir 指定。
+        sdk = probe.resolve().parent / 'sdk'
+        directories = [sdk, *dll_dirs] if sdk.is_dir() else list(dll_dirs)
         for directory in directories:
             if not directory.is_dir():
                 raise ValueError('native DLL directory does not exist: ' + str(directory))

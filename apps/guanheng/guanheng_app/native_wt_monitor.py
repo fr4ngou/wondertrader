@@ -187,7 +187,13 @@ class NativeWtMonitor:
             if sha256(group['id'].encode() + b'/' + payload).hexdigest() != match[3]:
                 return None
             values = json.loads(payload)
-            if (values.get('entry') != match[1]
+            expected_entry = values.get('entry')
+            host_script = (Path(__file__).resolve().parents[3] / 'strategies/host/launch.py').resolve().as_posix()
+            host_entries = (
+                f"{host_script} run {values.get('strategy')}",
+                f"-m strategies.host run {values.get('strategy')}",
+            )
+            if (match[1] not in (expected_entry, *host_entries)
                     or group.get('path') != values.get('runtime_dir', watch['folder'])):
                 return None
             settings = {key: values[key] for key in ('strategy', 'entry', 'instruments', 'benchmarks', 'parameters')}
@@ -391,7 +397,11 @@ class NativeWtMonitor:
                 raise ValueError('在线入口的相对文件名不能包含空格')
             payload, digest = registration_snapshot(expected_group, values)
             relative = '.guanheng-runs/' + digest + '.json'
-            argument = entry + ' --settings ' + relative
+            if getattr(manifest, 'uses_host_module', False):
+                host_script = (Path(__file__).resolve().parents[3] / 'strategies/host/launch.py').resolve().as_posix()
+                argument = f'{host_script} run {manifest.id} --settings {relative}'
+            else:
+                argument = entry + ' --settings ' + relative
             name = values.get('portfolio_name') or manifest.data['name']
             if any("'" in s for s in (expected_group, folder, group_path, python, argument, name)):
                 raise ValueError('上游 WatchDog 不支持登记字段包含单引号')

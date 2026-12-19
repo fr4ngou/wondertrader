@@ -14,9 +14,8 @@ from .configuration import apply, document, initialize_settings
 from .connections import RuntimeUnavailable
 from .guardian import RequestError
 from .http import admin_action, diagnostics
-from .preflight import Conflict
 from .service import EXIT_PENDING, Manager
-from .state import ROOT, Store, lease, private_root, write
+from .state import Conflict, ROOT, Store, lease, private_root, write
 from .user_auth import UserAccessMiddleware, UserAuth, auth_routes
 
 HEADERS = {
@@ -98,7 +97,6 @@ def admin_router(app):
 def application(app, *, configuration=None):
     from guanheng_app.app import create_app
     from guanheng_app.settings import ConsoleSettings
-    from guanheng_app.strategy_control import WEB_RESTART_REQUIRED
 
     version, config = configuration or app.store.current()
     folder = app.store.config / str(version)
@@ -110,28 +108,12 @@ def application(app, *, configuration=None):
     access = dict(auth=auth, internal_port=app.internal_port, public_origin=public_origin,
                   public_port=config['public_proxy_port'] if public_origin else None)
 
-    def preflight(payload, deadline):
-        with app.mutation:
-            if monotonic() >= deadline or app.intent().get('state') in EXIT_PENDING | {'resuming', 'completed'}:
-                raise HTTPException(409, '预检超时或正在停机')
-            try:
-                current = app.strategy_config_version()
-                if current is None:
-                    raise HTTPException(409, WEB_RESTART_REQUIRED)
-                if current != payload.get('config_version'):
-                    raise Conflict('受管配置已变化，请重新预览')
-                return app.preflight.submit(payload)
-            except Conflict as exc:
-                raise HTTPException(409, str(exc)) from None
-            except (OSError, ValueError, KeyError, RuntimeError, TypeError):
-                raise HTTPException(409, '策略授权或目标核对失败，请重新预览') from None
-
     return create_app(settings=ConsoleSettings.load(str(folder / 'guanheng.local.json')),
                       static_directory=config['static_directory'], management=admin_router(app),
                       authentication=auth_routes(auth),
                       access_middleware=(UserAccessMiddleware, access),
                       account_equity_file=app.private / 'account-equity.sqlite3',
-                      strategy_preflight=preflight, deployment_status=app.deployment_status,
+                      deployment_status=app.deployment_status,
                       strategy_config_version=app.strategy_config_version)
 
 

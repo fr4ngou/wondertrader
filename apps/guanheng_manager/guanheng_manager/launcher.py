@@ -8,9 +8,8 @@ from threading import Event, RLock
 from .configuration import initialize_settings
 from .guardian import Guardian, loopback_http
 from .http import log_tail
-from .preflight import Conflict
 from .service import token
-from .state import ROOT, read
+from .state import Conflict, ROOT, read
 
 
 class Launcher:
@@ -23,7 +22,8 @@ class Launcher:
         self.manager_token = token(private, 'web-to-manager.token')
         self.guardian = Guardian(store.root, private, self.spec, self.probe, ('web',),
                                  services=('web',), registry='server-process.json')
-        self.guardian.start('web')
+        if not self.guardian.units['web'].wanted:
+            self.guardian.start('web')
 
     def spec(self, _):
         version = initialize_settings(self.store)
@@ -96,10 +96,8 @@ class Launcher:
     def save_port(self, port, version):
         with self.mutation:
             unit = self.guardian.snapshot()['web']
-            if unit['pid'] or (unit['desired'] and unit['state'] != 'circuit_open'):
+            if unit['pid'] or unit['desired']:
                 raise Conflict('请先停止服务端再改端口')
-            if unit['desired']:
-                self.stop_server()
             config = self.store.current()[1]
             return self.store.publish(config | {'web_port': port}, version)
 

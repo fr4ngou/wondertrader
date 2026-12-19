@@ -6,7 +6,7 @@ import re
 from secrets import token_hex, token_urlsafe
 import sqlite3
 
-from .configuration import data_calendar, initialize_settings
+from .configuration import COLLECTION, data_calendar, initialize_settings
 from .guardian import process_identity
 from .state import ROOT, Store, lease, private_dir, private_root, read, write, wt_api_password, wt_digest
 
@@ -108,12 +108,19 @@ def provision(store, helper, factory, *, registry=None):
         if not observation.exists():
             write(observation, {'data_root': str(store.root / 'observations')})
         config['observation_config'] = str(observation)
+    runtime = ROOT / 'build/wt-native/runtime'
     if not config['collection_config']:
         if not writer.exists():
-            write(writer, dict(binaries=str(ROOT / 'build/qmt-adapters/runtime'),
-                               data_helper=str(helper), archive_time='16:00', archive_tick=False))
+            write(writer, dict(COLLECTION, binaries=str(runtime), data_helper=str(helper)))
         config['collection_config'] = str(writer)
         config['collection_enabled'] = True
+    # 历史服务仍可读取旧版本的配置，升级时只派生一份新配置。
+    derived = {}
+    source = Path(config['collection_config'])
+    if source.is_file() and (source == writer or source.is_relative_to(store.config)):
+        spec = read(source)
+        if Path(spec.get('binaries', '')) == ROOT / 'build/qmt-adapters/runtime':
+            derived['collection_config'] = dict(spec, binaries=str(runtime))
     republish = False
     if not config['wt_credentials_file']:
         _monitor(store.root, credentials, factory)
@@ -121,15 +128,20 @@ def provision(store, helper, factory, *, registry=None):
     if Path(config['wt_credentials_file']) == credentials:
         republish = _upgrade_monitor(store, credentials, version, registry)
         _reserve_groups(store.root, read(credentials), registry)
-    return store.publish(config, version, initializing=True) if republish or config != current else version
+    if republish or config != current or derived:
+        return store.publish(config, version, initializing=True, derived=derived)
+    return version
 
 
 def initialize(root: Path):
-    import wtpy
+    from .connections import adapter_imports
+    adapter_imports()
+    from native_runtime import check_wheel, library, wheel_dir
+    check_wheel('WtMsgQue', 'WtDtHelper')
     from wtpy.monitor.DataMgr import DataMgr
 
     root.mkdir(parents=True, exist_ok=True)
-    helper = Path(wtpy.__file__).parent / 'wrapper/x64/WtDtHelper.dll'
+    helper = wheel_dir() / library('WtDtHelper')
     private = private_root(root)
     with lease(private / 'app.lock') as lock:
         if lock is None:

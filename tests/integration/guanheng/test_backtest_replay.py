@@ -68,7 +68,9 @@ def test_tick_replay_minute_and_daily_aggregation(tmp_path, monkeypatch):
 
 
 def test_demo_entries_capture_native_callbacks(tmp_path):
-    """Use an isolated Python path containing only a mock engine. Both entries run unchanged."""
+    """Run both entry points with a mock engine and an isolated runtime manifest."""
+    from hashlib import sha256
+    import json
     import os
     from pathlib import Path
     import subprocess
@@ -76,7 +78,17 @@ def test_demo_entries_capture_native_callbacks(tmp_path):
 
     demos = Path(__file__).resolve().parents[3]/'strategies/wtpy_demos'
     (tmp_path/'numpy.py').touch()
-    (tmp_path/'wtpy.py').write_text("""
+    wtpy_pkg = tmp_path/'wtpy'
+    wrapper_dir = wtpy_pkg/'wrapper'/('x64' if os.name == 'nt' else 'linux')
+    (wrapper_dir/'executer').mkdir(parents=True)
+    lib_fmt = (lambda n: f'{n}.dll') if os.name == 'nt' else (lambda n: f'lib{n}.so')
+    manifest_files = {}
+    for mod in ('WtBtPorter', 'WtDtHelper', 'WtDataStorage', 'WtMsgQue', 'WtPorter'):
+        fname = lib_fmt(mod)
+        (wrapper_dir/fname).write_bytes(fname.encode())
+        manifest_files[fname] = sha256(fname.encode()).hexdigest()
+    (wrapper_dir/'manifest.json').write_text(json.dumps(dict(files=manifest_files, schema=1, wtpy_abi_revision=7)))
+    (wtpy_pkg/'__init__.py').write_text("""
 from types import SimpleNamespace
 from pathlib import Path
 CtaContext = HftContext = object

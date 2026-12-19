@@ -26,7 +26,7 @@ def main():
     cli.add_argument('--manager', type=Path, default=BUILD/'qmt-proxy-manager/QmtProxyManager-win-x64')
     cli.add_argument('--qmt', type=Path, default=Path('C:/gjzqqmt'))
     cli.add_argument('--model', default='wtcollection')
-    cli.add_argument('--helper', type=Path, default=ROOT.parent/'wtpy/wtpy/wrapper/x64/WtDtHelper.dll')
+    cli.add_argument('--helper', type=Path, default=BUILD/'wt-native/runtime/WtDtHelper.dll')
     cli.add_argument('--port', type=int, default=18445, help='独立验收 Proxy 端口，真实链路各步骤须使用同一端口（默认 18445）')
     cli.add_argument('--day', help='已收盘交易日 YYYYMMDD')
     cli.add_argument('--symbols', nargs='+', default=SAMPLE_SYMBOLS, help='benchmark 使用的沪深证券代码')
@@ -77,13 +77,13 @@ def main():
     from manager.setup import BASE_PROFILE, new_pair
     from proxy.collection_profile import collection_profile
 
-    adaptations = BUILD/'qmt-adapters'
+    adaptations = BUILD/'wt-native'
     if args.action == 'plugins':
         temporary = BUILD/'collection-validation/temp'
         temporary.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, TMP=str(temporary), TEMP=str(temporary))
         subprocess.run([sys.executable, '-B', str(Path(__file__).with_name('plugin_rpc.py')),
-                        str(adaptations/'QmtPluginProbe.exe'), '--parser-smoke', str(adaptations/'QmtParserSmoke.exe'),
+                        str(adaptations/'runtime/tests/QmtPluginProbe.exe'), '--parser-smoke', str(adaptations/'runtime/tests/QmtParserSmoke.exe'),
                         '--parser-library', str(adaptations/'runtime/ParserQmtProxy.dll'),
                         '--dll-dir', str(adaptations/'runtime')], env=env, check=True)
         return

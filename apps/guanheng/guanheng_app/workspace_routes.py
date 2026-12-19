@@ -101,29 +101,29 @@ def _receipt(path, inode, mtime_ns, size):
 
 def _receipt_progress(data, day, state, mtime_ns, retry):
     symbols, finished = data.get('symbols'), data.get('finished')
-    suspended = data.get('suspended', [])
+    suspended, no_data = data.get('suspended', []), data.get('no_data', [])
     if (state == 'unknown' or not isinstance(symbols, list) or not symbols
-            or not isinstance(finished, list) or not isinstance(suspended, list)):
+            or not isinstance(finished, list) or not isinstance(suspended, list) or not isinstance(no_data, list)):
         return None
-    if not all(isinstance(value, str) for value in (*symbols, *finished, *suspended)):
+    if not all(isinstance(value, str) for value in (*symbols, *finished, *suspended, *no_data)):
         return None
     universe = set(symbols)
     periods = {'d1', 'm1', 'm5'}
     if data.get('archive_tick') is True:
         periods.add('tick')
-    done, skipped, failures = set(finished), set(suspended), set(data['failures'])
-    for key in done | failures | skipped:
+    done, skipped, empty, failures = set(finished), set(suspended), set(no_data), set(data['failures'])
+    for key in done | failures | skipped | empty:
         symbol, _, period = key.partition('/')
         if symbol not in universe or period not in periods:
             return None
-    if done & failures or (done | failures) & skipped:
+    if done & failures or (done | failures) & skipped or (done | failures | skipped) & empty:
         return None
     total = len(universe) * len(periods)
-    if state == 'complete' and len(done) + len(skipped) != total:
+    if state == 'complete' and len(done) + len(skipped) + len(empty) != total:
         return None
     return dict(trading_day=day, retry=retry, in_progress=state == 'running', total_count=total,
                 history_only=data.get('history_only') is True,
-                completed_count=len(done), pending_count=len(failures), suspended_count=len(skipped),
+                completed_count=len(done), pending_count=len(failures), suspended_count=len(skipped), no_data_count=len(empty),
                 updated_at=datetime.fromtimestamp(mtime_ns / 1_000_000_000, timezone.utc).isoformat())
 
 

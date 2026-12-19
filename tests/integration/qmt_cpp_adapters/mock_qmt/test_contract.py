@@ -99,13 +99,13 @@ class MockQmt(unittest.TestCase):
                                       binding_id=BINDING, strategy_name=BINDING)
         extra['account_binding'].update(account_id='simulated', account_environment='simulation')
         profile = dict(base, **extra)
-        profile.update(writes_enabled=True, download_periods=['1d', '1m', '5m'],
-                       operations=base['operations']+extra['operations']+['PlaceLimitOrder','CancelOrder','PrepareHistory'])
+        profile.update(writes_enabled=True,
+                       operations=base['operations']+extra['operations']+['PlaceLimitOrder','CancelOrder'])
         self.channel = AgentChannel(profile, ADAPTER)
         self.term = self.channel.terminal
         ident = uid()
         fp = credentials(lambda name, data:(self.work/name).write_bytes(data), ident)
-        principal = dict(client_id=ident, bindings=[BINDING], writes_enabled=True, download=True)
+        principal = dict(client_id=ident, bindings=[BINDING], writes_enabled=True)
         cfg = dict(DEFAULTS, channel={'profile':profile}, clients={fp:principal}, endpoint='127.0.0.1:0', source_id='offline',
                    workers=5, page_size=8, max_page_tokens=128, page_ttl_seconds=60, rpc_timeout_seconds=3,
                    heartbeat_seconds=.04, quote_poll_seconds=.01)
@@ -193,7 +193,6 @@ class MockQmt(unittest.TestCase):
                     req = hist.QueryBarsRequest(period=period, adjustment=adj, query=history_query(start,start+2*size))
                     req.query.page_size = 1
                     page = self.call('QueryBars', req)
-                    self.assertFalse(page.info.gaps)
                     self.assertEqual((page.bars[0].time,page.bars[0].volume), (start // 1000,100))
                     self.assertEqual(self.term.reads[-1], (CODE, source_period, source_adj))
                     self.assertTrue(page.info.next_page_token)
@@ -221,43 +220,99 @@ class MockQmt(unittest.TestCase):
             query = ref.TradingDaysRequest(exchange=code[-2:], first_day=DAY,last_day=DAY+1)
             self.assertEqual(list(self.call('GetTradingDays',query).days), [DAY,DAY+1])
         self.term.missing = True
-        req = hist.QueryBarsRequest(query=history_query(),period=hist.BAR_PERIOD_DAY,adjustment=hist.ADJUSTMENT_RAW)
-        self.assertTrue(self.readonly_client().history.QueryBars(req, timeout=3).info.gaps)
-        self.assertFalse(self.term.downloads)
-        self.assertFalse(self.call('QueryBars',req).info.gaps)
-        self.assertEqual(self.term.downloads, [(CODE,'1d','20240104000000','20240105235959')])
+        self.term.downloads.clear()
+        req = hist.QueryBarsRequest(query=history_query(), period=hist.BAR_PERIOD_DAY, adjustment=hist.ADJUSTMENT_RAW)
+        self.assertEqual(len(self.readonly_client().history.QueryBars(req, timeout=3).bars), 2)
+        self.assertEqual(self.term.downloads, [(CODE, '1d', '20240104000000', '20240105235959')])
 
-    def test_minute_queries_download_only_for_authorized_client(self):
-        for period, source_period, size in [
-            (hist.BAR_PERIOD_MINUTE, '1m', 60000),
-            (hist.BAR_PERIOD_MINUTE_5, '5m', 300000),
-        ]:
-            with self.subTest(period=source_period):
-                self.term.missing = True
-                self.term.downloads.clear()
-                req = hist.QueryBarsRequest(query=history_query(OPEN, OPEN + 2 * size + 1),
-                                            period=period, adjustment=hist.ADJUSTMENT_RAW)
-                cached = self.readonly_client().history.QueryBars(req, timeout=3)
-                self.assertFalse(cached.bars)
-                self.assertTrue(cached.info.gaps)
-                # 兼容旧客户端发出的第 4 个 bool 字段，旧标记不能绕过证书权限。
-                req.MergeFromString(bytes((4 << 3, 1)))
-                self.assertTrue(self.readonly_client().history.QueryBars(req, timeout=3).info.gaps)
-                self.assertFalse(self.term.downloads)
-                req.DiscardUnknownFields()
-                for count in (1, 2):
-                    with self.subTest(bars=count):
-                        self.term.missing = True
-                        self.term.downloads.clear()
-                        req.query.range.end_ms = OPEN + count * size + 1
-                        filled = self.call('QueryBars', req)
-                        self.assertEqual(len(filled.bars), count)
-                        self.assertFalse(filled.info.gaps)
-                        end_time = f'2024010409{30 + count * (size // 60000):02d}00'
-                        first_time = f'2024010409{30 + size // 60000:02d}00'
-                        self.assertEqual(self.term.downloads, [(CODE, source_period, first_time, end_time)])
-                        self.assertEqual(self.call('QueryBars', req).info.source_version, filled.info.source_version)
-                        self.assertEqual(len(self.term.downloads), 1)
+    def test_batch_paginates_one_frozen_result_and_errors_as_a_batch(self):
+        from unittest.mock import Mock
+
+        second, empty = '000001.SZ', '510500.SH'
+        req = hist.QueryBarsBatchRequest(
+            instruments=[common.Instrument(stock_code=code) for code in (CODE, second, empty)],
+            range=history_query().range, period=hist.BAR_PERIOD_DAY, adjustment=hist.ADJUSTMENT_RAW, page_size=1)
+        original = self.term.get_market_data_ex
+
+        def read(**args):
+            frames = original(**args)
+            frames[empty] = Frame([])
+            return frames
+
+        reads = self.term.get_market_data_ex = Mock(side_effect=read)
+        wire = Mock(wraps=self.channel.call)
+        self.channel.call = wire
+        first = self.call('QueryBarsBatch', req)
+        self.assertEqual([(item.instrument.stock_code, len(item.bars)) for item in first.results], [(CODE, 1)])
+        self.assertEqual(self.term.downloads, [
+            (code, '1d', '20240104000000', '20240105235959') for code in (CODE, second, empty)])
+        req.page_token = first.info.next_page_token
+        wrong = hist.QueryBarsBatchRequest()
+        wrong.CopyFrom(req)
+        wrong.page_size = 2
+        self.assert_rpc_error('QueryBarsBatch', wrong, DENIED)
+        client = self.readonly_client()
+        self.assert_rpc_error('QueryBarsBatch', req, DENIED, client.history.QueryBarsBatch)
+        all_results = list(first.results)
+        page = first
+        while page.info.next_page_token:
+            req.page_token = page.info.next_page_token
+            page = self.call('QueryBarsBatch', req)
+            self.assertEqual(page.info.source_version, first.info.source_version)
+            all_results.extend(page.results)
+        self.assertEqual([(item.instrument.stock_code, len(item.bars)) for item in all_results],
+                         [(CODE, 1), (CODE, 1), (second, 1), (second, 1), (empty, 0)])
+        reads.assert_called_once()
+        self.assertEqual([call.args[0] for call in wire.call_args_list if call.args[0] == 'QueryBars'], ['QueryBars'])
+
+        req.ClearField('page_token')
+        def download(code, *_):
+            if code == second:
+                raise RuntimeError('mock QMT download failure')
+
+        self.channel.namespace['_native'].api['download_history_data'] = download
+        self.assert_rpc_error('QueryBarsBatch', req, grpc.StatusCode.UNAVAILABLE)
+        reads.assert_called_once()
+
+    def test_single_and_batch_use_successful_readback_even_when_original_rows_disappear(self):
+        period = hist.BAR_PERIOD_DAY
+        query = history_query()
+        single_request = hist.QueryBarsRequest(query=query, period=period, adjustment=hist.ADJUSTMENT_RAW)
+        batch_request = hist.QueryBarsBatchRequest(
+            instruments=[SYMBOL], range=query.range, period=period, adjustment=hist.ADJUSTMENT_RAW)
+        one_day = 86400000
+        start = datetime.fromtimestamp(MIDNIGHT / 1000, SHANGHAI)
+        end = start + timedelta(days=2)
+        source = HistorySource(self.sdk)
+        expected_download = [(CODE, '1d', '20240104000000', '20240105235959')]
+        for readback in ([], [MIDNIGHT + one_day]):
+            def read(**args):
+                stamps = readback if self.term.downloads else [MIDNIGHT]
+                return {CODE: Frame([dict(time=stamp, open=2, high=3, low=1, close=2.1, volume=1, amount=2)
+                                     for stamp in stamps])}
+
+            self.term.get_market_data_ex = read
+            for rpc, request in (('QueryBars', single_request), ('QueryBarsBatch', batch_request)):
+                with self.subTest(rpc=rpc, readback=readback):
+                    self.term.downloads.clear()
+                    response = self.call(rpc, request)
+                    if rpc == 'QueryBarsBatch':
+                        item, = response.results
+                        rows = item.bars
+                    else:
+                        rows = response.bars
+                    self.assertEqual([bar.time for bar in rows], [stamp // 1000 for stamp in readback])
+                    self.assertEqual({f.name: f.number for f in response.info.DESCRIPTOR.fields},
+                                     {'source_version': 1, 'next_page_token': 2})
+                    self.assertTrue(response.info.source_version)
+                    self.assertEqual(self.term.downloads, expected_download)
+            for verify in (False, True):
+                with self.subTest(verify=verify, readback=readback):
+                    self.term.downloads.clear()
+                    result = source.query('SSE.ETF.510300', 'd1', start, end, as_of=end, verify=verify)
+                    self.assertEqual([milliseconds(bar.time) for bar in result.bars], readback)
+                    self.assertEqual(result.complete, not verify)
+                    self.assertEqual(bool(result.gaps), verify)
 
     def test_shared_wt_history_respects_the_strategy_clock(self):
         class Context:
@@ -287,16 +342,20 @@ class MockQmt(unittest.TestCase):
         self.assertEqual(context.request, (code, 'd1', 2))
 
         self.term.missing = True
+        self.term.downloads.clear()
         context.size = 2
         result = source.get_bars(context, code, 'd1', 2, history_start=start)
         self.assertEqual((result.source, result.complete), ('wt', True))
         self.assertEqual([bar.close for bar in result.bars], [9, 9])
+        self.channel.namespace['_native'].api['download_history_data'] = lambda *args: self.term.downloads.append(args)
         context.clock = 1459
         result = source.get_bars(context, code, 'd1', 2, history_start=start)
         self.assertFalse(result.complete)
         self.assertEqual(result.source, 'qmt')
         self.assertEqual(result.gaps, ((MIDNIGHT, MIDNIGHT + 1),))
-        self.assertFalse(self.term.downloads)
+        self.assertEqual(len(self.term.downloads), 1)
+        self.term.downloads.clear()
+        self.channel.namespace['_native'].api['download_history_data'] = self.term.download
 
         result = HistorySource(self.sdk).get_bars(context, code, 'd1', 2, history_start=start)
         self.assertFalse(result.complete)  # 截至策略时钟，只有前一个交易日已闭合。
@@ -522,24 +581,22 @@ class MockQmt(unittest.TestCase):
                                                     as_of=first.replace(hour=15), adjustment='front_ratio')
         self.assertTrue(all(result.complete and len(result.bars) == 1 for result in closed.values()))
 
-    def test_daily_suspensions_reads_multiple_instruments_and_days(self):
+    def test_daily_suspensions_preserves_only_dates_from_qmt(self):
         from unittest.mock import Mock
 
-        second = '000001.SZ'
-        codes = ['SSE.ETF.510300', 'SZSE.STK.000001']
-        self.term.get_market_data_ex = Mock(return_value={
-            CODE: Frame([dict(time=MIDNIGHT, suspendFlag=0, volume=50),
-                         dict(time=MIDNIGHT + 86400000, suspendFlag=1, volume=0)]),
-            second: Frame([dict(time=MIDNIGHT + 86400000, suspendFlag=1, volume=12)]),
-        })
-        result = HistorySource(self.sdk).query_daily_suspensions(codes, DAY, DAY+1)
-        self.assertEqual(result, {codes[0]: {DAY: False, DAY+1: True}, codes[1]: {DAY: None, DAY+1: None}})
-        self.term.get_market_data_ex.assert_called_once()
-        args = self.term.get_market_data_ex.call_args.kwargs
-        self.assertEqual((args['stock_code'], args['period'], args['dividend_type']), ([CODE, second], '1d', 'none'))
+        saturday = MIDNIGHT + 2 * 86400000
+        read = self.term.get_market_data_ex = Mock(return_value={CODE: Frame([
+            dict(time=MIDNIGHT, suspendFlag=0), dict(time=saturday, suspendFlag=1),
+        ])})
+        calendar = self.term.get_trading_calendar = Mock(side_effect=AssertionError('calendar is caller-owned'))
+        result = HistorySource(self.sdk).query_daily_suspensions('SSE.ETF.510300', DAY, DAY+3)
+        self.assertEqual(result, {DAY: False, DAY+2: True})
+        read.assert_called_once()
+        calendar.assert_not_called()
+        args = read.call_args.kwargs
+        self.assertEqual((args['stock_code'], args['period'], args['dividend_type']), ([CODE], '1d', 'none'))
         self.assertTrue(args['fill_data'])
         self.assertFalse(args['subscribe'])
-        self.assertTrue(args['end_time'].endswith('235959'))
         self.assertFalse(self.term.downloads)
 
     def test_minute_sources_share_wire_format_and_skip_only_the_opening_label(self):
@@ -577,20 +634,16 @@ class MockQmt(unittest.TestCase):
                     instruments=[SYMBOL, second], range=query.range, period=period,
                     adjustment=hist.ADJUSTMENT_RAW))
                 self.assertEqual([bar.time for bar in single.bars], [(OPEN + n * size) // 1000 for n in (1, 2)])
-                self.assertFalse(single.info.gaps)
                 for item in batch.results:
-                    self.assertEqual(list(item.page.bars), list(single.bars))
-                    self.assertFalse(item.page.info.gaps)
+                    self.assertEqual(list(item.bars), list(single.bars))
                 query.instrument.CopyFrom(second)
                 single_empty_open = self.call('QueryBars', hist.QueryBarsRequest(
                     query=query, period=period, adjustment=hist.ADJUSTMENT_RAW))
                 self.assertEqual(list(single_empty_open.bars), list(single.bars))
                 broken.add(second.stock_code)
-                rejected = self.call('QueryBarsBatch', hist.QueryBarsBatchRequest(
+                self.assert_rpc_error('QueryBarsBatch', hist.QueryBarsBatchRequest(
                     instruments=[SYMBOL, second], range=query.range, period=period,
-                    adjustment=hist.ADJUSTMENT_RAW))
-                self.assertEqual(list(rejected.results[0].page.bars), list(single.bars))
-                self.assertEqual(rejected.results[1].error_code, 'DATA_LOSS')
+                    adjustment=hist.ADJUSTMENT_RAW), grpc.StatusCode.DATA_LOSS)
                 broken.clear()
 
     def test_proxy_rejects_invalid_shm_bar_timestamps(self):
@@ -599,7 +652,7 @@ class MockQmt(unittest.TestCase):
 
         for stamp in (True, '1000', 1000., 0, -1000, 1001):
             with self.subTest(stamp=stamp), self.assertRaisesRegex(SourceError, 'DATA_LOSS'):
-                read_bar_series(dict(columns=BAR_COLUMNS, bars={CODE: [[stamp, 2, 3, 1, 2, 100, 200]]}), [CODE])
+                read_bar_series(dict(history_version=2, columns=BAR_COLUMNS, bars={CODE: [[stamp, 2, 3, 1, 2, 100, 200]]}), [CODE])
 
     def test_each_request_field(self):
         """每个叶字段都有独立变体和可观察的期望，RPC/字段扩展时强制补例。"""
@@ -618,7 +671,7 @@ class MockQmt(unittest.TestCase):
             QueryBars=hist.QueryBarsRequest(query=q,period=hist.BAR_PERIOD_DAY,adjustment=hist.ADJUSTMENT_RAW),
             QueryBarsBatch=hist.QueryBarsBatchRequest(instruments=[SYMBOL], range=q.range, period=hist.BAR_PERIOD_DAY,
                                                      adjustment=hist.ADJUSTMENT_RAW),
-            QueryDailySuspensions=hist.QueryDailySuspensionsRequest(instruments=[SYMBOL], first_day=DAY, last_day=DAY),
+            QueryDailySuspensions=hist.QueryDailySuspensionsRequest(instrument=SYMBOL, first_day=DAY, last_day=DAY),
             QueryTicks=hist.QueryTicksRequest(query=q),QueryAdjustmentFactors=q,
             GetSnapshot=market.GetSnapshotRequest(instruments=[SYMBOL]),SetSubscription=sub,
             WatchTicks=market.WatchTicksRequest(subscription=handle),CloseSubscription=handle,
@@ -642,8 +695,8 @@ class MockQmt(unittest.TestCase):
             QueryBars=prefix('query.',window)+bars,
             QueryBarsBatch=[('instruments.stock_code', '510300', INVALID),
                             ('range.start_ms', 0, INVALID), ('range.end_ms', MIDNIGHT, INVALID),
-                            ('period', 0, INVALID), ('adjustment', 0, INVALID), ('as_of_ms', -1, INVALID)],
-            QueryDailySuspensions=[('instruments.stock_code', '510300', INVALID),
+                            ('period', 0, INVALID), ('adjustment', 0, INVALID), ('as_of_ms', -1, INVALID)] + paging,
+            QueryDailySuspensions=[('instrument.stock_code', '510300', INVALID),
                                    ('first_day', 0, INVALID), ('last_day', DAY-1, INVALID)],
             QueryTicks=prefix('query.',window),QueryAdjustmentFactors=window,
             GetSnapshot=[('instruments.stock_code','510300',INVALID)],

@@ -37,7 +37,8 @@ export function ConfigForms({ page, settings, act, disabled, reload, control }: 
           if (id === 'collection') {
             next.collection_enabled = data.has('enabled')
             next.storage_root = text('root')
-            next.collection = { ...collection, archive_time: text('time'), archive_tick: data.has('tick'), contracts: text('contracts') }
+            next.collection = { ...collection, archive_time: text('archive_time'),
+              archive_tick: data.has('tick'), contracts: text('contracts') }
           }
           if (id === 'wt_monitor') {
             next.wt_monitor_port = Number(text('port'))
@@ -76,7 +77,7 @@ export function ConfigForms({ page, settings, act, disabled, reload, control }: 
       <label className="mgmt-check"><input type="checkbox" name="enabled" defaultChecked={config.collection_enabled} />托管 QuoteFactory</label>
       <label>行情存储根目录<input name="root" defaultValue={config.storage_root} /></label>
       <div className="mgmt-fields">
-        <label>盘后归档时间<input required type="time" min="15:30" name="time" defaultValue={collection.archive_time} /></label>
+        <label>QMT 正式归档时间<input required type="time" min="15:30" name="archive_time" defaultValue={collection.archive_time} /></label>
         <label className="mgmt-check"><input type="checkbox" name="tick" defaultChecked={collection.archive_tick} />归档 Tick</label>
       </div>
       <label>自选采集清单<input name="contracts" placeholder="留空使用默认范围" defaultValue={collection.contracts} /></label>
@@ -208,7 +209,7 @@ export function Receipts({ act, disabled }: Props) {
     </>}
     {archive.isError && <p className="mgmt-note">暂时无法读取归档进度。</p>}
     {!rows?.length ? <p className="mgmt-note">{rows ? '暂无归档回执。' : '点击「刷新回执」查看最近的归档。'}</p> :
-      <div className="account-table-scroll"><table aria-label="归档回执"><thead><tr><th>交易日</th><th>状态</th><th>完成项</th><th>自动重试</th><th>最近更新</th><th>缺失项</th></tr></thead>
+      <div className="account-table-scroll"><table aria-label="归档回执"><thead><tr><th>交易日</th><th>状态</th><th>完成项</th><th>自动重试</th><th>最近更新</th><th>归档明细</th></tr></thead>
         <tbody>{rows.map(row => {
           const failures = Object.entries(row.failures ?? {})
           const retryAt = row.next_auto_retry_at_ms ? new Date(row.next_auto_retry_at_ms).toISOString() : null
@@ -219,15 +220,22 @@ export function Receipts({ act, disabled }: Props) {
               {row.in_progress ? (row.retry ? '正在复核' : '正在归档') : row.interrupted ? '归档中断' : row.retry && failures.length ? '复核待补' : undefined}
             </State></td>
             <td>{row.total_count != null && row.completed_count != null ? `${row.completed_count.toLocaleString('zh-CN')} / ${row.total_count.toLocaleString('zh-CN')}` : '—'}
-              {!!row.suspended_count && <div>停牌 {row.suspended_count.toLocaleString('zh-CN')} 项</div>}</td>
+              {!!row.suspended_count && <div>停牌 {row.suspended_count.toLocaleString('zh-CN')} 项</div>}
+              {!!row.no_data_count && <div>无数据 {row.no_data_count.toLocaleString('zh-CN')} 项</div>}</td>
             <td>{counted ? `${row.auto_retry_count} / ${row.auto_retry_limit}` : '—'}
               {!row.in_progress && (exhausted ? <div>已达上限，可手工补数</div>
                 : retryAt && <div>下次最早 <time dateTime={retryAt}>{absoluteChinaTime(retryAt)}</time></div>)}</td>
             <td>{row.updated_at ? <time dateTime={row.updated_at}>{absoluteChinaTime(row.updated_at)}</time> : '—'}</td>
-            <td>{failures.length ? <details className="archive-receipt-failures">
+            <td>{!failures.length && !row.retained_on_empty_count && '—'}
+            {!!failures.length && <details className="archive-receipt-failures">
               <summary>{failures.length.toLocaleString('zh-CN')} 项待补</summary>
               <p>{failures.map(([key, value]) => `${key} ${value === 'source_incomplete' ? 'QMT 数据不完整' : value}`).join('、')}</p>
-            </details> : '—'}</td>
+            </details>}
+            {!!row.retained_on_empty_count && <details className="archive-receipt-failures">
+              <summary>QMT 返回空，保留旧数据 {row.retained_on_empty_count.toLocaleString('zh-CN')} 项</summary>
+              <p>{row.retained_on_empty?.join('、')}</p>
+              {row.retained_on_empty_count > (row.retained_on_empty?.length ?? 0) && <p>完整明细见归档回执文件。</p>}
+            </details>}</td>
           </tr>
         })}</tbody></table></div>}
   </section>

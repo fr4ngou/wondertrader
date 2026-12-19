@@ -10,28 +10,52 @@ from strategy import daily_bars, SHANGHAI, wt_symbol, _digest
 
 
 class Online(BaseCtaStrategy):
-    def __init__(self, params, guard, journal, clock=lambda: datetime.now(SHANGHAI)):
+    def __init__(self, params, guard=None, journal=None, clock=lambda: datetime.now(SHANGHAI)):
         super().__init__('resonance_v1')
         self.params, self.guard, self.journal = params, guard, journal
         self.clock = clock
         self.market = self.market_day = self.minute = self.last_error = self.pending_flushed_minute = None
         self.execution_enabled = False
         self.allocation = None
+        self.member_id = None
         self.heartbeat = None
         self.factor_check = None
+        self.warmup_count = 0
         self.config = RetainedConfig('wtpy-online-v1', params['budget_fraction'])
         self.ticks = {}
         self.callback_lock = Lock()
 
+    def bind_host(self, host) -> None:
+        """通过显式 HostAwareStrategy 协议绑定宿主提供的账户观测与持久化服务端口。"""
+        if getattr(host, 'guard', None) is not None:
+            self.guard = host.guard
+        if getattr(host, 'journal', None) is not None:
+            self.journal = host.journal
+        if getattr(host, 'clock', None) is not None:
+            self.clock = host.clock
+        self.warmup_count = int(getattr(host, 'warmup_count', 0) or 0)
+        self.factor_check = getattr(host, 'factor_check', None)
+        exec_fn = getattr(host, 'execution_enabled', False)
+        self.execution_enabled = bool(exec_fn() if callable(exec_fn) else exec_fn)
+        self.heartbeat = getattr(host, 'heartbeat', None)
+        if getattr(host, 'allocation', None) is not None:
+            self.allocation = host.allocation
+            self.member_id = getattr(host, 'member_id', None)
+
     def on_init(self, ctx):
         for symbol in SYMBOLS:
             code = wt_symbol(symbol)
+            if self.warmup_count and ctx.stra_get_bars(code, 'd1', self.warmup_count) is not None:
+                ctx.stra_prepare_bars(code + '-', 'd1', self.warmup_count)
+            # WT 取复权线会修改同一证券的 Tick 订阅，交易价格始终使用原码。
             ctx.stra_sub_ticks(code)
-            for series in (code, code + '-'):
-                ctx.stra_prepare_bars(series, 'd1', 366)
         ctx.stra_prepare_bars(wt_symbol('510300.SH'), 'm1', 2, isMain=True)
         if self.heartbeat:
             self.heartbeat.update(initialization='ready')
+
+    def on_session_begin(self, ctx, curTDate):
+        self.ticks.clear()
+        self.market = self.market_day = self.minute = self.last_error = self.pending_flushed_minute = None
 
     def on_tick(self, ctx, code, tick):
         stamp = datetime.strptime(f"{tick['action_date']:08d}{tick['action_time']:09d}", '%Y%m%d%H%M%S%f').replace(tzinfo=SHANGHAI)
@@ -44,22 +68,21 @@ class Online(BaseCtaStrategy):
                 self.on_calculate(ctx)
 
     def daily(self, ctx, today):
+        if self.factor_check and self.factor_check(ctx, today):
+            self.market_day = None
         if self.market_day == today:
             return self.market
-        if self.factor_check:
-            self.factor_check(today)
         days = self.guard.closed_days(today)
 
         def read_pair(symbol, dates, labels):
             code = wt_symbol(symbol)
             pair = []
             for suffix, adjustment in (('', 'none'), ('-', 'front_ratio')):
-                rows = daily_bars(ctx, code + suffix, len(labels) + 1)
-                # 日线窗口有时包含今天未闭合的一根，禁止把盘中价格当收盘价。
-                if rows and rows[-1].trading_day == int(today.strftime('%Y%m%d')):
-                    rows = rows[:-1]
-                if len(rows) > len(labels) and rows[0].trading_day < labels[0]:
-                    rows = rows[1:]
+                try:
+                    rows = daily_bars(ctx, code + suffix, len(labels))
+                finally:
+                    if suffix:
+                        ctx.stra_sub_ticks(code)
                 if tuple(r.trading_day for r in rows) != labels:
                     raise ValueError(f'{code}{suffix} 缺少共同交易日或闭合日线')
                 pair.extend((_digest((adjustment, rows)), rows))
@@ -70,7 +93,7 @@ class Online(BaseCtaStrategy):
         return self.market
 
     def on_calculate(self, ctx):
-        lock = self.heartbeat.callback_lock if self.heartbeat else self.callback_lock
+        lock = getattr(self.heartbeat, 'callback_lock', None) or self.callback_lock
         if not lock.acquire(blocking=False):
             return
         try:
@@ -122,7 +145,12 @@ class Online(BaseCtaStrategy):
         if any(s not in self.ticks or not 0 <= (now-self.ticks[s][1]).total_seconds() <= self.guard.freshness
                for s in map(wt_symbol, SYMBOLS)):
             return
-        market = self.daily(ctx, now.date())
+        try:
+            market = self.daily(ctx, now.date())
+        except Exception:
+            # 未完成的首读在下一分钟重试，避免每个 Tick 都触发整段历史查询。
+            self.minute = minute
+            raise
         proof = (self.allocated_proof(ctx.stra_get_date(), minute) if self.allocation
                  else self.guard.reconcile(ctx, self.journal, self.heartbeat))
         if proof is None:

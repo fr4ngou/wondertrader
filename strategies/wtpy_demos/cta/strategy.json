@@ -1,62 +1,95 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "id": "dual_thrust_etf",
   "name": "ETF Dual Thrust",
   "engine": "cta",
+  "entrypoint": "DualThrust:StraDualThrust",
   "instruments": [
     "SSE.ETF.510300"
   ],
+  "fixed_instruments": false,
   "benchmarks": [
     "SSE.ETF.510300"
   ],
-  "backtest": {
-    "entry": "runBT.py",
-    "start": "2019-01-02",
-    "end": "2019-01-08",
-    "market_data": {
-      "mode": "sample_csv",
-      "allow_sample_data": true
-    }
-  },
-  "online": {
+  "execution": {
     "multi_instance": true,
-    "initial_cash": {"label": "本地仿真分账初始资金（元，0 沿用原生执行）", "type": "number", "default": 0, "min": 0, "max": 1000000000000},
-    "entry": "run.py",
-    "market_data": {
+    "position_policy": "strict",
+    "required_capabilities": [
+      "quote_tick",
+      "history_kline"
+    ]
+  },
+  "market_data": {
+    "online": {
       "mode": "wt_local",
       "adjustment": "none",
       "allow_sample_data": false,
-      "require_complete": true
+      "require_complete": true,
+      "warmup_days": 30
+    },
+    "backtest": {
+      "mode": "sample_csv",
+      "allow_sample_data": true,
+      "start": "2019-01-02",
+      "end": "2019-01-08"
     }
   },
   "parameters": {
     "period": {
       "label": "K 线周期",
-      "default": "m5"
+      "type": "string",
+      "default": "m5",
+      "options": [
+        "m1",
+        "m5",
+        "d1"
+      ]
     },
     "barCnt": {
       "label": "每次读取 K 线数",
-      "default": 50
+      "type": "integer",
+      "default": 50,
+      "min": 2
     },
     "days": {
       "label": "突破计算窗口（根）",
+      "type": "integer",
       "default": 30,
       "min": 2
     },
     "k1": {
       "label": "上轨系数",
-      "default": 0.1,
-      "type": "number"
+      "type": "number",
+      "default": 0.1
     },
     "k2": {
       "label": "下轨系数",
-      "default": 0.1,
-      "type": "number"
+      "type": "number",
+      "default": 0.1
     },
     "isForStk": {
       "label": "股票交易模式",
+      "type": "boolean",
       "default": true,
       "editable": false
+    },
+    "initial_cash": {
+      "label": "本地仿真分账初始资金（元，0 沿用原生执行）",
+      "type": "number",
+      "default": 0,
+      "min": 0,
+      "max": 1000000000000,
+      "modes": [
+        "online"
+      ]
     }
-  }
+  },
+  "constraints": [
+    {
+      "rule": "gte",
+      "left": "barCnt",
+      "right": "days",
+      "message": "每次读取 K 线数须覆盖突破计算窗口"
+    }
+  ]
 }

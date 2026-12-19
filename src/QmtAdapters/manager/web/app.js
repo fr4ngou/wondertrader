@@ -514,7 +514,6 @@
 
     const capTags = [];
     (caps.market_labels || []).forEach((l) => capTags.push(`<span class="pill pill-info">${esc(l)}</span>`));
-    (caps.download_periods || []).forEach((p) => capTags.push(`<span class="pill pill-info">自动补数 ${esc(p)}</span>`));
     (caps.trade_operations || []).forEach((op) => capTags.push(`<span class="pill pill-ok">交易 ${esc(op)}</span>`));
     (caps.account_operations || []).forEach((op) => capTags.push(`<span class="pill pill-ok">账户 ${esc(op)}</span>`));
     if (inst.role === 'collection') {
@@ -588,7 +587,6 @@
             ? '<span class="pill pill-warn">可交易(下单/撤单)</span>'
             : '<span class="pill pill-neutral">只读</span>'}
           ${(c.bindings || []).length ? `<span class="pill pill-ok">绑定 ${esc(c.bindings.join(','))}</span>` : '<span class="pill pill-neutral">纯行情</span>'}
-          ${c.download ? '<span class="pill pill-info">补数</span>' : ''}
           ${c.revoked ? '<span class="pill pill-danger">已撤销</span>' : ''}
         </td>
         <td class="mono">${esc((c.expires_at || '').slice(0, 10))}</td>
@@ -1013,10 +1011,6 @@
               <input type="checkbox" id="iss-local"></label>
           </div>
           <div class="form-row span-2">
-            <label class="toggle-line">
-              <span>允许历史行情按需下载（PrepareHistory）</span>
-              <input type="checkbox" id="iss-download" checked>
-            </label>
           </div>
           ${inst.role === 'business' ? `
           <div class="form-row span-2">
@@ -1041,12 +1035,11 @@
               toast('请粘贴 CSR，或单独勾选同机快捷接入', true);
               return;
             }
-            const download = el('iss-download').checked;
             const writesEnabled = el('iss-writes') ? el('iss-writes').checked : false;
             closeModal();
             const res = await runAction(api(`/api/instances/${encodeURIComponent(inst.instance_id)}/clients/issue`, {
               method: 'POST',
-              body: { alias, csr, download, writes_enabled: writesEnabled },
+              body: { alias, csr, writes_enabled: writesEnabled },
             }), '客户端证书已签发');
             if (!res?.client_id) return;
             state.snippetClientId = res.client_id;

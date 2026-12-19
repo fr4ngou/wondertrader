@@ -1,6 +1,7 @@
-"""两个在线示例共用的 WT 启动配置，私有连接参数相对于部署文件解析。"""
+"""在线示例共用的 WT 启动配置，私有连接参数相对于部署文件解析。"""
 from argparse import ArgumentParser
 from contextlib import ExitStack, closing
+from datetime import datetime, timedelta
 import ctypes
 import json
 import os
@@ -14,7 +15,7 @@ import yaml
 DEMOS = Path(__file__).resolve().parent
 COMMON = DEMOS / 'common'
 sys.path.insert(0, str(DEMOS.parent))
-from market_data import market_config, online_bars
+from market_data import SHANGHAI, cta_session_file, local_days, market_config, online_bars
 from online_runtime import Heartbeat, Launch, cta_filters
 
 
@@ -28,13 +29,22 @@ def run(folder, *, runtime_assets=None, read_only=False):
     values = json.loads(args.settings.read_bytes())
     launch = Launch(folder, deployment, values, Path(sys.argv[0]).resolve())
     cfg, manifest = launch.cfg, launch.manifest
-    market = market_config(manifest, 'online', cfg, launch.shared)
+    cta = manifest['engine'] == 'cta'
+    market = market_config(manifest, 'online', cfg, launch.shared, shared_calendar=True)
+    sessions = cta_session_file(launch.shared, required=True)
+    if cta:
+        history_days = cfg.get('history_days', 30)
+        if type(history_days) is not int or not 1 <= history_days <= 3660:
+            raise ValueError('须指定有效的预热天数')
+        # WT 的休市表没有覆盖范围，主周期首次预热前先核对观衡日历。
+        today = datetime.now(SHANGHAI).date()
+        local_days(market['calendar'], today - timedelta(days=history_days), today)
     writable = launch.enabled
     if read_only and writable:
         raise ValueError('此示例只用于观察，请关闭在线交易执行')
 
-    def locate(key):
-        return (deployment.parent/cfg[key]).resolve(strict=True)
+    launch.check_native()
+    locate = launch.locate
 
     contracts = locate('contracts') if 'contracts' in cfg else COMMON/'qmt_contracts.json'
     commodities = locate('commodities') if 'commodities' in cfg else COMMON/'qmt_commodities.json'
@@ -56,11 +66,11 @@ def run(folder, *, runtime_assets=None, read_only=False):
         raise ValueError('同组使用同一执行器，最小交易单位必须一致')
     lot, = lots
 
-    # 同一部署下 CTA 和 HFT 的命令、WT 持仓及存储分开，换账户也使用独立目录。
+    # 策略命令与 WT 持仓按运行身份隔离，行情从共享目录读取。
     private = launch.runtime_dir
     private.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
-        heartbeat = Heartbeat(launch, private/'commands.sqlite')
+        heartbeat = Heartbeat(launch, private/'commands.sqlite', keep_market_on_day_change=cta)
         stack.push(heartbeat.exit_after_cleanup)
         owner = stack.enter_context(closing(sqlite3.connect(private.parent/'owner.sqlite', timeout=0)))
         owner.execute('BEGIN IMMEDIATE')
@@ -73,7 +83,7 @@ def run(folder, *, runtime_assets=None, read_only=False):
         from wtpy import EngineType, WtEngine
         from strategy import create_strategy
 
-        sys.path[:0] = [str(DEMOS.parents[1]/'src/QmtAdapters'), str(locate('stubs'))]
+        sys.path.insert(0, str(locate('stubs')))
         from sdk.python_client import Client
 
         normalized = private/'client.json'
@@ -100,18 +110,14 @@ def run(folder, *, runtime_assets=None, read_only=False):
             shutil.copy2(library, Path(sub)/library.name)
         config = yaml.safe_load((assets/'config.yaml').read_text(encoding='utf-8'))
         config['basefiles'] = dict(commodity=str(commodities), contract=str(contracts),
-                                   session=str(COMMON/'sessions.json'), holiday=str(locate('holidays')))
+                                   session=str(sessions))
         config['bspolicy'] = str(assets/'actpolicy.yaml')
-        store = config['data']['store']
-        cta = manifest['engine'] == 'cta'
-        if cta:
-            store.update(path=str(market['storage_root']/'work/market'),
-                         his_path=str(market['storage_root']/'history/his'))
-        else:
-            store['path'] = str(private/'realtime'/launch.run_id)
+        config['data']['store'].update(path=str(market['storage_root']/'work/market'),
+                                       his_path=str(market['storage_root']/'history/his'))
         config['parsers'][0]['proxy'] = launch.proxy
         config['traders'][0].update(launch.trader())
         if cta:
+            config['traders'][0]['keep_market_on_day_change'] = True
             if any(m['parameters'].get('isForStk') is not True for m in members):
                 raise ValueError('在线 CTA 股票和 ETF 需要启用 isForStk')
             executors = yaml.safe_load((assets/'executers.yaml').read_text(encoding='utf-8'))['executers']
@@ -121,15 +127,18 @@ def run(folder, *, runtime_assets=None, read_only=False):
                 config['traders'] = []
         if cta:
             config['env']['filters'] = cta_filters(private)
+        config['env']['product']['rollover'] = True
         native = private/'wt.json'
-        native.write_text(json.dumps(config), encoding='ascii')
         engine = WtEngine(EngineType.ET_CTA if cta else EngineType.ET_HFT,
                           logCfg='logcfg.yaml', genDir=str(generated))
+        from history.bars import HistorySource
+        from history.wtpy_loader import QmtHistoryLoader, prepare_live_history
+        loader = QmtHistoryLoader(HistorySource(client), as_of=lambda: datetime.now(SHANGHAI), calendar=market['calendar'])
+        prepare_live_history(engine, config, market['calendar'], locate('parser_library').parent)
+        engine.set_extended_data_loader(loader)
+        native.write_text(json.dumps(config), encoding='ascii')
         engine.init(str(COMMON), str(native))
         if cta:
-            history_days = cfg.get('history_days', 30)
-            if type(history_days) is not int or not 1 <= history_days <= 3660:
-                raise ValueError('须指定有效的预热天数')
             for index, member in enumerate(members):
                 strategy = create_strategy(member, lot=lot)
                 if batch:

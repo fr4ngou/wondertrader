@@ -186,7 +186,7 @@ rpc GetRuntimeInfo(RuntimeInfoRequest) returns (RuntimeInfo);
 | 视图节点 | 返回条件 | 包含字段 |
 |---|---|---|
 | **公共** | 所有有效 mTLS 客户端 | `api_version`、`proxy_build`、`capabilities`、`role`、`source_id`、`process_generation`、`server_time_ms`、`agent_ready` |
-| **行情** | 所有有效 mTLS 客户端 | 客户端有效 `operations`、`download_enabled`、允许 `download_periods`、实际 `calendar_coverage`、`calendar_version`、证券资料版本 `instrument_version` |
+| **行情** | 所有有效 mTLS 客户端 | 客户端有效 `operations`、实际 `calendar_coverage`、`calendar_version`、证券资料版本 `instrument_version` |
 | **账户** | **仅当客户端证书具备账户绑定授权时返回**（纯行情或全推证书整块省略） | `binding_id`、`active_trade_route`、`account_environment`、`route_epoch`、`route_committed`、`writes_enabled`、当前已观测的 `trading_day`，以及本地仿真路由下的 `paper_ledger_generation` 与 `paper_rules` |
 
 明确区分：**`route_committed`（路由已提交）、`writes_enabled`（证书可写）、通道已对账** 为三个独立条件；Proxy 可达但路由未提交时返回未确认，连接断开时客户端只显示「不可达」，绝不能凭断连推断切换成功或失败。
@@ -278,7 +278,7 @@ Web 通过公共协议桩与业务只读连接取得运行身份，不再依赖�
 ### 4.1 历史数据源显式模式与原价 / 前复权双序列规范
 
 - **原价归档与复权因子**。QuoteFactory 与盘后补数都归档原价。采集调度在交易日盘前同步除权事件，发布 WT 的累计因子 JSON。原生 [WtDataReader](../src/WtDataStorage/WtDataReader.cpp#L1324) 和 [HisDataReplayer](../src/WtBtCore/HisDataReplayer.cpp#L4322) 根据证券代码后缀计算复权价格。
-- **八 ETF 双序列**。策略继续通过 `stra_get_bars` 读取原价与前复权，按最近已收盘交易日的原价归一。510300 跨除权日的在线和回测结果均与 QMT 对账通过后，启用凭证才生效。WT 从本地 DSB 读取原价。扩展加载器使用固定的 WT 格式因子计算前复权，并通过最终 K 线回调传给原版 wtpy。缺数时在线跳过受影响的决策，回测报错。历史补数由盘后归档任务负责。 [盘前同步与验收](qmt-market-collection.md#盘前复权因子)
+- **八 ETF 双序列**。策略继续通过 `stra_get_bars` 读取原价与前复权，按最近已收盘交易日的原价归一。510300 跨除权日的在线和回测结果均与 QMT 对账通过后，启用凭证才生效。在线 Reader 优先查询业务 Proxy 并按标签回退到本地原价，合并后统一复权。回测从本地 DSB 读取原价，用固定因子计算前复权。缺数时在线跳过受影响的决策，回测报错。历史补数由盘后归档任务负责。 [盘前同步与验收](qmt-market-collection.md#复权因子同步)
 - **策略数据源**。正式策略使用 `wt_local`。示例回测用显式声明的样本配置。
 
 ```json
@@ -299,7 +299,7 @@ Web 通过公共协议桩与业务只读连接取得运行身份，不再依赖�
 
 | 数据源模式 | 适用场景与校验约束 |
 |---|---|
-| `wt_local` | 仅读取本地 `storage_root`（`work/market` 与 `history`），要求本地已具备完整行情、日历与合约资料；缺数据直接失败 |
+| `wt_local` | 在线 CTA 首次取线优先查 QMT，本地 `storage_root` 补同标签缺口。正式 CTA 回测先读本地归档，配置 QMT 客户端后按缺口补数，仍需完整日历与合约资料 |
 | `sample_csv` | **仅限明确选择示例演示回测时使用**（如 [CTA 示例](../strategies/wtpy_demos/cta/configbt.yaml)、[HFT 示例](../strategies/wtpy_demos/hft/configbt.yaml)）；**正式策略与实盘环境严禁自动回退到示例 CSV** |
 
 未开启 `archive_tick: true` 时，界面与配置校验**不声明**本地具备 HFT 全市场 Tick 回测能力。
@@ -326,8 +326,8 @@ Web 通过公共协议桩与业务只读连接取得运行身份，不再依赖�
   3. 立即将其加入包装进程独占的 **Job Object**（配置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，显式关闭句柄继承防止被泄漏或意外继承导致最后一个 Job 句柄未关闭，参见 Microsoft Job Objects 生命周期规范），同时在锁内记录 `(PID, 进程创建时间, capture_generation)` 后再执行 `ResumeThread` 恢复子进程；
   4. 停止时写 `quotefactory.stop` 并发送 `CTRL_BREAK_EVENT` 等待写盘，超时关闭 Job / 强杀进程树；目录锁释放后仍须结合 PID 与创建时间核认旧 Writer 确已退出，才允许重新启动。
 - **Linux（跨 `exec` 继承锁 + 身份复核）**：由启动器打开工作区锁文件并允许跨 `exec` 继承给原生 `QuoteFactory` 进程持续持有，配合 `start_new_session` 进程组、父进程身份复核与 `prctl(PR_SET_PDEATHSIG)` 作为补充；异常强杀后标记当期捕获缺口并触发校验恢复。
-- 上海时间 08:00 起冻结当日证券清单并同步复权因子，09:00 起启动 Writer，15:00 后首次启动不再新开实时 Writer。盘中无 Tick 的计时分别从 09:30、13:00 开始。盘后已到归档时间、确认无活动 Writer 时，即使 `marker.ini` 没有推进，也可按当天清单从全推 Proxy 补核 K 线。不能用 K 线还原缺失的 Tick。
-- 手动重试在可归档时段执行。重试进行中保留原回执，失败或未满足条件的日期不能阻塞其他日期。管理器与 Web 同时查看正式回执、重试进度和以往待补项。
+- 采集服务启动及跨日时核对本地与全推 Proxy 的交易日历。按上海时间 08:00 起冻结当日证券清单，09:00 至 15:00 期间条件满足时优先启动 Writer。上个交易日的归档和因子按已有进度分批恢复。盘中无 Tick 的计时分别从 09:30、13:00 开始。盘后已到归档时间、确认无活动 Writer 时，可按当天清单从全推 Proxy 核验 K 线。Tick 依赖原生 Writer 当天的采集记录。
+- 以前交易日的手工补数可在盘中运行。重试进行中保留原回执，失败或未满足条件的日期不能阻塞其他日期。管理器与 Web 同时查看正式回执、重试进度和以往待补项。
 - **全局归档锁与故障覆盖**：保留覆盖整个 `market-data/history` 根目录的全局归档锁（[collection_archive.py](../src/QmtAdapters/proxy/collection_archive.py#L161)），防止不同日期的 `publish_day` 并发改写同一只证券的跨日/日线 DSB。测试须覆盖包装进程在「创建前 / 挂起绑定前 / 登记前 / 恢复后 / 盘中写盘」五个故障点崩溃的场景。交易时段上游正常而长时间无数据时仅告警并标记缺口，排查订阅与心跳，严禁仅因无 Tick 强杀重启。
 
 ### 5.2 服务就绪判定、守护边界与完全退出策略
@@ -337,10 +337,12 @@ Web 通过公共协议桩与业务只读连接取得运行身份，不再依赖�
 | **上游业务 Proxy** | gRPC `GetRuntimeInfo` 可达且 `agent_ready == true`（若该连接带 `account` 节点则同步核对 `route_committed`） | 不可用时观衡仍可启动访问本地回测、自选与本地缓存 |
 | **上游全推 Proxy** | gRPC `GetRuntimeInfo` 可达且 `agent_ready == true` | 未就绪时告警等待，不盲目重启 `QuoteFactory` |
 | **`QuoteFactory`** | 包装进程 & 原生 Writer 存活；盘中校验心跳与捕获状态，休市标「等待开市」 | 周末、节假日或午休无 Tick 不重启 |
-| **观衡 Web** | 本地 HTTP `/health` 返回 `200`（不虚构新健康路径）；回测任务状态落盘追踪（重启 `app.py` 时恢复，不依赖进程内 `active` 集合） | 异常退出由 Guardian 指数退避拉起（5 次熔断） |
+| **观衡 Web** | 本地 HTTP `/health` 返回 `200`，回测任务状态落盘，重启后恢复 | 异常退出由 Guardian 持续指数退避重试，最长间隔 5 分钟 |
 | **`WtMonSvr`** | 监听端口存活且登录查询策略组成功；**恢复拉起后先核对存量策略与登记，状态未知时禁止重发启动** | `Guanheng Manager` 绝不直接拉起或守护在线策略 |
 
 Web 持久化每次启动的独立运行编号和描述摘要，WatchDog 登记引用该描述。策略运行端独立更新心跳和已确认的委托归属。管理器仅消费运行摘要，重新接管前核对 WatchDog 登记、PID 与创建时间、运行编号和心跳。执行证据不完整时显示待核实，禁止以最近一次登记推断当前运行。详见[Web 设计第四节](guanheng-web-design.md#四在线策略从预览到退出)。
+
+Guardian 持久化各受管进程的自动启动意图、连续失败次数和下次重试时间。进程持续健康后重置失败次数，手工停止后取消自动重试。
 
 **完全退出管理器规则**。关闭窗口时保留托盘。右键托盘选择「退出」后，Windows 弹出「确定 / 取消」。取消不改变任务准入或服务状态。确定后按下表核对，全部基础服务停止后退出，保留 QMT 和 QMT Proxy。控制台可单独停止基础服务。
 

@@ -121,6 +121,7 @@ public:
 	virtual WTSCommodityInfo* stra_get_comminfo(const char* stdCode) override;
 
 	virtual WTSKlineSlice* stra_get_bars(const char* stdCode, const char* period, uint32_t count) override;
+	bool reload_adjustment_factors() override;
 
 	virtual WTSTickSlice* stra_get_ticks(const char* stdCode, uint32_t count) override;
 

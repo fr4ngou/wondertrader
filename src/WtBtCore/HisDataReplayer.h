@@ -8,6 +8,9 @@
  * \brief 
  */
 #pragma once
+#include <mutex>
+#include <set>
+#include <map>
 #include <string>
 #include <set>
 #include "HisDataMgr.h"
@@ -102,6 +105,8 @@ typedef void(*FuncReadOrdQue)(void* obj, WTSOrdQueStruct* firstItem, uint32_t co
  */
 typedef void(*FuncReadTrans)(void* obj, WTSTransStruct* firstItem, uint32_t count);
 
+using FuncReadSuspendedDays = void(*)(void* obj, const uint32_t* days, uint32_t count);
+
 class IBtDataLoader
 {
 public:
@@ -130,6 +135,9 @@ public:
 	/*
 	 *	加载全部除权因子
 	 */
+	virtual bool supportsBarsByRange() const { return false; }
+	virtual bool loadBarsByRange(void*, const char*, WTSKlinePeriod, uint64_t, uint64_t, FuncReadBars, FuncReadSuspendedDays) { return false; }
+
 	virtual bool loadAllAdjFactors(void* obj, FuncReadFactors cb) = 0;
 
 	/*
@@ -266,6 +274,12 @@ private:
 	 *	从csv文件缓存历史数据
 	 */
 	bool		cacheRawBarsFromCSV(const std::string& key, const char* stdCode, WTSKlinePeriod period, bool bSubbed = true);
+	bool		readBarsFromCSV(const char* stdCode, WTSKlinePeriod period, BarsList& bars, bool autoTrans);
+	bool		usesRangeBars(const char* stdCode, WTSKlinePeriod period, uint32_t times) const;
+	bool		prepareRangeBars(const std::string& key, const char* stdCode, WTSKlinePeriod period,
+			uint32_t times, uint32_t count, bool subscribed);
+	bool		failRangeHistory(std::string error);
+	void		resetRangeHistory();
 
 	/*
 	 *	从自定义数据文件缓存历史tick数据
@@ -379,6 +393,7 @@ private:
 public:
 	bool init(WTSVariant* cfg, EventNotifier* notifier = NULL, IBtDataLoader* dataLoader = NULL);
 
+	std::string rangeHistoryError() const;
 	bool prepare();
 
 	/*
@@ -478,6 +493,16 @@ private:
 	OrdQueCache		_ordque_cache;	//order queue缓存
 	TransCache		_trans_cache;	//transaction缓存
 
+	struct RangePrices
+	{
+		uint64_t first = 0;
+		std::vector<WTSBarStruct> rows;
+		std::set<uint32_t> suspended;
+	};
+	std::map<std::string, RangePrices> _range_prices;
+	mutable std::mutex _range_error_mutex;
+	std::string _range_error;
+	bool _range_before_close = false;
 	BarsCache		_bars_cache;	//K线缓存
 	BarsCache		_unbars_cache;	//未订阅的K线缓存
 	wt_hashset<std::string> _codes_in_subbed;

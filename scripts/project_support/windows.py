@@ -25,6 +25,7 @@ CONFIG = WEB / 'guanheng.local.json'
 MONITOR = BUILD / 'wt-monitor'
 MANAGER = BUILD / 'qmt-proxy-manager/QmtProxyManager-win-x64/launch.py'
 WT = BUILD / 'wtpy/Scripts/python.exe'
+RUNTIME = BUILD / 'wt-native/runtime'
 GH = WEB / '.venv/Scripts/python.exe'
 NODE_VERSION = '22.22.2'
 NODE = f'node-v{NODE_VERSION}-win-x64'
@@ -161,9 +162,9 @@ def setup():
     env = pip_environment()
     prepare_python(uv, WT)
     run(uv, 'pip', 'install', '--python', WT, '--only-binary', ':all:',
-        '--overrides', SUPPORT / 'wtpy-overrides.txt', '-r', SUPPORT / 'wtpy-requirements.txt', env=env)
-    run(WT, '-I', '-B', '-c', 'from wtpy import WtEngine, WtBtEngine; from wtpy.monitor import WtMonSvr; '
-        'import pandas, numpy; print("wtpy OK, pandas", pandas.__version__, "numpy", numpy.__version__)')
+        '-r', SUPPORT / 'wtpy-requirements.txt', env=env)
+    # wtpy.monitor 在导入时加载 WtMsgQue。待原生运行包和配套 Wheel 都安装后再初始化。
+    run(WT, '-I', '-B', '-c', 'import pandas, numpy; print("pandas", pandas.__version__, "numpy", numpy.__version__)')
     run(WT, '-I', '-B', ROOT / 'src/QmtAdapters/proxy/generate.py', '--output', BUILD / 'qmt-stubs')
     sync_server(uv, env)
     npm('ci', '--no-audit', '--no-fund')
@@ -171,7 +172,6 @@ def setup():
     setup_catalog()
     sys.path.insert(0, str(ROOT / 'src/QmtAdapters'))
     setup_contracts()
-    initialize_services()
     print('Setup complete. Next: scripts\\build.cmd')
 
 
@@ -209,9 +209,12 @@ def build(target):
         options = ['--index-url', index] if index else []
         run(sys.executable, '-B', script, 'qmt-proxy', '--no-zip', *options)
         run(sys.executable, '-I', '-B', MANAGER, '--check')
+    if target != 'qmt-proxy' and not WT.is_file():
+        raise ValueError('请先运行 scripts/setup.cmd')
+    if target in ('all', 'native', 'native-core', 'adapters'):
+        opts = ['--core'] if target == 'native-core' else []
+        run(sys.executable, '-B', SUPPORT / 'wt_native_build.py', '--python', WT, *opts)
     if target in ('all', 'guanheng'):
-        if not WT.is_file():
-            raise ValueError('请先运行 scripts/setup.cmd')
         run(WT, '-I', '-B', ROOT / 'src/QmtAdapters/proxy/generate.py', '--output', BUILD / 'qmt-stubs')
         if not GH.is_file():
             raise ValueError('请先运行 scripts/setup.cmd')
@@ -221,14 +224,14 @@ def build(target):
             sync_server(uv, pip_environment())
         npm('run', 'build')
         publish_console()
+    if target != 'qmt-proxy':
         initialize_services()
-    if target in ('all', 'adapters'):
-        run(sys.executable, '-B', script, 'adapters', '--collection')
     print('Build complete:', target)
 
 
 def check():
     """只运行离线样本和本机 mock，不读取在线策略部署文件。"""
+    run(WT, '-I', '-B', SUPPORT / 'wt_native_verify.py', '--runtime', RUNTIME)
     run(sys.executable, '-I', '-B', MANAGER, '--check')
     run(WT, '-I', '-B', ROOT / 'scripts/guanheng_manager.py', 'check')
     run(GH, '-I', '-B', '-c', 'import cryptography; from guanheng_app.app import create_app')
@@ -237,10 +240,9 @@ def check():
         env.pop('GUANHENG_BACKTEST_JOB_RECEIPT', None)
         for demo in ('cta', 'hft'):
             run(WT, '-B', ROOT / f'strategies/wtpy_demos/{demo}/runBT.py', env=env)
-    libs = BUILD / 'qmt-adapters/runtime'
     run(WT, '-B', ROOT / 'tests/integration/qmt_cpp_adapters/wtpy_cta_trader.py',
-        '--library', libs / 'TraderQmtProxy.dll', '--parser-library', libs / 'ParserQmtProxy.dll',
-        '--sdk-library', libs / 'QmtProxySdk.dll')
+        '--library', RUNTIME / 'TraderQmtProxy.dll', '--parser-library', RUNTIME / 'ParserQmtProxy.dll',
+        '--sdk-library', RUNTIME / 'QmtProxySdk.dll')
     print('PASS: Manager, Guanheng config, CTA/HFT backtests, mock Parser/Trader/history')
 
 
@@ -269,7 +271,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('setup')
     commands.add_parser('build').add_argument('target', nargs='?', default='all',
-        choices=['all', 'guanheng', 'qmt-proxy', 'adapters', 'check'])
+        choices=['all', 'guanheng', 'qmt-proxy', 'native', 'native-core', 'adapters', 'check'])
     commands.add_parser('start-qmt-proxy').add_argument('--check', action='store_true')
     guanheng_manager = commands.add_parser('start-guanheng-manager')
     guanheng_manager.add_argument('--headless', action='store_true')

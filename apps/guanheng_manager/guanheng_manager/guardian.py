@@ -6,12 +6,13 @@ import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 from threading import Event, RLock, Thread
-from time import monotonic
+from time import monotonic, time
 
-from .state import ROOT, SERVICES, read, write
+from .state import GUARDIAN_MAX_RETRY_SECONDS, ROOT, SERVICES, read, write
 
 
 def observation_owner(root, launcher, worker):
@@ -124,15 +125,23 @@ class Guardian:
                     unit.birth = saved.get('created_at')
                     unit.version = saved.get('version')
                     unit.failures = saved.get('failures', 0)
-                    if unit.wanted and unit.failures >= 5:
-                        unit.state = 'circuit_open'
-                    elif not unit.wanted and unit.pid:
+                    if not unit.wanted and unit.pid:
                         unit.state, unit.reason = 'stop_timeout', '上次停止尚未核实'
-        self.tuning = {'guardian_base_seconds': 2, 'guardian_max_seconds': 60, 'guardian_healthy_seconds': 60}
+                    elif unit.wanted and not unit.pid and unit.failures:
+                        deadline = saved.get('retry_not_before', 0)
+                        remaining = min(deadline - time(), GUARDIAN_MAX_RETRY_SECONDS)
+                        if remaining > 0:
+                            unit.state, unit.reason = 'backoff', '等待自动重试，请检查上次启动日志'
+                            unit.retry_at = monotonic() + remaining
+        self.tuning = {'guardian_base_seconds': 2, 'guardian_max_seconds': GUARDIAN_MAX_RETRY_SECONDS,
+                       'guardian_healthy_seconds': 60}
 
     def _save(self):
+        now, current = time(), monotonic()
         write(self.files, {name: {'wanted': unit.wanted, 'pid': unit.pid, 'created_at': unit.birth,
-                                  'version': unit.version, 'failures': unit.failures}
+                                  'version': unit.version, 'failures': unit.failures,
+                                  'retry_not_before': now + max(0, unit.retry_at - current)
+                                  if unit.state == 'backoff' and unit.wanted else 0}
                            for name, unit in self.units.items()}, private=True)
 
     def snapshot(self):
@@ -159,12 +168,10 @@ class Guardian:
         unit.healthy_at = 0
         unit.failures += 1
         unit.reason = reason
-        if unit.failures >= 5:
-            unit.state = 'circuit_open'
-        else:
-            unit.state = 'backoff'
-            unit.retry_at = monotonic() + min(self.tuning['guardian_base_seconds'] * 2 ** (unit.failures - 1),
-                                               self.tuning['guardian_max_seconds'])
+        unit.state = 'backoff'
+        limit = min(self.tuning['guardian_max_seconds'], GUARDIAN_MAX_RETRY_SECONDS)
+        exponent = min(unit.failures - 1, GUARDIAN_MAX_RETRY_SECONDS.bit_length())
+        unit.retry_at = monotonic() + min(self.tuning['guardian_base_seconds'] * 2 ** exponent, limit)
         self._save()
 
     def _spawn(self, name, unit):
@@ -260,10 +267,10 @@ class Guardian:
                     unit.state, unit.reason = 'stopped', ''
                     self._save()
                 return
-            if unit.wanted and unit.state != 'circuit_open' and unit.retry_at <= monotonic():
+            if unit.wanted and unit.retry_at <= monotonic():
                 try:
                     self._spawn(name, unit)
-                except (OSError, ValueError, RuntimeError, KeyError) as error:
+                except (OSError, ValueError, RuntimeError, KeyError, sqlite3.Error) as error:
                     self._failed(unit, str(error))
 
     def start(self, name):
