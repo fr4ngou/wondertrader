@@ -17,6 +17,7 @@
 .gh-login-card h1, .gh-login-card p { margin: 0; }
 .gh-login-origin { overflow-wrap: anywhere; opacity: .8; }
 .gh-login-card label { display: grid; gap: 8px; }
+.gh-login-options { display: flex; flex-wrap: wrap; gap: 12px 24px; }
 .gh-login-card .gh-password-toggle { display: flex; align-items: center; }
 .gh-login-card input:not([type="checkbox"]) { min-height: 44px; width: 100%; padding: 6px 10px; }
 .gh-login-card button { min-height: 44px; padding: 6px 12px; }

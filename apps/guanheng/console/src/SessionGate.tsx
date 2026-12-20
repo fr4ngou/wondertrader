@@ -7,6 +7,22 @@ import './session.css'
 type Session = { username: string; csrf: string; expires_in_seconds: number; management_available?: boolean }
 type State = 'checking' | 'unavailable' | 'sign-in' | 'ready' | 'development'
 
+function passwordManager() {
+  const { PasswordCredential } = window as Window & {
+    PasswordCredential?: new (data: { id: string; password: string }) => Credential
+  }
+  return typeof navigator.credentials?.store === 'function' ? PasswordCredential : undefined
+}
+
+async function rememberPassword(data: FormData) {
+  const PasswordCredential = passwordManager()
+  if (PasswordCredential) {
+    await navigator.credentials.store(new PasswordCredential({
+      id: String(data.get('username')), password: String(data.get('password')),
+    }))
+  }
+}
+
 async function authRequest(path: string, options?: RequestInit) {
   return fetch('/v1/auth/' + path, {
     cache: 'no-store', redirect: 'error', credentials: 'same-origin',
@@ -172,7 +188,10 @@ export default function SessionGate({ children }: { children: ReactNode }) {
       })
       if (!response.ok) throw new Error(await errorMessage(response))
       const signedIn = await response.json()
-      if (issued === epoch.current) accept(signedIn)
+      if (issued !== epoch.current) return
+      accept(signedIn)
+      // 浏览器独立处理保存授权，用户取消保存时保留已建立的会话。
+      if (data.has('remember')) void rememberPassword(data).catch(() => {})
     } catch (failure) {
       if (issued === epoch.current) setError(failure instanceof Error ? failure.message : '无法登录观衡。')
     } finally {
@@ -216,8 +235,14 @@ export default function SessionGate({ children }: { children: ReactNode }) {
       {configured === false && <p>请先在服务器本机运行观衡启动器的 <code>set-login</code> 命令设置凭据。</p>}
       <label>用户名<input name="username" autoComplete="username" autoCapitalize="none" required maxLength={64} /></label>
       <label>密码<input name="password" type={visiblePassword ? 'text' : 'password'} autoComplete="current-password" required maxLength={256} /></label>
-      <label className="gh-password-toggle"><input type="checkbox" checked={visiblePassword}
-        onChange={event => setVisiblePassword(event.target.checked)} />显示密码</label>
+      <div className="gh-login-options">
+        <label className="gh-password-toggle"><input type="checkbox" checked={visiblePassword}
+          onChange={event => setVisiblePassword(event.target.checked)} />显示密码</label>
+        {passwordManager() && <label className="gh-password-toggle">
+          <input type="checkbox" name="remember" disabled={busy} />记住密码
+        </label>}
+      </div>
+      <small>{passwordManager() ? '勾选后由浏览器密码管理器保存，请仅在个人设备上使用。' : '可通过浏览器或系统密码管理器保存和填充密码。'}</small>
       {error && <p role="alert">{error}</p>}
       <button type="submit" disabled={busy}>{busy ? '正在登录…' : '登录'}</button>
     </form>

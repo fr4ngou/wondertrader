@@ -73,13 +73,38 @@ def _compile(pattern, flags):
 '''
 
 
+# QMT 预加载的内建模块可持有 BuiltinImporter 类或实例。按类型核对来源，
+# 仍用原始对象核对模块与导入规格的一致性，不改写宿主的加载器。
+# 规格名才是导入名（_io.__name__ 为 io）。3.6.8 引导模块的来源可为 None。
+# 空的 __file__ 不指向文件，仍需核对规格的存储位置。报错只输出检查项，不泄露路径。
 LOADER = '''import sys as _memory_sys
-import _thread as _memory_thread
 _memory_import = __import__
 _memory_module_type = type(_memory_sys)
+def _memory_builtin(name):
+    module = _memory_import(name)
+    spec = getattr(module, '__spec__', None)
+    loader = getattr(module, '__loader__', None)
+    importer = loader if isinstance(loader, type) else type(loader)
+    origin = getattr(spec, 'origin', '')
+    bootstrap = origin is None and loader is _memory_sys.__loader__
+    if type(module) is not _memory_module_type or module is not _memory_sys.modules.get(name):
+        reason = 'module cache'
+    elif getattr(module, '__file__', None) not in (None, '') or getattr(spec, 'has_location', False):
+        reason = 'file location'
+    elif getattr(spec, 'name', None) != name:
+        reason = 'spec name'
+    elif getattr(spec, 'loader', None) is not loader:
+        reason = 'spec loader'
+    elif importer.__module__ != '_frozen_importlib' or importer.__name__ != 'BuiltinImporter':
+        reason = 'importer'
+    elif origin != 'built-in' and not bootstrap:
+        reason = 'origin'
+    else:
+        return module
+    raise ImportError('memory Agent requires a real interpreter builtin: ' + name + ' (' + reason + ')')
 _memory_modules = {}
-_memory_lock = _memory_thread.RLock()
-_memory_original_builtins = dict(vars(_memory_import('builtins')))
+_memory_lock = _memory_builtin('_thread').RLock()
+_memory_original_builtins = dict(vars(_memory_builtin('builtins')))
 _memory_forbidden_attempts = 0
 def _memory_forbidden(*args, **kwargs):
     global _memory_forbidden_attempts
@@ -94,9 +119,7 @@ def _memory_load(name):
         if name == 'os.path':
             return _memory_load('os').path
         if name in _memory_builtin_names:
-            module = _memory_import(name)
-            if module.__loader__ is not _memory_sys.__loader__:
-                raise ImportError('memory Agent requires a real interpreter builtin: ' + name)
+            module = _memory_builtin(name)
             if name in ('builtins', 'nt', '_io'):
                 facade = _memory_module_type(name)
                 if name == 'nt':
@@ -116,7 +139,7 @@ def _memory_load(name):
             raise ImportError('module is outside the frozen memory Agent: ' + name)
         source, package = _memory_sources[name]
         expected = _memory_source_hashes.get(name)
-        if _memory_import('_sha256').sha256(source.encode('utf-8')).hexdigest() != expected:
+        if _memory_load('_sha256').sha256(source.encode('utf-8')).hexdigest() != expected:
             raise ImportError('memory Agent source identity differs: ' + name)
         # Initialize the parent package first, matching Python import semantics.
         # RLock and the private cache preserve ordinary package re-exports.
