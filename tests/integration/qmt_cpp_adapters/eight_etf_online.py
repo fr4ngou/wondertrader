@@ -20,6 +20,7 @@ from proxy.exchange_calendar import load_calendar
 from online import Online, wt_symbol, SYMBOLS
 from online_guard import ExecutionGuard, check_recovery
 from run import Journal
+from host.adapters import MemberOrderPort
 
 now = datetime(2024, 9, 10, 10, 0, 2, tzinfo=SH)
 
@@ -126,6 +127,13 @@ def main():
 
         def strategy():
             return Online(settings['parameters'], ExecutionGuard(account, calendar=calendar), journal, clock=lambda: now)
+        def bind(member, group, submit):
+            channel = SimpleNamespace(group=group, state=lambda: day, lock=RLock(), submit=submit,
+                                      launch=SimpleNamespace(enabled=True),
+                                      expected=dict(active_trade_route='local_paper', paper_ledger_generation='test',
+                                                    source_id='test', binding_id='test'))
+            member.bind_host(MemberOrderPort(channel, 'test', instruments, 100, lambda: True, lambda: True))
+            return channel
         def tick(strat):
             for sym in SYMBOLS:
                 strat.on_tick(ctx, wt_symbol(sym), dict(price=9 if sym=='510500.SH' else 10,
@@ -214,15 +222,13 @@ def main():
                 lambda: dict(observe(), available=400000000, positions={'510500.SH':10000}, sellable={'510500.SH':10000}))
             group.apply(sell['command_id'], day, '510500.SH', 2, execution='s', quantity=10000, price=20000)
             group.apply(sell['command_id'], day, '510500.SH', 2, terminal=10000)
-            member.allocation = SimpleNamespace(group=group, state=lambda: day, lock=RLock(), submit=Mock())
-            member.member_id = 'test'
-            member.execution_enabled = True
+            channel = bind(member, group, Mock())
             with patch.object(member, 'allocated_proof', return_value=None):
                 tick(member)
-                assert member.minute is None and not member.allocation.submit.called
+                assert member.minute is None and not channel.submit.called
             tick(member)
             assert not member.last_error, member.last_error
-            assert member.allocation.submit.call_args.args[-1] == {'test':13300}
+            assert channel.submit.call_args.args[-1] == {'test':13300}
             with patch.object(member, 'clock', return_value=now.replace(hour=14, minute=57)), \
                     patch.object(member, 'daily') as daily:
                 tick(member)
@@ -242,12 +248,10 @@ def main():
             choice = dict(scope, baseline=baseline, quantities={'test':{'510500.SH':10000}})
             group.start(seeds, lambda: obs, inventory=choice, baseline=baseline,
                         marks={'510500.SH':9000}, stamp=int(now.timestamp()*1000)-5000)
-            member.allocation = SimpleNamespace(group=group, state=lambda: day, lock=RLock(), submit=Mock())
-            member.member_id = 'test'
-            member.execution_enabled = True
+            channel = bind(member, group, Mock())
             tick(member)
             assert not member.last_error, member.last_error
-            assert member.allocation.submit.call_args.args[-1] == {'test':11100}
+            assert channel.submit.call_args.args[-1] == {'test':11100}
             assert len(ctx.sent) == 1
             group.close()
         # 零股持仓无法整户清零时，记录跳过并继续提交后续可执行标的；买单费用按整单费率+按笔预留计算。
@@ -271,9 +275,7 @@ def main():
                 attempts.append((sym, tgt, kw.get('extra_reserve')))
                 adjusted, _ = group.executable_targets(sym, d, px, tgt, obs, extra_reserve=kw.get('extra_reserve', 0))
                 return bool(adjusted)
-            member.allocation = SimpleNamespace(group=group, state=lambda: day, lock=RLock(), submit=fake_submit)
-            member.member_id = 'test'
-            member.execution_enabled = True
+            channel = bind(member, group, fake_submit)
             tick(member)
             assert not member.last_error, member.last_error
             # 第一顺位 510300.SH(减 50 股零股) 被跳过后，继续提交了后续标的买单，且按笔预留了 fee_reserve

@@ -45,10 +45,13 @@ LEDGER_IDENTITY_FIELDS = ("source_id", "binding_id", "active_trade_route", "pape
 
 
 def ledger_identity(expected):
-    if expected.get("active_trade_route") != "local_paper" or not expected.get("paper_ledger_generation"):
-        raise ValueError("策略分账仅开放本地仿真")
+    route = expected.get("active_trade_route")
+    generation = expected.get("paper_ledger_generation")
+    if not ((route == "local_paper" and isinstance(generation, str) and generation)
+            or (route == "qmt_counter" and generation == "")):
+        raise ValueError("分账路由与账本代次不符")
     if not expected.get("source_id") or not expected.get("binding_id"):
-        raise ValueError("缺少仿真账本归属身份")
+        raise ValueError("缺少分账账户身份")
     return {k: expected[k] for k in LEDGER_IDENTITY_FIELDS}
 
 
@@ -76,4 +79,4 @@ def has_allocation(root, expected):
                 return False
             return db.execute('SELECT 1 FROM account WHERE id=1').fetchone() is not None
     except sqlite3.Error as exc:
-        raise ValueError('无法核实仿真分账，请先核对账本') from exc
+        raise ValueError('无法核实账户分账，请先核对账本') from exc

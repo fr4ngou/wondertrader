@@ -26,7 +26,7 @@ from typing import Callable, Protocol, runtime_checkable
 
 @runtime_checkable
 class HostAccountPort(Protocol):
-    """供八 ETF 共振等复杂策略按需只读查询资金、持仓及可卖份额的宿主端口。"""
+    """策略绑定的宿主权限接口，分账策略由成员端口提供交易操作。"""
 
     mode: str  # 'online' | 'backtest'
 
@@ -41,7 +41,7 @@ class HostAwareStrategy(Protocol):
 
 
 class UnsupportedAllocationApiError(NotImplementedError, ValueError):
-    """本地仿真分账受管子集之外的读/写调用错误（同时满足 NotImplementedError 与 ValueError）。"""
+    """分账受管子集之外的读/写调用错误（同时满足 NotImplementedError 与 ValueError）。"""
 
 
 def strip_exright_suffix(std_code: str) -> str:
@@ -165,9 +165,9 @@ class AllocationBatchCoordinator:
                 self._skip('成员 K 线闭合标签不一致')
                 return
 
-            if self.channel.group.pending():
+            if self.channel.group.has_pending(members=self.member_ids, symbol=self.symbol):
                 self.channel.flush_pending()
-            if not self._allow_write() or self.channel.group.pending():
+            if not self._allow_write() or self.channel.group.has_pending(members=self.member_ids, symbol=self.symbol):
                 return
 
             quotes = [
@@ -248,6 +248,7 @@ class GuardedCtaContext:
 
     def __init__(self, adapter, raw_context):
         self._adapter = adapter
+        self._managed_account = adapter._allocation is not None or adapter._order_port is not None
         self._raw = raw_context
         # 显式绑定 wtpy.CtaContext.__alias__ 全部官方短名，防止原生策略通过短名穿透 __getattr__ 绕过保护
         self.enter_long = self.stra_enter_long
@@ -289,11 +290,13 @@ class GuardedCtaContext:
         return bool(reload_fn()) if callable(reload_fn) else False
 
     def stra_get_position(self, stdCode: str = '', bonlyvalid: bool = False, usertag: str = '') -> float:
-        if self._adapter._allocation is not None:
+        if self._managed_account:
             if bonlyvalid:
-                raise UnsupportedAllocationApiError('本地仿真分账首版仅支持查询成员总持仓，不支持 bonlyvalid=True')
+                raise UnsupportedAllocationApiError('分账首版仅支持查询成员总持仓，不支持 bonlyvalid=True')
             if usertag:
-                raise UnsupportedAllocationApiError('本地仿真分账不支持按 usertag 标签过滤查询持仓')
+                raise UnsupportedAllocationApiError('分账不支持按 usertag 标签过滤查询持仓')
+            if self._adapter._order_port is not None:
+                return float(self._adapter._order_port.position(wt_code_to_qmt_symbol(stdCode))["quantity"])
             target_code = strip_exright_suffix(stdCode) if stdCode else self._adapter._allocation.std_code
             if target_code != self._adapter._allocation.std_code:
                 return 0.0
@@ -301,63 +304,63 @@ class GuardedCtaContext:
         return self._raw.stra_get_position(stdCode, bonlyvalid, usertag)
 
     def stra_get_detail_cost(self, stdCode: str, usertag: str) -> float:
-        if self._adapter._allocation is not None:
-            raise UnsupportedAllocationApiError('本地仿真分账不支持按开仓标签查询持仓成本 stra_get_detail_cost')
+        if self._managed_account:
+            raise UnsupportedAllocationApiError('分账不支持按开仓标签查询持仓成本 stra_get_detail_cost')
         return self._raw.stra_get_detail_cost(stdCode, usertag)
 
     def stra_get_detail_entertime(self, stdCode: str, usertag: str) -> int:
-        if self._adapter._allocation is not None:
-            raise UnsupportedAllocationApiError('本地仿真分账不支持按开仓标签查询开仓时间 stra_get_detail_entertime')
+        if self._managed_account:
+            raise UnsupportedAllocationApiError('分账不支持按开仓标签查询开仓时间 stra_get_detail_entertime')
         return self._raw.stra_get_detail_entertime(stdCode, usertag)
 
     def stra_get_detail_profit(self, stdCode: str, usertag: str, flag: int = 0) -> float:
-        if self._adapter._allocation is not None:
-            raise UnsupportedAllocationApiError('本地仿真分账不支持按开仓标签查询盈亏 stra_get_detail_profit')
+        if self._managed_account:
+            raise UnsupportedAllocationApiError('分账不支持按开仓标签查询盈亏 stra_get_detail_profit')
         return self._raw.stra_get_detail_profit(stdCode, usertag, flag)
 
     def stra_get_position_avgpx(self, stdCode: str = '') -> float:
-        if self._adapter._allocation is not None:
-            raise UnsupportedAllocationApiError('本地仿真分账不支持查询持仓均价 stra_get_position_avgpx')
+        if self._managed_account:
+            raise UnsupportedAllocationApiError('分账不支持查询持仓均价 stra_get_position_avgpx')
         return self._raw.stra_get_position_avgpx(stdCode)
 
     def stra_get_position_profit(self, stdCode: str = '') -> float:
-        if self._adapter._allocation is not None:
-            raise UnsupportedAllocationApiError('本地仿真分账不支持查询持仓盈亏 stra_get_position_profit')
+        if self._managed_account:
+            raise UnsupportedAllocationApiError('分账不支持查询持仓盈亏 stra_get_position_profit')
         return self._raw.stra_get_position_profit(stdCode)
 
     def stra_get_all_position(self):
-        if self._adapter._allocation is not None:
-            raise UnsupportedAllocationApiError('本地仿真分账不支持全量持仓映射查询 stra_get_all_position')
+        if self._managed_account:
+            raise UnsupportedAllocationApiError('分账不支持全量持仓映射查询 stra_get_all_position')
         return self._raw.stra_get_all_position()
 
     def stra_get_fund_data(self, flag: int = 0) -> float:
-        if self._adapter._allocation is not None:
-            raise UnsupportedAllocationApiError('本地仿真分账不支持原生资金查询 stra_get_fund_data')
+        if self._managed_account:
+            raise UnsupportedAllocationApiError('分账不支持原生资金查询 stra_get_fund_data')
         return self._raw.stra_get_fund_data(flag)
 
     def stra_get_first_entrytime(self, stdCode: str) -> int:
-        if self._adapter._allocation is not None:
-            raise UnsupportedAllocationApiError('本地仿真分账不支持 stra_get_first_entrytime')
+        if self._managed_account:
+            raise UnsupportedAllocationApiError('分账不支持 stra_get_first_entrytime')
         return self._raw.stra_get_first_entrytime(stdCode)
 
     def stra_get_last_entrytime(self, stdCode: str) -> int:
-        if self._adapter._allocation is not None:
-            raise UnsupportedAllocationApiError('本地仿真分账不支持 stra_get_last_entrytime')
+        if self._managed_account:
+            raise UnsupportedAllocationApiError('分账不支持 stra_get_last_entrytime')
         return self._raw.stra_get_last_entrytime(stdCode)
 
     def stra_get_last_exittime(self, stdCode: str) -> int:
-        if self._adapter._allocation is not None:
-            raise UnsupportedAllocationApiError('本地仿真分账不支持 stra_get_last_exittime')
+        if self._managed_account:
+            raise UnsupportedAllocationApiError('分账不支持 stra_get_last_exittime')
         return self._raw.stra_get_last_exittime(stdCode)
 
     def stra_get_last_enterprice(self, stdCode: str) -> float:
-        if self._adapter._allocation is not None:
-            raise UnsupportedAllocationApiError('本地仿真分账不支持 stra_get_last_enterprice')
+        if self._managed_account:
+            raise UnsupportedAllocationApiError('分账不支持 stra_get_last_enterprice')
         return self._raw.stra_get_last_enterprice(stdCode)
 
     def stra_get_last_entrytag(self, stdCode: str) -> str:
-        if self._adapter._allocation is not None:
-            raise UnsupportedAllocationApiError('本地仿真分账不支持 stra_get_last_entrytag')
+        if self._managed_account:
+            raise UnsupportedAllocationApiError('分账不支持 stra_get_last_entrytag')
         return self._raw.stra_get_last_entrytag(stdCode)
 
     def stra_set_position(
@@ -451,6 +454,128 @@ class GuardedCtaContext:
         )
 
 
+class MemberOrderPort:
+    """只允许操作绑定成员、标的和单成员委托，策略不接触分账库或共享锁。"""
+
+    def __init__(self, channel, member, instruments, lot, allow_write, allow_cancel):
+        from runtime_paths import ledger_digest
+        self._channel = channel
+        self._member = member
+        self._symbols = {wt_code_to_qmt_symbol(code) for code in instruments}
+        self._lot = lot
+        self._allow_write = allow_write
+        self._allow_cancel = allow_cancel
+        self.account_id = ledger_digest(channel.expected)
+
+    mode = "online"
+
+    def execution_enabled(self):
+        return self._channel.launch.enabled
+
+    def allow_write(self):
+        return self._allow_write()
+
+    def view(self, day, marks, *, flush=False):
+        channel = self._channel
+        with channel.lock:
+            if not marks.keys() <= self._symbols:
+                raise ValueError("估值标的超出成员范围")
+            if flush and channel.group.has_pending(members=[self._member]):
+                channel.flush_pending()
+            if channel.state() != day or channel.group.has_pending(members=[self._member]):
+                return None
+            return channel.group.view(self._member, day, marks)
+
+    def fee(self, gross, symbol, side):
+        if symbol not in self._symbols:
+            raise ValueError("标的超出成员范围")
+        return self._channel.group.fee(gross, symbol, side)
+
+    def submit_target(self, key, symbol, day, price, quantity, *, extra_reserve=0):
+        if symbol not in self._symbols:
+            raise ValueError("标的超出成员范围")
+        if self._allow_write():
+            return self._channel.submit(self._decision(key), symbol, day, price, {self._member: quantity},
+                                        extra_reserve=extra_reserve, lot=self._lot)
+
+    def _decision(self, key):
+        return f"order/{self._member}/{key}"
+
+    def position(self, symbol):
+        channel = self._channel
+        with channel.lock:
+            if symbol not in self._symbols or channel.ready <= 0:
+                raise ValueError("需指定已绑定的证券且账户已就绪")
+            book = channel.group.books()[self._member]
+            _, held = channel.group.reserves()
+            return book.position(symbol, channel.ready, symbol in channel.group.t0,
+                                 held.get((self._member, symbol), 0))
+
+    def available_cash(self):
+        with self._channel.lock:
+            group = self._channel.group
+            frozen, _ = group.reserves()
+            return group.books()[self._member].available(frozen.get(self._member, 0))
+
+    def status(self, key):
+        channel = self._channel
+        with channel.lock:
+            status = channel.group.decision_status(self._decision(key), self._member)
+            if (status and status["state"] in ("pending", "partial", "reconciling", "unknown")
+                    and channel.trade_status == ("paused", "fee_pending")):
+                status.update(state="fee_pending", reason="分账等待成交费用，已入账份额见 filled，禁止重发")
+            return status
+
+    def cancel(self, key, expiry):
+        channel = self._channel
+        with channel.lock:
+            if not self._allow_cancel():
+                raise ValueError("当前禁止撤单")
+            channel.cancel(self._decision(key), self._member, expiry)
+            return self.status(key)
+
+    def _unavailable(self):
+        # 调用方持有通道锁。停机、切日、会话变更优先于之前的对账退避。
+        channel = self._channel
+        if self._allow_cancel() and channel.trade_status == ("paused", "reconciliation_failed"):
+            if channel.retry_reason:
+                return dict(state="retrying", reason=f"账户对账暂不可用（{channel.retry_reason}）")
+            raise ValueError("账户对账失败，请检查通道日志")
+        raise ValueError("交易通道未就绪")
+
+    def place(self, key, symbol, side, qty, price, expiry):
+        channel = self._channel
+        if symbol not in self._symbols or side not in ("buy", "sell"):
+            raise ValueError("标的或方向无效")
+        if type(qty) is not int or qty <= 0 or type(price) is not int or price <= 0:
+            raise ValueError("份额和限价必须为正整数，价格以厘计")
+        allowed = self._allow_write()
+        with channel.lock:
+            if not allowed:
+                return self._unavailable()
+            day = channel.ready
+            pos = self.position(symbol)
+            if side == "sell" and qty > pos["sellable_quantity"]:
+                raise ValueError("成员可卖份额不足")
+            delta = qty if side == "buy" else -qty
+            reasons = []
+            try:
+                sent = channel.submit(self._decision(key), symbol, day, price, {self._member: delta}, relative=True,
+                                      lot=self._lot, partial_buy=False, exact=True,
+                                      expires_ms=expiry, on_skip=reasons.append)
+            except Exception:
+                # 计划一旦落库，只核对原单。无计划时也须确认是可重试的通道故障。
+                status = self.status(key)
+                if status is not None:
+                    return status
+                if channel.retry_reason:
+                    return self._unavailable()
+                raise
+            if not sent:
+                raise ValueError("; ".join(reasons) or "未提交，请检查交易时段、在途委托和指令有效期")
+            return self.status(key)
+
+
 def build_managed_cta_adapter(
     user_strategy,
     *,
@@ -465,6 +590,7 @@ def build_managed_cta_adapter(
     member_id: str | None = None,
     replay_trace=None,
     custom_managed_strategy: bool = False,
+    order_port=None,
 ):
     """创建继承自当前环境 `wtpy.BaseCtaStrategy` 的透明 CTA 宿主适配器实例。"""
     from wtpy import BaseCtaStrategy
@@ -484,6 +610,9 @@ def build_managed_cta_adapter(
             self.member_id = member_id or user_strategy.name()
             self._replay = replay_trace
             self._custom_managed = custom_managed_strategy
+            self._order_port = order_port
+            if order_port is not None:
+                user_strategy.bind_host(order_port)
 
             self._turn_lock = RLock()
             self._user_tick_subs: set[str] = set()
@@ -632,17 +761,19 @@ def build_managed_cta_adapter(
             limit_price: float,
             stop_price: float,
         ):
+            if order_port is not None:
+                raise UnsupportedAllocationApiError('已绑定委托端口的成员须通过该端口交易')
             if self._allocation is not None and not (self.mode == 'online' and self.observe_only):
                 if not self._in_calculate:
-                    raise UnsupportedAllocationApiError('本地仿真分账模式仅允许在 on_calculate 回调内调整仓位')
+                    raise UnsupportedAllocationApiError('分账模式仅允许在 on_calculate 回调内调整仓位')
                 if strip_exright_suffix(std_code) != self._allocation.std_code:
                     raise UnsupportedAllocationApiError(
-                        f'本地仿真分账成员仅允许交易已绑定的标的 {self._allocation.std_code}，收到 {std_code}'
+                        f'分账成员仅允许交易已绑定的标的 {self._allocation.std_code}，收到 {std_code}'
                     )
                 if op in ('enter_short', 'exit_short'):
-                    raise UnsupportedAllocationApiError('本地仿真分账不支持做空写接口')
+                    raise UnsupportedAllocationApiError('分账不支持做空写接口')
                 if limit_price != 0.0 or stop_price != 0.0:
-                    raise UnsupportedAllocationApiError('本地仿真分账不支持非零 limitprice 或 stopprice 条件单参数')
+                    raise UnsupportedAllocationApiError('分账不支持非零 limitprice 或 stopprice 条件单参数')
 
             self._validate_write_rules(raw_ctx, op, std_code, qty)
 
@@ -866,6 +997,11 @@ def build_managed_cta_adapter(
         def on_backtest_end(self, raw_ctx):
             if self.mode == 'backtest':
                 self._run_backtest_hook('on_backtest_end', raw_ctx)
+
+        def on_idle(self):
+            poll = getattr(self.user_strategy, "on_idle", None)
+            if callable(poll) and self.mode == "online" and not (self.observe_only and self._order_port):
+                self._invoke_online(poll, phase="on_idle")
 
         def _invoke_online(self, fn, *args, phase: str = 'callback'):
             if self.heartbeat is not None:

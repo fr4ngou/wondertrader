@@ -474,8 +474,11 @@ class QmtProxyDriver:
 
         from runtime_paths import check_recovery_dir, ledger_digest, recovery_id
 
-        if allocation_seeds and (not writable or expected['active_trade_route'] != 'local_paper'):
-            raise ValueError('本地仿真分账仅在 enable_execution=true 且 trade_route="local_paper" 下可用')
+        if allocation_seeds and not writable:
+            raise ValueError('分账执行需要 enable_execution=true')
+        if allocation_seeds and expected['active_trade_route'] == 'qmt_counter':
+            from paper_allocation import live_fee_rules
+            live_fee_rules(deployment.get('live_allocation_rules'))
 
         scope_digest = ledger_digest(expected) if allocation_seeds else identity_digest
         rec_id = recovery_id(scope_digest, proxy_cfg)
@@ -737,7 +740,7 @@ class QmtProxyDriver:
         switching_to_strict: bool,
     ) -> None:
         if not db_path.is_file():
-            raise ValueError(f'上一可写运行的仿真分账账本缺失: {db_path}，禁止在未核实旧账本前启动')
+            raise ValueError(f'上一可写运行的分账账本缺失: {db_path}，禁止在未核实旧账本前启动')
         with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=1.0)) as db:
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if 'plans' not in tables:
@@ -746,19 +749,19 @@ class QmtProxyDriver:
             if not open_plans:
                 return
             if switching_to_strict:
-                raise ValueError(f'仿真分账账本 {db_path} 仍有 {len(open_plans)} 笔未结合单计划，禁止切换到原生模式')
+                raise ValueError(f'分账账本 {db_path} 仍有 {len(open_plans)} 笔未结合单计划，禁止切换到原生模式')
             if 'dispatch' in tables:
                 for (cmd,) in open_plans:
                     row = db.execute('SELECT owner FROM dispatch WHERE command=?', (cmd,)).fetchone()
                     owner = row[0] if row else recorded_client_id
                     if not owner or owner != current_client_id:
                         raise ValueError(
-                            f'仿真分账未决命令 {cmd} 属于原客户端 {owner or "未知"}，当前客户端为 {current_client_id}，请先使用原客户端恢复核销'
+                            f'分账未决命令 {cmd} 属于原客户端 {owner or "未知"}，当前客户端为 {current_client_id}，请先使用原客户端恢复核销'
                         )
             if 'account' in tables:
                 acc = db.execute('SELECT route_epoch FROM account WHERE id=1').fetchone()
                 if acc and acc[0] != current_expected['route_epoch']:
-                    raise ValueError('仿真分账存在跨路由切换的未结委托，请人工核对账本')
+                    raise ValueError('分账存在跨路由切换的未结委托，请人工核对账本')
 
     def _reconcile_previous_and_current_writers(
         self,
@@ -789,7 +792,7 @@ class QmtProxyDriver:
                     proxy_server_ms=proxy_server_ms,
                     require_exists=True,
                 )
-            elif prev_mode == 'paper_allocation':
+            elif prev_mode == 'allocation':
                 self._check_allocation_ledger_handover(
                     db_path=prev_db,
                     recorded_client_id=prev_client,

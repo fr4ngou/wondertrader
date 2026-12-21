@@ -782,7 +782,14 @@ def test_reduce_only_submits_verified_sale_and_blocks_unknown_old_sale(tmp_path,
             channel.submit("block-second-sale", ETF, DAY, 10000, {"A": 0})
             assert len(calls) == 1
             channel.poll()
-            assert channel.trade_status == ("paused", "pending_order")
+            # 丢收据时禁止新单，追到受理回报和券商编号后仅冻结在途份额。
+            assert channel.group.pending()[0]["broker"]
+            # 收据追平后，仿真账户仍须精确核对之前注入的现金差额。
+            assert channel.trade_status == ("reduce_only", "cash_mismatch")
+            monkeypatch.setattr(channel, "observe", observe)
+            channel.poll()
+            assert channel.trade_status == ("ready", None)
+            assert channel.group.reserves()[1]["A", ETF] == 100
             orders = client.accounts.ListOrders(acct.AccountListRequest(binding_id="paper-stock")).orders
             assert sorted((r.side, r.ordered_quantity) for r in orders) == [(1, 300), (2, 100)]
         assert not host.source.unexpected

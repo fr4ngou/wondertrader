@@ -24,13 +24,20 @@ def is_etf(symbol):
 def settings(raw):
     if not isinstance(raw, dict) or set(raw) - DEFAULTS.keys():
         raise ValueError("未知的仿真账户配置")
-    result = dict(DEFAULTS, **raw)
+    return validate_rules(dict(DEFAULTS, **raw))
+
+
+def validate_rules(raw):
+    """校验调用方提供的资金与费率，不注入任何仿真默认值。"""
+    result = dict(raw)
     for key, maximum in [
         ("initial_cash", Decimal("1000000000000")),
         ("minimum_fee", Decimal("10000")),
         ("commission_bps", Decimal("1000")),
         ("sell_tax_bps", Decimal("1000")),
     ]:
+        if key == "initial_cash" and key not in result:
+            continue
         try:
             amount = Decimal(str(result[key]))
             if (
@@ -41,7 +48,7 @@ def settings(raw):
             ):
                 raise ValueError()
         except (InvalidOperation, ValueError):
-            raise ValueError(f"仿真参数 {key} 数值或精度无效") from None
+            raise ValueError(f"账户参数 {key} 数值或精度无效") from None
         result[key] = format(amount, "f")
     codes = result["t0_etfs"]
     if not isinstance(codes, list) or any(not isinstance(s, str) or not is_etf(s) for s in codes):

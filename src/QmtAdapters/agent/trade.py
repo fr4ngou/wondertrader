@@ -7,12 +7,20 @@ from guanheng_qmt_shm_agent.trading_kernel import TradingKernel, snapshot_order,
 
 
 def trade_field(row, name, default=None):
-    return row.get(name, default) if type(row) is dict else getattr(row, name, default)
+    if type(row) is dict:
+        return row.get(name, default)
+    try:
+        return getattr(row, name, default)
+    except Exception:
+        raise SourceFault('DATA_LOSS')
 
 
 def amount(value):
     require(type(value) in (int, float, str), 'DATA_LOSS')
-    number = Decimal(str(value))
+    try:
+        number = Decimal(str(value))
+    except ArithmeticError:
+        raise SourceFault('DATA_LOSS')
     require(number.is_finite(), 'DATA_LOSS')
     return format(number, 'f')
 
@@ -59,11 +67,26 @@ def trade_row(kind, row):
         ident = row.get('m_strTradeID')
         require(isinstance(ident, str) and ident.strip(), 'DATA_LOSS')
         result.update(execution_id=ident, quantity=shares(row['m_nVolume']), price=amount(row['m_dPrice']))
+        # 同一费用的 SDK 别名只计一次。缺失或冲突时保留成交，等待核对。
+        values = [row.get(key) for key in ('m_dCommission', 'm_dComission', 'm_dComssion')]
+        try:
+            fees = {Decimal(str(value)) for value in values if value is not None}
+            if len(fees) == 1:
+                fee = fees.pop()
+                if fee.is_finite() and fee >= 0:
+                    result['actual_fee'] = format(fee.normalize(), 'f') if fee else '0'
+        except ArithmeticError:
+            pass
         prefix, target = 'Trade', 'executed_at_ms'
     d, t = row.get('m_str'+prefix+'Date'), row.get('m_str'+prefix+'Time')
     if d and t:
-        stamp = datetime.strptime(str(d) + str(t).replace(':', ''), '%Y%m%d%H%M%S')
-        result[target] = int(stamp.replace(tzinfo=_SH).timestamp() * 1000)
+        day = source_day(d)
+        clock = str(t).replace(':', '')
+        if len(clock) == 5:
+            clock = '0' + clock
+        require(len(clock) == 6 and clock.isdigit(), 'DATA_LOSS')
+        stamp = day.replace(hour=int(clock[:2]), minute=int(clock[2:4]), second=int(clock[4:6]))
+        result[target] = int(stamp.timestamp() * 1000)
     return result
 
 
@@ -165,7 +188,7 @@ class TradingSource(Source):
             trading_day = days.pop()
         converters = {'account': lambda row: account_amounts(row, self.account_currency), 'position': position_row,
                       'order': lambda row: trade_row('order', snapshot_order(row)),
-                      'deal': lambda row: trade_row('fill', snapshot_deal(row))}
+                      'deal': lambda row: trade_row('fill', snapshot_deal(row, projection_version=3))}
         answer = dict(rows=[converters[kind](row) for row in selected], trading_day=trading_day,
                       observed_at_ms=int(time.time()*1000))
         if kind == 'order' and args.get('pending'):
@@ -218,11 +241,14 @@ class TradingSource(Source):
                     require(trade_field(row, 'opType') in (23, 24), 'DATA_LOSS')
                     event = dict(rejection=dict(operation=1, reason_code='qmt_order_error'), trading_day=trade_day(row))
                 else:
-                    src = snapshot_order(row) if kind == 'order' else snapshot_deal(row)
+                    src = snapshot_order(row) if kind == 'order' else snapshot_deal(row, projection_version=3)
                     projected = trade_row(kind, src)
+                    # 成交瞬间的零可能是 SDK 初值，留给逐笔查询核实。
+                    if kind == 'fill' and projected.get('actual_fee') == '0':
+                        projected.pop('actual_fee')
                     event = {kind: projected, 'remark': src.get('m_strRemark'),
                              'trading_day': trade_event_day(
-                                 row, 'm_strInsertDate' if kind == 'order' else 'm_strTradeDate', trade_day(row))}
+                                 src, 'm_strInsertDate' if kind == 'order' else 'm_strTradeDate', trade_day(row))}
                     stamp = projected.get('executed_at_ms' if kind == 'fill' else 'created_at_ms')
                     if stamp and kind == 'fill':
                         event['source_time_ms'] = stamp

@@ -25,9 +25,11 @@ from .account_locks import AccountBusyError
 from .adapters import (
     AllocationBatchCoordinator,
     HostAwareStrategy,
+    MemberOrderPort,
     build_managed_cta_adapter,
     build_managed_hft_adapter,
     strip_exright_suffix,
+    wt_code_to_qmt_symbol,
 )
 from .drivers import (
     DriverSession,
@@ -40,6 +42,7 @@ from .manifest import (
     StrategyManifest,
     discover_strategies,
     instantiate_user_strategy,
+    group_instruments,
     load_params_argument,
     normalize_slippage,
     resolve_saved_group,
@@ -111,6 +114,7 @@ class _SessionLaunchShim:
         enabled: bool = False,
         inventory=None,
         opening_baseline=None,
+        live_rules=None,
     ):
         self._driver = driver
         self._session = session
@@ -120,6 +124,7 @@ class _SessionLaunchShim:
         self.enabled = bool(enabled)
         self.inventory = inventory
         self.opening_baseline = opening_baseline
+        self.live_rules = live_rules
         self.changed = session.changed
 
     def check(self, sdk=None, *, timeout=None) -> str:
@@ -512,6 +517,8 @@ def extract_allocation_seeds(
 ) -> list[list[str]] | None:
     members = [resolved_settings, *resolved_settings.get('members', [])]
     # 通用规则：支持 strategy.json position_policy=="paper_allocation" 或参数中包含 allocation_cash / initial_cash / use_allocation
+    policies = manifest.member_manifests
+
     def _member_amount(row: dict) -> float | int | None:
         p = row.get('parameters') or {}
         if p.get('use_allocation') is True:
@@ -520,7 +527,7 @@ def extract_allocation_seeds(
             val = p.get(key)
             if val is not None and float(val) > 0:
                 return val
-        if manifest.position_policy == 'paper_allocation':
+        if policies[row.get('strategy', manifest.id)].position_policy in ('paper_allocation', 'allocation'):
             val = p.get('capital')
             if val is not None and float(val) > 0:
                 return val
@@ -528,15 +535,11 @@ def extract_allocation_seeds(
 
     amounts = [_member_amount(m) for m in members]
     if not any(a is not None for a in amounts):
-        if manifest.position_policy == 'paper_allocation':
+        if any(m.position_policy in ('paper_allocation', 'allocation') for m in policies.values()):
             raise ValueError('分账策略须为每位成员指定大于 0 的分账初始资金')
         return None
     if any(a is None for a in amounts):
-        raise ValueError('启用本地仿真分账时，组内每位成员均须填写大于 0 的初始资金')
-    if len(members) > 1:
-        keys = {(tuple(m['instruments']), (m.get('parameters') or {}).get('period')) for m in members}
-        if len(keys) != 1:
-            raise ValueError('首版多成员本地仿真分账要求组内成员使用相同交易标的与主周期')
+        raise ValueError('启用分账时，组内每位成员均须填写大于 0 的初始资金')
     seeds = []
     for row, amt in zip(members, amounts):
         inst_name = row.get('instance_name') or manifest.id
@@ -703,7 +706,7 @@ class OnlineRunner:
             if strategy_id not in discovered:
                 raise LookupError(f'未找到已登记的策略: {strategy_id}')
             manifest = StrategyManifest(discovered[strategy_id], strategy_id, 'online')
-            resolved_settings = manifest.resolve_settings(parsed_overrides)
+            resolved_settings = manifest.resolve_settings(parsed_overrides, strategy_root=self.strategy_root)
 
         dep_path = resolve_deployment_path(
             strategy_folder=manifest.folder,
@@ -728,15 +731,19 @@ class OnlineRunner:
         driver_name = dep_cfg.get('driver', 'qmt_proxy')
         if driver_name != self.driver.name:
             raise ValueError(f'当前宿主未安装驱动 {driver_name}（可用驱动: {self.driver.name}）')
-        missing_caps = set(manifest.required_capabilities) - set(self.driver.capabilities)
-        if missing_caps:
-            raise ValueError(f'策略 {manifest.id} 要求的通道能力 {sorted(missing_caps)} 当前驱动 {driver_name} 暂不支持')
-
+        members = [resolved_settings, *resolved_settings.get('members', [])]
+        manifests = manifest.member_manifests
         writable = bool(dep_cfg.get('enable_execution', False))
-        if manifest.read_only and writable:
-            raise ValueError('此示例只用于观察，请关闭在线交易执行')
-        if manifest.position_policy == 'diff' and writable:
-            raise ValueError('首版暂不开放 position_policy="diff" 的共享账户可写执行')
+        for spec in manifests.values():
+            missing_caps = set(spec.required_capabilities) - set(self.driver.capabilities)
+            if missing_caps:
+                raise ValueError(f'策略 {spec.id} 要求的通道能力 {sorted(missing_caps)} 当前驱动 {driver_name} 暂不支持')
+            if spec.read_only and writable:
+                raise ValueError('此示例只用于观察，请关闭在线交易执行')
+            if spec.position_policy == 'diff' and writable:
+                raise ValueError('首版暂不开放 position_policy="diff" 的共享账户可写执行')
+            if spec.position_policy == 'paper_allocation' and dep_cfg.get('trade_route') != 'local_paper':
+                raise ValueError('仿真专用策略不能使用实盘，分账策略须显式选择 allocation')
         if launch_target is not None and launch_target.get('automation_only'):
             if writable and dep_cfg.get('trade_route') == 'qmt_counter':
                 raise ValueError('定时自动任务禁止进入券商柜台实盘路由 qmt_counter')
@@ -744,8 +751,18 @@ class OnlineRunner:
         group_uid = resolved_settings.get('portfolio_uid')
         effective_group_id = group_id or resolved_settings.get('portfolio_id') or resolved_settings.get('group_id')
         scope_prefix = group_uid or effective_group_id or manifest.id
+        from runtime_paths import ledger_digest
         allocation_seeds = extract_allocation_seeds(manifest, resolved_settings, scope_prefix)
 
+        if writable and len(manifests) > 1 and not allocation_seeds:
+            raise ValueError('异构策略共享可写账户须为全部成员配置分账')
+        if resolved_settings.get('inventory'):
+            inventory = resolved_settings['inventory']
+            inventory['instruments'] = group_instruments(resolved_settings)
+            for (member_id, _), member in zip(allocation_seeds or [], members):
+                allowed = {wt_code_to_qmt_symbol(code) for code in member['instruments']}
+                if not inventory.get('quantities', {}).get(member_id, {}).keys() <= allowed:
+                    raise ValueError(f'接管证券超出成员 {member_id} 的交易范围')
         runs_root = effective_state_root / 'runs'
         proc_record = self._claim_run_process_marker(runs_root, run_id)
 
@@ -786,14 +803,15 @@ class OnlineRunner:
                 ) from None
 
             if sys.platform == 'win32' and self._engine_factory is None:
+                import ctypes
+                import ssl  # 先加载 CPython 配套的 OpenSSL，再加入交易 SDK 的 DLL 搜索目录。
+
                 sdk_lib = self.driver.locate(dep_path, dep_cfg, 'sdk_library')
                 stack.enter_context(os.add_dll_directory(str(sdk_lib.parent)))
                 if dep_cfg.get('dependency_dir'):
                     stack.enter_context(
                         os.add_dll_directory(str(self.driver.locate(dep_path, dep_cfg, 'dependency_dir')))
                     )
-                import ctypes
-
                 ctypes.CDLL(str(sdk_lib))
 
             # 六步交接步骤 ① & ②：校验身份与确认目标（先于拿锁与核销），获取用户级账户排他锁并核销上一轮/本轮未决记录
@@ -850,7 +868,6 @@ class OnlineRunner:
             hb_box[0] = heartbeat
 
             # 持久化宿主自建 run.json 与 current-run.json（供归属导出与观衡状态发现共用）
-            members = [resolved_settings, *resolved_settings.get('members', [])]
             member_names = [m.get('instance_name') or manifest.id for m in members]
             run_descriptor = dict(
                 version=2,
@@ -870,6 +887,7 @@ class OnlineRunner:
                 parameters_digest=canonical_digest(resolved_settings),
                 settings=resolved_settings,
                 allocation=allocation_seeds,
+                allocation_account=ledger_digest(session.expected) if allocation_seeds else None,
                 started_at=utc_now_iso(),
             )
             atomic_write_json(runs_root / run_id / 'run.json', run_descriptor)
@@ -896,18 +914,18 @@ class OnlineRunner:
             )
             from market_data import market_config, online_bars
 
-            market = market_config(
-                dict(id=manifest.id, engine=manifest.engine, online=dict(market_data=manifest.market_data)),
-                'online',
-                dep_cfg,
-                shared_stub,
-                shared_calendar=True,
-            )
-
-            commodities_path, contracts_path = self._resolve_basefiles(manifest, dep_path, dep_cfg)
+            # 各策略独立校验行情需求，单进程共用原价历史，按需附加复权因子。
+            markets = {
+                key: market_config(dict(id=key, engine=spec.engine, online=dict(market_data=spec.market_data)),
+                                   'online', dep_cfg, shared_stub, shared_calendar=True)
+                for key, spec in manifests.items()
+            }
+            loader_spec = manifests.get('resonance_v1', manifest)
+            base_spec = next((m for m in manifests.values() if m.id != 'resonance_v1'), manifest)
+            commodities_path, contracts_path = self._resolve_basefiles(base_spec, dep_path, dep_cfg)
             comm_rules, spot_lots = load_commodity_rules(commodities_path)
             lot = next(iter(spot_lots)) if len(spot_lots) == 1 else 100
-            if self.driver.name == 'qmt_proxy' and manifest.id != 'resonance_v1' and contracts_path.is_file():
+            if self.driver.name == 'qmt_proxy' and base_spec.id != 'resonance_v1' and contracts_path.is_file():
                 catalogue = read_json(contracts_path) or {}
                 for member_item in members:
                     for code in member_item['instruments']:
@@ -934,6 +952,7 @@ class OnlineRunner:
                         root=runs_root,
                         enabled=writable,
                         inventory=inv,
+                        live_rules=dep_cfg.get('live_allocation_rules'),
                         opening_baseline=(inv or {}).get('baseline') if isinstance(inv, dict) else None,
                     )
                     ledger_db = allocation_file(effective_state_root, session.expected).resolve()
@@ -948,7 +967,7 @@ class OnlineRunner:
                     session.paper_channel = paper_channel
                     # 六步交接步骤 ⑤（分账分支）：核账建账全部成功后原子更新 last-writer.json
                     session.account_lock.commit_last_writer(
-                        writer_mode='paper_allocation',
+                        writer_mode='allocation',
                         db_path=ledger_db,
                         client_id=session.client_id,
                         expected=session.expected,
@@ -966,9 +985,9 @@ class OnlineRunner:
                         )
 
             wt_config, engine, custom_loader = self._assemble_wt_engine(
-                manifest=manifest,
+                manifest=loader_spec,
                 session=session,
-                market=market,
+                market=markets[loader_spec.id],
                 commodities_path=commodities_path,
                 contracts_path=contracts_path,
                 private_dir=private_dir,
@@ -979,39 +998,20 @@ class OnlineRunner:
                 keep_market_cross_day=keep_market_cross_day,
             )
 
-            warmup_days = int(dep_cfg.get('history_days', manifest.market_data.get('warmup_days', 30)))
-            if type(warmup_days) is not int or not 1 <= warmup_days <= 3660:
-                raise ValueError('须指定有效的预热天数 warmup_days')
-
-            batch_coord = None
-            if paper_channel is not None and manifest.id != 'resonance_v1':
-                batch_coord = AllocationBatchCoordinator(
-                    channel=paper_channel,
-                    member_ids=[seed[0] for seed in allocation_seeds],
-                    std_code=members[0]['instruments'][0],
-                    lot=lot,
-                    allow_write_fn=heartbeat.allow_write,
-                    on_skip_fn=lambda reason: (
-                        print('分账策略跳过', reason, flush=True),
-                        heartbeat.decision('skipped'),
-                    ),
-                )
-
             adapters = self._mount_strategies(
                 engine=engine,
-                manifest=manifest,
+                manifests=manifests,
                 members=members,
                 session=session,
                 private_dir=private_dir,
-                market=market,
-                warmup_days=warmup_days,
+                markets=markets,
+                history_days=dep_cfg.get("history_days"),
                 comm_rules=comm_rules,
                 lot=lot,
                 writable=writable,
                 heartbeat=heartbeat,
                 paper_channel=paper_channel,
                 allocation_seeds=allocation_seeds,
-                batch_coord=batch_coord,
                 custom_loader=custom_loader,
                 online_bars_fn=online_bars,
                 stack=stack,
@@ -1077,6 +1077,9 @@ class OnlineRunner:
                             if session.changed is not None and session.changed.is_set():
                                 heartbeat.stop.set()
                             heartbeat.poll_channel_health()
+                            if cta:
+                                for adapter in adapters:
+                                    adapter.on_idle()
                             if deadline is not None and monotonic() >= deadline:
                                 heartbeat.stop.set()
                     except KeyboardInterrupt:
@@ -1185,15 +1188,6 @@ class OnlineRunner:
         custom_loader = None
         if self._engine_factory is not None:
             engine = self._engine_factory(manifest.engine, private_dir, generated_dir)
-            self.driver.configure_engine(
-                engine,
-                wt_config,
-                session,
-                writable,
-                keep_market_on_day_change=keep_market_cross_day,
-                use_paper_channel=use_paper_channel,
-                calendar=None,
-            )
         else:
             from wtpy import EngineType, WtEngine
 
@@ -1202,18 +1196,15 @@ class OnlineRunner:
                 logCfg='logcfg.yaml',
                 genDir=str(generated_dir),
             )
-            if manifest.id == 'resonance_v1':
-                custom_loader = self._build_resonance_live_loader(engine, session, market, manifest)
-            self.driver.configure_engine(
-                engine,
-                wt_config,
-                session,
-                writable,
-                keep_market_on_day_change=keep_market_cross_day,
-                use_paper_channel=use_paper_channel,
-                calendar=market['calendar'],
-                custom_loader=custom_loader,
-            )
+        if manifest.id == 'resonance_v1':
+            custom_loader = self._build_resonance_live_loader(engine, session, market, manifest)
+        self.driver.configure_engine(
+            engine, wt_config, session, writable,
+            keep_market_on_day_change=keep_market_cross_day,
+            use_paper_channel=use_paper_channel,
+            calendar=market['calendar'] if self._engine_factory is None else None,
+            custom_loader=custom_loader,
+        )
 
         native_json_path = private_dir / 'wt.json'
         native_json_path.write_text(json.dumps(wt_config), encoding='ascii')
@@ -1273,160 +1264,135 @@ class OnlineRunner:
         today_int = int(datetime.now(SHANGHAI).strftime('%Y%m%d'))
         check_recovery(private_dir, plan_state, acc.snapshot(today_int))
 
-    def _mount_strategies(
-        self,
-        *,
-        engine,
-        manifest: StrategyManifest,
-        members: list[dict],
-        session: DriverSession,
-        private_dir: Path,
-        market: dict,
-        warmup_days: int,
-        comm_rules: dict[str, dict],
-        lot: int,
-        writable: bool,
-        heartbeat: HostHeartbeat,
-        paper_channel,
-        allocation_seeds: list[list[str]] | None,
-        batch_coord: AllocationBatchCoordinator | None,
-        custom_loader,
-        online_bars_fn,
-        stack: ExitStack,
-    ) -> list:
-        adapters = []
-        if manifest.id == 'resonance_v1':
-            res_dir = str(manifest.folder)
-            if res_dir not in sys.path:
-                sys.path.insert(0, res_dir)
-            from online_account import Account
-            from online_guard import ExecutionGuard
-            from runtime_paths import ledger_identity
+    def _resonance_strategy(self, manifest, member, session, private_dir, market, lot, writable,
+                            heartbeat, allocation_seeds, custom_loader, stack):
+        res_dir = str(manifest.folder)
+        if res_dir not in sys.path:
+            sys.path.insert(0, res_dir)
+        from online_account import Account
+        from online_guard import ExecutionGuard
+        from runtime_paths import ledger_identity
 
-            state_conn = stack.enter_context(
-                closing(sqlite3.connect(private_dir / 'state.sqlite', check_same_thread=False))
-            )
-            state_conn.execute('CREATE TABLE IF NOT EXISTS state (id TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+        state_conn = stack.enter_context(
+            closing(sqlite3.connect(private_dir / 'state.sqlite', check_same_thread=False))
+        )
+        state_conn.execute('CREATE TABLE IF NOT EXISTS state (id TEXT PRIMARY KEY, payload TEXT NOT NULL)')
 
-            class _Journal:
-                def __init__(self, conn):
-                    self.db = conn
+        class _Journal:
+            def __init__(self, conn):
+                self.db = conn
 
-                def read(self, key='plan'):
-                    row = self.db.execute('SELECT payload FROM state WHERE id=?', (key,)).fetchone()
-                    return json.loads(row[0]) if row else {}
+            def read(self, key='plan'):
+                row = self.db.execute('SELECT payload FROM state WHERE id=?', (key,)).fetchone()
+                return json.loads(row[0]) if row else {}
 
-                def save(self, value, key='plan'):
-                    with self.db:
-                        self.db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', (key, json.dumps(value)))
+            def save(self, value, key='plan'):
+                with self.db:
+                    self.db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', (key, json.dumps(value)))
 
-            journal = _Journal(state_conn)
-            ident_record = dict(
-                **(ledger_identity(session.expected) if allocation_seeds else session.expected),
-                recovery_id=session.recovery_id,
-            )
-            saved_ident = journal.read('identity')
-            if saved_ident != ident_record and (
-                saved_ident or journal.read() or (private_dir / 'commands.sqlite').exists()
-            ):
-                raise ValueError('已有 WT 状态属于其他配对、路由或账本，请使用独立运行目录')
-            journal.save(ident_record, 'identity')
+        journal = _Journal(state_conn)
+        ident_record = dict(
+            **(ledger_identity(session.expected) if allocation_seeds else session.expected),
+            recovery_id=session.recovery_id,
+        )
+        saved_ident = journal.read('identity')
+        if saved_ident != ident_record and (
+            saved_ident or journal.read() or (private_dir / 'commands.sqlite').exists()
+        ):
+            raise ValueError('已有 WT 状态属于其他配对、路由或账本，请使用独立运行目录')
+        journal.save(ident_record, 'identity')
 
-            launch_shim = _SessionLaunchShim(self.driver, session, enabled=writable)
-            account = Account(session.sdk, launch_shim, 30)
-            clock = lambda: datetime.now(SHANGHAI)
-            if custom_loader is not None:
-                cal_fn = custom_loader._gh_calendar
-                factor_check = custom_loader.ensure_session
-            else:
-                from native_history import saved_calendar
+        # 分账时守卫只提供日历和时效，账户观测与委托统一经成员端口。
+        if allocation_seeds and writable:
+            account = SimpleNamespace(freshness=30)
+        else:
+            account = Account(session.sdk, _SessionLaunchShim(self.driver, session, enabled=writable), 30)
+        clock = lambda: datetime.now(SHANGHAI)
+        if custom_loader is not None:
+            cal_fn = custom_loader._gh_calendar
+            factor_check = custom_loader.ensure_session
+        else:
+            from native_history import saved_calendar
 
-                days_fn, first_day = saved_calendar(market['calendar'])
-                cal_fn = lambda first, last: days_fn(max(first_day, first), last)
-                factor_check = None
+            days_fn, first_day = saved_calendar(market['calendar'])
+            cal_fn = lambda first, last: days_fn(max(first_day, first), last)
+            factor_check = None
 
-            today = clock().date()
-            warmup_cnt = len(cal_fn(today - timedelta(days=365), today - timedelta(days=1)))
-            host_port = SimpleNamespace(
-                mode='online',
-                account=account,
-                guard=ExecutionGuard(account, calendar=cal_fn),
-                journal=journal,
-                clock=clock,
-                warmup_count=warmup_cnt,
-                factor_check=factor_check,
-                allocation=paper_channel,
-                member_id=allocation_seeds[0][0] if allocation_seeds else None,
-                heartbeat=heartbeat,
-                execution_enabled=lambda: writable,
-                allow_write=heartbeat.allow_write,
-            )
-            user_stra = instantiate_user_strategy(
-                manifest,
-                members[0],
-                lot=lot,
-                extra_kwargs=dict(
-                    params=members[0]['parameters'],
-                    guard=host_port.guard,
-                    journal=journal,
-                    clock=clock,
-                ),
-            )
-            if isinstance(user_stra, HostAwareStrategy) or hasattr(user_stra, 'bind_host'):
-                user_stra.bind_host(host_port)
-            else:
-                # 兼容尚未迁移到 bind_host 前的 Online 实例属性注入
-                user_stra.warmup_count = warmup_cnt
-                user_stra.factor_check = factor_check
-                user_stra.execution_enabled = writable
-                user_stra.heartbeat = heartbeat
-                if paper_channel is not None and allocation_seeds:
-                    user_stra.allocation = paper_channel
-                    user_stra.member_id = allocation_seeds[0][0]
+        today = clock().date()
+        warmup_cnt = len(cal_fn(today - timedelta(days=365), today - timedelta(days=1)))
+        user = instantiate_user_strategy(
+            manifest, member, lot=lot,
+            extra_kwargs=dict(params=member['parameters'], guard=ExecutionGuard(account, calendar=cal_fn),
+                              journal=journal, clock=clock),
+        )
+        user.warmup_count = warmup_cnt
+        user.factor_check = factor_check
+        user.heartbeat = heartbeat
+        user.execution_enabled = writable
+        return user
 
-            adapter = build_managed_cta_adapter(
-                user_stra,
-                mode='online',
-                observe_only=not writable,
-                heartbeat=heartbeat,
-                allow_write_fn=heartbeat.allow_write,
-                online_bars_fn=None,
-                commodity_rules=comm_rules,
-                default_lot=lot,
-                custom_managed_strategy=True,
-            )
-            engine.add_cta_strategy(adapter)
-            adapters.append(adapter)
-            return adapters
-
+    def _mount_strategies(self, *, engine, manifests, members, session, private_dir, markets, history_days,
+                          comm_rules, lot, writable, heartbeat, paper_channel, allocation_seeds,
+                          custom_loader, online_bars_fn, stack):
+        prepared = []
+        batches = {}
         for idx, member in enumerate(members):
-            extra_kw = dict(observe_only=not writable) if manifest.engine == 'hft' else None
-            user_stra = instantiate_user_strategy(manifest, member, lot=lot, extra_kwargs=extra_kw)
-            if manifest.engine == 'cta':
-                member_alloc_id = allocation_seeds[idx][0] if allocation_seeds else (member.get('instance_name') or manifest.id)
+            spec = manifests[member['strategy']]
+            market = markets[spec.id]
+            member_id = allocation_seeds[idx][0] if allocation_seeds else member.get('instance_name') or spec.id
+            if spec.id == 'resonance_v1':
+                user = self._resonance_strategy(spec, member, session, private_dir, market, lot, writable,
+                                                heartbeat, allocation_seeds, custom_loader, stack)
+            else:
+                extra = dict(observe_only=not writable) if spec.engine == 'hft' else None
+                user = instantiate_user_strategy(spec, member, lot=lot, extra_kwargs=extra)
+            port = batch = None
+            if paper_channel is not None:
+                if isinstance(user, HostAwareStrategy):
+                    port = MemberOrderPort(
+                        paper_channel, member_id, member['instruments'], lot, heartbeat.allow_write,
+                        lambda: (not heartbeat.check_stop_request() and not heartbeat.stop.is_set()
+                                 and not heartbeat.account_day_changed
+                                 and (session.changed is None or not session.changed.is_set())),
+                    )
+                elif callable(getattr(user, 'on_calculate', None)):
+                    if len(member['instruments']) != 1:
+                        raise ValueError('目标仓位合单成员须指定单个交易标的')
+                    batch = (member['instruments'][0], member['parameters'].get('period'))
+                    batches.setdefault(batch, []).append(member_id)
+            prepared.append((spec, user, member_id, port, batch))
+
+        def skip(reason):
+            print('分账策略跳过', reason, flush=True)
+            heartbeat.decision('skipped')
+
+        coordinators = {
+            key: AllocationBatchCoordinator(channel=paper_channel, member_ids=ids, std_code=key[0], lot=lot,
+                                            allow_write_fn=heartbeat.allow_write, on_skip_fn=skip)
+            for key, ids in batches.items()
+        }
+        adapters = []
+        for spec, user, member_id, port, batch in prepared:
+            if spec.engine == 'cta':
+                days = int(history_days if history_days is not None else spec.market_data.get('warmup_days', 30))
+                if not 1 <= days <= 3660:
+                    raise ValueError('须指定有效的预热天数 warmup_days')
+
+                def bars(ctx, code, period, count, cfg=markets[spec.id], warmup=days):
+                    return online_bars_fn(cfg, ctx, code, period, count, warmup)
+
+                specialized = spec.id == 'resonance_v1'
                 adapter = build_managed_cta_adapter(
-                    user_stra,
-                    mode='online',
-                    observe_only=not writable,
-                    heartbeat=heartbeat,
-                    allow_write_fn=heartbeat.allow_write,
-                    online_bars_fn=lambda ctx, code, period, count: online_bars_fn(
-                        market, ctx, code, period, count, warmup_days
-                    ),
-                    commodity_rules=comm_rules,
-                    default_lot=lot,
-                    allocation=batch_coord,
-                    member_id=member_alloc_id,
+                    user, mode='online', observe_only=not writable, heartbeat=heartbeat,
+                    allow_write_fn=heartbeat.allow_write, online_bars_fn=None if specialized else bars,
+                    commodity_rules=comm_rules, default_lot=lot, custom_managed_strategy=specialized,
+                    allocation=coordinators.get(batch), member_id=member_id, order_port=port,
                 )
                 engine.add_cta_strategy(adapter)
             else:
                 adapter = build_managed_hft_adapter(
-                    user_stra,
-                    mode='online',
-                    observe_only=not writable,
-                    heartbeat=heartbeat,
-                    allow_write_fn=heartbeat.allow_write,
-                    comm_rules=comm_rules,
+                    user, mode='online', observe_only=not writable, heartbeat=heartbeat,
+                    allow_write_fn=heartbeat.allow_write, comm_rules=comm_rules,
                 )
             adapters.append(adapter)
         return adapters

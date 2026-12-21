@@ -255,6 +255,16 @@ class TradeTest(unittest.TestCase):
         with self.assertRaisesRegex(SourceError, 'FAILED_PRECONDITION'):
             self.service.ListPositions(request, self.ctx)
 
+    def test_actual_fee_aliases_and_unknown(self):
+        request = acct.AccountListRequest(binding_id='fixture')
+        for values, expected in [({}, None), (dict(m_dComssion=0), '0'),
+                                 (dict(m_dCommission=1.23, m_dComission=1.23), '1.23'),
+                                 (dict(m_dCommission=1, m_dComssion=2), None),
+                                 (dict(m_dComission=-1), None)]:
+            self.rows['deal'][:] = [dict(self.fill, **values)]
+            fill, = self.service.ListFills(request, self.ctx).fills
+            self.assertEqual(fill.actual_fee if fill.HasField('actual_fee') else None, expected)
+
     def test_multiday_historical_orders_and_fills_filtered_to_account_day(self):
         prior_terminal = dict(self.order, m_strInsertDate='20240103', m_strTradingDate='20240104', m_strOrderSysID='prior',
                               m_nOrderStatus=56, m_nVolumeTraded=100, m_nVolumeTotal=0)
@@ -578,6 +588,23 @@ class TradeTest(unittest.TestCase):
         with self.assertRaisesRegex(SourceError,'UNAVAILABLE'):
             next(self.service.WatchTradeReports(reports.WatchTradeReportsRequest(expected=common_target(), binding_id='fixture',initial=1),self.ctx))
 
+    def test_order_error_callback_preserves_unlinked_rejection(self):
+        from unittest.mock import patch
+
+        self.cfg['operations'].append('PollTradeReports')
+        self.service._pump_once()
+        with patch.dict(agent, _closed=False, _native=self.source):
+            agent['orderError_callback'](self.ctx, dict(accountID='example', opType=23), 'error')
+        self.service._pump_once()
+        query = reports.WatchTradeReportsRequest(expected=common_target(), binding_id='fixture', initial=1)
+        stream = self.service.WatchTradeReports(query, self.ctx)
+        event = next(stream).event
+        stream.close()
+        self.assertTrue(event.cursor)
+        self.assertEqual(event.rejection.reason_code, 'qmt_order_error')
+        self.assertFalse(event.HasField('command_id'))
+        self.assertEqual(event.rejection.operation, reports.Rejection.OPERATION_PLACE)
+
     def test_report_replay_fill_identity_and_gap(self):
         self.cfg['operations'].append('PollTradeReports')   # 单步推进源和 Journal 以检验每个边界。
         self.service._pump_once()
@@ -585,7 +612,15 @@ class TradeTest(unittest.TestCase):
         self.service.PlaceLimitOrder(req,self.ctx)
         self.source.on_trade_report('order',dict(self.order,m_strAccountID='foreign'))
         self.source.on_trade_report('order',self.order)
-        self.source.on_trade_report('fill',self.fill)
+        self.source.on_trade_report('fill',dict(self.fill, m_dComssion=0.0))
+        self.service._pump_once()
+        query = reports.WatchTradeReportsRequest(expected=common_target(), binding_id='fixture', initial=1)
+        # 首次看见零初值时停留在上一游标，补费后可从相同位置追平。
+        early = self.service.WatchTradeReports(query, self.ctx)
+        accepted, pending = next(early).event, next(early).event
+        self.assertFalse(pending.fill.HasField('actual_fee'))
+        early.close()
+        self.source.on_trade_report('fill',dict(self.fill, m_dComssion=1.25))
         self.source.on_trade_report('fill',self.fill)
         self.service._pump_once()
         query = reports.WatchTradeReportsRequest(expected=common_target(), binding_id='fixture',initial=1)
@@ -593,6 +628,8 @@ class TradeTest(unittest.TestCase):
         order,fill = next(stream).event,next(stream).event
         self.assertEqual(order.command_id,req.key.command_id)
         self.assertEqual(fill.client_order_id,req.client_order_id)
+        self.assertEqual(fill.cursor, pending.cursor)
+        self.assertEqual(fill.fill.actual_fee, '1.25')
         self.assertEqual(next(stream).WhichOneof('payload'),'heartbeat')
         stream.close()
         self.service.client['client_id'] = 'second-client'
@@ -601,8 +638,8 @@ class TradeTest(unittest.TestCase):
         self.assertFalse(external.HasField('command_id'))
         self.assertFalse(external.HasField('client_order_id'))
         self.service.client['client_id'] = 'test-client'
-        query.after_cursor = order.cursor
-        self.assertEqual(next(self.service.WatchTradeReports(query,self.ctx)).event.cursor,fill.cursor)
+        query.after_cursor = accepted.cursor
+        self.assertEqual(next(self.service.WatchTradeReports(query,self.ctx)).event, fill)
         for _ in range(5):
             self.source.on_trade_report('order',self.order)
         self.service._pump_once()
@@ -611,6 +648,23 @@ class TradeTest(unittest.TestCase):
             next(self.service.WatchTradeReports(query,self.ctx))
         query.initial = 1
         self.assertEqual(next(self.service.WatchTradeReports(query,self.ctx)).event.order.broker_order_id,'broker-1')
+
+    def test_order_and_fill_timestamps_do_not_import_strptime(self):
+        from datetime import datetime, timedelta, timezone
+        sentinel = object()
+        previous = sys.modules.get('_strptime', sentinel)
+        sys.modules['_strptime'] = None
+        try:
+            order = agent['trade_row']('order', dict(self.order, m_strInsertDate='20261221', m_strInsertTime='9:31:05'))
+            fill = agent['trade_row']('fill', dict(self.fill, m_strTradeDate='20261221', m_strTradeTime='130043'))
+        finally:
+            if previous is sentinel:
+                sys.modules.pop('_strptime', None)
+            else:
+                sys.modules['_strptime'] = previous
+        sh = timezone(timedelta(hours=8))
+        self.assertEqual(order['created_at_ms'], int(datetime(2026, 12, 21, 9, 31, 5, tzinfo=sh).timestamp() * 1000))
+        self.assertEqual(fill['executed_at_ms'], int(datetime(2026, 12, 21, 13, 0, 43, tzinfo=sh).timestamp() * 1000))
 
 
 if __name__ == '__main__':

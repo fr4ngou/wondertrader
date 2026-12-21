@@ -240,7 +240,7 @@ class StrategyManifest:
         self.multi_instance = bool(execution.get('multi_instance', False))
         self.read_only = bool(execution.get('read_only', False) or execution.get('allow_execution') is False)
         self.position_policy = execution.get('position_policy', 'strict')
-        if self.position_policy not in ('strict', 'paper_allocation', 'diff'):
+        if self.position_policy not in ('strict', 'paper_allocation', 'allocation', 'diff'):
             raise ValueError(f'不支持的 position_policy: {self.position_policy}')
         self.required_capabilities = tuple(execution.get('required_capabilities', ()))
         self.constraints = list(spec.get('constraints', ()))
@@ -444,16 +444,84 @@ class StrategyManifest:
             if not ok:
                 raise ValueError(msg)
 
-    def resolve_settings(self, overrides=None) -> dict:
+    def _single_instrument(self):
+        # 页面校验参数时只读入口签名，不导入或执行策略代码。
+        import ast
+        if self.entrypoint_module:
+            path = self.folder / Path(*self.entrypoint_module.split('.')).with_suffix('.py')
+            for node in ast.parse(path.read_bytes()).body:
+                if getattr(node, 'name', None) != self.entrypoint_attr:
+                    continue
+                if isinstance(node, ast.ClassDef):
+                    node = next((n for n in node.body if getattr(n, 'name', None) == '__init__'), None)
+                if isinstance(node, ast.FunctionDef):
+                    args = {p.arg for p in [*node.args.args, *node.args.kwonlyargs]}
+                    return 'code' in args or ('instruments' not in args and len(self.instruments) == 1)
+        return len(self.instruments) == 1
+
+    def resolve_members(self, raw_members, strategy_root, primary_name=None):
+        manifests = {self.id: self}
+        seen = {primary_name or self.id}
+        resolved = []
+        discovered = None
+        for idx, item in enumerate(raw_members):
+            if not isinstance(item, dict) or 'members' in item or 'inventory' in item:
+                raise ValueError('策略组成员配置须为独立对象')
+            key = item.get('strategy')
+            if key is None:
+                key = self.id
+            if not isinstance(key, str) or not STRATEGY_ID_RE.fullmatch(key):
+                raise ValueError('策略组成员策略编号无效')
+            if key not in manifests:
+                if discovered is None:
+                    if strategy_root is None:
+                        builtins = Path(__file__).resolve().parents[1]
+                        strategy_root = builtins if self.folder.is_relative_to(builtins) else self.folder.parent
+                    discovered = discover_strategies(strategy_root)
+                if key not in discovered:
+                    raise ValueError(f'未找到成员策略 {key}')
+                manifests[key] = StrategyManifest(discovered[key], key, self.mode)
+            elif not manifests[key].multi_instance:
+                raise ValueError(f'策略 {key} 不支持多实例策略组运行')
+            child = manifests[key]
+            if self.engine != 'cta' or child.engine != self.engine:
+                raise ValueError('多成员策略组仅支持 CTA')
+            for field in ('version', 'strategy_version'):
+                if item.get(field) is not None and item[field] != child.version:
+                    raise ValueError(f'成员策略 {key} 版本不一致')
+            name = item.get('instance_name', item.get('name', f'{key}_{idx + 1}'))
+            if not isinstance(name, str):
+                raise ValueError('策略组成员名称须为字符串')
+            name = name.strip()
+            if not GROUP_ID_RE.fullmatch(name) or name in seen:
+                raise ValueError(f'策略组成员名称无效或重复: {name}')
+            seen.add(name)
+            spec = {k: v for k, v in item.items() if k not in ('name', 'instance_name', 'strategy', 'version', 'strategy_version')}
+            values = child.resolve_settings(spec)
+            resolved.append(dict(values, instance_name=name, strategy_version=child.version))
+        self.member_manifests = manifests
+        return resolved
+
+    def resolve_settings(self, overrides=None, *, strategy_root=None) -> dict:
         req_instruments, req_benchmarks, req_params, extras = self._normalize_override_input(overrides)
+        self.member_manifests = {self.id: self}
+        if isinstance(overrides, dict) and ('parameters' in overrides or 'members' in overrides):
+            if overrides.get('strategy', self.id) != self.id or any(
+                overrides.get(key) not in (None, self.version) for key in ('version', 'strategy_version')
+            ):
+                raise ValueError('策略身份或版本与清单不一致')
+        if any(value is not None and not isinstance(value, list) for value in (req_instruments, req_benchmarks)):
+            raise ValueError('交易标的与基准须为列表')
         instruments = list(self.instruments) if req_instruments is None else list(req_instruments)
         benchmarks = list(self.benchmarks) if req_benchmarks is None else list(req_benchmarks)
 
         if self.fixed_instruments and instruments != self.instruments:
             raise ValueError('该策略交易标的固定，不允许覆盖')
-        if len(instruments) != len(self.instruments) or not all(
+        if not instruments or not all(
             isinstance(code, str) and code and code.strip() == code for code in [*instruments, *benchmarks]
-        ):
+        ) or len(set(instruments)) != len(instruments):
+            raise ValueError('交易标的须非空且不重复，代码不能为空')
+        if not self.fixed_instruments and len(instruments) != 1 and self._single_instrument():
             raise ValueError('交易标的数量与清单不符或代码为空')
 
         req_params = {k: v for k, v in req_params.items() if k not in self.other_mode_fields}
@@ -507,27 +575,12 @@ class StrategyManifest:
             if not isinstance(raw_members, list):
                 raise ValueError('策略组成员列表无效')
             if raw_members:
-                if not self.multi_instance or self.id == 'resonance_v1':
-                    raise ValueError('此策略不支持多实例策略组运行')
-                seen_names = set()
-                resolved_members = []
-                for idx, item in enumerate(raw_members):
-                    if not isinstance(item, dict):
-                        raise ValueError('策略组成员配置须为对象')
-                    m_name = str(item.get('instance_name') or item.get('name') or f'{self.id}_{idx + 1}').strip()
-                    if not m_name or not GROUP_ID_RE.fullmatch(m_name) or m_name in seen_names:
-                        raise ValueError(f'策略组成员名称无效或重复: {m_name}')
-                    seen_names.add(m_name)
-                    m_spec = {k: v for k, v in item.items() if k not in ('name', 'instance_name')}
-                    m_resolved = self.resolve_settings(m_spec)
-                    m_resolved['instance_name'] = m_name
-                    resolved_members.append(m_resolved)
-                result['members'] = resolved_members
+                result['members'] = self.resolve_members(raw_members, strategy_root, result.get('instance_name'))
         if 'inventory' in extras:
-            result['inventory'] = extras['inventory']
+            result['inventory'] = dict(extras['inventory'], instruments=group_instruments(result))
         elif extras.get('inventory_quantities') or extras.get('inventory_baseline'):
             result['inventory'] = dict(
-                instruments=instruments,
+                instruments=group_instruments(result),
                 baseline=extras.get('inventory_baseline'),
                 quantities=extras.get('inventory_quantities') or {},
             )
@@ -535,6 +588,11 @@ class StrategyManifest:
             if meta_key in extras:
                 result[meta_key] = str(extras[meta_key])
         return result
+
+
+def group_instruments(settings):
+    return list(dict.fromkeys(code for row in [settings, *settings.get('members', [])]
+                              for code in row['instruments']))
 
 
 def load_params_argument(raw: str | Path | None) -> dict | None:
@@ -602,8 +660,8 @@ def resolve_saved_group(
         raise ValueError(f'策略组 {group_id} 登记版本 {saved_version} 与当前策略版本 {manifest.version} 不一致')
 
     raw_members = definition.get('members') or []
-    if raw_members and (not manifest.multi_instance or manifest.id == 'resonance_v1'):
-        raise ValueError('此策略入口不支持多实例策略组运行')
+    if not isinstance(raw_members, list) or any(not isinstance(item, dict) for item in raw_members):
+        raise ValueError('策略组成员列表无效')
 
     saved_primary = row.get('primary_settings') if isinstance(row.get('primary_settings'), dict) else {}
     primary_overrides = {
@@ -611,11 +669,13 @@ def resolve_saved_group(
         for k in ('instruments', 'benchmarks', 'parameters')
         if k in definition or k in saved_primary
     }
-    if raw_members and (
+    if raw_members and (raw_members[0].get('strategy') or strategy_id) == strategy_id and (
         raw_members[0].get('name') == strategy_id
         or raw_members[0].get('instance_name') == strategy_id
     ):
         first = raw_members[0]
+        if any(first.get(key) not in (None, manifest.version) for key in ('version', 'strategy_version')):
+            raise ValueError('主成员版本与策略清单不一致')
         first_name = str(first.get('name') or first.get('instance_name') or strategy_id).strip()
         if not first_name or not GROUP_ID_RE.match(first_name):
             raise ValueError(f'策略组 {group_id} 成员名称不合法: {first_name}')
@@ -631,21 +691,9 @@ def resolve_saved_group(
         remaining = raw_members
 
     if remaining:
-        extra_members = []
-        seen = {base_settings.get('instance_name') or strategy_id}
-        for item in remaining:
-            m_name = str(item.get('name') or item.get('instance_name') or '').strip()
-            if not m_name or not GROUP_ID_RE.match(m_name) or m_name in seen:
-                raise ValueError(f'策略组 {group_id} 成员名称为空、格式非法或重复: {m_name}')
-            seen.add(m_name)
-            m_resolved = manifest.resolve_settings({
-                'instruments': item.get('instruments'),
-                'benchmarks': item.get('benchmarks'),
-                'parameters': item.get('parameters') or {},
-                'instance_name': m_name,
-            })
-            extra_members.append(m_resolved)
-        base_settings['members'] = extra_members
+        if any(not (item.get('name') or item.get('instance_name')) for item in remaining):
+            raise ValueError('策略组成员名称不能为空')
+        base_settings['members'] = manifest.resolve_members(remaining, strategy_root)
 
     base_settings.update(
         strategy_version=manifest.version,
@@ -716,8 +764,8 @@ def instantiate_user_strategy(
     params = dict(member_settings.get('parameters') or {})
     extra = dict(extra_kwargs or {})
 
-    if inspect.isclass(target):
-        sig = inspect.signature(target.__init__)
+    if inspect.isclass(target) or {'code', 'instruments'} & inspect.signature(target).parameters.keys():
+        sig = inspect.signature(target.__init__ if inspect.isclass(target) else target)
         param_map = sig.parameters
         accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in param_map.values())
         call_kwargs: dict = {}
@@ -751,8 +799,6 @@ def instantiate_user_strategy(
             if k in param_map or accepts_kwargs:
                 call_kwargs[k] = v
 
-        if 'name' not in call_kwargs and list(param_map.keys())[1:2] == ['name']:
-            return target(instance_name, **call_kwargs)
         return target(**call_kwargs)
 
     # 兼容工厂函数 create_strategy(settings, *, lot=...)

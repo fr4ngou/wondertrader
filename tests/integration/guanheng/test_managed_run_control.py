@@ -756,7 +756,8 @@ def test_secondary_controller_dispatch_and_activity(tmp_path, monkeypatch):
         assert client.delete(group_url+'?revision='+rev, headers=ORIGIN).status_code == 409
 
 
-def test_allocation_start_binds_group_and_blocks_wrong_route(tmp_path):
+@pytest.mark.parametrize('confirmed_mode', ['local_paper', 'qmt_counter'])
+def test_allocation_start_binds_group_and_blocks_wrong_route(tmp_path, confirmed_mode):
     settings = workspace(tmp_path)
     mode = ['local_paper']
 
@@ -791,7 +792,45 @@ def test_allocation_start_binds_group_and_blocks_wrong_route(tmp_path):
         )
         assert client.post(CONTROL, json=wrong_route, headers=ORIGIN).status_code == 409
 
-        mode[0] = 'local_paper'
-        good = dict(wrong_route, operation_id=uuid4().hex)
+        mode[0] = 'read_only'
+        assert client.post(CONTROL, json=dict(wrong_route, operation_id=uuid4().hex), headers=ORIGIN).status_code == 409
+        mode[0] = confirmed_mode
+        good = dict(wrong_route, operation_id=uuid4().hex, expected_execution_mode=confirmed_mode)
         assert client.post(CONTROL, json=good, headers=ORIGIN).status_code == 200
         eventually(client, CONTROL+'/operations/'+good['operation_id'], {'succeeded'})
+
+
+def test_group_member_version_and_inventory_reach_watchdog(tmp_path):
+    import shutil
+    from strategies.host.manifest import resolve_saved_group
+
+    settings = workspace(tmp_path)
+    root = Path(settings.strategy_root)
+    shutil.copytree(Path(ConsoleSettings().strategy_root)/'manual', root/'manual')
+    dog = WatchDog()
+    submitted = []
+    start = dog.start_selected
+    def capture(deadline, group, manifest, descriptor, python):
+        submitted.append(descriptor)
+        start(deadline, group, manifest, descriptor, python)
+    dog.start_selected = capture
+    def probe(*args):
+        return dict(execution_mode='local_paper', automation_pin='pin')
+    with browser(settings, tmp_path, dog, probe) as client:
+        client.get(CONTROL)
+        child = dict(name='desk', strategy='manual', parameters=dict(initial_cash=2000))
+        group = dict(strategy='dual_thrust_etf', name='mixed', members=[child])
+        url = CONTROL + '/groups/' + GROUP
+        assert client.put(url, json=group, headers=ORIGIN).status_code == 200
+        _, spec, saved = resolve_saved_group(tmp_path, root, GROUP)
+        assert saved['members'][0]['strategy_version'] == 'v1'
+        operation = dict(action='start', group_id=GROUP, strategy='dual_thrust_etf', version='v1',
+                         operation_id=uuid4().hex, parameters=dict(initial_cash=1500),
+                         expected_execution_mode='local_paper',
+                         inventory_quantities={spec.uid+'/desk': {'588030.SH': 100}})
+        assert client.post(CONTROL, json=operation, headers=ORIGIN).status_code == 200
+        eventually(client, CONTROL+'/operations/'+operation['operation_id'], {'succeeded'})
+        descriptor, = submitted
+        assert descriptor['members'] == saved['members']
+        assert len(descriptor['inventory']['instruments']) == 7
+        assert 'SSE.ETF.588030' in descriptor['inventory']['instruments']

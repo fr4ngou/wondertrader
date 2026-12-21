@@ -382,7 +382,7 @@ def test_allocation_subset_and_full_cohort_barrier(monkeypatch):
         lock= build_managed_cta_adapter(SimpleNamespace(name=lambda: 'x'), mode='backtest')._turn_lock,
         group=SimpleNamespace(
             t0=frozenset(),
-            pending=lambda: False,
+            has_pending=lambda **filters: False,
             books=lambda: books,
             cash_reserve=lambda side, px, qty, sym: px * qty,
         ),
@@ -484,6 +484,18 @@ def test_allocation_subset_and_full_cohort_barrier(monkeypatch):
     a1.on_calculate(ctx)
     a2.on_calculate(ctx)
     assert len(submitted) == 1
+
+
+def test_allocation_writer_handover_accepts_old_mode(tmp_path):
+    expected = dict(source_id='test', binding_id='test', active_trade_route='local_paper',
+                    route_epoch=1, paper_ledger_generation='first')
+    with AccountWriteLock(expected, run_id='a' * 32, strategy_id='manual', root=tmp_path) as lock:
+        record = lock.commit_last_writer(writer_mode='allocation', db_path=tmp_path / 'db', client_id='test')
+        assert lock.read_last_writer() == record
+        legacy = dict(record, writer_mode='paper_allocation')
+        lock.last_writer_path.write_text(json.dumps(legacy), encoding='utf8')
+        assert lock.read_last_writer() == record
+        assert json.loads(lock.last_writer_path.read_bytes()) == legacy
 
 
 def test_account_lock_holder_and_last_writer_six_step_handover(tmp_path, monkeypatch):

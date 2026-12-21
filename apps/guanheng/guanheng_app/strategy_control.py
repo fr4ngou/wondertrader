@@ -25,6 +25,7 @@ from strategies.host.drivers import (  # noqa: E402
     load_deployment_config_with_digest,
     resolve_deployment_path,
 )
+from strategies.host.manifest import group_instruments
 from strategies.host.runner import extract_allocation_seeds  # noqa: E402
 
 from .backtest_jobs import STRATEGY_ID, demo_manifest, discover, strategy_version
@@ -896,7 +897,7 @@ class StrategyControl:
             if allocation_seeds:
                 if body.inventory_quantities or body.inventory_baseline:
                     values['inventory'] = dict(
-                        instruments=values['instruments'],
+                        instruments=group_instruments(values),
                         baseline=body.inventory_baseline,
                         quantities=body.inventory_quantities,
                     )
@@ -931,8 +932,14 @@ class StrategyControl:
                     'automation_pin_changed',
                     '账户或部署目标在定时启动前已变化，已阻断自动拉起',
                 )
-            if allocation_seeds and target_info['execution_mode'] in ('read_only', 'qmt_counter'):
-                raise problem(409, 'allocation_route_mismatch', '分账仅支持已开启交易执行的本地仿真路由')
+            if allocation_seeds:
+                mode = target_info['execution_mode']
+                if mode == 'qmt_counter' and body.expected_execution_mode != mode:
+                    # 旧页面只会请求仿真分账，不可因部署切换而静默启动实盘。
+                    raise problem(409, 'execution_target_changed', '请在页面确认实盘分账目标后启动')
+                paper_only = any(m.position_policy == 'paper_allocation' for m in manifest.member_manifests.values())
+                if mode != 'local_paper' and (mode != 'qmt_counter' or paper_only):
+                    raise problem(409, 'allocation_route_mismatch', '分账需要可写交易通道，仿真专用策略仅支持本地仿真')
             launch_plan = dict(
                 manifest=manifest,
                 version=version,

@@ -166,7 +166,10 @@ class AccountWriteLock:
             data = read_json(self.last_writer_path)
         except (OSError, ValueError) as exc:
             raise ValueError('无法读取上一可写运行交接记录 last-writer.json，请人工核实账户') from exc
-        if not isinstance(data, dict) or data.get('writer_mode') not in ('strict', 'paper_allocation'):
+        # 旧交接记录中的 paper_allocation 描述账本类型，实际路由另由 expected 校验。
+        if isinstance(data, dict) and data.get('writer_mode') == 'paper_allocation':
+            data['writer_mode'] = 'allocation'
+        if not isinstance(data, dict) or data.get('writer_mode') not in ('strict', 'allocation'):
             raise ValueError('上一可写运行交接记录 last-writer.json 格式损坏，请人工核实账户')
         return data
 
@@ -179,7 +182,7 @@ class AccountWriteLock:
         expected: dict | None = None,
     ) -> dict:
         self._require_held()
-        if writer_mode not in ('strict', 'paper_allocation'):
+        if writer_mode not in ('strict', 'allocation'):
             raise ValueError(f'无效的写入模式 {writer_mode}')
         resolved_db = Path(db_path).resolve()
         if not client_id or not isinstance(client_id, str):
@@ -204,12 +207,8 @@ class AccountWriteLock:
         allocation_enabled: bool,
         state_root: Path,
     ) -> Path | None:
-        """核验或绑定本地仿真分账库路径，禁止切换回原生 strict 或换 state_root 重建空分账库。"""
+        """核验或绑定账户分账库路径，禁止切换回原生 strict 或换 state_root 重建空分账库。"""
         self._require_held()
-        if self.expected.get('active_trade_route') != 'local_paper':
-            if allocation_enabled:
-                raise ValueError('策略分账仅开放本地仿真路由 local_paper')
-            return None
 
         from runtime_paths import allocation_file, has_allocation
 
@@ -219,21 +218,21 @@ class AccountWriteLock:
             try:
                 recorded = read_json(self.allocation_binding_path)
             except (OSError, ValueError) as exc:
-                raise ValueError('无法读取仿真分账路径登记，请人工核对账本') from exc
+                raise ValueError('无法读取分账路径登记，请人工核对账本') from exc
             if not isinstance(recorded, dict) or not isinstance(recorded.get('ledger_path'), str):
-                raise ValueError('仿真分账路径登记格式无效，请人工核对账本')
+                raise ValueError('分账路径登记格式无效，请人工核对账本')
 
         local_exists = has_allocation(Path(state_root).resolve(), self.expected)
         if recorded is not None:
             bound_path = Path(recorded['ledger_path']).resolve()
             if not allocation_enabled:
-                raise ValueError('此仿真账户已有分账，不能切回原生可写执行')
+                raise ValueError('此账户已有分账，不能切回原生可写执行')
             if bound_path != candidate_ledger:
                 raise ValueError(
-                    f'此仿真账本代次的分账库已绑定在 {bound_path}，当前运行目录指向 {candidate_ledger}，禁止换目录重建新账本'
+                    f'此账户的分账库已绑定在 {bound_path}，当前运行目录指向 {candidate_ledger}，禁止换目录重建新账本'
                 )
             if not bound_path.is_file() or not local_exists:
-                raise ValueError(f'找不到已登记的原仿真分账账本或账本已损坏 {bound_path}，禁止在空目录重新建账')
+                raise ValueError(f'找不到已登记的原分账账本或账本已损坏 {bound_path}，禁止在空目录重新建账')
             return bound_path
 
         if local_exists:
@@ -247,7 +246,7 @@ class AccountWriteLock:
                 # 兼容升级前已在当前 state_root 建账的分账库，补齐锁目录路径绑定。
                 self.bind_allocation_ledger(candidate_ledger)
             if not allocation_enabled:
-                raise ValueError('此仿真账户已有分账，不能切回原生可写执行')
+                raise ValueError('此账户已有分账，不能切回原生可写执行')
             return candidate_ledger
 
         return candidate_ledger if allocation_enabled else None

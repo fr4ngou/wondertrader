@@ -2,6 +2,7 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT/'src/QmtAdapters'))
@@ -33,6 +34,18 @@ class TestCalendar(unittest.TestCase):
             self.assertEqual(calendar_date(value),20240102)
         with self.assertRaises(SourceFault):
             calendar_date('unknown')
+
+    def test_frozen_calendar_without_strptime(self):
+        with patch.dict(sys.modules, {'_strptime': None}):
+            for stamp in ('2024-01-02', '20240102235959', 20240102000000, 1704124800000, '20240102'):
+                self.assertEqual(calendar_date(stamp), 20240102)
+            self.assertEqual(calendar_date('2024-02-29'), 20240229)
+            for stamp in ('2024-02-30', '20240230000000', '20240102250000',
+                          '20240102126000', '20240102125960'):
+                with self.assertRaises(ValueError):
+                    calendar_date(stamp)
+            self.src.api['get_trading_calendar'] = lambda *args: ['2024-01-02', '20240103093000']
+            self.assertEqual(self.query(20240102, 20240103), [20240102, 20240103])
 
     def test_native_calendar_is_preferred(self):
         self.src.api['get_trading_calendar'] = lambda *args: [1704124800000, '20240103']

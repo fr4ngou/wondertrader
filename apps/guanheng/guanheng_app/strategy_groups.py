@@ -46,11 +46,13 @@ def has_portfolio_allocation(root, uid):
                 ):
                     return True
     except (sqlite3.Error, OSError):
-        raise problem(409, 'allocation_unverified', '无法核实组合分账，请先检查本地仿真账本') from None
+        raise problem(409, 'allocation_unverified', '无法核实组合分账，请先检查账户分账账本') from None
     return False
 
 
 class Member(RunOptions):
+    strategy: str | None = Field(default=None, pattern=STRATEGY_ID)
+    version: str | None = Field(default=None, max_length=64)
     name: str = Field(pattern=r'^[a-zA-Z][a-zA-Z0-9_]{0,39}$')
 
 
@@ -133,11 +135,8 @@ class Groups:
             },
         )
 
-    @staticmethod
-    def assemble(manifest, spec):
-        if spec.members and (manifest.data['id'] == 'resonance_v1' or not getattr(manifest, 'multi_instance', False)):
-            raise ValueError('此策略入口不支持共享账户的多实例运行')
-        return [dict(manifest.settings(m), instance_name=m.name) for m in spec.members]
+    def assemble(self, manifest, spec):
+        return manifest.resolve_members([m.model_dump() for m in spec.members], self.base.strategy_root)
 
     def attach(self, group, manifest, values):
         row = self.rows().get(group)
@@ -193,7 +192,9 @@ class Groups:
                     del rows[group]
                 else:
                     manifest = demo_manifest(control.strategy_root, spec.strategy, 'online')
-                    self.assemble(manifest, spec)
+                    resolved = self.assemble(manifest, spec)
+                    for member, values in zip(spec.members, resolved):
+                        member.version = values['strategy_version']
                     rows[group] = dict(
                         uid=old.get('uid') or uuid4().hex,
                         revision=uuid4().hex,

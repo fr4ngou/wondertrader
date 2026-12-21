@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import asdict
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from hashlib import sha256
 import json
 import re
@@ -30,9 +30,12 @@ def persistent_identity(identity):
 
 def mills(value):
     amount = Decimal(str(value)) * 1000
-    if not amount.is_finite() or amount != amount.to_integral_value():
+    if not amount.is_finite() or amount < 0:
         raise ValueError("价格或金额精度超出厘")
-    return natural(int(amount))
+    rounded = amount.to_integral_value(rounding=ROUND_HALF_UP)
+    if abs(amount - rounded) > Decimal("1e-3"):
+        raise ValueError("价格或金额精度超出厘")
+    return natural(int(rounded))
 
 
 def split(amount, quantities):
@@ -101,6 +104,7 @@ class Allocation:
             CREATE TABLE IF NOT EXISTS fills(event TEXT PRIMARY KEY, fact TEXT NOT NULL, allocations TEXT NOT NULL);
         """)
         normalized = persistent_identity(identity)
+        self.live = (normalized or {}).get("active_trade_route") == "qmt_counter"
         self.identity = encode(normalized) if normalized else ""
         try:
             if not normalized:
@@ -109,6 +113,9 @@ class Allocation:
                 columns = {row[1] for row in self.db.execute("PRAGMA table_info(account)")}
                 if "route_epoch" not in columns:
                     self.db.execute("ALTER TABLE account ADD COLUMN route_epoch INTEGER")
+                # 保留已消费的手动撤单信号，即使回执文件丢失也不能自动重撤。
+                if not any(r[1] == "cancel_signal_expiry" for r in self.db.execute("PRAGMA table_info(dispatch)")):
+                    self.db.execute("ALTER TABLE dispatch ADD COLUMN cancel_signal_expiry INTEGER")
                 row = self.account()
                 if row and row["route_epoch"] is None:
                     # 旧库以 identity 保存代次。迁移只能使用原值，不能用本次启动代次猜测。
@@ -147,8 +154,7 @@ class Allocation:
         }
 
     def preview(self, seeds, available):
-        if available is None:
-            raise ValueError("账户可用资金未知")
+        account = self.account()
         books = self.books()
         if not seeds or any(not isinstance(k, str) or not k.strip() for k in seeds):
             raise ValueError("请填写成员编号和初始资金")
@@ -160,13 +166,24 @@ class Allocation:
             else:
                 new[name] = AccountLedger.open(amount)
         needed = sum(book.initial for book in new.values())
-        free = self.account()["unallocated"] if self.account() else natural(available)
-        return dict(
-            required=needed, available=min(free, natural(available)), new=list(new)
-        )
+        if available is None:
+            if not (self.live and account and not new):
+                raise ValueError("账户可用资金未知")
+            free = 0
+        else:
+            free = natural(available)
+            if account:
+                # 留存只允许按原额度分配，先保证现有全部成员的现金有柜台资金覆盖。
+                surplus = max(0, free - sum(book.cash for book in books.values()))
+                free = min(account["unallocated"], surplus)
+        return dict(required=needed, available=free, new=list(new))
+
+    def can_resume(self, check, route_epoch):
+        account = self.account()
+        return bool(self.live and account and account["route_epoch"] == route_epoch and not check["new"])
 
     def inventory(self, snapshot, seeds, request):
-        """仅首次建账可划分存量。两个已适配的模板均在组内共用标的。"""
+        """仅首次建账可划分存量，接管范围为本次组内成员的标的并集。"""
         universe = set()
         for code in request["instruments"]:
             if not re.fullmatch(r"(SSE|SZSE)\.(ETF|STK)\.[0-9]{6}", code):
@@ -201,6 +218,9 @@ class Allocation:
             if not 0 <= free <= total or symbol in self.t0 and free != total:
                 raise ValueError("账户可卖量异常")
             prior = snapshot.get("yesterday", {}).get(symbol, free)
+            # 实盘昨仓是昨日收盘快照。无冻结时以当前可卖量划分 T+1，T+0 全量可卖。
+            if self.live:
+                prior = free
             if not 0 <= prior <= total or symbol not in self.t0 and prior != free:
                 raise ValueError("昨仓与可卖数量不符")
             remaining, available = total, free
@@ -291,6 +311,7 @@ class Allocation:
             plan = self.inventory(snapshot, seeds, inventory) if inventory else {}
             if plan.get("baseline") != baseline:
                 raise ValueError("建账时账户基线变化，请重新预览")
+            resume = not reset_cursor and not plan and self.can_resume(check, route_epoch)
             if not self.account():
                 self.db.execute(
                     "INSERT INTO account(id,identity,unallocated,cursor,route_epoch) VALUES(1,?,?,?,?)",
@@ -316,13 +337,20 @@ class Allocation:
             )
             if plan:
                 self._adopt(plan, snapshot["day"], stamp, marks or {})
-            self.reconcile(snapshot)
+            restriction = self.reconcile(snapshot, allow_reduce_only=resume)
+            if restriction:
+                check["restriction"] = restriction
             return check
 
     def reconcile(self, snapshot, *, allow_reduce_only=False):
+        restriction, _, _ = self._resources(snapshot, allow_reduce_only)
+        return restriction
+
+    def _resources(self, snapshot, allow_reduce_only):
         if encode(persistent_identity(snapshot["identity"])) != self.identity:
             raise ValueError("账户身份变化")
-        if snapshot["working"] or snapshot["frozen"] != 0 or self.pending():
+        pending = self.pending()
+        if not pending and (snapshot["working"] or snapshot["frozen"] != 0):
             raise ValueError("未结委托须先核对")
         positions, sellable = {}, {}
         opening = self.db.execute("SELECT day,plan FROM opening").fetchone()
@@ -337,9 +365,9 @@ class Allocation:
                         if snapshot["day"] == opening["day"]
                         else row["remaining"]
                     )
-        cash = (
-            self.account()["unallocated"] if self.account() else snapshot["available"]
-        )
+        account = self.account()
+        # 实盘留存隔离于成员账本，费用差异不能反向改写成员现金。
+        cash = 0 if self.live else (account["unallocated"] if account else snapshot["available"])
         for book in self.books().values():
             cash += book.cash
             for symbol, lots in book.positions.items():
@@ -350,20 +378,107 @@ class Allocation:
                     "sellable_quantity"
                 ]
                 sellable[symbol] = sellable.get(symbol, 0) + available
-        cash_mismatch = cash != snapshot["available"]
         if positions != snapshot["positions"]:
             raise ValueError("账户资金或持仓不符，请核对")
-        if (opening or (allow_reduce_only and cash_mismatch)) and sellable != snapshot["sellable"]:
+        available = snapshot["available"]
+        free = dict(snapshot["sellable"])
+        if free.keys() - positions.keys():
             raise ValueError("账户可卖持仓不符，请核对")
-        if cash_mismatch:
-            if allow_reduce_only:
-                return "cash_unknown" if snapshot["available"] is None else "cash_mismatch"
+        member_cash = cash
+        if pending:
+            available, cash = self._working_resources(snapshot, pending, cash, sellable, free)
+            # 持仓与委托分次读取，冻结生效或释放时只允许卖出双方都确认的份额。
+            for symbol in free:
+                free[symbol] = max(0, min(free[symbol], sellable.get(symbol, 0)))
+        elif any(free.get(s, 0) != q for s, q in sellable.items()):
+            raise ValueError("账户可卖持仓不符，请核对")
+        if available is None:
+            restriction = "cash_unknown"
+        elif self.live:
+            # 已核实挂单归属后，柜台多冻的费用仍在户内，只用于核对偿付能力。
+            covered = available >= cash or (
+                bool(pending) and snapshot["available"] + snapshot["frozen"] >= member_cash
+            )
+            restriction = None if covered else "cash_mismatch"
+        else:
+            restriction = "cash_mismatch" if available != cash else None
+        if restriction and not allow_reduce_only:
             raise ValueError("账户资金或持仓不符，请核对")
+        return restriction, None if available is None else min(available, cash), free
+
+    def _working_resources(self, snapshot, pending, cash, sellable, free):
+        # 柜台可用量已扣除可见挂单。未投影的 SDK 收据另扣本地预留，账本余额再设一道上限。
+        by_broker = {p["broker"]: p for p in pending if p["broker"]}
+        if len(by_broker) != sum(bool(p["broker"]) for p in pending):
+            raise ValueError("在途计划的券商委托号重复")
+        visible = set()
+        for order in snapshot["order_rows"]:
+            broker = order["broker_order_id"]
+            plan = by_broker.get(broker)
+            if not plan and order["status"] in (4, 6, 7):
+                continue
+            if not plan or broker in visible:
+                raise ValueError("发现未归属或重复的在途委托")
+            ordered = sum(q for _, q in json.loads(plan["original"]))
+            remaining = sum(q for _, q in json.loads(plan["parts"]))
+            if (order["status"] in (4, 6, 7) or order["symbol"] != plan["symbol"]
+                    or order["side"] != plan["side"] or order["ordered_quantity"] != ordered
+                    or order["filled_quantity"] != ordered - remaining):
+                raise ValueError("柜台委托进度与账本不符")
+            visible.add(broker)
+        available = snapshot["available"]
+        for p in pending:
+            if (p["day"] != snapshot["day"] or p["terminal"] is not None
+                    or (not p["broker"] and p["attempted"] != 2)):
+                raise ValueError("未结委托须先核对")
+            symbol = p["symbol"]
+            qty = sum(q for _, q in json.loads(p["parts"]))
+            if not qty:
+                continue  # 逐笔已全部入账，仍等委托终态，不再预留。
+            reserve = self.cash_reserve(p["side"], p["price"], qty, symbol, p["gross"], member=False)
+            cash -= reserve
+            if p["side"] == 2:
+                sellable[symbol] = sellable.get(symbol, 0) - qty
+            if p["broker"] not in visible:
+                if available is not None:
+                    available -= reserve
+                if p["side"] == 2:
+                    free[symbol] = free.get(symbol, 0) - qty
+        return available, cash
+
+    def decision_status(self, decision, member):
+        """从同一份订单计划读取本成员的实际成交量，终态未追平时仍视为待核对。"""
+        row = self.db.execute(
+            "SELECT original,parts,closed,terminal,attempted,broker,cancel_id FROM plans "
+            "LEFT JOIN dispatch USING(command) WHERE decision=?", (decision,)
+        ).fetchone()
+        if row is None:
+            return None
+        total = dict(json.loads(row["original"]))[member]
+        filled = total - dict(json.loads(row["parts"]))[member]
+        if row["closed"]:
+            state = "filled" if total == filled else "partial_closed" if filled else "unfilled"
+        elif row["terminal"] is not None:
+            state = "reconciling"
+        else:
+            if row["cancel_id"]:
+                state = "cancel_pending"
+            elif row["attempted"] == 1 and not row["broker"] and not filled:
+                state = "unknown"
+            else:
+                state = "partial" if filled else "pending"
+        return dict(state=state, filled=filled, quantity=total)
 
     def pending(self):
         return self.db.execute(
-            "SELECT * FROM plans WHERE closed=0 ORDER BY rowid"
+            "SELECT plans.*,broker,attempted FROM plans LEFT JOIN dispatch USING(command) "
+            "WHERE closed=0 ORDER BY plans.rowid"
         ).fetchall()
+
+    def has_pending(self, *, members=None, symbol=None):
+        return any((symbol is None or p["symbol"] == symbol) and
+                   (members is None or any(name in members for name, _ in json.loads(p["original"])))
+                   for p in self.pending())
 
     def cash_reserve(self, side, price, quantity, symbol, gross=0, *, member=True):
         if side == 2 and self._sell_reserve is not None:
@@ -395,6 +510,7 @@ class Allocation:
             cash, held = self.reserves()
             frozen = cash.get(name, 0)
             return dict(
+                opened=dict(self.db.execute("SELECT symbol,stamp FROM opened WHERE member=?", (name,))),
                 initial=book.initial,
                 cash=book.cash,
                 frozen=frozen,
@@ -423,7 +539,8 @@ class Allocation:
         natural(day, 1)
         natural(lot, 1)
         natural(extra_reserve)
-        restriction = self.reconcile(snapshot, allow_reduce_only=True)
+        frozen_cash, held_qty = self.reserves()
+        restriction, available, free = self._resources(snapshot, True)
         if day != snapshot["day"]:
             raise ValueError("交易日不符")
         books = self.books()
@@ -435,7 +552,7 @@ class Allocation:
         for name, book in books.items():
             if name not in targets:
                 continue
-            pos = book.position(symbol, day, symbol in self.t0)
+            pos = book.position(symbol, day, symbol in self.t0, held_qty.get((name, symbol), 0))
             current = pos["quantity"]
             delta = natural(targets[name]) - current
             if not delta:
@@ -451,9 +568,10 @@ class Allocation:
         if not intents:
             return {}, skipped
         side = next(iter(directions))
+        if any(p["symbol"] == symbol and p["side"] != side for p in self.pending()):
+            return {}, [(symbol, "opposite_pending_order")]
         adjusted = {}
         if side == 1:
-            available = snapshot["available"]
             if available is None:
                 return {}, [(symbol, "cash_unknown")]
             total = 0
@@ -463,7 +581,7 @@ class Allocation:
                     skipped.append((name, "lot_round"))
                     continue
                 qty = affordable_buy(
-                    book.cash, price, rounded, symbol, self.fee,
+                    book.available(frozen_cash.get(name, 0)), price, rounded, symbol, self.fee,
                     lot=lot, extra_reserve=extra_reserve,
                 )
                 if not partial_buy and qty < rounded:
@@ -479,14 +597,14 @@ class Allocation:
                 total += qty
             return adjusted, skipped
 
-        account_sellable = snapshot["sellable"].get(symbol, 0)
+        account_sellable = free.get(symbol, 0)
         candidates = []
         for name, book, current, sellable, delta in intents:
             wanted = min(-delta, sellable)
             if not wanted:
                 skipped.append((name, "insufficient_sellable"))
                 continue
-            if self.cash_reserve(2, price, wanted, symbol) > book.cash:
+            if self.cash_reserve(2, price, wanted, symbol) > book.available(frozen_cash.get(name, 0)):
                 skipped.append((name, "insufficient_cash"))
                 continue
             round_qty = (wanted // lot) * lot
@@ -529,14 +647,14 @@ class Allocation:
         if total > account_sellable or (total % lot and total != account_sellable):
             return {}, [*skipped, (symbol, "insufficient_sellable")]
         reserve = self.cash_reserve(2, price, total, symbol, member=False)
-        if reserve and (snapshot["available"] is None or reserve > snapshot["available"]):
+        if reserve and (available is None or reserve > available):
             return {}, [*skipped, (symbol, "insufficient_cash")]
         for name, current, qty in selected:
             adjusted[name] = current - qty
         return adjusted, skipped
 
     def prepare(self, decision, symbol, day, price, targets, observe, *, dispatch=None, raw_targets=None):
-        """首期整户串行，每次须先核对前一笔。返回新命令，重放旧决策绝不触发再次提交。"""
+        """按最新快照及在途预留生成新命令，重放旧决策不会重复提交。"""
         natural(price, 1)
         natural(day, 1)
         if not decision or not symbol or not targets:
@@ -551,7 +669,8 @@ class Allocation:
                     raise ValueError("同一决策内容冲突")
                 return None
             snapshot = observe()
-            restriction = self.reconcile(snapshot, allow_reduce_only=True)
+            frozen_cash, held_qty = self.reserves()
+            restriction, available, free = self._resources(snapshot, True)
             if day != snapshot["day"]:
                 raise ValueError("交易日不符")
             books = self.books()
@@ -562,7 +681,7 @@ class Allocation:
             for name, book in books.items():
                 if name not in targets:
                     continue
-                position = book.position(symbol, day, symbol in self.t0)
+                position = book.position(symbol, day, symbol in self.t0, held_qty.get((name, symbol), 0))
                 delta = natural(targets[name]) - position["quantity"]
                 if not delta:
                     continue
@@ -577,18 +696,20 @@ class Allocation:
                     raise ValueError("成员可卖持仓不足")
                 if qty % 100 and (side == 1 or qty != position["sellable_quantity"]):
                     raise ValueError("委托数量不符合申报单位")
-                if self.cash_reserve(side, price, qty, symbol) > book.cash:
+                if self.cash_reserve(side, price, qty, symbol) > book.available(frozen_cash.get(name, 0)):
                     raise ValueError("成员资金不足")
                 parts.append([name, qty])
             if not parts:
                 return None
+            if any(p["symbol"] == symbol and p["side"] != side for p in self.pending()):
+                raise ValueError("同标的存在反向在途委托，禁止自成交风险")
             total = sum(q for _, q in parts)
             if side == 2:
-                sellable = snapshot["sellable"][symbol]
+                sellable = free.get(symbol, 0)
                 if total > sellable or total % 100 and total != sellable:
                     raise ValueError("账户可卖量或零股申报不符")
             reserve = self.cash_reserve(side, price, total, symbol, member=False)
-            if reserve and (snapshot["available"] is None or reserve > snapshot["available"]):
+            if reserve and (available is None or reserve > available):
                 raise ValueError("账户可用资金不足")
             command = str(uuid4())
             self.db.execute(
@@ -650,6 +771,7 @@ class Allocation:
         terminal=None,
         cursor=None,
         executed_ms=None,
+        actual_fee=None,
     ):
         """处理逐笔成交或确认终态，累计成交量只用于核对。"""
         with self.transaction():
@@ -675,7 +797,11 @@ class Allocation:
                 ):
                     raise ValueError("成交标识或价格无效")
                 event = encode([day, symbol.rsplit(".", 1)[-1], execution])
-                fact = encode([command, quantity, price])
+                facts = [command, quantity, price]
+                if self.live:
+                    # 实盘费用也是成交事实。缺失时连同游标一起回滚，绝不套用预估费率。
+                    facts.append(natural(actual_fee))
+                fact = encode(facts)
                 old = self.db.execute(
                     "SELECT fact FROM fills WHERE event=?", (event,)
                 ).fetchone()
@@ -698,10 +824,9 @@ class Allocation:
                 if left:
                     raise ValueError("成交超过委托数量")
                 new_gross = gross + price * quantity
-                fees = split(
-                    self.fee(new_gross, symbol, side) - self.fee(gross, symbol, side),
-                    [q for _, q in taken],
-                )
+                if not self.live:
+                    actual_fee = self.fee(new_gross, symbol, side) - self.fee(gross, symbol, side)
+                fees = split(actual_fee, [q for _, q in taken])
                 gross = new_gross
                 books = self.books()
                 allocations = []

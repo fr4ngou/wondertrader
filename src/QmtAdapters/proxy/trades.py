@@ -634,10 +634,27 @@ class TradeServices:
         if 'fill' in event:
             fill = event['fill']
             fill_key = encode([binding, event['trading_day'], fill['instrument']['stock_code'][-2:], fill['execution_id']])
-            old = self.trade_db.execute('SELECT payload FROM events WHERE fill_id=?', (fill_key,)).fetchone()
+            old = self.trade_db.execute('SELECT payload,route_epoch FROM events WHERE fill_id=?', (fill_key,)).fetchone()
             if old:
-                if json.loads(old[0])['fill'] == fill:
-                    return
+                previous = json.loads(old[0])
+                prior, incoming = previous['fill'], dict(fill)
+                old_fee, new_fee = prior.pop('actual_fee', None), incoming.pop('actual_fee', None)
+                if old_fee == '0':
+                    old_fee = None
+                if new_fee == '0':
+                    new_fee = None
+                if prior == incoming:
+                    if new_fee is None or old_fee == new_fee:
+                        return
+                    # 迟到费用补到原游标，保留原委托归属。两次已知费用冲突仍按缺口处理。
+                    if old_fee is None:
+                        # 跨代历史不改写，新代消费者只通过当前账户成交查询核对。
+                        if old[1] != self.route_epoch:
+                            return
+                        previous['fill'] = fill
+                        self.trade_db.execute('UPDATE events SET payload=? WHERE fill_id=? AND route_epoch=?',
+                                              (encode(previous), fill_key, self.route_epoch))
+                        return
                 event, fill_key = {'gap': True}, None
         self.trade_db.execute('INSERT INTO events(binding,cursor,payload,fill_id,route_epoch) VALUES(?,?,?,?,?)',
                               (binding,uuid.uuid4().bytes,encode(event),fill_key,self.route_epoch))

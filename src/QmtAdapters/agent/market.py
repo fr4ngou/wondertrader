@@ -83,9 +83,11 @@ def calendar_date(value):
     if re.fullmatch(r'[0-9]{13}', stamp):
         return day_number(local_time(int(stamp)))
     if re.fullmatch(r'[0-9]{14}', stamp):
-        return day_number(datetime.strptime(stamp, '%Y%m%d%H%M%S'))
+        # 内置 Python 的冻结环境无法懒加载日期解析模块，同时校验时分秒。
+        day = source_day(stamp[:8])
+        return day_number(day.replace(hour=int(stamp[8:10]), minute=int(stamp[10:12]), second=int(stamp[12:])))
     if re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', stamp):
-        return day_number(datetime.strptime(stamp, '%Y-%m-%d'))
+        return day_number(source_day(stamp.replace('-', '')))
     raise SourceFault('DATA_LOSS')
 
 

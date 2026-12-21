@@ -60,6 +60,16 @@ def test_fifo_precision_and_profit():
     assert book.available(300) == book.cash - 300
 
 
+@pytest.mark.parametrize("difference", [-1, 1])
+def test_paper_requires_exact_cash_even_with_unallocated_funds(tmp_path, difference):
+    with closing(Allocation(tmp_path / "paper", ID, fees)) as group:
+        group.start({"A": "4000"}, snapshot)
+        changed = snapshot(10000000 + difference)
+        assert group.reconcile(changed, allow_reduce_only=True) == "cash_mismatch"
+        with pytest.raises(ValueError, match="资金或持仓不符"):
+            group.reconcile(changed)
+
+
 def test_start_and_restart(tmp_path):
     file = tmp_path / "db"
     with closing(Allocation(file, ID, fees)) as group:

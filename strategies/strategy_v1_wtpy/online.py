@@ -10,14 +10,13 @@ from strategy import daily_bars, SHANGHAI, wt_symbol, _digest
 
 
 class Online(BaseCtaStrategy):
-    def __init__(self, params, guard=None, journal=None, clock=lambda: datetime.now(SHANGHAI)):
-        super().__init__('resonance_v1')
+    def __init__(self, params, guard=None, journal=None, clock=lambda: datetime.now(SHANGHAI), name='resonance_v1'):
+        super().__init__(name)
         self.params, self.guard, self.journal = params, guard, journal
         self.clock = clock
         self.market = self.market_day = self.minute = self.last_error = self.pending_flushed_minute = None
         self.execution_enabled = False
         self.allocation = None
-        self.member_id = None
         self.heartbeat = None
         self.factor_check = None
         self.warmup_count = 0
@@ -26,21 +25,8 @@ class Online(BaseCtaStrategy):
         self.callback_lock = Lock()
 
     def bind_host(self, host) -> None:
-        """通过显式 HostAwareStrategy 协议绑定宿主提供的账户观测与持久化服务端口。"""
-        if getattr(host, 'guard', None) is not None:
-            self.guard = host.guard
-        if getattr(host, 'journal', None) is not None:
-            self.journal = host.journal
-        if getattr(host, 'clock', None) is not None:
-            self.clock = host.clock
-        self.warmup_count = int(getattr(host, 'warmup_count', 0) or 0)
-        self.factor_check = getattr(host, 'factor_check', None)
-        exec_fn = getattr(host, 'execution_enabled', False)
-        self.execution_enabled = bool(exec_fn() if callable(exec_fn) else exec_fn)
-        self.heartbeat = getattr(host, 'heartbeat', None)
-        if getattr(host, 'allocation', None) is not None:
-            self.allocation = host.allocation
-            self.member_id = getattr(host, 'member_id', None)
+        self.allocation = host
+        self.execution_enabled = host.execution_enabled()
 
     def on_init(self, ctx):
         for symbol in SYMBOLS:
@@ -113,27 +99,23 @@ class Online(BaseCtaStrategy):
     def allocated_proof(self, day, minute=None):
         from online_guard import ExecutionProof
         from account_allocation import mills
-        channel = self.allocation
-        with channel.lock:
-            if minute is not None and self.pending_flushed_minute != minute and channel.group.pending():
-                self.pending_flushed_minute = minute
-                if hasattr(channel, 'flush_pending'):
-                    channel.flush_pending()
-            if channel.state() != day or channel.group.pending():
-                return None
-            marks = {s: mills(self.ticks[wt_symbol(s)][0]) for s in SYMBOLS}
-            view = channel.group.view(self.member_id, day, marks)
-            positions = {s: p['quantity'] for s,p in view['positions'].items()}
-            sellable = {s: p['sellable_quantity'] for s,p in view['positions'].items()}
-            opened = {s: datetime.fromtimestamp(stamp/1000, SHANGHAI).isoformat()
-                      for s, stamp in channel.group.db.execute(
-                          "SELECT symbol,stamp FROM opened WHERE member=?", (self.member_id,))}
-            if opened.keys() != positions.keys():
-                raise ValueError('缺少分账持仓的开仓时间')
-            captured = self.clock()
-            return ExecutionProof(self.journal.read(), positions, opened, captured,
-                                  captured + timedelta(seconds=self.guard.freshness),
-                                  Decimal(view['equity'])/1000, Decimal(view['available'])/1000, sellable)
+        flush = minute is not None and self.pending_flushed_minute != minute
+        if flush:
+            self.pending_flushed_minute = minute
+        marks = {s: mills(self.ticks[wt_symbol(s)][0]) for s in SYMBOLS}
+        view = self.allocation.view(day, marks, flush=flush)
+        if view is None:
+            return None
+        positions = {s: p['quantity'] for s,p in view['positions'].items()}
+        sellable = {s: p['sellable_quantity'] for s,p in view['positions'].items()}
+        opened = {s: datetime.fromtimestamp(stamp/1000, SHANGHAI).isoformat()
+                  for s, stamp in view['opened'].items()}
+        if opened.keys() != positions.keys():
+            raise ValueError('缺少分账持仓的开仓时间')
+        captured = self.clock()
+        return ExecutionProof(self.journal.read(), positions, opened, captured,
+                              captured + timedelta(seconds=self.guard.freshness),
+                              Decimal(view['equity'])/1000, Decimal(view['available'])/1000, sellable)
 
     def calculate(self, ctx):
         now = self.clock()
@@ -199,7 +181,7 @@ class Online(BaseCtaStrategy):
 
         if self.allocation:
             from account_allocation import AccountLedger, affordable_buy, mills
-            fee_fn = self.allocation.group.fee
+            fee_fn = self.allocation.fee
             extra_reserve = mills(self.params['fee_reserve'])
             cash_mills = int((cash * 1000).to_integral_value(rounding=ROUND_FLOOR))
             for s, desired_qty in sorted(desired.items()):
@@ -251,9 +233,9 @@ class Online(BaseCtaStrategy):
             # 一个批次先调减再买入，前一笔终结后由下次决策重新核对剩余目标；无法执行的标的记录原因后继续检查后续标的。
             for s in sorted(SYMBOLS, key=lambda s: targets.get(s,0) - positions.get(s,0)):
                 if targets.get(s,0) != positions.get(s,0):
-                    outcome = self.allocation.submit(
-                        _digest((self.member_id, minute.isoformat(), s)), s,
-                        ctx.stra_get_date(), mills(prices[s]), {self.member_id: targets.get(s,0)},
+                    outcome = self.allocation.submit_target(
+                        _digest((minute.isoformat(), s)), s,
+                        ctx.stra_get_date(), mills(prices[s]), targets.get(s,0),
                         extra_reserve=extra_reserve,
                     )
                     if outcome is not False:

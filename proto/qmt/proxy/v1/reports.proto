@@ -57,6 +57,7 @@ message Fill {
   uint64 quantity = 5; // 本笔成交股数或份额，不累计。
   string price = 6; // 本笔成交价，十进制定点元/股或元/份。
   optional int64 executed_at_ms = 7; // 券商成交日期及时间，UTC Unix 毫秒；未知时缺省。
+  optional string actual_fee = 8; // QMT 本笔成交回报费用（元），缺省为未知，显式 0 为零费用。
 }
 
 message Rejection {

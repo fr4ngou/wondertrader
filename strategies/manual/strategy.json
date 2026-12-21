@@ -1,0 +1,51 @@
+{
+  "schema_version": 2,
+  "id": "manual",
+  "name": "手动持仓",
+  "engine": "cta",
+  "entrypoint": "manual_signal:ManualStrategy",
+  "instruments": [
+    "SSE.ETF.510050",
+    "SSE.ETF.510300",
+    "SSE.ETF.510500",
+    "SSE.ETF.512100",
+    "SSE.ETF.515080",
+    "SSE.ETF.588030",
+    "SZSE.ETF.159780"
+  ],
+  "benchmarks": [],
+  "fixed_instruments": false,
+  "execution": {
+    "multi_instance": false,
+    "position_policy": "allocation",
+    "required_capabilities": [
+      "spot_cash"
+    ]
+  },
+  "market_data": {
+    "online": {
+      "mode": "wt_local",
+      "adjustment": "none",
+      "allow_sample_data": false,
+      "require_complete": true
+    }
+  },
+  "parameters": {
+    "initial_cash": {
+      "type": "number",
+      "default": 0,
+      "min": 0,
+      "label": "分账初始现金（元）"
+    },
+    "signal_path": {
+      "type": "string",
+      "default": "",
+      "label": "已确认信号文件绝对路径"
+    },
+    "result_path": {
+      "type": "string",
+      "default": "",
+      "label": "回执文件绝对路径"
+    }
+  }
+}
