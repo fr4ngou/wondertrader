@@ -35,4 +35,22 @@
 .gh-login-options { display: flex; flex-wrap: wrap; gap: 12px 24px; }
 .gh-login-card .gh-password-toggle { display: flex; align-items: center; }
 .gh-login-card input:not([type="checkbox"]) { min-height: 44px; width: 100%; padding: 6px 10px; }
-.gh-login-card button { min-height: 44px; padding: 6px 12px; }
+.gh-login-card button[type="submit"] { min-height: 44px; padding: 6px 12px; }
+.gh-fill-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-block: -8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted, #64748b);
+}
+.gh-fill-hint button {
+  padding: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--accent, #00786a);
+  font: inherit;
+  cursor: pointer;
+}
+.gh-fill-hint button:hover { text-decoration: underline; }

@@ -129,8 +129,22 @@ test.each([true, false])('浏览器未返回密码时保留手动登录，抛错
     if (failed) throw new Error('denied')
     return null
   })
-  expect(await screen.findByText(/手动输入/)).toBeVisible()
+  expect(await screen.findByText('未填充密码')).toBeVisible()
+  expect(screen.queryByText(/勾选后/)).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '选择账号' })).toBeEnabled()
+  fireEvent.input(screen.getByLabelText('用户名'), { target: { value: 'manual' } })
+  expect(screen.queryByText('未填充密码')).not.toBeInTheDocument()
   expect(screen.getByRole('button', { name: '登录' })).toBeEnabled()
+})
+
+test('首次没有凭据时可手动选择，到账后移除提示', async () => {
+  localStorage.setItem('guanheng.remember-password', '1')
+  const get = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(saved)
+  openLogin(get)
+  fireEvent.click(await screen.findByRole('button', { name: '选择账号' }))
+  expect(await screen.findByDisplayValue(saved.id)).toBeVisible()
+  expect(get).toHaveBeenLastCalledWith(expect.objectContaining({ mediation: 'required' }))
+  expect(screen.queryByText('未填充密码')).not.toBeInTheDocument()
 })
 
 test('旧服务或服务不可达时保留登录拦截', async () => {

@@ -187,46 +187,45 @@ export default function SessionGate({ children }: { children: ReactNode }) {
       if (enabled) localStorage.setItem(rememberKey, '1')
       else localStorage.removeItem(rememberKey)
     } catch {
-      setPasswordNotice('浏览器禁止保存站点偏好，下次可能需要重新选择。')
+      setPasswordNotice('浏览器未保存偏好。')
     }
   }
 
-  useEffect(() => {
+  const fillRequest = useRef<AbortController | null>(null)
+  const fillPassword = useCallback(async (mediation: 'optional' | 'required') => {
     const form = loginForm.current
-    if (state !== 'sign-in' || !form || !remember || !prefersPassword() || !passwordManager()
-        || typeof navigator.credentials.get !== 'function') return
+    if (!form || !passwordManager() || typeof navigator.credentials.get !== 'function') return
     const user = form.elements.namedItem('username') as HTMLInputElement
     const password = form.elements.namedItem('password') as HTMLInputElement
     if (user.value || password.value || password.type !== 'password') return
+    fillRequest.current?.abort()
     const request = new AbortController()
-    const cancel = () => request.abort()
-    form.addEventListener('input', cancel)
-    form.addEventListener('submit', cancel)
-    async function fill() {
-      try {
-        const options = { password: true, mediation: 'optional', signal: request.signal } as const
-        const saved = await navigator.credentials.get(options)
-        if (request.signal.aborted || user.value || password.value || password.type !== 'password') return
-        if (saved?.type === 'password' && 'password' in saved && typeof saved.password === 'string') {
-          user.value = saved.id
-          password.value = saved.password
-        } else {
-          setPasswordNotice('未取得已保存的密码。请从浏览器密码管理器选择账号，或手动输入。')
-        }
-      } catch {
-        if (!request.signal.aborted) setPasswordNotice('浏览器未能填充密码，请手动输入或检查密码管理器设置。')
+    fillRequest.current = request
+    setPasswordNotice('')
+    try {
+      const options = { password: true, mediation, signal: request.signal }
+      const saved = await navigator.credentials.get(options)
+      if (request.signal.aborted || user.value || password.value || password.type !== 'password') return
+      if (saved?.type === 'password' && 'password' in saved && typeof saved.password === 'string') {
+        user.value = saved.id
+        password.value = saved.password
+        return
       }
+    } catch {
+      if (request.signal.aborted) return
     }
-    void fill()
-    return () => {
-      cancel()
-      form.removeEventListener('input', cancel)
-      form.removeEventListener('submit', cancel)
-    }
-  }, [state, remember])
+    setPasswordNotice(mediation === 'optional' ? '未填充密码' : '请手动输入密码')
+  }, [])
+
+  useEffect(() => {
+    if (state !== 'sign-in' || !remember || !prefersPassword()) return
+    void fillPassword('optional')
+    return () => fillRequest.current?.abort()
+  }, [state, remember, fillPassword])
 
   async function login(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    fillRequest.current?.abort()
     setBusy(true)
     setError('')
     setPasswordNotice('')
@@ -291,7 +290,8 @@ export default function SessionGate({ children }: { children: ReactNode }) {
     <button type="button" onClick={() => { setState('checking'); void check() }}>重新连接</button>
   </section></main>
   if (state === 'sign-in') return <main className="gh-login">
-    <form ref={loginForm} className="gh-login-card" onSubmit={login}>
+    <form ref={loginForm} className="gh-login-card" onSubmit={login}
+      onInput={() => { fillRequest.current?.abort(); setPasswordNotice('') }}>
       <h1>登录观衡</h1><p className="gh-login-origin">{window.location.origin}</p>
       {configured === false && <p>请先在服务器本机运行观衡启动器的 <code>set-login</code> 命令设置凭据。</p>}
       <label>用户名<input name="username" autoComplete="username" autoCapitalize="none" required maxLength={64} /></label>
@@ -308,8 +308,11 @@ export default function SessionGate({ children }: { children: ReactNode }) {
             }} />记住密码
         </label>}
       </div>
-      <small>{passwordManager() ? '勾选后将请浏览器保存密码，下次尝试填充。仅限个人设备使用。' : '可通过浏览器或系统密码管理器保存和填充密码。'}</small>
-      {passwordNotice && <p role="status">{passwordNotice}</p>}
+      {passwordNotice && <div className="gh-fill-hint" role="status">
+        <span>{passwordNotice}</span>
+        {remember && !visiblePassword && <button type="button" disabled={busy}
+          onClick={() => void fillPassword('required')}>选择账号</button>}
+      </div>}
       {error && <p role="alert">{error}</p>}
       <button type="submit" disabled={busy}>{busy ? '正在登录…' : '登录'}</button>
     </form>
