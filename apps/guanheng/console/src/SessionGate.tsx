@@ -7,6 +7,12 @@ import './session.css'
 type Session = { username: string; csrf: string; expires_in_seconds: number; management_available?: boolean }
 type State = 'checking' | 'unavailable' | 'sign-in' | 'ready' | 'development'
 
+const rememberKey = 'guanheng.remember-password'
+
+function prefersPassword() {
+  try { return localStorage.getItem(rememberKey) === '1' } catch { return false }
+}
+
 function passwordManager() {
   const { PasswordCredential } = window as Window & {
     PasswordCredential?: new (data: { id: string; password: string }) => Credential
@@ -48,6 +54,9 @@ export default function SessionGate({ children }: { children: ReactNode }) {
   const [settingsError, setSettingsError] = useState('')
   const [busy, setBusy] = useState(false)
   const [visiblePassword, setVisiblePassword] = useState(false)
+  const [remember, setRemember] = useState(prefersPassword)
+  const [passwordNotice, setPasswordNotice] = useState('')
+  const loginForm = useRef<HTMLFormElement>(null)
   const epoch = useRef(0)
   const lastActivity = useRef(0)
   const channel = useRef<BroadcastChannel | null>(null)
@@ -67,6 +76,8 @@ export default function SessionGate({ children }: { children: ReactNode }) {
     setSession(undefined)
     setSettingsError('')
     setVisiblePassword(false)
+    setPasswordNotice('')
+    setRemember(prefersPassword())
     setCovered(false)
     setState('sign-in')
   }, [client])
@@ -170,10 +181,55 @@ export default function SessionGate({ children }: { children: ReactNode }) {
     }
   }, [state, session, check])
 
+  function persistChoice(enabled: boolean) {
+    // 本地只记录选择，账号和密码始终由浏览器管理。
+    try {
+      if (enabled) localStorage.setItem(rememberKey, '1')
+      else localStorage.removeItem(rememberKey)
+    } catch {
+      setPasswordNotice('浏览器禁止保存站点偏好，下次可能需要重新选择。')
+    }
+  }
+
+  useEffect(() => {
+    const form = loginForm.current
+    if (state !== 'sign-in' || !form || !remember || !prefersPassword() || !passwordManager()
+        || typeof navigator.credentials.get !== 'function') return
+    const user = form.elements.namedItem('username') as HTMLInputElement
+    const password = form.elements.namedItem('password') as HTMLInputElement
+    if (user.value || password.value || password.type !== 'password') return
+    const request = new AbortController()
+    const cancel = () => request.abort()
+    form.addEventListener('input', cancel)
+    form.addEventListener('submit', cancel)
+    async function fill() {
+      try {
+        const options = { password: true, mediation: 'optional', signal: request.signal } as const
+        const saved = await navigator.credentials.get(options)
+        if (request.signal.aborted || user.value || password.value || password.type !== 'password') return
+        if (saved?.type === 'password' && 'password' in saved && typeof saved.password === 'string') {
+          user.value = saved.id
+          password.value = saved.password
+        } else {
+          setPasswordNotice('未取得已保存的密码。请从浏览器密码管理器选择账号，或手动输入。')
+        }
+      } catch {
+        if (!request.signal.aborted) setPasswordNotice('浏览器未能填充密码，请手动输入或检查密码管理器设置。')
+      }
+    }
+    void fill()
+    return () => {
+      cancel()
+      form.removeEventListener('input', cancel)
+      form.removeEventListener('submit', cancel)
+    }
+  }, [state, remember])
+
   async function login(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setBusy(true)
     setError('')
+    setPasswordNotice('')
     const data = new FormData(event.currentTarget)
     const issued = ++epoch.current
     try {
@@ -191,7 +247,12 @@ export default function SessionGate({ children }: { children: ReactNode }) {
       if (issued !== epoch.current) return
       accept(signedIn)
       // 浏览器独立处理保存授权，用户取消保存时保留已建立的会话。
-      if (data.has('remember')) void rememberPassword(data).catch(() => {})
+      if (data.has('remember')) {
+        persistChoice(true)
+        void rememberPassword(data).catch(() => {
+          if (issued === epoch.current) setPasswordNotice('已登录。浏览器未能保存密码，请检查密码管理器设置或手动保存。')
+        })
+      }
     } catch (failure) {
       if (issued === epoch.current) setError(failure instanceof Error ? failure.message : '无法登录观衡。')
     } finally {
@@ -230,7 +291,7 @@ export default function SessionGate({ children }: { children: ReactNode }) {
     <button type="button" onClick={() => { setState('checking'); void check() }}>重新连接</button>
   </section></main>
   if (state === 'sign-in') return <main className="gh-login">
-    <form className="gh-login-card" onSubmit={login}>
+    <form ref={loginForm} className="gh-login-card" onSubmit={login}>
       <h1>登录观衡</h1><p className="gh-login-origin">{window.location.origin}</p>
       {configured === false && <p>请先在服务器本机运行观衡启动器的 <code>set-login</code> 命令设置凭据。</p>}
       <label>用户名<input name="username" autoComplete="username" autoCapitalize="none" required maxLength={64} /></label>
@@ -239,10 +300,16 @@ export default function SessionGate({ children }: { children: ReactNode }) {
         <label className="gh-password-toggle"><input type="checkbox" checked={visiblePassword}
           onChange={event => setVisiblePassword(event.target.checked)} />显示密码</label>
         {passwordManager() && <label className="gh-password-toggle">
-          <input type="checkbox" name="remember" disabled={busy} />记住密码
+          <input type="checkbox" name="remember" disabled={busy} checked={remember}
+            onChange={event => {
+              setRemember(event.target.checked)
+              setPasswordNotice('')
+              if (!event.target.checked) persistChoice(false)
+            }} />记住密码
         </label>}
       </div>
-      <small>{passwordManager() ? '勾选后由浏览器密码管理器保存，请仅在个人设备上使用。' : '可通过浏览器或系统密码管理器保存和填充密码。'}</small>
+      <small>{passwordManager() ? '勾选后将请浏览器保存密码，下次尝试填充。仅限个人设备使用。' : '可通过浏览器或系统密码管理器保存和填充密码。'}</small>
+      {passwordNotice && <p role="status">{passwordNotice}</p>}
       {error && <p role="alert">{error}</p>}
       <button type="submit" disabled={busy}>{busy ? '正在登录…' : '登录'}</button>
     </form>
@@ -250,6 +317,9 @@ export default function SessionGate({ children }: { children: ReactNode }) {
   return <>
     {covered && <main className="gh-login"><p role="status">正在核验登录状态…</p></main>}
     <div hidden={covered}>
+      {passwordNotice && <div className="gh-password-notice" role="status">
+        {passwordNotice}<button type="button" onClick={() => setPasswordNotice('')}>关闭提示</button>
+      </div>}
       <SessionControlsContext.Provider value={session ? {
         username: session.username, managementAvailable: session.management_available !== false,
         busy, error: settingsError, change,

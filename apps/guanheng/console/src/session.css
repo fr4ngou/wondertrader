@@ -1,3 +1,18 @@
+.gh-password-notice {
+  position: fixed;
+  z-index: 1000;
+  inset: 12px 12px auto;
+  margin: auto;
+  width: fit-content;
+  max-width: calc(100% - 24px);
+  padding: 10px 14px;
+  background: Canvas;
+  color: CanvasText;
+  border: 1px solid #80808088;
+  border-radius: 8px;
+}
+.gh-password-notice button { margin-inline-start: 12px; }
+
 .gh-login {
   min-height: 100dvh;
   display: grid;

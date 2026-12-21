@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import SessionGate from './SessionGate'
@@ -8,6 +8,7 @@ import ManagementWorkspace from './workspace/management/ManagementWorkspace'
 
 afterEach(() => {
   cleanup()
+  localStorage.removeItem('guanheng.remember-password')
   setSessionProof()
   vi.unstubAllGlobals()
 })
@@ -72,7 +73,64 @@ test.each([false, true])('登录成功后按选择请求浏览器保存密码（
   expect(await screen.findByText('业务内容')).toBeVisible()
   expect(login).toHaveBeenLastCalledWith({ username: 'operator', password: 'fixture password' })
   expect(store).toHaveBeenCalledTimes(remember ? 1 : 0)
-  if (remember) expect(store).toHaveBeenCalledWith({ id: 'operator', password: 'fixture password' })
+  expect(localStorage.getItem('guanheng.remember-password')).toBe(remember ? '1' : null)
+  if (remember) {
+    expect(store).toHaveBeenCalledWith({ id: 'operator', password: 'fixture password' })
+    expect(await screen.findByText(/浏览器未能保存密码/)).toBeVisible()
+  }
+})
+
+function openLogin(get: () => Promise<unknown>) {
+  vi.stubGlobal('navigator', { credentials: { get, store: vi.fn() } })
+  vi.stubGlobal('PasswordCredential', class {})
+  const fetch = vi.fn(async (_path: string) => new Response('', { status: 401 }))
+  vi.stubGlobal('fetch', fetch)
+  render(<QueryClientProvider client={new QueryClient()}>
+    <SessionGate><p>业务内容</p></SessionGate>
+  </QueryClientProvider>)
+  return fetch
+}
+
+const saved = { type: 'password', id: 'operator', password: 'fixture password' }
+
+test('重新打开时按偏好填充，仍需手动提交。取消后下次不请求', async () => {
+  localStorage.setItem('guanheng.remember-password', '1')
+  const get = vi.fn().mockResolvedValue(saved)
+  const fetch = openLogin(get)
+  expect(await screen.findByLabelText('记住密码')).toBeChecked()
+  expect(await screen.findByDisplayValue(saved.id)).toBeVisible()
+  expect(screen.getByLabelText('密码')).toHaveValue(saved.password)
+  expect(get).toHaveBeenCalledWith(expect.objectContaining({ password: true, mediation: 'optional' }))
+  expect(fetch.mock.calls.some(([path]) => path === '/v1/auth/login')).toBe(false)
+  fireEvent.click(screen.getByLabelText('记住密码'))
+  cleanup()
+  openLogin(get)
+  expect(await screen.findByLabelText('记住密码')).not.toBeChecked()
+  expect(screen.getByLabelText('密码')).toHaveValue('')
+  expect(get).toHaveBeenCalledTimes(1)
+})
+
+test.each(['输入', '取消', '显示'])('迟到的密码不会覆盖用户操作 %s', async action => {
+  localStorage.setItem('guanheng.remember-password', '1')
+  let finish!: (value: typeof saved) => void
+  const get = vi.fn(() => new Promise<typeof saved>(resolve => { finish = resolve }))
+  openLogin(get)
+  await waitFor(() => expect(get).toHaveBeenCalledOnce())
+  if (action === '输入') fireEvent.input(screen.getByLabelText('用户名'), { target: { value: 'other' } })
+  else fireEvent.click(screen.getByLabelText(action === '取消' ? '记住密码' : '显示密码'))
+  await act(async () => finish(saved))
+  expect(screen.getByLabelText('用户名')).toHaveValue(action === '输入' ? 'other' : '')
+  expect(screen.getByLabelText('密码')).toHaveValue('')
+})
+
+test.each([true, false])('浏览器未返回密码时保留手动登录，抛错 %s', async failed => {
+  localStorage.setItem('guanheng.remember-password', '1')
+  openLogin(async () => {
+    if (failed) throw new Error('denied')
+    return null
+  })
+  expect(await screen.findByText(/手动输入/)).toBeVisible()
+  expect(screen.getByRole('button', { name: '登录' })).toBeEnabled()
 })
 
 test('旧服务或服务不可达时保留登录拦截', async () => {
