@@ -193,10 +193,9 @@ function Boards({ catalog: source }: { catalog: Catalog }) {
 
 function EventBadge({ catalog, board }: { catalog: Catalog; board: string }) {
   const status = catalog.recent_events?.[board]
-  if (!status) return null
+  if (!status?.events.length) return null
   const title = status.events.map(event => event.date + ' ' + event.label).join('；')
-  return status.events.length ? <span className="observation-event-badge" title={title} aria-label={'近五个交易日事件：' + title}>●</span>
-    : status.state === 'incomplete' ? <span className="observation-event-pending" title="最近五个交易日的事件数据待更新">待更新</span> : null
+  return <span className="observation-event-badge" title={title} aria-label={'近五个交易日事件：' + title}>●</span>
 }
 
 function BoardPanel({ catalog, boardId, linkedRange, onPanelRange }: {

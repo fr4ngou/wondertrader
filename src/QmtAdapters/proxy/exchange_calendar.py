@@ -65,4 +65,10 @@ def configure_calendar(cfg, directory):
             calendar_weekday_closures=calendar['calendar_weekday_closures']))
         cfg['runtime_calendar'] = calendar
     elif 'calendar_coverage' in profile and 'calendar_weekday_closures' in profile:
-        cfg['calendar_version'] = calendar_version(profile)
+        version = calendar_version(profile)
+        cfg['calendar_version'] = version
+        cfg['runtime_calendar'] = dict(
+            version=version,
+            calendar_coverage=profile['calendar_coverage'],
+            calendar_weekday_closures=profile['calendar_weekday_closures'],
+        )

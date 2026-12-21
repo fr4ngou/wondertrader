@@ -74,17 +74,25 @@ def number(value):
 
 
 def quotes(http, symbol, first, last, *, adjusted=False):
-    """读取腾讯日线。请求前复权时，无调整记录的标的沿用普通日线字段。"""
+    """读取腾讯日线。超过 730 自然日的区间分段拉取，避免单次 640 根上限截断历史。"""
     mode = 'qfq' if adjusted else ''
-    packet = http.get_json(TENCENT, params={'param': f'{symbol},day,{first},{last},640,{mode}'})
-    series = packet.get('data', {}).get(symbol, {})
-    rows = []
-    bars = (series.get('qfqday') or series.get('day')) if adjusted else series.get('day')
-    for row in bars or []:
-        day, opened, closed, high, low, volume, *_ = row
-        if first <= day <= last:
-            rows.append(dict(date=day, open=number(opened), close=number(closed),
-                             high=number(high), low=number(low), provider_volume=number(volume)))
+    by_day = {}
+    start_d = date.fromisoformat(first)
+    end_d = date.fromisoformat(last)
+    cur = start_d
+    while cur <= end_d:
+        chunk_end = min(end_d, cur + timedelta(days=729))
+        s_str, e_str = cur.isoformat(), chunk_end.isoformat()
+        packet = http.get_json(TENCENT, params={'param': f'{symbol},day,{s_str},{e_str},640,{mode}'})
+        series = packet.get('data', {}).get(symbol, {})
+        bars = (series.get('qfqday') or series.get('day')) if adjusted else series.get('day')
+        for row in bars or []:
+            day, opened, closed, high, low, volume, *_ = row
+            if s_str <= day <= e_str:
+                by_day[day] = dict(date=day, open=number(opened), close=number(closed),
+                                   high=number(high), low=number(low), provider_volume=number(volume))
+        cur = chunk_end + timedelta(days=1)
+    rows = [by_day[day] for day in sorted(by_day)]
     if not rows:
         raise ValueError(f'腾讯日线 {symbol} 缺少 {first} 至 {last} 数据')
     return rows

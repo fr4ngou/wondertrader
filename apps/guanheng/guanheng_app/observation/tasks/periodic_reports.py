@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from .. import bond_mtm, legulegu_gdp, sgx_reports
 from ..simple_store import utc_now
-from .common import number, task, window
+from .common import number, read_rows, task, window
 
 
 def sgx_month_pdf(raw, title):
@@ -137,14 +137,61 @@ def fund_spec(store, config):
 
 
 def legu_gdp_spec(store, config):
-    """乐咕乐股页面只发布实际日期的一个全A快照。"""
+    """乐咕乐股全A市值/GDP，支持历史 JSON 序列与当日页面快照合并。"""
     identity = legulegu_gdp.METRIC
+    history_url = 'https://legulegu.com/api/stockdata/marketcap-gdp/get-marketcap-gdp'
 
     def collect(http):
-        """沿原页面展示值，不用舍入分子分母重算百分比。"""
-        row = legulegu_gdp.page_snapshot(http.get_bytes(legulegu_gdp.URL))
+        """沿原页面展示值保存最新快照，并在初始化/回填时补齐历史序列。"""
+        raw_html = http.get_bytes(legulegu_gdp.URL)
+        row = legulegu_gdp.page_snapshot(raw_html)
         days, _ = window(store, config, (identity,))
-        return {identity: [row] if days and days[0] <= row['date'] <= days[-1] else []}, []
+        if not days:
+            return {}, []
+        collected = []
+        existing = read_rows(store, identity)
+        if config.start_date is not None or len(existing) < 100:
+            csrf_match = re.search(
+                r'<meta[^>]+name=["\']_csrf["\'][^>]+content=["\']([^"\']+)["\']',
+                raw_html.decode('utf8', 'ignore'),
+            )
+            csrf = csrf_match[1] if csrf_match else ''
+            if csrf:
+                token = os.environ.get('LEGULEGU_REQUEST_TOKEN', '').strip()
+                if not token:
+                    today_cn = datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y-%m-%d')
+                    token = hashlib.md5(today_cn.encode('ascii')).hexdigest()
+                try:
+                    payload = http.get_json(
+                        history_url,
+                        params=dict(token=token),
+                        headers={'Referer': legulegu_gdp.URL, 'X-CSRF-Token': csrf},
+                    )
+                    items = payload.get('data', payload) if isinstance(payload, dict) else payload
+                    if isinstance(items, list):
+                        for item in items:
+                            if not isinstance(item, dict) or not item.get('date'):
+                                continue
+                            day = date.fromisoformat(str(item['date'])[:10]).isoformat()
+                            mc = number(item.get('marketCap'))
+                            gdp_yi = number(item.get('gdp'))
+                            if (mc is not None and mc >= 0 and gdp_yi is not None and gdp_yi > 0
+                                    and (config.start_date is None or day >= config.start_date)
+                                    and day <= days[-1] and day != row['date']):
+                                collected.append(dict(
+                                    date=day,
+                                    ratio=mc / gdp_yi,
+                                    marketcap_trillion=mc / 10000.0,
+                                    gdp_trillion=gdp_yi / 10000.0,
+                                    gdp_year=int(day[:4]) - 1,
+                                    available_at=None,
+                                ))
+                except Exception:
+                    pass
+        if (config.start_date is None or row['date'] >= config.start_date) and row['date'] <= days[-1]:
+            collected.append(row)
+        collected.sort(key=lambda item: item['date'])
+        return {identity: collected}, []
 
     return task(store, config, 'legulegu.marketcap_gdp', '乐咕乐股市值GDP页面快照', (identity,), collect)
 
@@ -189,7 +236,7 @@ def legu_pb_spec(store, config):
         rows = []
         for item in response['data']:
             day = date.fromisoformat(item['date']).isoformat()
-            if days[0] <= day <= days[-1]:
+            if (config.start_date is None or day >= config.start_date) and day <= days[-1]:
                 rows.append(dict(date=day, equal_pb=number(item['equalWeightAveragePB']),
                                  median_pb=number(item['middlePB']), reference=number(item['close'])))
         return {identity: rows}, []

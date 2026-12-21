@@ -1,5 +1,8 @@
 """期货、期权、指数和银行间市场的独立任务。"""
 
+from concurrent.futures import ThreadPoolExecutor
+from time import sleep
+
 import httpx
 
 from .. import providers
@@ -89,18 +92,61 @@ def parsed_spec(store, config, identity, description, outputs, parse, source, *,
         if not days:
             return {}, ['请求区间内无交易日']
         fetch = PublicBody(http)
-        result, errors = {}, []
         intervals = [(day, day) for day in days] if per_day else [(days[0], days[-1])]
-        for first, last in intervals:
-            try:
-                batch = parse(fetch, source, first, last)
+        if per_day and identity == 'szse.options':
+            intervals = [(first, last) for first, last in intervals if first >= '2022-09-19']
+        result, errors = {}, []
+
+        if per_day and identity == 'szse.options':
+            consecutive_transport = 0
+            for idx, (first, last) in enumerate(intervals):
+                if idx > 0 and len(intervals) > 15:
+                    sleep(0.25)
+                try:
+                    batch = parse(fetch, source, first, last)
+                except Exception as error:
+                    errors.append(f'{first} 至 {last} {error}')
+                    is_transport = isinstance(error, httpx.TransportError) or (
+                        isinstance(error, providers.SourceFailure) and isinstance(error.__cause__, httpx.TransportError)
+                    )
+                    if is_transport:
+                        consecutive_transport += 1
+                        if consecutive_transport >= 3:
+                            errors.append(f'{first} 起深交所连接中断，中止剩余 {len(intervals) - idx - 1} 日请求: {error}')
+                            break
+                    else:
+                        consecutive_transport = 0
+                    continue
+                consecutive_transport = 0
                 for key, rows in batch.items():
                     if key in outputs and rows:
                         result.setdefault(key, []).extend(rows)
-                if per_day and not any(batch.values()):
+                if not any(batch.values()):
                     errors.append(f'{first} 尚无披露')
+            return result, errors
+
+        def run_interval(interval):
+            first, last = interval
+            try:
+                return first, last, parse(fetch, source, first, last), None
             except Exception as error:
+                return first, last, None, error
+
+        if per_day and len(intervals) > 8:
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                fetched = list(pool.map(run_interval, intervals))
+        else:
+            fetched = [run_interval(interval) for interval in intervals]
+
+        for first, last, batch, error in fetched:
+            if error is not None:
                 errors.append(f'{first} 至 {last} {error}')
+                continue
+            for key, rows in batch.items():
+                if key in outputs and rows:
+                    result.setdefault(key, []).extend(rows)
+            if per_day and not any(batch.values()):
+                errors.append(f'{first} 尚无披露')
         return result, errors
 
     return task(store, config, identity, description, outputs, collect)

@@ -1,10 +1,13 @@
 """从上交所、深交所和中证指数官网更新 ETF 观察。"""
 
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta
 from decimal import Decimal
 from io import BytesIO
 import re
+from time import sleep
 from xml.etree import ElementTree
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 import httpx
 
@@ -62,16 +65,41 @@ def xlsx_rows(raw):
 
 
 def szse_shares(http, first, last):
-    """用一次日期区间导出读取深市份额，按基金和报告日索引。"""
-    params = dict(SHOWTYPE='xlsx', CATALOGID='scsj_fund_jjgm', TABKEY='tab1',
-                  txtStart=first, txtEnd=last, jjlb='ETF')
-    rows = iter(xlsx_rows(http.get_bytes(SZSE, params=params, headers={'Referer': SZSE_HOME})))
-    if next(rows, None) != ['日期', '基金代码', '基金简称', '基金规模(份)']:
-        raise ValueError('深交所 ETF XLSX 列名或份额单位变化')
+    """按不超过 180 天的分段窗口导出深市 ETF 份额，按基金和报告日索引。"""
     result = {}
-    for day, code, _, shares in rows:
-        if day and code and first <= day <= last and number(shares) is not None:
-            result.setdefault('SZSE.' + code.strip().zfill(6), {})[day] = Decimal(shares.replace(',', ''))
+    start_d = date.fromisoformat(first)
+    end_d = date.fromisoformat(last)
+    cur = start_d
+    while cur <= end_d:
+        if cur > start_d:
+            sleep(0.35)
+        chunk_end = min(end_d, cur + timedelta(days=179))
+        s_str, e_str = cur.isoformat(), chunk_end.isoformat()
+        params = dict(SHOWTYPE='xlsx', CATALOGID='scsj_fund_jjgm', TABKEY='tab1',
+                      txtStart=s_str, txtEnd=e_str, jjlb='ETF')
+        parsed = None
+        last_error = None
+        for attempt in range(3):
+            if attempt > 0:
+                sleep(1.0)
+            raw = http.get_bytes(SZSE, params=params, headers={'Referer': SZSE_HOME})
+            if raw[:4] != b'PK\x03\x04':
+                last_error = BadZipFile('File is not a zip file')
+                continue
+            try:
+                parsed = list(xlsx_rows(raw))
+                break
+            except BadZipFile as error:
+                last_error = error
+        if parsed is None:
+            raise last_error
+        rows = iter(parsed)
+        if next(rows, None) != ['日期', '基金代码', '基金简称', '基金规模(份)']:
+            raise ValueError('深交所 ETF XLSX 列名或份额单位变化')
+        for day, code, _, shares in rows:
+            if day and code and s_str <= day <= e_str and number(shares) is not None:
+                result.setdefault('SZSE.' + code.strip().zfill(6), {})[day] = Decimal(shares.replace(',', ''))
+        cur = chunk_end + timedelta(days=1)
     return result
 
 
@@ -118,17 +146,31 @@ def free_float_cap(http, day):
     return Decimal(match[1].replace(',', '')) * 100_000_000
 
 
-def inputs(http, symbols, days, errors):
+def inputs(http, symbols, days, errors, *, known_shares=None):
     """分别采集两市份额与基金价格，记录局部失败后继续其他来源。"""
-    shares = {symbol: {} for symbol in symbols}
+    shares = {symbol: dict((known_shares or {}).get(symbol, {})) for symbol in symbols}
     prices = {symbol: {} for symbol in symbols}
-    for day in days:
+    sse_targets = {symbol for symbol in symbols if symbol.startswith('SSE.')}
+    sse_days = [day for day in days if sse_targets and any(day not in shares[symbol] for symbol in sse_targets)]
+
+    def fetch_sse_day(day):
         try:
-            daily = sse_shares(http, day)
+            return day, sse_shares(http, day), None
+        except Exception as error:
+            return day, None, error
+
+    if len(sse_days) > 4:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            sse_results = list(pool.map(fetch_sse_day, sse_days))
+    else:
+        sse_results = [fetch_sse_day(day) for day in sse_days]
+
+    for day, daily, error in sse_results:
+        if error is not None:
+            errors.append(f'上交所 {day} {error}')
+        elif daily:
             for symbol in shares.keys() & daily.keys():
                 shares[symbol][day] = daily[symbol]
-        except Exception as error:
-            errors.append(f'上交所 {day} {error}')
     try:
         szse = szse_shares(http, days[0], days[-1])
         for symbol in shares.keys() & szse.keys():
@@ -179,28 +221,52 @@ def cap_spec(store, config):
         if not days:
             return {}, ['请求区间内无交易日']
         errors = []
-        prices, shares = inputs(http, etf_flow.CAP_FUNDS, days, errors)
-        for row in read_rows(store, 'etf_flow.510300'):
-            if row.get('shares') is not None:
-                shares['SSE.510300'].setdefault(str(row['date']), Decimal(str(row['shares'])))
-        prices[etf_flow.CSI300_INDEX] = closes(http, 'sh000300', days[0], days[-1])
+        known_shares = {
+            'SSE.510300': {
+                str(row['date']): Decimal(str(row['shares']))
+                for row in read_rows(store, 'etf_flow.510300')
+                if row.get('shares') is not None
+            },
+        }
         caps = {}
         for row in read_rows(store, etf_flow.CAP_METRIC):
             cached_cap = number(row.get('index_free_float_cap'))
             if cached_cap is not None and cached_cap > 0:
                 caps[str(row['date'])] = Decimal(str(row['index_free_float_cap'])) * 100_000_000
-        for day in days:
-            if day in caps:
-                continue
+        cap_days = [day for day in days if day >= '2022-07-20' or day in caps] or days
+        prices, shares = inputs(http, etf_flow.CAP_FUNDS, cap_days, errors, known_shares=known_shares)
+        prices[etf_flow.CSI300_INDEX] = closes(http, 'sh000300', cap_days[0], cap_days[-1])
+        missing_cap_days = [
+            day for day in cap_days
+            if day not in caps and all(day in shares[s] for s in etf_flow.CAP_FUNDS)
+        ]
+        recent_cutoff = cap_days[-min(7, len(cap_days))]
+
+        def fetch_cap(day):
             try:
-                caps[day] = free_float_cap(http, day)
+                return day, free_float_cap(http, day), None
             except Exception as error:
-                errors.append(f'中证日报 {day} {error}')
-        rows = etf_flow.cap_rows(days, prices, shares, caps)
+                return day, None, error
+
+        if len(missing_cap_days) > 4:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                cap_results = list(pool.map(fetch_cap, missing_cap_days))
+        else:
+            cap_results = [fetch_cap(day) for day in missing_cap_days]
+
+        for day, cap_val, error in cap_results:
+            if error is not None:
+                is_404 = isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 404
+                if not (is_404 and day < recent_cutoff):
+                    errors.append(f'中证日报 {day} {error}')
+            elif cap_val is not None:
+                caps[day] = cap_val
+        rows = etf_flow.cap_rows(cap_days, prices, shares, caps)
         complete = [row for row in rows if etf_flow.cap_row_complete(row)]
         missing = [row['date'] for row in rows if not etf_flow.cap_row_complete(row)]
-        if missing:
-            errors.append(f'市值占比缺少 {", ".join(missing)} 的输入')
+        recent_missing = [d for d in missing if d >= recent_cutoff]
+        if recent_missing:
+            errors.append(f'市值占比缺少 {", ".join(recent_missing)} 的输入')
         return {etf_flow.CAP_METRIC: complete}, errors
 
     return task(store, config, 'csi300_etf_cap', etf_flow.CAP_LABEL, (etf_flow.CAP_METRIC,), collect, timeout=300)

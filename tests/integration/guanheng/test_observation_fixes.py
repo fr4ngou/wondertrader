@@ -299,9 +299,9 @@ def test_cap_spec_uses_https_and_reuses_cached_caps():
     cfg = _dummy_config(start_date='2026-12-18', end_date='2026-12-18')
     fetched_days = []
 
-    def fake_inputs(http, symbols, days, errors):
+    def fake_inputs(http, symbols, days, errors, *, known_shares=None):
         prices = {s: {'2026-12-18': 4.0} for s in symbols}
-        shares = {s: ({} if s == 'SSE.510300' else {'2026-12-18': Decimal('100000000')}) for s in symbols}
+        shares = {s: (dict(known_shares.get(s, {})) if known_shares and s == 'SSE.510300' else ({} if s == 'SSE.510300' else {'2026-12-18': Decimal('100000000')})) for s in symbols}
         return prices, shares
 
     with (
@@ -532,3 +532,157 @@ def test_pb_backup_spec_stays_ok_when_all_days_already_complete(monkeypatch):
 
     assert res.error_summary is None
     assert res.datasets[ant_bse_pb.TABLE] == saved_rows
+
+
+def test_legu_pb_spec_retains_full_history_when_start_date_none(monkeypatch):
+    monkeypatch.delenv('LEGULEGU_REQUEST_TOKEN', raising=False)
+    store = _fake_store({'source.cn_official_calendar': []})
+    cfg = _dummy_config(start_date=None, end_date='2026-12-21', overlap_days=7)
+
+    class _FakeHttp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get_text(self, url):
+            return '<meta name="_csrf" content="csrf-123">'
+
+        def get_json(self, url, params=None, headers=None):
+            return {'data': [
+                {'date': '2022-01-31', 'equalWeightAveragePB': 3.1, 'middlePB': 2.6, 'close': 3300.0},
+                {'date': '2026-12-21', 'equalWeightAveragePB': 3.4, 'middlePB': 2.35, 'close': 3613.0},
+            ]}
+
+    with patch.object(common, 'SimpleHttpClient', return_value=_FakeHttp()):
+        spec = periodic_reports.legu_pb_spec(store, cfg)
+        res = spec.run_fn()
+
+    assert res.error_summary is None
+    assert [r['date'] for r in res.datasets['pb_all']] == ['2022-01-31', '2026-12-21']
+
+
+def test_legu_gdp_spec_combines_history_api_with_page_snapshot(monkeypatch):
+    monkeypatch.delenv('LEGULEGU_REQUEST_TOKEN', raising=False)
+    store = _fake_store({'source.cn_official_calendar': []})
+    cfg = _dummy_config(start_date='2022-01-01', end_date='2026-12-21')
+    snap_row = {
+        'date': '2026-12-21',
+        'ratio': 0.8231,
+        'marketcap_trillion': 115.4,
+        'gdp_trillion': 140.19,
+        'gdp_year': 2025,
+        'available_at': None,
+    }
+
+    class _FakeHttp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get_bytes(self, url):
+            return b'<html><meta name="_csrf" content="csrf-gdp"></html>'
+
+        def get_json(self, url, params=None, headers=None):
+            assert 'get-marketcap-gdp' in url
+            assert headers['X-CSRF-Token'] == 'csrf-gdp'
+            return [
+                {'date': '2021-12-31', 'marketCap': 900000.0, 'gdp': 1100000.0},
+                {'date': '2022-01-04', 'marketCap': 920000.0, 'gdp': 1140000.0},
+                {'date': '2026-12-21', 'marketCap': 1153954.0, 'gdp': 1401879.0},
+            ]
+
+    with (
+        patch.object(periodic_reports.legulegu_gdp, 'page_snapshot', return_value=snap_row),
+        patch.object(common, 'SimpleHttpClient', return_value=_FakeHttp()),
+    ):
+        spec = periodic_reports.legu_gdp_spec(store, cfg)
+        res = spec.run_fn()
+
+    assert res.error_summary is None
+    rows = res.datasets[periodic_reports.legulegu_gdp.METRIC]
+    assert [r['date'] for r in rows] == ['2022-01-04', '2026-12-21']
+    assert rows[-1] == snap_row
+    assert rows[0]['marketcap_trillion'] == pytest.approx(92.0)
+
+
+def test_szse_shares_chunks_ranges_over_180_days():
+    seen = []
+
+    def fake_get_bytes(url, params=None, headers=None):
+        seen.append((params['txtStart'], params['txtEnd']))
+        return b'PK\x03\x04fake'
+
+    fake_http = SimpleNamespace(get_bytes=fake_get_bytes)
+    with patch.object(
+        etf_and_cap,
+        'xlsx_rows',
+        side_effect=lambda raw: iter([
+            ['日期', '基金代码', '基金简称', '基金规模(份)'],
+            [seen[-1][0], '159919', '沪深300ETF', '1,000,000'],
+        ]),
+    ):
+        out = etf_and_cap.szse_shares(fake_http, '2026-01-01', '2026-12-21')
+
+    assert len(seen) == 2
+    assert seen[0] == ('2026-01-01', '2026-06-29')
+    assert seen[1] == ('2026-06-30', '2026-12-21')
+    assert out['SZSE.159919']['2026-01-01'] == Decimal('1000000')
+
+
+def test_quotes_chunks_ranges_over_730_days():
+    seen = []
+
+    def fake_get_json(url, params=None):
+        sym, kind, start, end, limit, mode = params['param'].split(',')
+        seen.append((start, end, limit))
+        return {
+            'data': {
+                sym: {
+                    'day': [[start, '10', '11', '12', '9', '100'], [end, '11', '12', '13', '10', '200']],
+                }
+            }
+        }
+
+    fake_http = SimpleNamespace(get_json=fake_get_json)
+    rows = common.quotes(fake_http, 'sh000300', '2022-01-01', '2026-12-21')
+
+    assert len(seen) == 3
+    assert seen[0] == ('2022-01-01', '2023-12-31', '640')
+    assert seen[1] == ('2024-01-01', '2025-12-30', '640')
+    assert seen[2] == ('2025-12-31', '2026-12-21', '640')
+    assert rows[0]['date'] == '2022-01-01'
+    assert rows[-1]['date'] == '2026-12-21'
+    assert len(rows) == 6
+
+
+def test_szse_shares_retries_non_zip_payload():
+    payloads = [b'<html>busy</html>', b'PK\x03\x04valid']
+    calls = 0
+
+    def fake_get_bytes(url, params=None, headers=None):
+        nonlocal calls
+        raw = payloads[calls]
+        calls += 1
+        return raw
+
+    fake_http = SimpleNamespace(get_bytes=fake_get_bytes)
+    with (
+        patch.object(etf_and_cap, 'sleep') as fake_sleep,
+        patch.object(
+            etf_and_cap,
+            'xlsx_rows',
+            side_effect=lambda raw: iter([
+                ['日期', '基金代码', '基金简称', '基金规模(份)'],
+                ['2026-12-18', '159919', '沪深300ETF', '2,000,000'],
+            ]),
+        ),
+    ):
+        out = etf_and_cap.szse_shares(fake_http, '2026-12-18', '2026-12-18')
+
+    assert calls == 2
+    fake_sleep.assert_called_once_with(1.0)
+    assert out['SZSE.159919']['2026-12-18'] == Decimal('2000000')

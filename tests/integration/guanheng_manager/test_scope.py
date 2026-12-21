@@ -45,6 +45,14 @@ def test_terminal_calendar_rollover(tmp_path):
     with pytest.raises(ValueError):
         load_calendar(path)
 
+    # Without .manager/calendar.json, profile calendar still populates runtime_calendar.
+    profile_cfg = {'channel': dict(profile=base)}
+    configure_calendar(profile_cfg, tmp_path / 'no-manager')
+    assert profile_cfg['calendar_version'] == version
+    assert profile_cfg['runtime_calendar']['version'] == version
+    assert profile_cfg['runtime_calendar']['calendar_coverage'] == base['calendar_coverage']
+    assert profile_cfg['runtime_calendar']['calendar_weekday_closures'] == base['calendar_weekday_closures']
+
 
 def test_scope_rejects_version_mixing():
     def row(code, first, last=0):
