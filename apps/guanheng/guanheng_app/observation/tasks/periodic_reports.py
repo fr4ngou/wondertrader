@@ -1,6 +1,7 @@
 """从公开原文刷新 A50 月报、基金配置与中债财富指数。"""
 
 from datetime import date, datetime
+import hashlib
 from io import BytesIO
 import json
 import os
@@ -169,9 +170,12 @@ def legu_pb_spec(store, config):
     def collect(http):
         """接口需要同一会话和供应商当日请求值，缺条件只记本任务错误。"""
         days, _ = window(store, config, (identity,))
-        token = os.environ.get('LEGULEGU_REQUEST_TOKEN', '').strip()
-        if not days or not token:
+        if not days:
             return {}, ['乐咕乐股 PB 缺采集窗口或供应商当日 LEGULEGU_REQUEST_TOKEN']
+        token = os.environ.get('LEGULEGU_REQUEST_TOKEN', '').strip()
+        if not token:
+            today_cn = datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y-%m-%d')
+            token = hashlib.md5(today_cn.encode('ascii')).hexdigest()
         parser = PageToken()
         parser.feed(http.get_text(referer))
         if not parser.csrf:

@@ -1,7 +1,6 @@
 """全 A 日线支持本地日分区和独立公开采集。"""
 
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import suppress
 from datetime import date, datetime, timezone
 import json
@@ -16,11 +15,12 @@ from .. import breadth_models, breadth_trends, breaknet, market_breadth, market_
 from ..calculations import closed_day_cutoff, equal_pb
 from ..stock_universe import listed_codes, shsz_listings
 from .common import merge_rows, number, read_rows, task, window
-from .stock_pool import bse_daily, bse_pool, bse_sina_history, bs_batch
+from .stock_pool import ant_bse_history, bse_daily, bse_pool, bse_sina_history, bs_batch
 
 STOCK_TABLE = market_structure.STOCK_TABLE
 DAY_FIELDS = ('date', 'code', 'close', 'preclose', 'volume', 'turn', 'tradestatus', 'pbMRQ', 'peTTM', 'amount')
 _CACHE_GUARD = Lock()
+_POOLS_LOCK = Lock()
 _DAY_LOCKS = {}
 
 
@@ -84,53 +84,54 @@ def _write_cached_day(store, day, rows):
 
 def _load_pools(http, config, store, ref_day, *, require_bse=True, errors=None):
     """加载沪深与北交所股票池并按最近截止日缓存在 daily_cache/pools.json。"""
-    directory = _cache_dir(store)
-    pools_file = directory / 'pools.json' if directory else None
-    today_tag = max(ref_day, closed_day_cutoff(datetime.now(timezone.utc)))
-    cached = {}
-    if pools_file and pools_file.is_file():
-        with suppress(Exception):
-            cached = json.loads(pools_file.read_text(encoding='utf-8'))
-    if cached.get('tag') == today_tag and cached.get('shsz'):
-        shsz = {k: tuple(v) for k, v in cached['shsz'].items()}
-        bse = {k: tuple(v) for k, v in cached.get('bse', {}).items()} if require_bse else {}
-        if not require_bse or bse:
-            return shsz, bse, cached.get('float_shares', {})
+    with _POOLS_LOCK:
+        directory = _cache_dir(store)
+        pools_file = directory / 'pools.json' if directory else None
+        today_tag = max(ref_day, closed_day_cutoff(datetime.now(timezone.utc)))
+        cached = {}
+        if pools_file and pools_file.is_file():
+            with suppress(Exception):
+                cached = json.loads(pools_file.read_text(encoding='utf-8'))
+        if cached.get('tag') == today_tag and cached.get('shsz'):
+            shsz = {k: tuple(v) for k, v in cached['shsz'].items()}
+            bse = {k: tuple(v) for k, v in cached.get('bse', {}).items()} if require_bse else {}
+            if not require_bse or bse:
+                return shsz, bse, cached.get('float_shares', {})
 
-    shsz = {}
-    if cached.get('tag') == today_tag and cached.get('shsz'):
-        shsz = {k: tuple(v) for k, v in cached['shsz'].items()}
-    else:
-        batch, failures = bs_batch([('pool', 'listed', [])], max(120, config.request_timeout_sec * 4))
-        if 'pool' in failures:
-            raise ValueError(failures['pool'])
-        shsz = shsz_listings(*batch['pool'])
+        shsz = {}
+        if cached.get('tag') == today_tag and cached.get('shsz'):
+            shsz = {k: tuple(v) for k, v in cached['shsz'].items()}
+        else:
+            batch, failures = bs_batch([('pool', 'listed', [])], max(120, config.request_timeout_sec * 4))
+            if 'pool' in failures:
+                raise ValueError(failures['pool'])
+            shsz = shsz_listings(*batch['pool'])
 
-    bse = None
-    float_shares = {}
-    if require_bse:
-        try:
-            bse = bse_pool(http, float_shares=float_shares)
-        except Exception as error:
-            bse = None
-            if errors is not None:
-                errors.append(f'北交所上市股票池 {error}')
+        bse = None
+        float_shares = {}
+        if require_bse:
+            try:
+                bse = bse_pool(http, float_shares=float_shares)
+            except Exception as error:
+                bse = None
+                if errors is not None:
+                    errors.append(f'北交所上市股票池 {error}')
 
-    if pools_file and shsz:
-        payload = {
-            'tag': today_tag,
-            'shsz': {k: list(v) for k, v in shsz.items()},
-            'bse': {k: list(v) for k, v in (bse or {}).items()},
-            'float_shares': {k: [v[0], float(v[1])] for k, v in float_shares.items()},
-        }
-        tmp = pools_file.with_name(f'.pools.{uuid4().hex}.tmp')
-        try:
-            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
-            os.replace(tmp, pools_file)
-        finally:
-            with suppress(OSError):
-                tmp.unlink()
-    return shsz, bse, float_shares
+        if pools_file and shsz:
+            payload = {
+                'tag': today_tag,
+                'shsz': {k: list(v) for k, v in shsz.items()},
+                'bse': {k: list(v) for k, v in (bse or {}).items()},
+                'float_shares': {k: [v[0], float(v[1])] for k, v in float_shares.items()},
+            }
+            tmp = pools_file.with_name(f'.pools.{uuid4().hex}.tmp')
+            try:
+                tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+                os.replace(tmp, pools_file)
+            finally:
+                with suppress(OSError):
+                    tmp.unlink()
+        return shsz, bse, float_shares
 
 
 def reconstruct_qfq(series_by_code):
@@ -178,8 +179,15 @@ def _ensure_cached_days(http, config, store, days, *, require_bse=True, errors=N
             cached = _read_cached_day(store, day)
         if cached:
             ready[day] = cached
-            if require_bse and bse and not any(row['code'].startswith('bj.') for row in cached):
-                need_bse.append(day)
+            if require_bse and bse:
+                bj_rows = [row for row in cached if row['code'].startswith('bj.')]
+                if not bj_rows or any(
+                    str(row.get('tradestatus')) == '1' and (
+                        row.get('turn') in ('', None) or row.get('amount') in ('', None)
+                    )
+                    for row in bj_rows
+                ):
+                    need_bse.append(day)
         else:
             need_shsz.append(day)
             if require_bse and bse:
@@ -187,49 +195,64 @@ def _ensure_cached_days(http, config, store, days, *, require_bse=True, errors=N
 
     bse_quotes = {}
     if need_bse and bse:
+        bse_err = None
         try:
             bse_quotes = bse_daily(http, {k: (v[0], v[1]) for k, v in float_shares.items()})
         except Exception as error:
-            local_errors.append(f'北交所公开日线 {error}')
-        hist_days = [day for day in need_bse if not bse_quotes.get(day)]
+            bse_err = error
+        hist_days = sorted(day for day in need_bse if not bse_quotes.get(day))
         if hist_days:
             try:
-                sina_quotes = bse_sina_history(http, bse.keys(), hist_days[0], hist_days[-1])
+                ant_quotes = ant_bse_history(http, bse.keys(), hist_days[0], hist_days[-1])
                 for day in hist_days:
-                    if sina_quotes.get(day):
-                        bse_quotes[day] = sina_quotes[day]
+                    if ant_quotes.get(day):
+                        bse_quotes[day] = ant_quotes[day]
             except Exception as error:
-                local_errors.append(f'北交所历史日线 {error}')
+                local_errors.append(f'蚂蚁北交所历史日线 {error}')
+            still_missing = [day for day in hist_days if not bse_quotes.get(day)]
+            if still_missing:
+                try:
+                    sina_quotes = bse_sina_history(http, bse.keys(), still_missing[0], still_missing[-1])
+                    for day in still_missing:
+                        if sina_quotes.get(day):
+                            bse_quotes[day] = sina_quotes[day]
+                except Exception as error:
+                    local_errors.append(f'北交所历史日线 {error}')
+        if bse_err is not None and any(not bse_quotes.get(day) for day in need_bse):
+            local_errors.append(f'北交所公开日线 {bse_err}')
 
     timeout = max(180, config.request_timeout_sec * 6)
-    if need_shsz:
-        with ThreadPoolExecutor(max_workers=min(3, len(need_shsz))) as pool:
-            futures = {pool.submit(_fetch_one_day, day, timeout): day for day in need_shsz}
-            for future in as_completed(futures):
-                day = futures[future]
-                try:
-                    rows = future.result()
-                except Exception as error:
-                    local_errors.append(f'{day} BaoStock {error}')
-                    continue
-                with _day_lock(day):
-                    if require_bse and bse:
-                        present = {row['code'] for row in rows}
-                        extra = bse_quotes.get(day, {})
-                        if extra:
-                            rows = [*rows, *(row for code, row in extra.items() if code not in present)]
-                    ready[day] = rows
-                    _write_cached_day(store, day, rows)
+    for day in need_shsz:
+        with _day_lock(day):
+            cached = _read_cached_day(store, day)
+            if cached:
+                extra = bse_quotes.get(day, {}) if (require_bse and bse) else {}
+                if extra:
+                    cached = [*(r for r in cached if r['code'] not in extra), *extra.values()]
+                    _write_cached_day(store, day, cached)
+                ready[day] = cached
+                continue
+            try:
+                rows = _fetch_one_day(day, timeout)
+            except Exception as error:
+                local_errors.append(f'{day} BaoStock {error}')
+                continue
+            if require_bse and bse:
+                present = {row['code'] for row in rows}
+                extra = bse_quotes.get(day, {})
+                if extra:
+                    rows = [*rows, *(row for code, row in extra.items() if code not in present)]
+            ready[day] = rows
+            _write_cached_day(store, day, rows)
 
     for day in sorted(set(need_bse) - set(need_shsz)):
         rows = ready.get(day)
         if not rows:
             continue
         with _day_lock(day):
-            present = {row['code'] for row in rows}
             extra = bse_quotes.get(day, {})
             if extra:
-                rows = [*rows, *(row for code, row in extra.items() if code not in present)]
+                rows = [*(row for row in rows if row['code'] not in extra), *extra.values()]
                 ready[day] = rows
             _write_cached_day(store, day, rows)
 

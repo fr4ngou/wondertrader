@@ -1,8 +1,27 @@
 """为观察任务提供带超时和有限重试的 HTTP GET。"""
 
+from functools import lru_cache
+import ssl
 from time import sleep
 
 import httpx
+
+DEFAULT_USER_AGENT = (
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+)
+
+
+@lru_cache(maxsize=1)
+def _default_ssl_context():
+    """加载系统信任库并合并 certifi，兼容缺失中间证书的站点。"""
+    context = ssl.create_default_context()
+    try:
+        import certifi
+    except ImportError:
+        return context
+    context.load_verify_locations(certifi.where())
+    return context
 
 
 class SimpleHttpClient:
@@ -13,8 +32,11 @@ class SimpleHttpClient:
         request_headers = httpx.Headers(headers)
         if user_agent is not None:
             request_headers['User-Agent'] = user_agent
-        self.client = httpx.Client(timeout=request_timeout_sec, headers=request_headers,
-                                   transport=transport, follow_redirects=True)
+        options = dict(timeout=request_timeout_sec, headers=request_headers,
+                       transport=transport, follow_redirects=True)
+        if transport is None:
+            options['verify'] = _default_ssl_context()
+        self.client = httpx.Client(**options)
 
     def __enter__(self):
         """允许任务用 with 管理连接池。"""

@@ -6,7 +6,7 @@ import httpx
 
 from ..calculations import closed_day_cutoff
 from ..calendars import cn_open_days
-from ..simple_http import SimpleHttpClient
+from ..simple_http import DEFAULT_USER_AGENT, SimpleHttpClient
 from ..task_runner import TaskResult, TaskSpec
 
 TENCENT = 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get'
@@ -170,7 +170,7 @@ def task(store, config, identity, description, outputs, collect, *, timeout=180)
     """给单个来源添加客户端生命周期，并将成功日期并入原表。"""
     def run():
         """只读取历史；由调度器决定是否提交本次结果。"""
-        with SimpleHttpClient(config.request_timeout_sec, user_agent='Mozilla/5.0') as client:
+        with SimpleHttpClient(config.request_timeout_sec, user_agent=DEFAULT_USER_AGENT) as client:
             fresh, errors = collect(client)
         if set(fresh) - set(outputs):
             raise ValueError(f'{identity} 返回未登记的数据集')

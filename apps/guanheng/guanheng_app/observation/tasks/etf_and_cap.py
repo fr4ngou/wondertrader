@@ -13,7 +13,7 @@ from .common import closes, number, read_rows, task, window
 
 SSE = 'https://query.sse.com.cn/commonQuery.do'
 SSE_HOME = 'https://www.sse.com.cn/'
-SZSE = 'http://www.szse.cn/api/report/ShowReport'
+SZSE = 'https://www.szse.cn/api/report/ShowReport'
 SZSE_HOME = 'https://www.szse.cn/market/fund/volume/etf/index.html'
 CSI_REPORT = ('https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/'
               'researches/files/zh_CN/csiindexdailyreport{}.pdf')
@@ -180,9 +180,18 @@ def cap_spec(store, config):
             return {}, ['请求区间内无交易日']
         errors = []
         prices, shares = inputs(http, etf_flow.CAP_FUNDS, days, errors)
+        for row in read_rows(store, 'etf_flow.510300'):
+            if row.get('shares') is not None:
+                shares['SSE.510300'].setdefault(str(row['date']), Decimal(str(row['shares'])))
         prices[etf_flow.CSI300_INDEX] = closes(http, 'sh000300', days[0], days[-1])
         caps = {}
+        for row in read_rows(store, etf_flow.CAP_METRIC):
+            cached_cap = number(row.get('index_free_float_cap'))
+            if cached_cap is not None and cached_cap > 0:
+                caps[str(row['date'])] = Decimal(str(row['index_free_float_cap'])) * 100_000_000
         for day in days:
+            if day in caps:
+                continue
             try:
                 caps[day] = free_float_cap(http, day)
             except Exception as error:
@@ -194,5 +203,5 @@ def cap_spec(store, config):
             errors.append(f'市值占比缺少 {", ".join(missing)} 的输入')
         return {etf_flow.CAP_METRIC: complete}, errors
 
-    return task(store, config, 'csi300_etf_cap', etf_flow.CAP_LABEL, (etf_flow.CAP_METRIC,), collect)
+    return task(store, config, 'csi300_etf_cap', etf_flow.CAP_LABEL, (etf_flow.CAP_METRIC,), collect, timeout=300)
 

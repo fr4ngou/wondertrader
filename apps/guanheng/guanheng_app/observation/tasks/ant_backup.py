@@ -40,10 +40,18 @@ def pb_backup_spec(store, config):
                 symbol not in existing or any(existing[symbol].get(key) is None for key in ('pb_mrq', 'pb_lf')))}
             if not pending:
                 continue
-            payload = dict(symbols=sorted(pending), start_date=day+' 00:00:00',
-                           end_date=day+' 23:59:59', fields=list(ant_bse_pb.FIELDS))
+            ordered = sorted(pending)
+            requests = [
+                dict(url=ant_bse_pb.ENDPOINT, params=dict(
+                    symbols=ordered[offset:offset + 50],
+                    start_date=day + ' 00:00:00',
+                    end_date=day + ' 23:59:59',
+                    fields=list(ant_bse_pb.FIELDS),
+                ))
+                for offset in range(0, len(ordered), 50)
+            ]
             try:
-                body = ant_request(http, 'data', [dict(url=ant_bse_pb.ENDPOINT, params=payload)])
+                body = ant_request(http, 'data', requests)
                 observed = ant_bse_pb._parse(body, day, pending)
                 for symbol, item in observed.items():
                     existing[symbol] = dict(item, **{key: value for key, value in existing.get(symbol, {}).items()
@@ -55,6 +63,11 @@ def pb_backup_spec(store, config):
                     errors.append(f'{day} 北交所 PB 缺 {len(missing)} 家')
             except Exception as error:
                 errors.append(f'{day} {error}')
+        if not rows:
+            rows = [
+                dict(date=day, securities=[saved[day][key] for key in sorted(saved[day])])
+                for day in days if saved.get(day)
+            ]
         return {identity: rows}, errors
 
     return task(store, config, 'ant.bse.pb', '蚂蚁北交所 PB 备用输入', (identity,), collect)

@@ -12,17 +12,29 @@ CMS_URL = 'https://api2.sgx.com/content-api'
 ZONE = ZoneInfo('Asia/Singapore')
 MONTHS = ('January February March April May June July August September October November December').split()
 ABBREVIATIONS = [month[:3] for month in MONTHS]
+_MONTH_INDEX = {
+    **{name: idx for idx, name in enumerate(MONTHS, start=1)},
+    **{abbr: idx for idx, abbr in enumerate(ABBREVIATIONS, start=1)},
+    'Sept': 9,
+}
 COLUMNS = re.compile(r'FY\d{4}\s+Q[1-4]|(?:' + '|'.join(ABBREVIATIONS)
                      + r')\s+\d{4}|[FC]YTD\s+\d{4}|YoY%')
 TABLES = {'oi': 'Equity Index Futures Month-End Open Interest', 'volume': 'Equity Index Futures Volume'}
+A50_PREFIXES = ('SGX FTSE China A50 Index Futures ', 'FTSE China A50 Index Futures ')
+
+
+def _parse_title(title):
+    """标准化标题空白并解析英文月份（全称或缩写）与年份。"""
+    norm = ' '.join(title.split())
+    match = re.fullmatch(r'([A-Za-z]+) (\d{4})', norm)
+    if match is None or match[1] not in _MONTH_INDEX:
+        raise SourceFailure('sgx_monthly_report_identity')
+    return norm, _MONTH_INDEX[match[1]], int(match[2])
 
 
 def report_period(title):
     """官方目录英文月份标题决定统计月末；目录发布日期独立于该期次。"""
-    match = re.fullmatch(r'(' + '|'.join(MONTHS) + r') (\d{4})', title)
-    if match is None:
-        raise SourceFailure('sgx_monthly_report_identity')
-    month, year = MONTHS.index(match[1]) + 1, int(match[2])
+    _, month, year = _parse_title(title)
     try:
         return date(year, month, calendar.monthrange(year, month)[1]).isoformat()
     except ValueError as exc:
@@ -31,8 +43,11 @@ def report_period(title):
 
 def table_value(text, table, title):
     """目标月份列与整数合约数逐项配对，季度/年度/上年同期列保持独立。"""
+    norm, month_idx, year = _parse_title(title)
+    full_title = f'{MONTHS[month_idx - 1]} {year}'
     lines = [' '.join(line.split()) for line in text.splitlines() if line.strip()]
-    if f'SGX Monthly Market Statistics {title}' not in lines or table not in lines:
+    if (f'SGX Monthly Market Statistics {full_title}' not in lines
+            and f'SGX Monthly Market Statistics {norm}' not in lines) or table not in lines:
         return None
     start = lines.index(table) + 1
     if start >= len(lines):
@@ -41,18 +56,19 @@ def table_value(text, table, title):
     columns = COLUMNS.findall(header)
     if not columns or ''.join(header.split()) != ''.join(''.join(c.split()) for c in columns):
         raise SourceFailure('sgx_monthly_table_schema')
-    month, year = title.split()
-    target = month[:3] + ' ' + year
+    target = f'{ABBREVIATIONS[month_idx - 1]} {year}'
     columns = [' '.join(column.split()) for column in columns]
     if columns.count(target) != 1:
         raise SourceFailure('sgx_monthly_table_schema')
-    matches = [line for line in lines[start+1:] if line.startswith('SGX FTSE China A50 Index Futures ')]
+    matches = [line for line in lines[start+1:] if line.startswith(A50_PREFIXES)]
     # 同一表跨多页重复表头；整份PDF必须各找到一次A50行，续页可无该产品。
     if not matches:
         return None
     if len(matches) != 1:
         raise SourceFailure('sgx_monthly_table_schema')
-    cells = matches[0].removeprefix('SGX FTSE China A50 Index Futures ').split()
+    matched_line = matches[0]
+    prefix = next(p for p in A50_PREFIXES if matched_line.startswith(p))
+    cells = matched_line.removeprefix(prefix).split()
     if len(cells) != len(columns):
         raise SourceFailure('sgx_monthly_table_schema')
     value = cells[columns.index(target)]

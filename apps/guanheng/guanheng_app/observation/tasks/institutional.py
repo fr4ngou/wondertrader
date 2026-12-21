@@ -6,6 +6,8 @@ import calendar
 import math
 from urllib.parse import urljoin, urlsplit
 
+import httpx
+
 from .. import institution_reports as reports, nfra_source
 from ..source_errors import SourceFailure
 from .common import number, task, window
@@ -13,12 +15,20 @@ from .common import number, task, window
 PBC_BANK_URL = 'https://www.pbc.gov.cn/diaochatongjisi/116219/116319/{year}ntjsj/jrjgxdsztj/index.html'
 
 
-def pdf_text(raw):
-    """按原页面布局保留报表列号及原金额单位。"""
+def pdf_text(raw, *, layout=True):
+    """按原页面布局保留报表列号及原金额单位；空白无内容流页返回空串。"""
     from pypdf import PdfReader
 
     with BytesIO(raw) as stream, PdfReader(stream) as report:
-        return [page.extract_text(extraction_mode='layout') or '' for page in report.pages]
+        pages = []
+        for page in report.pages:
+            if '/Contents' not in page:
+                pages.append('')
+            elif layout:
+                pages.append(page.extract_text(extraction_mode='layout') or '')
+            else:
+                pages.append(page.extract_text() or '')
+        return pages
 
 
 def bank_rows(http, first, last):
@@ -95,7 +105,11 @@ def wealth_rows(http, first, last):
                 continue
             attachment, = {reports._official(url, link, 'www.chinawealth.com.cn', '/lc_lcsj/lcbg/')
                            for link in document.attachments if link.lower().endswith('.pdf')}
-            rows.append(reports.wealth_text(pdf_text(http.get_bytes(attachment)), period, published))
+            raw_pdf = http.get_bytes(attachment)
+            try:
+                rows.append(reports.wealth_text(pdf_text(raw_pdf, layout=True), period, published))
+            except SourceFailure:
+                rows.append(reports.wealth_text(pdf_text(raw_pdf, layout=False), period, published))
         except Exception as error:
             errors.append(f'{period} {error}')
     return {'holdings_wealth': rows}, errors
@@ -108,7 +122,12 @@ def insurance_rows(http, first, last):
     errors = []
     while True:
         prefix = nfra_source.LIST_URL
-        listing = http.get_json(prefix + f'data_itemId=954,pageIndex={page},pageSize=18.json')['data']
+        try:
+            listing = http.get_json(prefix + f'data_itemId=954,pageIndex={page},pageSize=18.json')['data']
+        except httpx.HTTPStatusError as error:
+            if page > 1 and error.response.status_code == 404:
+                return collection, errors
+            raise
         records = listing['rows']
         for row in records:
             title, published = row['docTitle'], row['publishDate']
@@ -158,7 +177,11 @@ def broker_rows(http, first, last):
                 stamp = re.search(r'/finalpage/(20\d{2}-\d{2}-\d{2})/', url)
                 if not stamp or not period <= stamp[1] <= last:
                     continue
-                rows = reports.citic_text(pdf_text(http.get_bytes(url)), year, stamp[1], annual=annual)
+                raw_pdf = http.get_bytes(url)
+                try:
+                    rows = reports.citic_text(pdf_text(raw_pdf, layout=True), year, stamp[1], annual=annual)
+                except SourceFailure:
+                    rows = reports.citic_text(pdf_text(raw_pdf, layout=False), year, stamp[1], annual=annual)
                 for row in rows:
                     old = seen.get(row['date'])
                     if row['date'] >= first and (old is None or row['available_at'] > old['available_at']):

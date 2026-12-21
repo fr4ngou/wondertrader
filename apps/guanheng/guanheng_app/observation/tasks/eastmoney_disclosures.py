@@ -1,6 +1,7 @@
 """东财公告独立任务及按来源页数读取的公开报表。"""
 
 from datetime import date, timedelta
+import re
 
 from .. import executive_models, executive_source
 from ..stock_universe import listed_codes
@@ -292,12 +293,17 @@ def annual_spec(store, config):
                 records = report_rows(http, financial_models.REPORT, period, period, date_field='REPORT_DATE',
                                       columns=financial_models.COLUMNS + ',TOTALOPERATEREVE',
                                       sort_fields=('SECUCODE', 'UPDATE_DATE'))
-                # 同一证券取截止日可见的最新修订，跳过供应商跨页重复事件。
+                # 同一证券取截止日可见的最新修订，跳过供应商跨页重复事件及非沪深北记录。
                 by_code = {}
                 for row in sorted(records, key=lambda r: r.get('UPDATE_DATE') or ''):
+                    secucode = row.get('SECUCODE')
+                    if (not isinstance(secucode, str)
+                            or re.fullmatch(r'[A-Z0-9]{6}\.(SH|SZ|BJ)', secucode) is None
+                            or secucode[:6] != row.get('SECURITY_CODE')):
+                        continue
                     updated = (row.get('UPDATE_DATE') or '')[:10]
                     if updated and updated <= last:
-                        by_code[row['SECUCODE']] = row
+                        by_code[secucode] = row
                 for listings, fields in ((shsz, financial_models.FIELDS), (ashare, financial_models.ASHARE_METRICS)):
                     if not listings:
                         continue

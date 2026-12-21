@@ -95,22 +95,44 @@ def wealth_text(pages, period, published):
         period_labels += [f'{year}年末', f'{year}年12月末']
     if '银行业理财市场' not in text or not any(label in text for label in period_labels):
         raise SourceFailure('wealth_report_identity')
-    pattern = (r'投向债券、现金及银行存款、同业存单余额分别为(\d+(?:\.\d+)?)万亿元、(\d+(?:\.\d+)?)万亿元、'
-               r'(\d+(?:\.\d+)?)万亿元[，,]分别占总投资资产的(\d+(?:\.\d+)?)%[、,，](\d+(?:\.\d+)?)%[、,，](\d+(?:\.\d+)?)%')
-    matches = re.findall(pattern, text)
-    if len(matches) != 1:
-        raise SourceFailure('wealth_report_schema_or_unit')
-    bond, cash, cd, bond_pct, cash_pct, cd_pct = map(Decimal, matches[0])
     total_matches = re.findall(r'理财产品投资资产合计(\d+(?:\.\d+)?)万亿元', text)
     if len(total_matches) != 1:
         raise SourceFailure('wealth_report_denominator')
     total = Decimal(total_matches[0])
-    if (any(not v.is_finite() or v < 0 for v in [bond, cash, cd, bond_pct, cash_pct, cd_pct, total])
-            or total <= 0 or bond_pct + cash_pct + cd_pct > 100):
-        raise SourceFailure('wealth_report_value')
-    # 金额以0.01万亿元、比例以0.1个百分点披露；两者舍入独立，不能强制相等。
-    if any(abs(amount / total * 100 - pct) > Decimal('0.08') for amount, pct in [(bond,bond_pct),(cash,cash_pct),(cd,cd_pct)]):
-        raise SourceFailure('wealth_report_ratio')
+    pattern = (r'投向债券、现金及银行存款、同业存单余额分别为(\d+(?:\.\d+)?)万亿元、(\d+(?:\.\d+)?)万亿元、'
+               r'(\d+(?:\.\d+)?)万亿元[，,]分别占总投资资产的(\d+(?:\.\d+)?)%[、,，](\d+(?:\.\d+)?)%[、,，](\d+(?:\.\d+)?)%')
+    matches = re.findall(pattern, text)
+    if len(matches) == 1:
+        bond, cash, cd, bond_pct, cash_pct, cd_pct = map(Decimal, matches[0])
+        if (any(not v.is_finite() or v < 0 for v in [bond, cash, cd, bond_pct, cash_pct, cd_pct, total])
+                or total <= 0 or bond_pct + cash_pct + cd_pct > 100):
+            raise SourceFailure('wealth_report_value')
+        # 金额以0.01万亿元、比例以0.1个百分点披露；两者舍入独立，不能强制相等。
+        if any(abs(amount / total * 100 - pct) > Decimal('0.08') for amount, pct in [(bond,bond_pct),(cash,cash_pct),(cd,cd_pct)]):
+            raise SourceFailure('wealth_report_ratio')
+    else:
+        semi_pattern = (r'投向债券类[、,，]非标准化债权类\d*资产[、,，]权益类资产\d*余额分别为(\d+(?:\.\d+)?)万亿元'
+                        r'[、,，]\d+(?:\.\d+)?万亿元[、,，]\d+(?:\.\d+)?万亿元[，,]分别占总投资资产的(\d+(?:\.\d+)?)%')
+        semi_matches = re.findall(semi_pattern, text)
+        if len(semi_matches) != 1:
+            raise SourceFailure('wealth_report_schema_or_unit')
+        bond_class, bond_class_pct = map(Decimal, semi_matches[0])
+        chart_pairs = []
+        for chart in re.findall(r'理财产品资产配置情况(.{0,300})', text):
+            b_list = re.findall(r'(?<![非准化])债券[,，](\d+(?:\.\d+)?)%', chart)
+            c_list = re.findall(r'同业存单[,，](\d+(?:\.\d+)?)%', chart)
+            if b_list and c_list:
+                chart_pairs.append((b_list, c_list))
+        if len(chart_pairs) != 1 or len(chart_pairs[0][0]) != 1 or len(chart_pairs[0][1]) != 1:
+            raise SourceFailure('wealth_report_schema_or_unit')
+        bond_pct, cd_pct = Decimal(chart_pairs[0][0][0]), Decimal(chart_pairs[0][1][0])
+        if (any(not v.is_finite() or v < 0 for v in [bond_class, bond_class_pct, bond_pct, cd_pct, total])
+                or total <= 0 or bond_pct + cd_pct > 100):
+            raise SourceFailure('wealth_report_value')
+        if abs(bond_class / total * 100 - bond_class_pct) > Decimal('0.08'):
+            raise SourceFailure('wealth_report_ratio')
+        if abs((bond_pct + cd_pct) - bond_class_pct) > Decimal('0.12'):
+            raise SourceFailure('wealth_report_ratio')
     return dict(
         date=period,  # 理财市场报告期末，ISO日期；实际公布日另存available_at。
         direct_pct=float(bond_pct),  # 债券单项占投资资产，百分数；同业存单独立列示。
