@@ -11,7 +11,8 @@ import { useOperationsStatus } from './useOperationsStatus'
 import { StrategyPicker, strategyKey, useStrategySelection } from './StrategyPicker'
 import { useBacktestArchiveSummaries } from './useBacktestReports'
 import { absoluteChinaTime } from '../components/RelativeTime'
-import { runEvidence, tradeChannelLabel } from './currentRun'
+import { runEvidence, runLabel, tradeChannelLabel } from './currentRun'
+import './portfolio-surfaces.css'
 
 type StrategyTrade = {
   code: string // 原版 WT 的合约代码。
@@ -32,6 +33,7 @@ function NativeStrategyPage() {
   const [params, setParams] = useSearchParams()
   const groupId = params.get('monitor_group') ?? ''
   const [definitionVersion, setDefinitionVersion] = useState(0)
+  const [engineOpen, setEngineOpen] = useState(false)
   const control = useQuery({ queryKey: groupId ? ['strategy-control', groupId] : ['strategy-control'],
     queryFn: ({ signal }) => request<ControlAccess>('strategy-control' + (groupId ? '?group_id=' + encodeURIComponent(groupId) : ''), 'GET', undefined, signal),
     retry: false })
@@ -56,60 +58,88 @@ function NativeStrategyPage() {
     Number(paramsMap.initial_cash ?? 0) > 0 ||
     Number(paramsMap.allocation_cash ?? 0) > 0
   const effectiveGroupId = groupId || control.data?.group_id || currentRun?.group_id || ''
+  const isActiveRun = Boolean(currentRun && !['unregistered', 'stopped'].includes(currentRun.state))
+  const autoOpenOps = Boolean(currentRun?.last_error) || (!isAllocation && !isActiveRun)
   const monitorView = (
     <WtMonitor key={'monitor:' + groupId} initialGroup={groupId}
       runId={currentRun?.run_id ?? undefined} bound={groupId || (monitor?.state === 'available' ? monitor.group_id : undefined)} />
   )
+  const opsDrawer = (
+    <details className="surface-card run-summary wt-engine-fold strategy-ops-fold" {...(autoOpenOps ? { open: true } : {})}>
+      <summary className="strategy-ops-summary">
+        <span>运行控制与组合管理</span>
+        <span className="strategy-ops-pills">
+          {effectiveGroupId ? <span className="alloc-pill">组合：{effectiveGroupId}</span> : null}
+          <span className="alloc-pill">{runLabel(currentRun)}</span>
+          {isActiveRun && report ? <span className="alloc-pill">通道：{tradeChannelLabel(report)}</span> : null}
+        </span>
+      </summary>
+      <div className="strategy-ops-body">
+        <StrategyGroups directory={directory} selected={groupId} primary={control.data?.group_id && !groupId ? control.data.group_id : operations.data?.current_run?.group_id}
+          enabled={!!control.data?.enabled} strategies={control.data?.strategies ?? []} onDefinitionChange={() => setDefinitionVersion(version => version + 1)}
+          choose={(id, strategy) => {
+            const next = new URLSearchParams(params)
+            if (id) next.set('monitor_group', id)
+            else next.delete('monitor_group')
+            if (strategy && strategy !== selected?.strategy_id) {
+              next.delete('strategy')
+              next.delete('run'); next.delete('compare'); next.delete('job')
+            }
+            setParams(next)
+            void operations.refetch()
+          }} />
+        <GroupControl key={'control:' + groupId} groupId={groupId} group={monitor?.state === 'available' ? monitor.group_id : undefined}
+          currentRun={currentRun} selectedStrategy={selected} definitionVersion={definitionVersion} refresh={() => { void operations.refetch() }} />
+        {isActiveRun ? <section className="surface-card run-summary strategy-telemetry-card" aria-label="本次运行证据">
+          <h2>本次运行</h2>
+          <dl className="run-summary-values">
+            <div><dt>初始化</dt><dd>{runEvidence(report?.initialization)}</dd></div>
+            <div><dt>最近行情</dt><dd>{report?.last_market_at ? absoluteChinaTime(report.last_market_at) : runEvidence(report?.market)}</dd></div>
+            <div><dt>最近决策</dt><dd>{report?.last_decision_at ? absoluteChinaTime(report.last_decision_at) : runEvidence(report?.decision)}</dd></div>
+            <div><dt>交易通道</dt><dd>{tradeChannelLabel(report)}</dd></div>
+            <div><dt>最近心跳</dt><dd>{report?.heartbeat_at || currentRun?.last_report_at ? absoluteChinaTime((report?.heartbeat_at ?? currentRun?.last_report_at)!) : '待核实'}</dd></div>
+          </dl>
+          {currentRun?.run_id ? <p className="strategy-run-id-line">运行编号 <code>{currentRun.run_id}</code>{' '}
+            <Link to={'/orders?' + new URLSearchParams({ run: currentRun.run_id })}>核对本次运行记录 →</Link></p> : null}
+        </section> : null}
+        {settings && (!isActiveRun || !currentRun?.settings) ? <details className="surface-card run-summary"><summary>本次实际参数</summary>
+          <p>{currentRun?.strategy_id ?? ('strategy' in settings ? String(settings.strategy) : '')} {currentRun?.strategy_version ?? ''} · {settings.entry}</p>
+          {currentRun?.run_id ? <p>运行编号 {currentRun.run_id}{currentRun.observed_at ? ` · ${absoluteChinaTime(currentRun.observed_at)}` : ''}
+            {' '}<Link to={'/orders?' + new URLSearchParams({ run: currentRun.run_id })}>核对本次运行记录</Link></p> : null}
+          <p>交易标的 {settings.instruments.join('、')} · 业绩基准 {settings.benchmarks.join('、') || '无'}</p>
+          <dl className="run-summary-values">{Object.entries(settings.parameters).map(([key, value]) =>
+            <div key={key}><dt>{key}</dt><dd>{String(value)}</dd></div>)}</dl>
+        </details> : null}
+      </div>
+    </details>
+  )
   return <section className="workspace-page strategy-catalog-workspace">
     <header className="strategy-page-heading"><h1>策略</h1><div className="strategy-page-controls">
       <StrategyPicker selection={selection} archivePending={archive.isPending} />
-      {selected ? <Link to={'/backtests?' + new URLSearchParams({ strategy: strategyKey(selected) })}>查看该策略回测 →</Link> : null}
+      {selected ? <Link className="strategy-backtest-link" to={'/backtests?' + new URLSearchParams({ strategy: strategyKey(selected) })}>查看该策略回测 →</Link> : null}
     </div></header>
-    <StrategyGroups directory={directory} selected={groupId} primary={control.data?.group_id && !groupId ? control.data.group_id : operations.data?.current_run?.group_id}
-      enabled={!!control.data?.enabled} strategies={control.data?.strategies ?? []} onDefinitionChange={() => setDefinitionVersion(version => version + 1)}
-      choose={(id, strategy) => {
-        const next = new URLSearchParams(params)
-        if (id) next.set('monitor_group', id)
-        else next.delete('monitor_group')
-        if (strategy && strategy !== selected?.strategy_id) {
-          next.delete('strategy')
-          next.delete('run'); next.delete('compare'); next.delete('job')
-        }
-        setParams(next)
-        void operations.refetch()
-      }} />
-    <GroupControl key={'control:' + groupId} groupId={groupId} group={monitor?.state === 'available' ? monitor.group_id : undefined}
-      currentRun={currentRun} selectedStrategy={selected} definitionVersion={definitionVersion} refresh={() => { void operations.refetch() }} />
-    {currentRun && !['unregistered', 'stopped'].includes(currentRun.state) ? <section className="surface-card run-summary strategy-telemetry-card" aria-label="本次运行证据">
-      <h2>本次运行</h2>
-      <dl className="run-summary-values">
-        <div><dt>初始化</dt><dd>{runEvidence(report?.initialization)}</dd></div>
-        <div><dt>最近行情</dt><dd>{report?.last_market_at ? absoluteChinaTime(report.last_market_at) : runEvidence(report?.market)}</dd></div>
-        <div><dt>最近决策</dt><dd>{report?.last_decision_at ? absoluteChinaTime(report.last_decision_at) : runEvidence(report?.decision)}</dd></div>
-        <div><dt>交易通道</dt><dd>{tradeChannelLabel(report)}</dd></div>
-        <div><dt>最近心跳</dt><dd>{report?.heartbeat_at || currentRun.last_report_at ? absoluteChinaTime((report?.heartbeat_at ?? currentRun.last_report_at)!) : '待核实'}</dd></div>
-      </dl>
-    </section> : null}
-    {settings ? <details className="surface-card run-summary"><summary>本次实际参数</summary>
-      <p>{currentRun?.strategy_id ?? ('strategy' in settings ? String(settings.strategy) : '')} {currentRun?.strategy_version ?? ''} · {settings.entry}</p>
-      {currentRun?.run_id ? <p>运行编号 {currentRun.run_id}{currentRun.observed_at ? ` · ${absoluteChinaTime(currentRun.observed_at)}` : ''}
-        {' '}<Link to={'/orders?' + new URLSearchParams({ run: currentRun.run_id })}>核对本次运行记录</Link></p> : null}
-      <p>交易标的 {settings.instruments.join('、')} · 业绩基准 {settings.benchmarks.join('、') || '无'}</p>
-      <dl className="run-summary-values">{Object.entries(settings.parameters).map(([key, value]) =>
-        <div key={key}><dt>{key}</dt><dd>{String(value)}</dd></div>)}</dl>
-    </details> : null}
-    {selected ? <p>{selected.description}</p> : null}
     {isAllocation ? (
       <>
         <Suspense fallback={<section className="surface-card live-strategy-panel" role="status">正在加载分账账本视图…</section>}>
           <StrategyAllocationPanel groupId={effectiveGroupId} strategyId={activeStrategyId} />
         </Suspense>
-        <details className="surface-card run-summary wt-engine-fold">
+        {opsDrawer}
+        <details className="surface-card run-summary wt-engine-fold" onToggle={event => setEngineOpen(event.currentTarget.open)}>
           <summary>WT 原生引擎监控与运行日志</summary>
-          {monitorView}
+          {engineOpen ? monitorView : null}
         </details>
       </>
-    ) : monitorView}
+    ) : isActiveRun ? (
+      <>
+        {monitorView}
+        {opsDrawer}
+      </>
+    ) : (
+      <>
+        {opsDrawer}
+        {monitorView}
+      </>
+    )}
   </section>
 }
 

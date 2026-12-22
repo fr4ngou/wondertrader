@@ -252,7 +252,7 @@ class QmtAccount:
     def context(self):
         result = dict(status='unavailable', scope_id=None, trading_day=None, environment=None, label='账户待核验')
         try:
-            scope, route, day = self._route(monotonic() + 1)
+            scope, route, day = self._route(monotonic() + 3)
             label = '本地仿真' if route[4] == 'local_paper' else ('实盘柜台' if route[2] == 'live' else '仿真柜台')
             result.update(status='ready', scope_id=scope, trading_day=day, environment=route[2], label=label)
         except (RouteChanged, TimeoutError):

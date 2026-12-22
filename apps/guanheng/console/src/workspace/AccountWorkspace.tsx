@@ -127,10 +127,11 @@ function orderAttention(group?: AccountGroup): OrderAttention {
   return result
 }
 
-function RowIdentity({ row, kind }: { row: AccountRow; kind: AccountKind }) {
+function RowIdentity({ row, kind, names }: { row: AccountRow; kind: AccountKind; names?: Record<string, string> }) {
   const id = row.identity
   const symbol = id.m_strInstrumentID ? `${id.m_strInstrumentID}.${id.m_strExchangeID ?? '?'}` : id.wt_symbol ?? '证券未知'
-  return <><td>{symbol}</td>{kind !== 'position' ? <td>{kind === 'deal' ? id.m_strTradeID ?? '未知' : id.m_strOrderSysID ?? '未知'}
+  const securityName = Object.hasOwn(names ?? {}, symbol) ? names?.[symbol] : undefined
+  return <><td>{securityName ? <div className="alloc-security-cell"><span>{securityName}</span><small>{symbol}</small></div> : symbol}</td>{kind !== 'position' ? <td>{kind === 'deal' ? id.m_strTradeID ?? '未知' : id.m_strOrderSysID ?? '未知'}
     {kind === 'deal' ? <small>委托：{id.m_strOrderSysID ?? '未知'}</small> : null}</td> : null}</>
 }
 
@@ -171,7 +172,9 @@ export default function AccountWorkspace({ capability, view = 'account', initial
   const records = group?.rows.filter(row => {
     if (!recordsOnly || tab === 'position') return true
     if (symbolFilter && ![row.identity.m_strInstrumentID, row.identity.wt_symbol,
-      `${row.identity.m_strInstrumentID}.${row.identity.m_strExchangeID}`].some(value => value?.toUpperCase().includes(symbolFilter.toUpperCase()))) return false
+      `${row.identity.m_strInstrumentID}.${row.identity.m_strExchangeID}`,
+      data?.security_names?.[`${row.identity.m_strInstrumentID}.${row.identity.m_strExchangeID}`]]
+      .some(value => value?.toUpperCase().includes(symbolFilter.toUpperCase()))) return false
     if (directAccount && runFilter && runFor(row, tab) !== runFilter) return false
     if (tab === 'order' && orderFilter === 'working') return (numericField(row.fields.working_quantity) ?? 0) > 0
     return tab !== 'order' || !orderFilter || row.fields.normalized_status?.value === orderFilter
@@ -282,8 +285,7 @@ export default function AccountWorkspace({ capability, view = 'account', initial
         <strong title={fundRow?.fields.commission?.reason ?? undefined}>{fieldText(fundRow?.fields.commission, false, true)}</strong>
       </article>
     </div>
-      {funds ? <>{funds.freshness === 'stale' ? <p role="status">资金延迟 · 原观测时间 {timeText(fundsAt)}</p> : null}
-        {fundsPrevious || funds.status !== 'complete' || funds.rows.length === 0 ? <p>{fundsPrevious ? `本轮资金未更新，保留上次成功结果。原观测时间 ${timeText(fundsAt)}。${data.groups.account.reason ?? ''}` : funds.status !== 'complete' ? funds.reason ?? '本轮资金查询未完成，金额保持未知。' : funds.rows.length === 0 ? '本轮资金返回为空，未作为零资产处理。' : ''}</p> : null}
+      {funds ? <>{fundsPrevious || funds.status !== 'complete' || funds.rows.length === 0 ? <p>{fundsPrevious ? `本轮资金未更新，保留上次成功结果。原观测时间 ${timeText(fundsAt)}。${data.groups.account.reason ?? ''}` : funds.status !== 'complete' ? funds.reason ?? '本轮资金查询未完成，金额保持未知。' : funds.rows.length === 0 ? '本轮资金返回为空，未作为零资产处理。' : ''}</p> : null}
         {fundRow ? <details className="account-more-funds"><summary>更多资金字段</summary><dl className="account-money-details">{[['previous_balance', '前余额'], ['frozen_margin', '冻结保证金'], ['frozen_commission', '冻结手续费'], ['position_profit', '持仓盈亏'], ['float_profit', '浮动盈亏']].map(([key, label]) => {
           const isPnl = key === 'position_profit' || key === 'float_profit'
           const cls = isPnl ? fieldPnlClass(fundRow.fields[key]) : undefined
@@ -305,7 +307,7 @@ export default function AccountWorkspace({ capability, view = 'account', initial
               浮盈亏 <FinancialValue value={accountFloatingProfit} />
             </span> : null}
           </div> : null}
-          {group.freshness === 'stale' || groupPrevious
+          {groupPrevious
             ? <small role="status">数据延迟 · 原观测时间 {timeText(groupTime(group))}</small> : null}
         </div>
         {groupPrevious ? <p role="status">本轮{names[tab]}未更新，保留上次成功结果。{data.groups[tab].reason}</p> : null}
@@ -333,7 +335,7 @@ export default function AccountWorkspace({ capability, view = 'account', initial
               {directAccount && tab === 'order' ? <><th scope="col">委托状态</th><th scope="col" className="num-col">在挂数量</th><th scope="col" className="num-col">成交均价</th><th scope="col">状态说明</th></> : null}
               {recordsOnly && directAccount ? <th scope="col">策略归属</th> : null}
               {columns[tab].map(([key, label]) => <th scope="col" key={key} className={NUM_COLS.has(key) ? 'num-col' : undefined}>{label}</th>)}
-            </tr></thead><tbody>{records.slice(pageIndex * 50, (pageIndex + 1) * 50).map((row, index) => <tr key={`${tab}-${pageIndex}-${index}`}><RowIdentity row={row} kind={tab} />
+            </tr></thead><tbody>{records.slice(pageIndex * 50, (pageIndex + 1) * 50).map((row, index) => <tr key={`${tab}-${pageIndex}-${index}`}><RowIdentity row={row} kind={tab} names={data.security_names} />
               {directAccount && tab === 'order' ? <><td><span className="trade-state-badge" data-state={String(row.fields.normalized_status?.value ?? 'unknown')}>{orderStates[String(row.fields.normalized_status?.value)] ?? '待核实'}</span></td>
                 <td className="num-col">{fieldText(row.fields.working_quantity)}</td><td className="num-col">{fieldText(row.fields.average_fill_price, false, false, true)}</td><td>{fieldText(row.fields.status_message)}</td></> : null}
               {recordsOnly && directAccount && tab !== 'position' ? <td>{runFor(row, tab) ?? '未匹配'}</td> : null}
@@ -352,7 +354,7 @@ export default function AccountWorkspace({ capability, view = 'account', initial
     {query.isError ? <p role="alert">{query.error.message}{data ? ' · 保留上次成功结果' : ''}</p> : null}
     {!readEnabled && latest ? <p role="status">{capability.reason ?? '账户读取当前不可用'}。当前显示已读取的账户结果。</p> : null}
     {data ? <>
-      {data.status !== 'complete' || publication?.state === 'degraded' ? <p role="status" className="account-status-banner">{data.reason}</p> : null}
+      {data.status === 'unavailable' || publication?.state === 'degraded' ? <p role="status" className="account-status-banner">{data.reason}</p> : null}
       {recordsOnly ? recordsContent : <WorkspaceDock layoutId="account" primaryTitle="资金" secondaryTitle="持仓、委托与成交" side="below"
         primary={fundsContent} secondary={recordsContent} />}
     </> : null}

@@ -169,6 +169,28 @@ def observe_strategy(configuration,deadline,strategy_id=None,*,include_activity=
     return result
 
 
+_WT_EXCHANGE = {'SSE': 'SH', 'SZSE': 'SZ', 'BSE': 'BJ'}
+
+
+def _account_security_names(body: dict, securities) -> dict[str, str]:
+    if securities is None or not getattr(securities, 'available', False):
+        return {}
+    symbols: set[str] = set()
+    for group in body.get('groups', {}).values():
+        for row in group.get('rows', ()):
+            identity = row.get('identity') or {}
+            code, exchange = identity.get('m_strInstrumentID'), identity.get('m_strExchangeID')
+            if code and exchange:
+                symbols.add(f'{code}.{exchange}')
+                continue
+            native = identity.get('wt_symbol')
+            if not native:
+                continue
+            match = re.fullmatch(r'(SSE|SZSE|BSE)\.(?:[A-Z]+\.)?(\d{6})', native)
+            symbols.add(f'{match.group(2)}.{_WT_EXCHANGE[match.group(1)]}' if match else native)
+    return {sym: name for sym in sorted(symbols) if (name := securities.name(sym))}
+
+
 def router(settings, securities=None, market_client_factory=None, *, account_equity_file=None):
     """账户与策略查询共用 Web 读池，各自在请求截止内完成。"""
     import asyncio
@@ -222,6 +244,9 @@ def router(settings, securities=None, market_client_factory=None, *, account_equ
                 if strategy:
                     return dict(schema_version='guanheng.strategy-runtime.v1', read_only=True, observed_at=utc_now(), **value)
                 body = value.model_dump(mode='json')
+                names = _account_security_names(body, securities)
+                if names:
+                    body['security_names'] = names
                 days = int(equity_days) if equity_days else None
                 # A best-effort history update must leave time to return the account observation.
                 if account_equity_file is not None and deadline - monotonic() < 0.35:

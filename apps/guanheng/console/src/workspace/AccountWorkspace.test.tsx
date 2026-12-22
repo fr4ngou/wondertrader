@@ -170,3 +170,16 @@ it('持仓盈亏与浮动盈亏卡片和单元格应用红涨绿跌语义类名'
   const pnlCard = screen.getByRole('heading', { name: '浮动盈亏（元）' }).closest('article')!
   expect(pnlCard).toHaveAttribute('data-pnl', 'loss')
 })
+
+it('展示证券中文简称且普通 stale 批次不弹出延迟提示条', async () => {
+  const value = fixture()
+  value.security_names = { '600000.SH': '浦发银行' }
+  value.groups.account.freshness = 'stale'
+  value.groups.position.freshness = 'stale'
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response(value)))
+  mount()
+  await screen.findByText('浦发银行')
+  expect(screen.getByText('600000.SH')).toBeInTheDocument()
+  expect(screen.queryByText(/资金延迟 · 原观测时间/)).not.toBeInTheDocument()
+  expect(screen.queryByText(/数据延迟 · 原观测时间/)).not.toBeInTheDocument()
+})

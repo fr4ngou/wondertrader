@@ -77,6 +77,7 @@ class AccountOverview(AccountModel):
     close: AccountClose = Field(default_factory=AccountClose)
     groups: dict[str, AccountGroup]
     reason: str
+    security_names: dict[str, str] | None = Field(default=None, exclude_if=lambda value: not value)
 
 
 # DTO2使用独立source类型；旧DTO1序列化不增加任何占位字段。

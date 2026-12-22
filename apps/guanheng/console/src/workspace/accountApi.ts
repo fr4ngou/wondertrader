@@ -51,6 +51,7 @@ type Overview = {
   read_only: true; aggregate_only: true; trade_date: AccountField; reason: string
   close: { status: 'complete' | 'forced' | 'failed' | 'not_started'; closed: boolean; joined: boolean
     worker_live: boolean; queued: number; exit_code: number | null; error_code: string }
+  security_names?: Record<string, string>
 }
 export type AccountOverviewV1 = Overview & { schema_version: '1.0'; groups: Record<AccountKind, AccountGroupV1> }
 export type AccountOverviewV2 = Overview & { schema_version: '2.0'; groups: Record<AccountKind, AccountGroupV2> }
@@ -132,11 +133,14 @@ export function validateAccountOverview(value: unknown): AccountOverview {
   const stamp = (v: unknown): v is string => typeof v === 'string' && /(Z|[+-]\d{2}:\d{2})$/.test(v) && Number.isFinite(Date.parse(v))
   if (!keys(value, ['schema_version', 'scan_id', 'status', 'read_only', 'aggregate_only', 'trade_date', 'reason', 'close', 'groups',
     ...(native ? ['runtime_state', 'observed_at'] : []), ...(native && Object.hasOwn(value, 'server_elapsed_ms') ? ['server_elapsed_ms'] : []),
-    ...(published ? ['publication'] : [])])
+    ...(published ? ['publication'] : []), ...(record(value) && Object.hasOwn(value, 'security_names') ? ['security_names'] : [])])
     || !oneOf(value.schema_version, ['1.0', '2.0', '3.0','4.0']) || value.read_only !== true || value.aggregate_only !== true
     || !oneOf(value.status, ['complete', 'partial', 'unavailable']) || typeof value.reason !== 'string'
     || !nullableText(value.scan_id) || !validField(value.trade_date) || !keys(value.groups, accountKinds)
     || !keys(value.close, ['status', 'closed', 'joined', 'worker_live', 'queued', 'exit_code', 'error_code'])) return invalid()
+  if (Object.hasOwn(value, 'security_names')
+    && (!record(value.security_names) || Object.keys(value.security_names).length > 4096
+      || Object.entries(value.security_names).some(([k, v]) => !unicodeText(k, 32) || !unicodeText(v, 64)))) return invalid()
   if (native && Object.hasOwn(value, 'server_elapsed_ms')
     && (!Number.isSafeInteger(value.server_elapsed_ms) || Number(value.server_elapsed_ms) < 0 || Number(value.server_elapsed_ms) > 10_000)) return invalid()
   const close = value.close

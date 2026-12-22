@@ -388,6 +388,42 @@ class AllocationReadViewTests(unittest.TestCase):
         finally:
             clear_allocation_view_cache()
 
+    def test_account_security_names_projection_and_empty_omission(self):
+        gh_root = str((REPO_ROOT / "apps/guanheng").resolve())
+        if gh_root not in sys.path:
+            sys.path.insert(0, gh_root)
+        from guanheng_app.contracts.account import AccountOverview
+        from guanheng_app.wt_business_observation import _account_security_names
+
+        catalog_map = {
+            "510050.SH": "华夏上证50ETF",
+            "159780.SZ": "南方中证科创创业50ETF",
+            "510300.SH": "华泰柏瑞沪深300ETF",
+        }
+        securities = SimpleNamespace(available=True, name=lambda sym: catalog_map.get(sym))
+        body = {
+            "groups": {
+                "position": {
+                    "rows": [
+                        {"identity": {"m_strInstrumentID": "510050", "m_strExchangeID": "SH"}},
+                        {"identity": {"m_strInstrumentID": "159780", "m_strExchangeID": "SZ"}},
+                        {"identity": {"wt_symbol": "SSE.ETF.510300"}},
+                        {"identity": {"m_strInstrumentID": "999999", "m_strExchangeID": "SH"}},
+                    ]
+                }
+            }
+        }
+        self.assertEqual(_account_security_names(body, securities), catalog_map)
+        self.assertEqual(_account_security_names(body, None), {})
+
+        overview = AccountOverview(
+            status="unavailable",
+            trade_date={"availability": "unknown"},
+            groups={},
+            reason="test",
+        )
+        self.assertNotIn("security_names", overview.model_dump(mode="json"))
+
 
 if __name__ == "__main__":
     unittest.main()

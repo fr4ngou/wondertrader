@@ -122,6 +122,7 @@ export function WorkspaceDock({ layoutId, primaryTitle, primary, secondaryTitle,
             minimums.set(group.element, height)
             group.api.setConstraints({ minimumHeight: height })
           }
+          if (box.height < height) group.api.setSize({ height })
           grid.push({ top: box.top, height })
         }
       }
