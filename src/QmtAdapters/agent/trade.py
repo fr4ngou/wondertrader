@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """与 market.py 同一冻结命名空间；账户绑定、交易原线程及柜台回报由 Agent 拥有。"""
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from uuid import uuid4
 from guanheng_qmt_shm_agent.trading_contract import terminal_insert_observed, validate_trade_binding
 from guanheng_qmt_shm_agent.trading_kernel import TradingKernel, snapshot_order, snapshot_deal
@@ -27,6 +27,33 @@ def amount(value):
 
 def shares(value):
     require(type(value) is int and 0 <= value < 2 ** 53, 'DATA_LOSS')
+    return value
+
+
+def optional_amount(value):
+    if value is None:
+        return None
+    require(type(value) in (int, float, str), 'DATA_LOSS')
+    try:
+        number = Decimal(str(value))
+    except ArithmeticError:
+        raise SourceFault('DATA_LOSS')
+    if not number.is_finite() or abs(number) > 2 ** 53 - 1:
+        return None
+    if number.as_tuple().exponent < -18:
+        number = number.quantize(Decimal('1e-18'), rounding=ROUND_HALF_UP)
+    text = format(number, 'f')
+    if '.' in text:
+        text = text.rstrip('0').rstrip('.')
+    return '0' if text in ('', '-0') else text
+
+
+def optional_signed_shares(value):
+    if value is None:
+        return None
+    require(type(value) is int, 'DATA_LOSS')
+    if abs(value) > 2 ** 53 - 1:
+        return None
     return value
 
 
@@ -104,6 +131,12 @@ def account_amounts(row, bound_currency):
         value = trade_field(row, source)
         if value is not None:
             result[target] = amount(value)
+    for source, target in (('m_dPreBalance', 'previous_balance'), ('m_dCommission', 'commission'),
+                           ('m_dFrozenMargin', 'frozen_margin'), ('m_dFrozenCommission', 'frozen_commission'),
+                           ('m_dPositionProfit', 'position_profit'), ('m_dFloatProfit', 'float_profit')):
+        value = optional_amount(trade_field(row, source))
+        if value is not None:
+            result[target] = value
     return result
 
 
@@ -116,6 +149,15 @@ def position_row(row):
         value = trade_field(row, source)
         if value is not None:
             result[target] = shares(value)
+    onroad = optional_signed_shares(trade_field(row, 'm_nOnRoadVolume'))
+    if onroad is not None:
+        result['onroad_quantity'] = onroad
+    for source, target in (('m_dAvgPrice', 'average_price'), ('m_dOpenPrice', 'open_price'),
+                           ('m_dMarketValue', 'market_value'), ('m_dPositionProfit', 'position_profit'),
+                           ('m_dFloatProfit', 'float_profit')):
+        value = optional_amount(trade_field(row, source))
+        if value is not None:
+            result[target] = value
     return result
 
 

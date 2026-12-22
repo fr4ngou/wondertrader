@@ -301,7 +301,7 @@ class TradeServices:
                 args['pending'] = self._unresolved(req.binding_id)
             if self.paper:
                 ticks = ()
-                if op == 'GetAccount':
+                if op in ('GetAccount', 'ListPositions'):
                     with self.trade_lock:
                         symbols = sorted(self.paper.marks())
                     if symbols:
@@ -316,7 +316,10 @@ class TradeServices:
                     data = self.paper.query(op, now_ms())
                     marks = self.paper.marks() if ticks else {}
                 if marks:
-                    self.paper.mark_account(data, marks, ticks)
+                    if op == 'GetAccount':
+                        self.paper.mark_account(data, marks, ticks)
+                    elif op == 'ListPositions':
+                        self.paper.mark_positions(data, marks, ticks)
             else:
                 data = self.channel.call(op, args, self.deadline(ctx))
             if args.get('pending'):

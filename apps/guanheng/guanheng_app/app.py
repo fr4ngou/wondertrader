@@ -271,6 +271,24 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
                 running = None if published['running'] is None else []
                 if published['running']:
                     running = [dict(row, status_label='策略组运行中') for row in rows]
+                ctrl = getattr(application.state, 'strategy_control', None)
+                if ctrl is not None:
+                    seen_ids = {row['strategy_id'] for row in rows}
+                    running_ids = {row['strategy_id'] for row in (running or [])}
+                    cli_runs = [r for r in ctrl.discover_all_live_cli_runs()
+                                if r.get('strategy_id') and r.get('state') in ('starting', 'running')]
+                    for cli in cli_runs:
+                        sid = cli['strategy_id']
+                        entry = dict(strategy_id=sid, strategy_version=cli.get('strategy_version')
+                                     or (registrations[sid].strategy_version if sid in registrations else None))
+                        if sid not in seen_ids:
+                            rows.append(entry)
+                            seen_ids.add(sid)
+                        if sid not in running_ids:
+                            if running is None:
+                                running = []
+                            running.append(dict(entry, status_label='命令行运行中'))
+                            running_ids.add(sid)
                 catalog = strategy_catalog(rows, registered=registered, running=running)
             else:
                 configuration=RuntimeObservationConfig.from_settings(configured)

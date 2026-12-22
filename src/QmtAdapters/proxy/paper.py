@@ -129,8 +129,26 @@ class PaperBroker:
             "WHERE symbol=? AND side=2 AND status IN (2,3)",
             (symbol,),
         ).fetchone()[0]
-        return dict(instrument={"stock_code": symbol},
-                    **self.ledger(symbol).position(symbol, day, symbol in self.config["t0_etfs"], frozen))
+        book = self.ledger(symbol)
+        result = dict(instrument={"stock_code": symbol},
+                      **book.position(symbol, day, symbol in self.config["t0_etfs"], frozen))
+        mark_row = self.db.execute(
+            "SELECT mark FROM paper_positions WHERE symbol=? AND qty>0",
+            (symbol,),
+        ).fetchone()
+        if mark_row is not None and result["quantity"] > 0:
+            mv_mills = result["quantity"] * mark_row["mark"]
+            result["market_value"] = yuan(mv_mills)
+            lots = book.positions.get(symbol, ())
+            if lots and all(lot.cost is not None for lot in lots):
+                cost_mills = sum(lot.cost for lot in lots)
+                avg = format(Decimal(cost_mills) / (MILL * result["quantity"]), ".8f")
+                result["average_price"] = avg
+                result["open_price"] = avg
+                profit = yuan(mv_mills - cost_mills)
+                result["position_profit"] = profit
+                result["float_profit"] = profit
+        return result
 
     def balance(self):
         return self.db.execute("SELECT balance FROM paper_cash").fetchone()[0]
@@ -331,8 +349,32 @@ class PaperBroker:
             ):
                 marks.pop(symbol)
                 change += quantity * (price - Decimal(mark) / MILL)
-        for key in ("total_assets", "market_value"):
-            row[key] = format(Decimal(row[key]) + change, "f")
+        for key in ("total_assets", "market_value", "position_profit", "float_profit"):
+            if key in row:
+                row[key] = format(Decimal(row[key]) + change, "f")
+
+    @staticmethod
+    def mark_positions(data, marks, ticks):
+        by_symbol = {r["instrument"]["stock_code"]: r for r in data["rows"]}
+        for tick in ticks:
+            symbol = tick["instrument"]["stock_code"]
+            if symbol not in marks:
+                continue
+            price = Decimal(str(tick.get("last", 0)))
+            quantity, mark, marked_at = marks[symbol]
+            if (
+                price.is_finite()
+                and price > 0
+                and marked_at <= tick.get("time_ms", 0) <= data["observed_at_ms"]
+            ):
+                marks.pop(symbol)
+                target = by_symbol.get(symbol)
+                if target is None:
+                    continue
+                delta = quantity * (price - Decimal(mark) / MILL)
+                for key in ("market_value", "position_profit", "float_profit"):
+                    if key in target:
+                        target[key] = format(Decimal(target[key]) + delta, "f")
 
     def query(self, op, stamp):
         day, _ = self.day(stamp)
@@ -357,15 +399,18 @@ class PaperBroker:
             frozen = self.frozen_cash()
             book = self.ledger()
             totals = book.valuation({s: mark for s, (_, mark, _) in self.marks().items()})
-            rows = [
-                dict(
-                    total_assets=yuan(totals["equity"]),
-                    available_cash=yuan(book.available(frozen)),
-                    frozen_cash=yuan(frozen),
-                    market_value=yuan(totals["market_value"]),
-                    currency_source=2,
-                )
-            ]
+            row = dict(
+                total_assets=yuan(totals["equity"]),
+                available_cash=yuan(book.available(frozen)),
+                frozen_cash=yuan(frozen),
+                market_value=yuan(totals["market_value"]),
+                currency_source=2,
+            )
+            if totals["unrealized"] is not None:
+                profit = yuan(totals["unrealized"])
+                row["position_profit"] = profit
+                row["float_profit"] = profit
+            rows = [row]
         else:
             raise SourceError("UNIMPLEMENTED")
         return dict(rows=rows, trading_day=day, observed_at_ms=stamp)

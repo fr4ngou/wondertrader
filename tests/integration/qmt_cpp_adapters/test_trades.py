@@ -666,6 +666,112 @@ class TradeTest(unittest.TestCase):
         self.assertEqual(order['created_at_ms'], int(datetime(2026, 12, 21, 9, 31, 5, tzinfo=sh).timestamp() * 1000))
         self.assertEqual(fill['executed_at_ms'], int(datetime(2026, 12, 21, 13, 0, 43, tzinfo=sh).timestamp() * 1000))
 
+    def test_account_and_position_optional_fields_passthrough_and_bad_float_guard(self):
+        self.assets[0].update(
+            m_dFrozenCash=1.5,
+            m_dInstrumentValue=100.25,
+            m_dPreBalance=98.0,
+            m_dCommission=0.12,
+            m_dFrozenMargin=0.0,
+            m_dFrozenCommission=0.01,
+            m_dPositionProfit=2.5,
+            m_dFloatProfit=-1.25,
+        )
+        self.positions[0].update(
+            m_nCanUseVolume=80,
+            m_nYesterdayVolume=100,
+            m_nFrozenVolume=20,
+            m_nOnRoadVolume=-10,
+            m_dAvgPrice='4.12345678901234567890',
+            m_dOpenPrice=4.1,
+            m_dMarketValue=420.5,
+            m_dPositionProfit=10.5,
+            m_dFloatProfit=-0.75,
+        )
+        self.positions[1].update(
+            m_nOnRoadVolume=2**60,
+            m_dAvgPrice=float('nan'),
+            m_dOpenPrice=float('inf'),
+            m_dMarketValue=1.7976931348623157e+308,
+            m_dPositionProfit=-1e20,
+            m_dFloatProfit=0.0,
+        )
+
+        balance = self.service.GetAccount(acct.AccountRequest(binding_id='fixture'), self.ctx)
+        self.assertEqual(balance.previous_balance, '98')
+        self.assertEqual(balance.commission, '0.12')
+        self.assertEqual(balance.frozen_margin, '0')
+        self.assertEqual(balance.frozen_commission, '0.01')
+        self.assertEqual(balance.position_profit, '2.5')
+        self.assertEqual(balance.float_profit, '-1.25')
+
+        first_page = self.service.ListPositions(acct.AccountListRequest(binding_id='fixture'), self.ctx)
+        p0 = first_page.positions[0]
+        self.assertEqual(p0.onroad_quantity, -10)
+        self.assertEqual(p0.average_price, '4.123456789012345679')
+        self.assertEqual(p0.open_price, '4.1')
+        self.assertEqual(p0.market_value, '420.5')
+        self.assertEqual(p0.position_profit, '10.5')
+        self.assertEqual(p0.float_profit, '-0.75')
+
+        second_page = self.service.ListPositions(
+            acct.AccountListRequest(binding_id='fixture', page_token=first_page.info.next_page_token),
+            self.ctx,
+        )
+        p1 = second_page.positions[0]
+        self.assertFalse(p1.HasField('onroad_quantity'))
+        self.assertFalse(p1.HasField('average_price'))
+        self.assertFalse(p1.HasField('open_price'))
+        self.assertFalse(p1.HasField('market_value'))
+        self.assertFalse(p1.HasField('position_profit'))
+        self.assertEqual(p1.float_profit, '0')
+
+    def test_paper_position_projects_market_value_cost_and_live_marks(self):
+        from datetime import datetime, timedelta, timezone
+        import json
+        import sqlite3
+        from proxy.paper import PaperBroker
+
+        conn = sqlite3.connect(':memory:')
+        conn.row_factory = sqlite3.Row
+        profile = dict(
+            paper_broker=dict(initial_cash=100000, commission_bps=0, minimum_fee=0, sell_tax_bps=0, t0_etfs=[]),
+            calendar_coverage=dict(SH=(20260101, 20261231), SZ=(20260101, 20261231)),
+            calendar_weekday_closures=dict(SH=[], SZ=[]),
+        )
+        broker = PaperBroker(conn, profile, lambda _: None)
+        t0 = int(datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
+        # 510300.SH has known cost lot; 510500.SH simulates legacy lot with unknown cost (None).
+        conn.execute('INSERT INTO paper_positions VALUES(?,?,?,?,?,?)', ('510300.SH', 100, 0, 20261221, 4100, t0))
+        conn.execute('INSERT INTO paper_costs VALUES(?,?)', ('510300.SH', json.dumps([[20261221, 100, 400000]])))
+        conn.execute('INSERT INTO paper_positions VALUES(?,?,?,?,?,?)', ('510500.SH', 200, 0, 20261221, 6000, t0))
+
+        pos_data = broker.query('ListPositions', t0 + 2000)
+        by_sym = {r['instrument']['stock_code']: r for r in pos_data['rows']}
+        self.assertEqual(by_sym['510300.SH']['market_value'], '410')
+        self.assertEqual(by_sym['510300.SH']['average_price'], '4.00000000')
+        self.assertEqual(by_sym['510300.SH']['open_price'], '4.00000000')
+        self.assertEqual(by_sym['510300.SH']['position_profit'], '10')
+        self.assertEqual(by_sym['510300.SH']['float_profit'], '10')
+        self.assertEqual(by_sym['510500.SH']['market_value'], '1200')
+        self.assertNotIn('average_price', by_sym['510500.SH'])
+        self.assertNotIn('float_profit', by_sym['510500.SH'])
+
+        acct_data = broker.query('GetAccount', t0 + 2000)
+        self.assertNotIn('float_profit', acct_data['rows'][0])
+
+        marks = broker.marks()
+        ticks = [
+            dict(instrument={'stock_code': '510300.SH'}, last='4.25', time_ms=t0 + 1500),
+            dict(instrument={'stock_code': '510500.SH'}, last='6.50', time_ms=t0 + 1500),
+        ]
+        broker.mark_positions(pos_data, dict(marks), ticks)
+        self.assertEqual(by_sym['510300.SH']['market_value'], '425.00')
+        self.assertEqual(by_sym['510300.SH']['position_profit'], '25.00')
+        self.assertEqual(by_sym['510300.SH']['float_profit'], '25.00')
+        self.assertEqual(by_sym['510500.SH']['market_value'], '1300.00')
+        self.assertNotIn('float_profit', by_sym['510500.SH'])
+
 
 if __name__ == '__main__':
     unittest.main()

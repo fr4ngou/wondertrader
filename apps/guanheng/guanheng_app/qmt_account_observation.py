@@ -121,7 +121,10 @@ def _row(kind, row):
     if kind == 'account':
         fields = {name: _optional(row, source, _amount) for name, source in (
             ('total_asset', 'total_assets'), ('available', 'available_cash'),
-            ('frozen_cash', 'frozen_cash'), ('market_value', 'market_value'))}
+            ('frozen_cash', 'frozen_cash'), ('market_value', 'market_value'),
+            ('previous_balance', 'previous_balance'), ('commission', 'commission'),
+            ('frozen_margin', 'frozen_margin'), ('frozen_commission', 'frozen_commission'),
+            ('position_profit', 'position_profit'), ('float_profit', 'float_profit'))}
         require(fields['total_asset'] is not None or fields['available'] is not None)
         return dict(identity={}, fields=fields)
 
@@ -132,8 +135,19 @@ def _row(kind, row):
     if kind == 'position':
         sellable = _optional(row, 'sellable_quantity')
         require(sellable is None or sellable <= row.quantity)
-        fields = dict(quantity=row.quantity, sellable=sellable, direction='多头',
-                      yesterday=_optional(row, 'yesterday_quantity'), frozen=_optional(row, 'frozen_quantity'))
+        fields = dict(
+            quantity=row.quantity,
+            sellable=sellable,
+            direction='多头',
+            yesterday=_optional(row, 'yesterday_quantity'),
+            frozen=_optional(row, 'frozen_quantity'),
+            onroad=_optional(row, 'onroad_quantity'),
+            average_price=_optional(row, 'average_price', _amount),
+            open_price=_optional(row, 'open_price', _amount),
+            market_value=_optional(row, 'market_value', _amount),
+            position_profit=_optional(row, 'position_profit', _amount),
+            float_profit=_optional(row, 'float_profit', _amount),
+        )
     else:
         identity['m_strOrderSysID'] = row.broker_order_id
         side = {1: 48, 2: 49}.get(row.side)

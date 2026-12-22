@@ -492,3 +492,66 @@ def test_guanheng_http_accepts_only_loopback_hosts(host, expected):
     web = TestClient(create_app(ConsoleSettings()), base_url='http://localhost')
     assert web.get('/health', headers={'Host': host}).status_code == expected
     assert web.get('/health', headers=[('host', 'localhost'), ('host', '127.0.0.1')]).status_code == 400
+
+
+def test_qmt_account_observation_projects_all_optional_position_and_account_fields():
+    import sys
+    stubs = str(Path(__file__).resolve().parents[3] / 'build/qmt-stubs')
+    if stubs not in sys.path:
+        sys.path.insert(0, stubs)
+    from qmt.proxy.v1 import accounts_pb2 as acct
+    from guanheng_app.qmt_account_observation import _row
+
+    balance = acct.AccountBalance(
+        total_assets='1000000.50',
+        available_cash='250000.25',
+        frozen_cash='1000.00',
+        market_value='749000.25',
+        previous_balance='995000.00',
+        commission='12.34',
+        frozen_margin='0',
+        frozen_commission='0.50',
+        position_profit='5000.50',
+        float_profit='-123.45',
+    )
+    projected_acct = _row('account', balance)['fields']
+    assert projected_acct == {
+        'total_asset': '1000000.50',
+        'available': '250000.25',
+        'frozen_cash': '1000.00',
+        'market_value': '749000.25',
+        'previous_balance': '995000.00',
+        'commission': '12.34',
+        'frozen_margin': '0',
+        'frozen_commission': '0.50',
+        'position_profit': '5000.50',
+        'float_profit': '-123.45',
+    }
+
+    pos = acct.Position(
+        instrument={'stock_code': '510300.SH'},
+        quantity=1000,
+        sellable_quantity=800,
+        yesterday_quantity=800,
+        frozen_quantity=200,
+        onroad_quantity=-100,
+        average_price='4.0123',
+        open_price='4.0000',
+        market_value='4150.00',
+        position_profit='137.70',
+        float_profit='150.00',
+    )
+    projected_pos = _row('position', pos)['fields']
+    assert projected_pos == {
+        'quantity': 1000,
+        'sellable': 800,
+        'direction': '多头',
+        'yesterday': 800,
+        'frozen': 200,
+        'onroad': -100,
+        'average_price': '4.0123',
+        'open_price': '4.0000',
+        'market_value': '4150.00',
+        'position_profit': '137.70',
+        'float_profit': '150.00',
+    }

@@ -51,6 +51,12 @@ message AccountBalance {
   optional string frozen_cash = 4; // m_dFrozenCash 冻结资金，元。
   optional string market_value = 5; // m_dInstrumentValue 证券总市值，元。
   AccountCurrencySource currency_source = 6; // 本次人民币资金观测的币种依据，适用于本行所有金额。
+  optional string previous_balance = 7; // m_dPreBalance 上日结存，人民币元，十进制定点文本。
+  optional string commission = 8; // m_dCommission 当日累计手续费，元。
+  optional string frozen_margin = 9; // m_dFrozenMargin 冻结保证金，元。
+  optional string frozen_commission = 10; // m_dFrozenCommission 冻结手续费，元。
+  optional string position_profit = 11; // m_dPositionProfit 持仓盈亏，元。
+  optional string float_profit = 12; // m_dFloatProfit 浮动盈亏，元。
 }
 
 message AccountPageInfo {
@@ -64,6 +70,12 @@ message Position {
   optional uint64 sellable_quantity = 3; // m_nCanUseVolume 可卖股数或份额；未知时缺省。
   optional uint64 yesterday_quantity = 4; // m_nYesterdayVolume 昨夜持仓股数或份额，源未提供时缺省。
   optional uint64 frozen_quantity = 5; // m_nFrozenVolume 冻结股数或份额，源未提供时缺省。
+  optional int64 onroad_quantity = 6; // m_nOnRoadVolume 在途股份或份额（可正可负），源未提供时缺省。
+  optional string average_price = 7; // m_dAvgPrice 成本均价，元，十进制定点文本。
+  optional string open_price = 8; // m_dOpenPrice 开仓均价，元，十进制定点文本。
+  optional string market_value = 9; // m_dMarketValue 最新持仓市值，元，十进制定点文本。
+  optional string position_profit = 10; // m_dPositionProfit 持仓盈亏，元，十进制定点文本。
+  optional string float_profit = 11; // m_dFloatProfit 浮动盈亏，元，十进制定点文本。
 }
 
 message PositionPage {
