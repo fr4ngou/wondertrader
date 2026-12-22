@@ -686,3 +686,155 @@ def test_szse_shares_retries_non_zip_payload():
     assert calls == 2
     fake_sleep.assert_called_once_with(1.0)
     assert out['SZSE.159919']['2026-12-18'] == Decimal('2000000')
+
+
+def test_shareholders_spec_fills_calendar_days_and_backfills_indexes():
+    store = _fake_store({
+        'source.cn_official_calendar': [],
+        'shareholder.net.ashare': [
+            {
+                'date': '2026-12-17',
+                'net_amount_cny': -100_000.0,
+                'priced_trade_count': 1,
+                'estimated_count': 0,
+                'timing_conflict_count': 0,
+                'unpriced_count': 0,
+                'csi_close': None,
+                'sse_close': None,
+                'chinext_close': None,
+                'star_close': None,
+            },
+            {
+                'date': '2026-12-21',
+                'net_amount_cny': 50_000.0,
+                'priced_trade_count': 1,
+                'estimated_count': 0,
+                'timing_conflict_count': 0,
+                'unpriced_count': 0,
+                'csi_close': 5000.0,
+                'sse_close': 3500.0,
+                'chinext_close': 2200.0,
+                'star_close': 1100.0,
+            },
+        ],
+        'source.csi_all': [{'date': '2026-12-17', 'close': 4900.0}, {'date': '2026-12-18', 'close': 4950.0}, {'date': '2026-12-21', 'close': 5000.0}],
+        'market.sh000001': [{'date': '2026-12-17', 'close': 3400.0}, {'date': '2026-12-18', 'close': 3450.0}, {'date': '2026-12-21', 'close': 3500.0}],
+        'market.sz399006': [{'date': '2026-12-17', 'close': 2100.0}, {'date': '2026-12-18', 'close': 2150.0}, {'date': '2026-12-21', 'close': 2200.0}],
+        'market.sh000688': [{'date': '2026-12-17', 'close': 1000.0}, {'date': '2026-12-18', 'close': 1050.0}, {'date': '2026-12-21', 'close': 1100.0}],
+    })
+    cfg = _dummy_config(start_date=None, end_date='2026-12-21', overlap_days=1)
+    entries = [
+        {
+            'NOTICE_DATE': '2026-12-17 00:00:00',
+            'SECURITY_CODE': '600000',
+            'TRADE_DATE': '2026-12-16 00:00:00',
+            'HOLDER_NAME': 'H1',
+            'CHANGE_NUM_SYMBOL': -1.0,
+            'TRADE_AVERAGE_PRICE': 10.0,
+            'CLOSE_PRICE': None,
+        },
+        {
+            # 仅缺价公告日：保留 unpriced_count 且 net_amount_cny=0.0，不能被丢弃
+            'NOTICE_DATE': '2026-12-19 00:00:00',
+            'SECURITY_CODE': '600000',
+            'TRADE_DATE': '2026-12-18 00:00:00',
+            'HOLDER_NAME': 'H2',
+            'CHANGE_NUM_SYMBOL': 2.0,
+            'TRADE_AVERAGE_PRICE': None,
+            'CLOSE_PRICE': None,
+        },
+    ]
+    seen_range = []
+
+    def fake_report_rows(http, report, first, last, **kw):
+        seen_range.append((report, first, last))
+        return entries
+
+    with (
+        patch.object(eastmoney_disclosures, 'report_rows', side_effect=fake_report_rows),
+        patch.object(common, 'reference_close', return_value=None),
+        patch.object(common, 'SimpleHttpClient', return_value=MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)),
+    ):
+        spec = eastmoney_disclosures.shareholders_spec(store, cfg)
+        res = spec.run_fn()
+
+    assert seen_range == [('RPT_SHARE_HOLDER_INCREASE', '2026-12-17', '2026-12-21')]
+    rows = res.datasets['shareholder.net.ashare']
+    assert [r['date'] for r in rows] == ['2026-12-17', '2026-12-18', '2026-12-19', '2026-12-20', '2026-12-21']
+    by_day = {r['date']: r for r in rows}
+    assert by_day['2026-12-17']['net_amount_cny'] == pytest.approx(-100_000.0)
+    assert by_day['2026-12-17']['csi_close'] == pytest.approx(4900.0)
+    assert by_day['2026-12-17']['sse_close'] == pytest.approx(3400.0)
+    assert by_day['2026-12-17']['chinext_close'] == pytest.approx(2100.0)
+    assert by_day['2026-12-17']['star_close'] == pytest.approx(1000.0)
+    assert by_day['2026-12-18']['net_amount_cny'] == 0.0
+    assert by_day['2026-12-18']['priced_trade_count'] == 0
+    assert by_day['2026-12-18']['csi_close'] == pytest.approx(4950.0)
+    assert by_day['2026-12-19']['net_amount_cny'] == 0.0
+    assert by_day['2026-12-19']['unpriced_count'] == 1
+    assert by_day['2026-12-20']['net_amount_cny'] == 0.0
+    assert by_day['2026-12-20']['csi_close'] is None
+    assert by_day['2026-12-21']['net_amount_cny'] == 0.0
+    assert by_day['2026-12-21']['csi_close'] == pytest.approx(5000.0)
+    assert '2026-12-19 股东披露缺参考价格 1 笔' in (res.error_summary or '')
+    assert spec.timeout_sec == 300
+
+
+def test_executive_spec_fills_calendar_days_for_net_only():
+    store = _fake_store({
+        'source.cn_official_calendar': [],
+    })
+    cfg = _dummy_config(start_date='2026-12-18', end_date='2026-12-21', overlap_days=7)
+    rows = [
+        {
+            'CHANGE_DATE': '2026-12-18 00:00:00',
+            'DERIVE_SECURITY_CODE': '600000.SH',
+            'HOLD_TYPE': 'A股',
+            'GGEID': '1',
+            'PERSON_DSE_RELATION': '本人',
+            'POSITION_NAME': '总经理',
+            'CHANGE_REASON': '竞价交易',
+            'CHANGE_SHARES': 1000,
+            'CHANGE_AMOUNT': 10000,
+            'ORG_CODE': 'ORG1',
+        },
+        {
+            # 缺金额高管事件：executive.net.* 必须保留该日且 net_amount_cny=None
+            'CHANGE_DATE': '2026-12-20 00:00:00',
+            'DERIVE_SECURITY_CODE': '600000.SH',
+            'HOLD_TYPE': 'A股',
+            'GGEID': '2',
+            'PERSON_DSE_RELATION': '本人',
+            'POSITION_NAME': '总经理',
+            'CHANGE_REASON': '竞价交易',
+            'CHANGE_SHARES': 500,
+            'CHANGE_AMOUNT': None,
+            'ORG_CODE': 'ORG1',
+        },
+    ]
+
+    with (
+        patch.object(eastmoney_disclosures, 'report_rows', return_value=rows),
+        patch.object(eastmoney_disclosures, 'shsz_pool', return_value={'sh.600000': ('1999-11-10', '')}),
+        patch.object(eastmoney_disclosures, 'bse_pool', return_value={'bj.920000': ('2020-12-23', '')}),
+        patch.object(common, 'SimpleHttpClient', return_value=MagicMock(__enter__=lambda s: s, __exit__=lambda *a: None)),
+    ):
+        spec = eastmoney_disclosures.executive_spec(store, cfg)
+        res = spec.run_fn()
+
+    assert spec.timeout_sec == 300
+    for key in ('executive.net.shsz', 'executive.net.ashare'):
+        by_day = {r['date']: r for r in res.datasets[key]}
+        assert list(by_day) == ['2026-12-18', '2026-12-19', '2026-12-20', '2026-12-21']
+        assert by_day['2026-12-18']['net_amount_cny'] == pytest.approx(10000.0)
+        assert by_day['2026-12-19']['net_amount_cny'] == 0.0
+        assert by_day['2026-12-19']['reported_event_count'] == 0
+        assert by_day['2026-12-20']['net_amount_cny'] is None
+        assert by_day['2026-12-20']['missing_amount_count'] == 1
+        assert by_day['2026-12-21']['net_amount_cny'] == 0.0
+    ashare_empty = {r['date']: r for r in res.datasets['executive.net.ashare']}['2026-12-19']
+    assert ashare_empty['bse_market_count'] == 1
+    assert ashare_empty['shsz_market_count'] == 1
+    assert ashare_empty['universe_confirmed_through'] == '2026-12-19'
+    assert [r['date'] for r in res.datasets['executive.ratio.shsz']] == ['2026-12-18']
+    assert [r['date'] for r in res.datasets['executive.companies.shsz']] == ['2026-12-18', '2026-12-20']

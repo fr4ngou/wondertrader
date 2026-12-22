@@ -116,6 +116,8 @@ def executive_rows(source, scopes, listings):
 
 def executive_spec(store, config):
     """分别按沪深、沪深北口径更新高管净额、净比例和公司占比。"""
+    from .common import read_rows
+
     outputs = tuple(executive_models.ALL_METRICS)
 
     def collect(http):
@@ -123,8 +125,20 @@ def executive_spec(store, config):
         days, first = window(store, config, outputs)
         if not days:
             return {}, ['请求区间内无交易日']
+        end_day = days[-1]
         start = config.start_date or (date.fromisoformat(first) - timedelta(days=7)).isoformat()
-        rows = report_rows(http, EXECUTIVES, start, days[-1], date_field='CHANGE_DATE',
+        old_net = {key: {str(row['date']): dict(row) for row in read_rows(store, key)}
+                   for key in ('executive.net.shsz', 'executive.net.ashare')}
+        for by_day in old_net.values():
+            if not by_day:
+                continue
+            min_old = min(by_day)
+            if min_old < start:
+                expected = (date.fromisoformat(start) - date.fromisoformat(min_old)).days
+                present = sum(1 for day in by_day if min_old <= day < start)
+                if present < expected:
+                    start = min_old
+        rows = report_rows(http, EXECUTIVES, start, end_day, date_field='CHANGE_DATE',
                            sort_fields=('SECURITY_CODE', 'GGEID'))
         if not rows:
             return {}, ['东财高管明细未返回请求区间内的公告']
@@ -140,14 +154,56 @@ def executive_spec(store, config):
             ashare = None
             errors.append(f'全A股票池 {error}')
         output = {}
+        zero_quality = dict.fromkeys(executive_models.QUALITY, 0)
         for scope, markets, listings in (('shsz', {'SH', 'SZ'}, shsz), ('ashare', {'SH', 'SZ', 'BJ'}, ashare)):
             aggregated = executive_rows(rows, markets, listings)
+            agg_by_day = {row['date']: row for row in aggregated}
             for key, definition in executive_models.SCOPES[scope].items():
-                output[key] = [dict(date=row['date'], **{field: row.get(field) for field in definition['keys']})
-                               for row in aggregated if row.get(definition['primary']) is not None]
+                if key.startswith('executive.net.'):
+                    existing = old_net[key]
+                    start_day = date.fromisoformat(min([start, *existing]))
+                    stop_day = date.fromisoformat(end_day)
+                    filled = []
+                    for offset in range((stop_day - start_day).days + 1):
+                        day = (start_day + timedelta(days=offset)).isoformat()
+                        if day >= start:
+                            if day in agg_by_day:
+                                row = agg_by_day[day]
+                                filled.append(dict(date=day, **{field: row.get(field) for field in definition['keys']}))
+                            else:
+                                zero_row = dict(
+                                    date=day,
+                                    buy_amount_cny=0.0,
+                                    sell_amount_cny=0.0,
+                                    net_amount_cny=0.0,
+                                    complete_net_amount_cny=0.0,
+                                    **zero_quality,
+                                )
+                                if scope == 'ashare':
+                                    if listings is not None:
+                                        members = listed_codes(listings, day)
+                                        bse = sum(code.startswith('bj.') for code in members)
+                                        zero_row.update(
+                                            bse_market_count=bse,
+                                            shsz_market_count=len(members) - bse,
+                                            universe_confirmed_through=day,
+                                        )
+                                    else:
+                                        zero_row.update(
+                                            bse_market_count=None,
+                                            shsz_market_count=None,
+                                            universe_confirmed_through=None,
+                                        )
+                                filled.append(zero_row)
+                        elif day in existing:
+                            filled.append(dict(existing[day]))
+                    output[key] = filled
+                else:
+                    output[key] = [dict(date=row['date'], **{field: row.get(field) for field in definition['keys']})
+                                   for row in aggregated if row.get(definition['primary']) is not None]
         return output, errors
 
-    return task(store, config, 'eastmoney.executive', '已披露高管本人增减持', outputs, collect)
+    return task(store, config, 'eastmoney.executive', '已披露高管本人增减持', outputs, collect, timeout=300)
 
 def margin_spec(store, config):
     """东财两融日汇总，金额显示单位为亿元。"""
@@ -336,7 +392,16 @@ def shareholders_spec(store, config):
         days, first = window(store, config, (identity,))
         if not days:
             return {}, ['请求区间内无交易日']
-        entries = report_rows(http, 'RPT_SHARE_HOLDER_INCREASE', first, days[-1], date_field='NOTICE_DATE',
+        end_day = days[-1]
+        old_by_day = {str(row['date']): dict(row) for row in read_rows(store, identity)}
+        if old_by_day:
+            min_old = min(old_by_day)
+            if min_old < first:
+                expected = (date.fromisoformat(first) - date.fromisoformat(min_old)).days
+                present = sum(1 for day in old_by_day if min_old <= day < first)
+                if present < expected:
+                    first = min_old
+        entries = report_rows(http, 'RPT_SHARE_HOLDER_INCREASE', first, end_day, date_field='NOTICE_DATE',
                               sort_fields=('SECURITY_CODE', 'HOLDER_NAME', 'TRADE_DATE'))
         index_values = {}
         for symbol, field in INDEXES.items():
@@ -372,12 +437,24 @@ def shareholders_spec(store, config):
                 values['estimated_count' if price else 'unpriced_count'] += 1
             if price and price > 0:
                 values['net_amount_cny'] += quantity * price * 10000
-        result = []
         for day, row in observed.items():
             if row['unpriced_count']:
                 errors.append(f'{day} 股东披露缺参考价格 {row["unpriced_count"]} 笔')
-            if row['priced_trade_count'] or row['estimated_count']:
-                result.append(dict(row, **{field: values.get(day) for field, values in index_values.items()}))
+        start_day = date.fromisoformat(min([first, *old_by_day]))
+        stop_day = date.fromisoformat(end_day)
+        result = []
+        for offset in range((stop_day - start_day).days + 1):
+            day = (start_day + timedelta(days=offset)).isoformat()
+            zero_row = dict(date=day, net_amount_cny=0.0,
+                            priced_trade_count=0, estimated_count=0, timing_conflict_count=0, unpriced_count=0)
+            if day >= first:
+                base = dict(observed[day]) if day in observed else zero_row
+            else:
+                base = dict(old_by_day[day]) if day in old_by_day else zero_row
+            result.append(dict(base, **{
+                field: (values[day] if day in values and values[day] is not None else base.get(field))
+                for field, values in index_values.items()
+            }))
         return {identity: result}, errors
 
-    return task(store, config, 'eastmoney.shareholders', '重要股东公告净增减持', (identity,), collect)
+    return task(store, config, 'eastmoney.shareholders', '重要股东公告净增减持', (identity,), collect, timeout=300)

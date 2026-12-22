@@ -47,7 +47,7 @@ export async function readWeeklyIndex(symbol: WeeklyIndex, range: Range, signal:
   const rows: DailyClose[] = []
   while (end >= range.start) {
     const bundle = await fetchMarketChart(symbol, '1d', undefined, signal, pageSize, `${end}T23:59:59+08:00`)
-    if (bundle.symbol !== symbol || bundle.period !== '1d' || bundle.source_kind !== 'wondertrader') throw new Error('指数日线身份无效')
+    if (bundle.symbol !== symbol || bundle.period !== '1d' || (bundle.source_kind !== 'wondertrader' && bundle.source_kind !== 'qmt_proxy')) throw new Error('指数日线身份无效')
     const current = bundle.native_source?.current_day
     let previous = ''
     let first = ''
