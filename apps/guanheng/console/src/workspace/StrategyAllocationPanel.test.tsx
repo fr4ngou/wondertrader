@@ -173,6 +173,9 @@ it('展示分账汇总、持仓成本价、委托及成交并支持仅当日筛�
   expect(screen.queryByText(/guanheng\/manual/)).not.toBeInTheDocument()
   expect(screen.getByText('0.751')).toHaveAttribute('title', '0.751010')
   expect(screen.getByText('0.76')).toBeVisible()
+  expect(screen.getByText('8.99').closest('td')).toHaveClass('financial-gain')
+  expect(screen.getByText('+1.20%')).toHaveClass('financial-gain')
+  expect(screen.getByText('+0.17%')).toHaveClass('financial-gain')
 
   fireEvent.click(screen.getByRole('tab', { name: /委托记录（2）/ }))
   expect(screen.getByText('B-1')).toBeVisible()

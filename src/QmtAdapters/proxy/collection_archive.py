@@ -394,6 +394,12 @@ def _sync_missing(codec, source, published, symbols, period, days, overwrite, sh
     if should_stop and should_stop():
         return
     if not single and hasattr(type(source), 'query_batch'):
+        # 【临时做法 / Temporary Workaround】
+        # 国信 QMT 终端内 WT_QMT_PROXY（业务）与 WT_QMT_COLLECTION（采集）共用唯一的定时回调线程（agent_tick），
+        # 当前 agent/market.py:bars() 在单次 agent_tick 内同步循环执行多标的 download_history_data，
+        # 16 只 1m 连跑会阻塞 QMT 主线程 23~28s 并饿死业务查询。
+        # 此处在调用侧临时拆小 RPC 子批（m1=3，其余=8）并在批间 sleep 让出回调窗口；
+        # 后续应下沉至 QmtAdapters（agent/entry.py + agent/market.py）按单标的跨 agent_tick 分帧调度后移除此节流。
         code_list = list(codes.values())
         chunk_size = 3 if period == 'm1' else 8
         for offset in range(0, len(code_list), chunk_size):
@@ -442,6 +448,7 @@ def _sync_missing(codec, source, published, symbols, period, days, overwrite, sh
                     raise
                 reasons = dict.fromkeys(days, status.name if status else type(error).__name__)
             else:
+                # 临时做法：同上，单只回退查询后让出 QMT 单线程回调窗口；下沉跨 tick 分帧后移除。
                 sleep(0.1)
         values = split_result(result, period, days)
         observed = {day_number(bar.time.date()) for bar in result.bars} if result is not None else set()

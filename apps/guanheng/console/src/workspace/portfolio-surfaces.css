@@ -1,0 +1,594 @@
+/* 账户与策略分账工作台共享表面规范：A 股红涨绿跌语义、KPI 卡片、状态徽章与高密度财务表格。
+   全部色彩取自 observer-palettes.css 变量，自动兼容白色 / 护眼黄 / 暗黑三套主题。 */
+
+/* ---------- A 股红涨绿跌语义（覆盖通用主题层级，防止被父容器覆盖） ---------- */
+:is(.account-workspace, .live-strategy-panel) .financial-gain {
+  color: var(--negative) !important;
+  font-weight: 650;
+}
+
+:is(.account-workspace, .live-strategy-panel) .financial-loss {
+  color: var(--positive) !important;
+  font-weight: 650;
+}
+
+/* 通过 CSS 伪元素补齐正向“+”号，避免改动 DOM textContent 影响可读文本契约 */
+.pnl-signed.financial-gain::before {
+  content: "+";
+}
+
+.pnl-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel-soft);
+  color: var(--muted);
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.pnl-pill.financial-gain {
+  background: var(--negative-soft);
+  color: var(--negative) !important;
+  border-color: var(--negative-border);
+}
+
+.pnl-pill.financial-loss {
+  background: var(--positive-soft);
+  color: var(--positive) !important;
+  border-color: var(--positive-border);
+}
+
+/* 交易方向与持仓方向徽章 */
+.trade-side-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--panel-soft);
+  color: var(--ink-secondary, var(--ink));
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.trade-side-badge[data-side="buy"] {
+  background: var(--negative-soft);
+  color: var(--negative);
+  border-color: var(--negative-border);
+}
+
+.trade-side-badge[data-side="sell"] {
+  background: var(--positive-soft);
+  color: var(--positive);
+  border-color: var(--positive-border);
+}
+
+.trade-side-badge[data-side="long"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent-border);
+}
+
+/* 委托状态语义徽章 */
+.trade-state-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel-soft);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.trade-state-badge[data-state="filled"] {
+  background: var(--positive-soft);
+  color: var(--positive);
+  border-color: var(--positive-border);
+}
+
+:is(.trade-state-badge[data-state="pending"],
+    .trade-state-badge[data-state="partial"],
+    .trade-state-badge[data-state="cancel_pending"],
+    .trade-state-badge[data-state="reconciling"]) {
+  background: var(--warning-soft);
+  color: var(--warning);
+  border-color: var(--warning-border);
+}
+
+:is(.trade-state-badge[data-state="unfilled"],
+    .trade-state-badge[data-state="canceled"],
+    .trade-state-badge[data-state="rejected"]) {
+  background: var(--panel-inset);
+  color: var(--muted);
+  border-color: var(--line);
+}
+
+/* 财务表格右对齐等宽数字列 */
+:is(.account-workspace, .live-strategy-panel) table :is(th, td).num-col {
+  text-align: right;
+  font-family: var(--font-mono, monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+:is(.account-workspace, .live-strategy-panel) table th.num-col {
+  font-family: inherit;
+}
+
+/* ---------- 账户页（AccountWorkspace）工作台布局 ---------- */
+.account-status-banner {
+  margin: 0;
+  padding: 9px 14px;
+  border: 1px solid var(--warning-border);
+  border-inline-start: 3px solid var(--warning);
+  border-radius: 8px;
+  background: var(--warning-soft);
+  color: var(--ink-secondary, var(--ink));
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.account-workspace .account-funds {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 12px;
+}
+
+.account-workspace .account-funds > article.surface-card {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  padding: 15px 16px;
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--panel-solid);
+  box-shadow: var(--card-shadow);
+}
+
+.account-workspace .account-funds > article.surface-card[data-accent="primary"] {
+  border-top-color: var(--accent);
+}
+
+.account-workspace .account-funds > article.surface-card[data-pnl="gain"] {
+  border-top-color: var(--negative);
+  background: linear-gradient(180deg, var(--negative-soft) 0%, var(--panel-solid) 48%);
+}
+
+.account-workspace .account-funds > article.surface-card[data-pnl="loss"] {
+  border-top-color: var(--positive);
+  background: linear-gradient(180deg, var(--positive-soft) 0%, var(--panel-solid) 48%);
+}
+
+.account-workspace .account-funds h2 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--muted);
+}
+
+.account-workspace .account-funds strong {
+  font-family: var(--font-mono, monospace);
+  font-size: clamp(18px, 1.8vw, 23px);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.account-more-funds {
+  margin: 12px 0 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-soft);
+  padding: 8px 14px;
+}
+
+.account-more-funds > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+
+.account-more-funds[open] > summary {
+  margin-bottom: 10px;
+  color: var(--ink);
+}
+
+.account-more-funds .account-money-details {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px 18px;
+  margin: 0;
+}
+
+.account-more-funds .account-money-details dt {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.account-more-funds .account-money-details dd {
+  margin: 3px 0 0;
+  font-family: var(--font-mono, monospace);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.account-table-summary {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* ---------- 策略分账面板（StrategyAllocationPanel）工作台布局 ---------- */
+.live-strategy-panel.alloc-panel {
+  display: grid;
+  gap: 16px;
+  padding: 18px 20px;
+}
+
+.alloc-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line-subtle, var(--line));
+}
+
+.alloc-title-group {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.alloc-title-group h3 {
+  margin: 0;
+  font-size: 16.5px;
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+
+.alloc-meta-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.alloc-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel-soft);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.alloc-pill-mode {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.alloc-header-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.alloc-header-actions label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* 4 列主 KPI 卡片 */
+.alloc-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.alloc-kpi-card {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  padding: 15px 16px;
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--panel-solid);
+}
+
+.alloc-kpi-card[data-accent="primary"] {
+  border-top-color: var(--accent);
+}
+
+.alloc-kpi-card[data-pnl="gain"] {
+  border-top-color: var(--negative);
+  background: linear-gradient(180deg, var(--negative-soft) 0%, var(--panel-solid) 48%);
+}
+
+.alloc-kpi-card[data-pnl="loss"] {
+  border-top-color: var(--positive);
+  background: linear-gradient(180deg, var(--positive-soft) 0%, var(--panel-solid) 48%);
+}
+
+.alloc-kpi-label {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--muted);
+}
+
+.alloc-kpi-value-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.alloc-kpi-value-row strong {
+  font-family: var(--font-mono, monospace);
+  font-size: clamp(19px, 1.8vw, 23px);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+
+.alloc-kpi-sub {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.alloc-weight-track {
+  position: relative;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+  margin-top: 2px;
+}
+
+.alloc-weight-track > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+/* 4 列次级资金明细条 */
+.alloc-capital-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 0;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-soft);
+  gap: 10px 16px;
+}
+
+.alloc-capital-strip > div {
+  display: grid;
+  gap: 3px;
+  padding-inline-start: 14px;
+  border-inline-start: 1px solid var(--line);
+}
+
+.alloc-capital-strip > div:first-child {
+  padding-inline-start: 0;
+  border-inline-start: 0;
+}
+
+.alloc-capital-strip dt {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.alloc-capital-strip dd {
+  margin: 0;
+  font-family: var(--font-mono, monospace);
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 收益曲线子卡片 */
+.alloc-chart-card {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-solid);
+}
+
+.alloc-chart-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.alloc-chart-toolbar-left,
+.alloc-chart-toolbar-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.alloc-chart-card .observer-chart-tools {
+  margin: 0;
+}
+
+/* 明细标签栏与高密度表格容器 */
+.alloc-detail-section {
+  display: grid;
+  gap: 10px;
+}
+
+.alloc-detail-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.alloc-detail-toolbar label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.alloc-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-solid);
+}
+
+.alloc-table-wrap table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.alloc-table-wrap thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--table-head-bg, var(--panel-soft));
+  color: var(--muted);
+  font-weight: 600;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.alloc-table-wrap tbody td {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line-subtle, var(--line));
+  white-space: nowrap;
+}
+
+.alloc-table-wrap tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.alloc-table-wrap tbody tr:hover {
+  background: var(--row-hover, var(--panel-soft));
+}
+
+.alloc-table-wrap tfoot td {
+  padding: 10px 12px;
+  border-top: 2px solid var(--line);
+  background: var(--panel-soft);
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.alloc-security-cell {
+  display: grid;
+  gap: 1px;
+  line-height: 1.3;
+}
+
+.alloc-security-cell small {
+  font-family: var(--font-mono, monospace);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+/* 原生策略工作区辅助排版 */
+.strategy-telemetry-card {
+  border-inline-start: 3px solid var(--accent);
+}
+
+.wt-engine-fold > summary {
+  cursor: pointer;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+
+.wt-engine-fold[open] > summary {
+  margin-bottom: 12px;
+  color: var(--ink);
+}
+
+/* 响应式断点 */
+@media (max-width: 960px) {
+  .alloc-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .alloc-capital-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .alloc-capital-strip > div:nth-child(odd) {
+    padding-inline-start: 0;
+    border-inline-start: 0;
+  }
+}
+
+@media (max-width: 520px) {
+  .alloc-kpi-grid,
+  .alloc-capital-strip {
+    grid-template-columns: 1fr;
+  }
+  .alloc-capital-strip > div {
+    padding-inline-start: 0;
+    border-inline-start: 0;
+    padding-top: 8px;
+    border-top: 1px solid var(--line);
+  }
+  .alloc-capital-strip > div:first-child {
+    padding-top: 0;
+    border-top: 0;
+  }
+  .live-strategy-panel.alloc-panel {
+    padding: 14px;
+  }
+}

@@ -154,3 +154,19 @@ it('合并成本价列并格式化小数字符串价格，悬停保留原始精�
   fireEvent.click(screen.getByRole('tab', { name: '委托' }))
   expect(screen.queryByText('0.74600000001234')).not.toBeInTheDocument()
 })
+
+it('持仓盈亏与浮动盈亏卡片和单元格应用红涨绿跌语义类名', async () => {
+  const value = fixture()
+  value.groups.position.rows[0].fields.position_profit = { availability: 'present', value: '123.45', reason: null }
+  value.groups.position.rows[0].fields.float_profit = { availability: 'present', value: '-45.67', reason: null }
+  value.groups.account.rows[0].fields.float_profit = { availability: 'present', value: '-45.67', reason: null }
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response(value)))
+  mount()
+  await screen.findByText('600000.SH')
+  const gainCell = screen.getByText('123.45').closest('td')!
+  const lossCell = screen.getAllByText('-45.67')[0].closest('td, strong')!
+  expect(gainCell).toHaveClass('financial-gain')
+  expect(lossCell).toHaveClass('financial-loss')
+  const pnlCard = screen.getByRole('heading', { name: '浮动盈亏（元）' }).closest('article')!
+  expect(pnlCard).toHaveAttribute('data-pnl', 'loss')
+})

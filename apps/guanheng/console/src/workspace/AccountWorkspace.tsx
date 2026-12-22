@@ -13,6 +13,7 @@ import { useReadRefresh } from './useReadRefresh'
 import { StatusBadge } from './StatusBadge'
 import { useWorkspaceAccess } from './workspaceAccess'
 import { attributionMatcher, fetchAttribution } from './accountAttribution'
+import './portfolio-surfaces.css'
 
 const names: Record<AccountKind, string> = { position: '持仓', order: '委托', deal: '成交', account: '资金' }
 const columns: Record<Exclude<AccountKind, 'account'>, [string, string][]> = {
@@ -21,6 +22,12 @@ const columns: Record<Exclude<AccountKind, 'account'>, [string, string][]> = {
   order: [['side', '方向'], ['quantity', '委托量'], ['filled', '已成交'], ['remaining', '未成交量'], ['price', '委托价'], ['state', '来源状态码'], ['cancel', '撤拒数量'], ['date', '来源日期'], ['time', '来源时间']],
   deal: [['side', '方向'], ['quantity', '成交量'], ['price', '成交价'], ['amount', '成交额'], ['date', '来源日期'], ['time', '来源时间']],
 }
+const NUM_COLS = new Set([
+  'quantity', 'sellable', 'cost_price', 'market_value', 'position_profit', 'float_profit',
+  'yesterday', 'frozen', 'onroad', 'filled', 'remaining', 'price', 'cancel', 'amount',
+  'working_quantity', 'average_fill_price',
+])
+const PNL_COLS = new Set(['position_profit', 'float_profit'])
 const money = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 4 })
 const orderStates: Record<string, string> = {
   pending: '待报', accepted: '已报', partially_filled: '部分成交', filled: '已成交',
@@ -36,9 +43,22 @@ function resolveField(row: AccountRow, kind: AccountKind, key: string): AccountF
   return row.fields[key]
 }
 
-function fieldText(field?: AccountField, side = false, currency = false, price = false) {
+function pnlClass(value: number | string | null | undefined): 'financial-gain' | 'financial-loss' | undefined {
+  if (value === null || value === undefined || value === '') return undefined
+  const numeric = typeof value === 'number' ? value : Number(String(value).trim())
+  if (!Number.isFinite(numeric) || numeric === 0) return undefined
+  return numeric > 0 ? 'financial-gain' : 'financial-loss'
+}
+
+function fieldText(field?: AccountField, side = false, currency = false, price = false, direction = false) {
   if (!field || field.availability !== 'present') return field?.availability === 'invalid' ? '来源值无效' : '未知'
-  if (side && (field.value === 48 || field.value === 49)) return field.value === 48 ? '买入' : '卖出'
+  if (side && (field.value === 48 || field.value === 49)) {
+    const isBuy = field.value === 48
+    return <span className="trade-side-badge" data-side={isBuy ? 'buy' : 'sell'}>{isBuy ? '买入' : '卖出'}</span>
+  }
+  if (direction && typeof field.value === 'string' && field.value) {
+    return <span className="trade-side-badge" data-side="long">{field.value}</span>
+  }
   if (currency && (typeof field.value === 'number' || typeof field.value === 'string')) return <FinancialValue value={field.value} />
   if (price && (typeof field.value === 'number' || typeof field.value === 'string')) {
     if (typeof field.value === 'number') return Number.isFinite(field.value) ? money.format(field.value) : '未知'
@@ -71,6 +91,10 @@ function numericField(field?: AccountField): number | null {
   if (field?.availability !== 'present' || field.value === null || String(field.value).trim() === '') return null
   const number = Number(field.value)
   return Number.isFinite(number) ? number : null
+}
+
+function fieldPnlClass(field?: AccountField) {
+  return pnlClass(numericField(field))
 }
 
 /** 汇总同一完整持仓批次；任一持仓金额未知时保留整体未知。 */
@@ -138,7 +162,7 @@ export default function AccountWorkspace({ capability, view = 'account', initial
   const query = useAccountReadView(capability)
   const { busy, refresh } = useReadRefresh(query)
   const data = query.data?.current
-  const publication=data?.schema_version==='4.0' ? data.publication : null
+  const publication = data?.schema_version === '4.0' ? data.publication : null
   const funds = query.data?.complete.account ?? data?.groups.account
   const fundRow = funds?.status === 'complete' ? funds.rows[0] : undefined
   const group = query.data?.complete[tab] ?? data?.groups[tab]
@@ -171,6 +195,18 @@ export default function AccountWorkspace({ capability, view = 'account', initial
   const holdingValue = numericField(fundRow?.fields.market_value) ?? positionTotal(positionGroup, 'market_value')
   const accountProfit = numericField(fundRow?.fields.float_profit)
   const floatingProfit = accountProfit ?? positionTotal(positionGroup, 'float_profit')
+  // 账户页兜底汇总仅在持仓批次非空时计算，避免空持仓 + 资金不可用时显示 0。
+  const accountPositionGroup = query.data?.complete.position ?? data?.groups.position
+  const hasPositiveHoldings = Boolean(accountPositionGroup?.status === 'complete'
+    && accountPositionGroup.rows.some(row => (numericField(row.fields.quantity) ?? 0) > 0))
+  const accountHoldingValue = numericField(fundRow?.fields.market_value)
+    ?? (hasPositiveHoldings ? positionTotal(accountPositionGroup, 'market_value') : null)
+  const accountFloatingProfit = accountProfit
+    ?? (hasPositiveHoldings ? positionTotal(accountPositionGroup, 'float_profit') : null)
+  const floatingProfitPnl = pnlClass(floatingProfit)
+  const accountFloatingPnl = pnlClass(accountFloatingProfit)
+  const pnlTone = (cls?: 'financial-gain' | 'financial-loss') =>
+    cls === 'financial-gain' ? 'gain' : cls === 'financial-loss' ? 'loss' : undefined
   const accountStatus = (overview: boolean) => <div className="account-heading-meta">
     <div className="account-heading-status" role="status" aria-label="账户状态">
       {warning ? <StatusBadge state={state} label={`账户 · ${warning}`} /> : null}
@@ -196,7 +232,7 @@ export default function AccountWorkspace({ capability, view = 'account', initial
           {holdingValue !== null ? <small>{numericField(fundRow?.fields.market_value) !== null ? '账户证券市值' : '按持仓汇总'}</small> : null}</article>
         <article className="surface-card"><h2>总金额（元）</h2><strong>{fieldText(fundRow?.fields.total_asset, false, true)}</strong>
           {fundRow ? <small>账户总资产</small> : null}</article>
-        <article className="surface-card"><h2>浮动盈亏（元）</h2><strong className={floatingProfit === null ? undefined : floatingProfit > 0 ? 'financial-gain' : floatingProfit < 0 ? 'financial-loss' : undefined}>
+        <article className="surface-card"><h2>浮动盈亏（元）</h2><strong className={floatingProfitPnl ? `${floatingProfitPnl} pnl-signed` : undefined}>
           {floatingProfit === null ? '未知' : <FinancialValue value={floatingProfit} />}</strong>
           {floatingProfit !== null ? <small>{accountProfit === null ? '按持仓汇总' : '账户发布'}</small> : null}</article>
       </div>
@@ -218,12 +254,41 @@ export default function AccountWorkspace({ capability, view = 'account', initial
       <NavLink to="/orders">委托与成交 →</NavLink></nav></>} />
   </section>
   const fundsContent = data ? <>
-    <div className="account-funds">{[['total_asset', '总资产'], ['available', '可用资金'], ['frozen_cash', '冻结现金'], ['commission', '来源手续费']].map(([key, label]) => <article className="surface-card" key={key}>
-        <h2>{label}（元）</h2><strong title={fundRow?.fields[key]?.reason ?? undefined}>{fieldText(fundRow?.fields[key], false, true)}</strong>
-      </article>)}</div>
+    <div className="account-funds">
+      <article className="surface-card" data-accent="primary">
+        <h2>总资产（元）</h2>
+        <strong title={fundRow?.fields.total_asset?.reason ?? undefined}>{fieldText(fundRow?.fields.total_asset, false, true)}</strong>
+      </article>
+      <article className="surface-card">
+        <h2>持仓市值（元）</h2>
+        <strong>{accountHoldingValue === null ? '未知' : <FinancialValue value={accountHoldingValue} />}</strong>
+      </article>
+      <article className="surface-card" data-pnl={pnlTone(accountFloatingPnl)}>
+        <h2>浮动盈亏（元）</h2>
+        <strong className={accountFloatingPnl ? `${accountFloatingPnl} pnl-signed` : undefined}>
+          {accountFloatingProfit === null ? '未知' : <FinancialValue value={accountFloatingProfit} />}
+        </strong>
+      </article>
+      <article className="surface-card">
+        <h2>可用资金（元）</h2>
+        <strong title={fundRow?.fields.available?.reason ?? undefined}>{fieldText(fundRow?.fields.available, false, true)}</strong>
+      </article>
+      <article className="surface-card">
+        <h2>冻结现金（元）</h2>
+        <strong title={fundRow?.fields.frozen_cash?.reason ?? undefined}>{fieldText(fundRow?.fields.frozen_cash, false, true)}</strong>
+      </article>
+      <article className="surface-card">
+        <h2>来源手续费（元）</h2>
+        <strong title={fundRow?.fields.commission?.reason ?? undefined}>{fieldText(fundRow?.fields.commission, false, true)}</strong>
+      </article>
+    </div>
       {funds ? <>{funds.freshness === 'stale' ? <p role="status">资金延迟 · 原观测时间 {timeText(fundsAt)}</p> : null}
         {fundsPrevious || funds.status !== 'complete' || funds.rows.length === 0 ? <p>{fundsPrevious ? `本轮资金未更新，保留上次成功结果。原观测时间 ${timeText(fundsAt)}。${data.groups.account.reason ?? ''}` : funds.status !== 'complete' ? funds.reason ?? '本轮资金查询未完成，金额保持未知。' : funds.rows.length === 0 ? '本轮资金返回为空，未作为零资产处理。' : ''}</p> : null}
-        {fundRow ? <details><summary>更多资金字段</summary><dl className="account-money-details">{[['previous_balance', '前余额'], ['frozen_margin', '冻结保证金'], ['frozen_commission', '冻结手续费'], ['position_profit', '持仓盈亏'], ['float_profit', '浮动盈亏']].map(([key, label]) => <div key={key}><dt>{label}（元）</dt><dd title={fundRow.fields[key]?.reason ?? undefined}>{fieldText(fundRow.fields[key], false, true)}</dd></div>)}</dl></details> : null}</> : null}
+        {fundRow ? <details className="account-more-funds"><summary>更多资金字段</summary><dl className="account-money-details">{[['previous_balance', '前余额'], ['frozen_margin', '冻结保证金'], ['frozen_commission', '冻结手续费'], ['position_profit', '持仓盈亏'], ['float_profit', '浮动盈亏']].map(([key, label]) => {
+          const isPnl = key === 'position_profit' || key === 'float_profit'
+          const cls = isPnl ? fieldPnlClass(fundRow.fields[key]) : undefined
+          return <div key={key}><dt>{label}（元）</dt><dd className={cls ? `${cls} pnl-signed` : undefined} title={fundRow.fields[key]?.reason ?? undefined}>{fieldText(fundRow.fields[key], false, true)}</dd></div>
+        })}</dl></details> : null}</> : null}
   </> : null
   const recordsContent = data ? <>
     <div role="tablist" aria-label={recordsOnly ? '交易记录类型' : '账户记录'} className="period-switch">{tabs.map((kind, index, kinds) => <button role="tab" className={tab === kind ? 'period-active' : ''} tabIndex={tab === kind ? 0 : -1} aria-selected={tab === kind} id={`account-tab-${kind}`} aria-controls={`account-panel-${kind}`} key={kind}
@@ -234,6 +299,12 @@ export default function AccountWorkspace({ capability, view = 'account', initial
         }}>{names[kind]}</button>)}</div>
       {group ? <article className="surface-card" role="tabpanel" id={`account-panel-${tab}`} aria-labelledby={`account-tab-${tab}`}>
         <div className="account-table-heading"><h2>{names[tab]}</h2>
+          {tab === 'position' && group.status === 'complete' && hasPositiveHoldings ? <div className="account-table-summary">
+            <span>共 {records.length} 只持仓</span>
+            {accountFloatingProfit !== null ? <span className={`pnl-pill ${accountFloatingPnl ?? ''} ${accountFloatingPnl ? 'pnl-signed' : ''}`}>
+              浮盈亏 <FinancialValue value={accountFloatingProfit} />
+            </span> : null}
+          </div> : null}
           {group.freshness === 'stale' || groupPrevious
             ? <small role="status">数据延迟 · 原观测时间 {timeText(groupTime(group))}</small> : null}
         </div>
@@ -259,16 +330,18 @@ export default function AccountWorkspace({ capability, view = 'account', initial
             : !records.length ? <p role="status">{tab === 'order' && orderFilter === 'working' && group.rows.some(row => numericField(row.fields.working_quantity) === null)
               ? '未确认在挂委托，部分记录的在挂数量待核实。' : '当前筛选下暂无记录。'}</p>
             : <div className="account-table-scroll" tabIndex={0} role="region" aria-label={`${names[tab]}明细，可横向滚动`}><table><thead><tr><th scope="col">证券</th>{tab !== 'position' ? <th scope="col">{tab === 'deal' ? '成交编号 / 委托编号' : '委托编号'}</th> : null}
-              {directAccount && tab === 'order' ? <><th scope="col">委托状态</th><th scope="col">在挂数量</th><th scope="col">成交均价</th><th scope="col">状态说明</th></> : null}
+              {directAccount && tab === 'order' ? <><th scope="col">委托状态</th><th scope="col" className="num-col">在挂数量</th><th scope="col" className="num-col">成交均价</th><th scope="col">状态说明</th></> : null}
               {recordsOnly && directAccount ? <th scope="col">策略归属</th> : null}
-              {columns[tab].map(([key, label]) => <th scope="col" key={key}>{label}</th>)}
+              {columns[tab].map(([key, label]) => <th scope="col" key={key} className={NUM_COLS.has(key) ? 'num-col' : undefined}>{label}</th>)}
             </tr></thead><tbody>{records.slice(pageIndex * 50, (pageIndex + 1) * 50).map((row, index) => <tr key={`${tab}-${pageIndex}-${index}`}><RowIdentity row={row} kind={tab} />
-              {directAccount && tab === 'order' ? <><td>{orderStates[String(row.fields.normalized_status?.value)] ?? '待核实'}</td>
-                <td>{fieldText(row.fields.working_quantity)}</td><td>{fieldText(row.fields.average_fill_price, false, false, true)}</td><td>{fieldText(row.fields.status_message)}</td></> : null}
+              {directAccount && tab === 'order' ? <><td><span className="trade-state-badge" data-state={String(row.fields.normalized_status?.value ?? 'unknown')}>{orderStates[String(row.fields.normalized_status?.value)] ?? '待核实'}</span></td>
+                <td className="num-col">{fieldText(row.fields.working_quantity)}</td><td className="num-col">{fieldText(row.fields.average_fill_price, false, false, true)}</td><td>{fieldText(row.fields.status_message)}</td></> : null}
               {recordsOnly && directAccount && tab !== 'position' ? <td>{runFor(row, tab) ?? '未匹配'}</td> : null}
               {columns[tab].map(([key]) => {
                 const field = resolveField(row, tab, key)
-                return <td key={key} title={field?.reason ?? undefined}>{fieldText(field, key === 'side', ['market_value', 'position_profit', 'float_profit', 'amount'].includes(key), ['cost_price', 'price', 'average_fill_price'].includes(key))}</td>
+                const cellPnl = PNL_COLS.has(key) ? fieldPnlClass(field) : undefined
+                const cellCls = [NUM_COLS.has(key) ? 'num-col' : '', cellPnl ? `${cellPnl} pnl-signed` : ''].filter(Boolean).join(' ') || undefined
+                return <td key={key} className={cellCls} title={field?.reason ?? undefined}>{fieldText(field, key === 'side', ['market_value', 'position_profit', 'float_profit', 'amount'].includes(key), ['cost_price', 'price', 'average_fill_price'].includes(key), key === 'direction')}</td>
               })}</tr>)}</tbody></table></div>}
         {group.status === 'complete' && records.length ? <div className="account-actions" aria-label="账户明细分页"><span>{records.length} 条记录 · 第 {pageIndex + 1} / {pages} 页</span><button disabled={pageIndex === 0} onClick={() => setPage(pageIndex - 1)}>上一页</button><button disabled={pageIndex + 1 === pages} onClick={() => setPage(pageIndex + 1)}>下一页</button></div> : null}
       </article> : null}
@@ -279,7 +352,7 @@ export default function AccountWorkspace({ capability, view = 'account', initial
     {query.isError ? <p role="alert">{query.error.message}{data ? ' · 保留上次成功结果' : ''}</p> : null}
     {!readEnabled && latest ? <p role="status">{capability.reason ?? '账户读取当前不可用'}。当前显示已读取的账户结果。</p> : null}
     {data ? <>
-      {data.status !== 'complete' || publication?.state === 'degraded' ? <p role="status">{data.reason}</p> : null}
+      {data.status !== 'complete' || publication?.state === 'degraded' ? <p role="status" className="account-status-banner">{data.reason}</p> : null}
       {recordsOnly ? recordsContent : <WorkspaceDock layoutId="account" primaryTitle="资金" secondaryTitle="持仓、委托与成交" side="below"
         primary={fundsContent} secondary={recordsContent} />}
     </> : null}

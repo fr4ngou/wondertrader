@@ -80,7 +80,7 @@ function NativeStrategyPage() {
       }} />
     <GroupControl key={'control:' + groupId} groupId={groupId} group={monitor?.state === 'available' ? monitor.group_id : undefined}
       currentRun={currentRun} selectedStrategy={selected} definitionVersion={definitionVersion} refresh={() => { void operations.refetch() }} />
-    {currentRun && !['unregistered', 'stopped'].includes(currentRun.state) ? <section className="surface-card run-summary" aria-label="本次运行证据">
+    {currentRun && !['unregistered', 'stopped'].includes(currentRun.state) ? <section className="surface-card run-summary strategy-telemetry-card" aria-label="本次运行证据">
       <h2>本次运行</h2>
       <dl className="run-summary-values">
         <div><dt>初始化</dt><dd>{runEvidence(report?.initialization)}</dd></div>
@@ -104,7 +104,7 @@ function NativeStrategyPage() {
         <Suspense fallback={<section className="surface-card live-strategy-panel" role="status">正在加载分账账本视图…</section>}>
           <StrategyAllocationPanel groupId={effectiveGroupId} strategyId={activeStrategyId} />
         </Suspense>
-        <details className="surface-card run-summary">
+        <details className="surface-card run-summary wt-engine-fold">
           <summary>WT 原生引擎监控与运行日志</summary>
           {monitorView}
         </details>
