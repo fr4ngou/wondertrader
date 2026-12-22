@@ -108,7 +108,7 @@ QMT 业务和全推 Agent 在初始化前核对解释器登记的模块名、内
 
 报错 `memory Agent requires a real interpreter builtin` 时，记录模块名（如 `_struct`、`_sha256`）、括号内的检查项和异常栈。`file location` 表示模块带有实际文件路径，或导入规格将来源标记为文件。
 
-启用盘前复权因子同步时，确认全推实例已登记「复权因子」能力。旧全推配对缺少这项能力时，生成新全推配对、安装对应的采集 Agent，然后更新观衡的全推只读连接。业务配对和交易权限沿用原配置。详见[盘前复权因子](qmt-market-collection.md#盘前复权因子)。
+启用盘前复权因子同步时，确认全推实例已登记「复权因子」能力。旧全推配对缺少这项能力时，生成新全推配对、安装对应的采集 Agent，然后更新观衡的全推只读连接。业务配对和交易权限沿用原配置。详见[盘前复权因子](qmt-market-collection.md#复权因子同步)。
 
 业务和全推各自发布握手状态。**等待握手**表示尚未首次连通，**握手已断开**表示通道已失联或工作线程已停止。**状态未知**表示管理器没有拿到本次启动的有效观测。此时先查看该实例的 `.manager/proxy.log`，核对握手与状态发布记录，不必直接重装 Agent。
 
@@ -144,48 +144,50 @@ config['traders'] = [dict(active=True, id='qmt_trade', module='TraderQmtProxy', 
 
 Linux x64 同进程使用 Python 历史 SDK 和原生插件时，在导入 Python `grpc` 或创建 `WtEngine` 之前，用 `ctypes.CDLL` 加载构建出的 `libQmtProxySdk.so`，并保留句柄。这样原生 Protobuf 在插件装载之前完成初始化。
 
-## 注册 CTA 历史加载器
+## 在线取线与原生库升级
 
-观衡启动的 CTA 示例和八 ETF 已在 `engine.init` 前准备交易日历并调用 `engine.set_extended_data_loader(loader)`。策略继续调用 `stra_get_bars`，不需要自行计算日期或配置额外配对。业务客户端应具备 `QueryBars`，本地归档完整时可离线回测。
+在线 CTA 和 HFT 使用本地 K 线，不注册 Python Loader。策略仍通过业务 Proxy 收 Tick 和交易回报。盘中缺线不查询 QMT。独立回测需要手工指定历史加载器时，见下一节。
 
-更新原生代码前停止在线策略、回测和基础服务，退出启动器。核心版和全量版均包含区间 Reader。在工程根目录执行以下命令。
+从旧版升级时，停止在线策略、回测和基础服务并退出启动器。用同一份源码重建原生运行包和工程版 wtpy（ABI 11），再更新观衡。
 
 ```powershell
 .\scripts\build.cmd native
-& .\build\wtpy\Scripts\python.exe -B .\tests\integration\qmt_cpp_adapters\wtpy_range_history.py
+.\scripts\build.cmd guanheng
+& .\build\wtpy\Scripts\python.exe -IB .\tests\integration\qmt_cpp_adapters\wtpy_local_history.py
+& .\build\wtpy\Scripts\python.exe -IB .\tests\integration\qmt_cpp_adapters\wtpy_live_sessions.py
 ```
 
-- 让 `online.local.json` 的 `parser_library` 指向本次构建的 `build/wt-native/runtime/ParserQmtProxy.dll`。同目录须有 `WtDataStorage.dll` 和依赖库。Linux x64 对应 `libWtDataStorage.so`。独立运行测试可用 `--reader-dir` 指定目录。
-- 进程时区使用 UTC+8。CTA 使用行情配置中的 `calendar_file` 生成 WT 假日表，HFT 仍用部署文件的 `holidays`。启动时核对运行包清单和文件摘要。WtPorter 初始化 Reader 时传入加载器。升级时必须同时更新原生库和工程版 wtpy，并重启策略。
-- 八 ETF 上线前重新运行 [510300 因子验收](qmt-market-collection.md#复权因子同步)，新凭证同时绑定 Reader 和两个 Porter。缺少 Reader 摘要的旧凭证只有在 WtBtPorter 摘要仍匹配时才可用于离线回测，不能启用新版在线八 ETF。
-- 测试在临时目录使用模拟 QMT 分页、压缩 DSB 和真实 wtpy，工作日已有闭合分钟时也验证 DMB。日志中的两次 `m5 first missing bar` 是缺口拒收用例，最后应打印 `PASS`。无真实交易插件。
+启用托管采集时，先启动观衡和采集服务，核对行情根目录。Writer 与在线 Reader 的 `path` 均指向 `<storage_root>/history`，删除旧配置中的 `his_path`、`bar_gap_grace_seconds`、`env.product.rollover` 和 `keep_market_on_day_change`。保留 `history/his`，不要把旧 `work/market/rt` 拷到新目录。升级前必须先停止持有旧映射的策略。旧版 QMT Agent 和 Proxy 若与当前协议一致，无须因本次 Reader 改动重新配对。
 
-自定义应用可参考 [CTA 启动入口](../strategies/wtpy_demos/qmt_online.py)。创建 SDK 和引擎后，在策略独立工作目录注册。下面的 `native` 是待交给引擎的配置字典，`calendar` 为已发布的行情日历，`runtime` 为原生运行包目录。
+独立 wtpy 使用原生 `data.store.path`，自行负责在清理缓存前停止进程。参见[收盘与次日重启](qmt-market-collection.md#收盘归档)。
+
+### 正式 CTA 本地回测
+
+观衡和 CLI 使用 `wt_local` 回测沪深股票与 ETF 时，WT 从 `history/his` 的 `.dsb` 读取原价，用本地日历驱动回放。预热按策略请求的根数从已闭合记录向前取。历史中间缺行时继续往前取，记录不足时返回实际可用数量。策略仍须检查最小样本量。主标的没有可回放行情时应核对归档与日期范围。
+
+独立运行优先用 `--market-data-config` 指定行情根目录与日历。省略时宿主可从 `--deployment` 指向的部署配置解析本地路径。回测不读取盘中 `.dmb`，不连接 QMT，也不再使用 `GUANHENG_BACKTEST_QMT_CONFIG` 和 `GUANHENG_BACKTEST_QMT_STUBS`。如需修复历史，请先在观衡「系统管理 → 行情采集 → 区间补数」完成归档，再重新回测。
+
+原生 CSV 示例和 HFT 逐笔回测沿用原配置。
+
+独立研究脚本若需从 QMT 加载固定区间，可在初始化 `WtBtEngine` 和业务客户端 `sdk` 后、`commitBTConfig()` 前注册以下 Loader。示例把 1 月 5 日的预热数据和 1 月 9 日的回放数据一起交给 WT，请按实际回测区间调整日期。
 
 ```python
-from datetime import datetime
+from datetime import datetime, timedelta
 from history.bars import HistorySource, SHANGHAI
-from history.wtpy_loader import QmtHistoryLoader, prepare_live_history
+from history.wtpy_loader import QmtHistoryLoader
 
-prepare_live_history(engine, native, calendar, runtime)
-loader = QmtHistoryLoader(HistorySource(sdk), as_of=lambda: datetime.now(SHANGHAI), calendar=calendar)
-engine.set_extended_data_loader(loader)
-# 将更新后的 native 写入 wt.json，再 engine.init(...) 和 commitConfig()
+start = datetime(2024, 1, 5, tzinfo=SHANGHAI)
+cutoff = datetime(2024, 1, 9, 15, 0, tzinfo=SHANGHAI)
+loader = QmtHistoryLoader(HistorySource(sdk), start=start,
+                          end=cutoff + timedelta(milliseconds=1), as_of=cutoff)
+bt_engine.set_extended_data_loader(loader)
 ```
 
-`prepare_live_history` 核验环境并返回 Reader 摘要，写入 `basefiles.holiday` 和 `data.store.module`。旧配置可删除 `data.store` 下的 `range_loader`、`calendar_first`、`calendar_last`。保留原有 `calendar_file`，同一份日历用于生成 WT 假日表和限制 QMT 预取边界。Reader 使用 WT 的交易时段和休市日推算窗口。自定义应用应先核对日历能覆盖策略的预热期。
+原生 `load_raw_his_bars` 读取整个 `[start, end)` 的原价数据。起点须覆盖策略预热所需的交易日，终点在截止时间上加 1 毫秒以包含最后一根。回测的 `as_of` 须传带时区的固定时间。请使用独立回测目录，避免命中正式归档中的同名文件。
 
-在线引擎根据 Loader 是否实现 `load_bars_by_range` 自动选择读取方式。仅继承基类占位方法时沿用传统加载方式。传统 Loader 可继续实现 `load_final_his_bars` 与 `load_raw_his_bars`。未注册 Loader 时直接读取本地数据。区间 Loader 必须在 `commitConfig()` 前注册，注册和提交须串行执行。提交后如需更换区间 Loader，请重启策略。
+wtpy 的 `bAutoTrans` 保留原生默认值 `True`。开启时先读已有转存 DSB，命中后可跳过外部加载。未命中时尝试 `load_final_his_bars` 并将成功返回的非空结果转存为 DSB。关闭时跳过这一步的转存文件读写。最终历史未提供时，WT 仍可走原价加载和本地文件后备流程。上述 QMT Loader 只提供原价历史，原生转存不写它返回的原价，也不写实盘 DMB。观衡正式回测无需配置此参数。
 
-`HistorySource(sdk)` 连接业务 Proxy。Reader 传查询起止时间，`as_of` 在每次加载时取北京时间，限制数据源只能交付已收盘的线。固定窗口加载器仍用同一 Python 注册入口。查询范围和数据优先级见[系统设计](system-design.md#在线-cta-首次取线)。
-
-### 正式 CTA 回测补数
-
-观衡管理的正式 CTA 示例和八 ETF 使用区间 Loader。回测初始化和加载本地数据时无需连接 QMT。管理器已有的 `qmt_market_client_config` 和 `qmt_client_stubs` 一并配置后，回测首次出现缺口时建立只读行情连接。缺少连接配置或远程仍无法补齐时，任务会报告证券、周期和最早缺失的时间标签。
-
-脚本独立运行时，可通过 `GUANHENG_BACKTEST_QMT_CONFIG` 与 `GUANHENG_BACKTEST_QMT_STUBS` 提供相同的客户端配置文件和协议桩目录。完整的本地档案可直接运行。原生 CSV 示例和 HFT 逐笔回测沿用原来的配置。回测补数结果只在内存使用，正式归档仍由采集服务发布。
-
-本地可以用工程版 wtpy 运行模拟回测验收。
+本地可用工程版 wtpy 验证稀疏 DSB 的预热和回放、未来数据隔离、原生 CSV 与传统 Loader 的兼容性。
 
 ```powershell
 & .\build\wtpy\Scripts\python.exe -B .\tests\integration\qmt_cpp_adapters\wtpy_bt_range_history.py
@@ -203,7 +205,7 @@ Guanheng Server 自动按版本生成 `guanheng.local.json`、`collection.json`�
 python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <公开协议模块目录> --account-profile <observer-account.json> --client <只读客户端配置> --output <诊断输出路径>
 ```
 
-策略页显示 WtMonSvr 策略组登记和原版策略成交发布。交易记录页同时展示券商账户委托、成交和原版策略成交，两处保留各自来源。工程中的 CTA、HFT 和八 ETF 回测默认写入 `build/backtests/<策略名>/<运行编号>/`，成功后才出现在观衡回测页。观衡直接读取 WT 的原始 CSV，也可读取已有的归档。在「系统管理 → WT 策略服务」修改回测结果目录后，重启 Server。若还要从命令行运行示例回测，将命令行环境的 `GUANHENG_BACKTEST_ARCHIVE_ROOT` 设为同一绝对路径。单独运行原版 wtpy 时，也可将观衡指向已有的 `outputs_bt` 目录。
+策略页显示 WtMonSvr 策略组登记和原版策略成交发布。交易记录页同时展示券商账户委托、成交和原版策略成交，两处保留各自来源。工程中的 CTA 和 HFT 回测默认写入 `build/backtests/<策略名>/<运行编号>/`，成功后才出现在观衡回测页。观衡直接读取 WT 的原始 CSV，也可读取已有的归档。在「系统管理 → WT 策略服务」修改回测结果目录后，重启 Server。若还要从命令行运行示例回测，将命令行环境的 `GUANHENG_BACKTEST_ARCHIVE_ROOT` 设为同一绝对路径。单独运行原版 wtpy 时，也可将观衡指向已有的 `outputs_bt` 目录。
 
 ### 独立运行目录的配置
 
@@ -216,7 +218,7 @@ python -B src/QmtAdapters/examples/account_monitor.py --standalone --stubs <公�
 | `security_catalog_file` | 证券搜索目录文件，按下文生成或沿用上次发布的文件。缺失时按代码、简称或拼音搜索会返回 503。 |
 | `observation_root` | 市场观察采集程序发布的目录。必须先完成目录初始化，已有数据可直接沿用。 |
 | `backtest_archive_root` | 报告读取和页面新建回测共用的目录。沿用既有归档时填原目录，全新部署可先创建空目录。 |
-| `strategy_root` | 包含 `strategy_v1_wtpy`、`wtpy_demos` 和 `backtest_paths.py` 的目录，例如 `D:/wondertrader/strategies`。从源码启动可省略。 |
+| `strategy_root` | 包含 `wtpy_demos` 和 `backtest_paths.py` 的目录，例如 `D:/wondertrader/strategies`。从源码启动可省略。 |
 | `strategy_registrations` | 已登记策略的 `strategy_id`、`strategy_version` 和 `display_name` 列表。WT 停止时仍可展示登记项。在线运行和持仓仍以 WT 的发布为准。 |
 
 重启观衡后，先搜索一只证券并查看快照和日线，再打开市场观察图表、策略列表和一份既有回测报告。策略清单与实际启停分开验证，后者仍需要正确配置的 WtMonSvr。
@@ -281,7 +283,7 @@ $runtime = (Resolve-Path build/wt-native/runtime).Path
 
 ### 从观衡运行策略
 
-受管部署默认使用 `build/wtpy/Scripts/python.exe` 启动回测和在线策略。「系统管理 → WT 策略服务」配置监控端口、策略目录、回测目录和策略组。正式 CTA 策略使用 WT 本地实时与历史目录。首次运行八 ETF 前，按全推采集文档准备已归档的原价日线、本地交易日历和复权验收凭证。
+受管部署默认使用 `build/wtpy/Scripts/python.exe` 启动回测和在线策略。「系统管理 → WT 策略服务」配置监控端口、策略目录、回测目录和策略组。正式 CTA 策略使用 WT 本地实时与历史目录。
 
 **仅独立调试 Web** 时，可在传给 `guanheng-console --config` 的独立配置中指定解释器。例如在测试环境中使用以下字段。
 
@@ -295,7 +297,7 @@ $runtime = (Resolve-Path build/wt-native/runtime).Path
 
 独立调试时可在同一文件填写 `qmt_market_client_config` 和 `qmt_client_stubs`。这两个路径由受管部署自动生成。
 
-打开本机观衡的「回测记录 → 新建回测」，选择策略和起止日期，点击「运行回测」。CTA 和 HFT 示例使用随包历史样本，默认日期取自对应示例，八 ETF 和均线／突破示例读取已发布的 WT 本地 DSB。完成后页面自动打开本次资金和成交报告；刷新任务页面可以继续查看进度。失败时按页面给出的任务编号在归档根的 `.jobs/<编号>/run.log` 查看引擎日志。
+打开本机观衡的「回测记录 → 新建回测」，选择策略和起止日期，点击「运行回测」。CTA 和 HFT 示例使用随包历史样本，默认日期取自对应示例，均线／突破示例读取已发布的 WT 本地 DSB。完成后页面自动打开本次资金和成交报告；刷新任务页面可以继续查看进度。失败时按页面给出的任务编号在归档根的 `.jobs/<编号>/run.log` 查看引擎日志。
 
 在「系统管理 → WT 策略服务」登记策略组并核对「允许观衡启停在线策略组」（`allow_group_control`）。新部署默认开启，升级保留原有设置。保存后重启 Guanheng Server。每个独立启停的策略使用独立组。打开观衡 Web 的「策略」，核对预览中的组、策略版本、路由、绑定和账本后确认启动。进程状态与交易就绪分别核实。该开关不修改 QMT Proxy 交易权限。原生控制台登录和旧账号升级见[观衡启动器说明](../apps/guanheng_manager/README.md#登录-wtmonsvr-和登记策略组)。
 
@@ -303,7 +305,7 @@ CTA 和 HFT 的 `strategy.json` 与策略入口同目录。声明 `backtest` 或
 
 在线启动由 WatchDog 执行。运行中的组不能切换参数。CTA 和 HFT 示例都需要在对应策略目录配置 `online.local.json`，默认只读。受管启停要求先登记组，运行身份不明时不要重复启动。
 
-八 ETF 的回测与在线启动也使用策略清单。它固定八个交易标的，可以调整策略资金和每笔预留费用。在线入口使用 QMT 插件，首次部署先按[八 ETF 策略说明](../strategies/strategy_v1_wtpy/README.md)准备私有配置。观衡与 wtpy 分开安装时，可在观衡配置中的 `online_python` 指定 WatchDog 使用的解释器。
+在线策略通过 QMT 插件接入行情与交易，首次部署可参照 [wtpy 示例配置](../strategies/wtpy_demos/README.md#在线)准备私有配置。观衡与 wtpy 分开安装时，可在观衡配置中的 `online_python` 指定 WatchDog 使用的解释器。
 
 ## 本地仿真券商
 

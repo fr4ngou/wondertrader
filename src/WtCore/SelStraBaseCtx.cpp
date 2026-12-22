@@ -21,6 +21,7 @@
 #include "../Includes/IHotMgr.h"
 #include "../Share/decimal.h"
 #include "../Share/CodeHelper.hpp"
+#include "../Share/BarHistory.hpp"
 
 #include "../WTSTools/WTSLogger.h"
 
@@ -943,16 +944,19 @@ WTSKlineSlice* SelStraBaseCtx::stra_get_bars(const char* stdCode, const char* pe
 	if (strlen(period) > 1)
 		times = strtoul(period + 1, NULL, 10);
 	
+	// 调度以外（尤其是 on_init）不能使用零日期或上次调度时间。
+	const auto* commodity = _is_in_schedule ? _engine->get_commodity_info(stdCode) : nullptr;
+	const bool owned = commodity && BarHistory::isCashEquity(commodity->getExchg(), commodity->getProduct());
 	uint64_t etime = 0;
-	if (period[0] == 'd')
+	if (_is_in_schedule)
 	{
-		WTSSessionInfo* sInfo = _engine->get_session_info(stdCode, true);
-		etime = (uint64_t)_schedule_date * 10000 + sInfo->getCloseTime();
+		const auto* session = commodity ? commodity->getSessionInfo() : nullptr;
+		const auto cutoff = period[0] == 'd' && !owned && session ? session->getCloseTime() : _schedule_time;
+		etime = uint64_t(_schedule_date) * 10000 + cutoff;
 	}
-	else
-		etime = (uint64_t)_schedule_date * 10000 + _schedule_time;
-
-	WTSKlineSlice* kline = _engine->get_kline_slice(_context_id, stdCode, basePeriod, count, times, etime);
+	auto fetch = [&] { return _engine->get_kline_slice(_context_id, stdCode, basePeriod, count, times, etime); };
+	// WtDtMgr 已对指定时间的沪深股票快照做了独立拷贝。
+	auto* kline = owned ? fetch() : getOwnedSlice(*_engine, fetch).release();
 
 	KlineTag& tag = _kline_tags[key];
 	tag._closed = false;
@@ -968,7 +972,9 @@ WTSKlineSlice* SelStraBaseCtx::stra_get_bars(const char* stdCode, const char* pe
 
 WTSTickSlice* SelStraBaseCtx::stra_get_ticks(const char* stdCode, uint32_t count)
 {
-	return _engine->get_tick_slice(_context_id, stdCode, count);
+	return getOwnedSlice(*_engine, [&] {
+		return _engine->get_tick_slice(_context_id, stdCode, count);
+	}).release();
 }
 
 WTSTickData* SelStraBaseCtx::stra_get_last_tick(const char* stdCode)

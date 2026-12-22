@@ -37,11 +37,7 @@ def main():
     from qmt.proxy.v1 import reference_pb2 as ref, reference_pb2_grpc
     client = json.loads((pair / 'client.json').read_bytes())
     credentials = grpc.ssl_channel_credentials(*(Path(client[key]).read_bytes() for key in ('ca_file','key_file','cert_file')))
-    req = pb.QueryBarsRequest(period=pb.BAR_PERIOD_DAY, adjustment=pb.ADJUSTMENT_RAW)
-    req.query.instrument.stock_code = args.code
-    req.query.range.start_ms, req.query.range.end_ms = start, end
-    version = None
-    seen = set()
+    from history.bars import history_budget, single_bar_chunks
     rows = []
     timeout = client['timeout_ms'] / 1000
     with grpc.secure_channel(client['endpoint'], credentials) as channel:
@@ -49,24 +45,15 @@ def main():
         calendar = reference_pb2_grpc.ReferenceDataServiceStub(channel).GetTradingDays(
             ref.TradingDaysRequest(exchange=args.code[-2:], first_day=int(args.first_day),
                                    last_day=int(args.last_day)), timeout=timeout)
-        while True:
-            page = stub.QueryBars(req, timeout=timeout)
-            if not page.info.source_version or version and version != page.info.source_version:
-                raise RuntimeError('历史来源版本变化')
-            version = page.info.source_version
-            for bar in page.bars:
-                if not start <= bar.time * 1000 < end:
+        for lo, hi, bars, cutoff in single_bar_chunks(
+                stub, pb, args.code, pb.BAR_PERIOD_DAY, pb.ADJUSTMENT_RAW, start, end, end, history_budget(timeout)):
+            for bar in bars:
+                if not lo <= bar.time * 1000 < hi or bar.time * 1000 + 15 * 3600000 > cutoff:
                     raise RuntimeError('日线时间超出查询区间')
                 trading_day = int(datetime.fromtimestamp(bar.time, SHANGHAI).strftime('%Y%m%d'))
                 if rows and rows[-1][0] >= trading_day:
                     raise RuntimeError('日线顺序或唯一性不成立')
                 rows.append((trading_day, bar.open, bar.high, bar.low, bar.close, bar.volume, bar.amount))
-            if not page.info.next_page_token:
-                break
-            if not page.bars or page.info.next_page_token in seen:
-                raise RuntimeError('无效的历史分页令牌')
-            seen.add(page.info.next_page_token)
-            req.query.page_token = page.info.next_page_token
     if not rows or [row[0] for row in rows] != list(calendar.days):
         raise RuntimeError('没有完整的 QMT 日线对照数据')
     args.out.mkdir(parents=True, exist_ok=False)
@@ -78,7 +65,7 @@ def main():
         writer.writerow(('date','open','high','low','close','volume','amount'))
         writer.writerows(rows)
     result = dict(stock_code=args.code, rows=len(rows), first_day=rows[0][0],last_day=rows[-1][0],
-                  source_version=version, start_ms=start, end_ms=end)
+                  start_ms=start, end_ms=end)
     (args.out/'source.json').write_text(json.dumps(result,indent=2), encoding='utf-8')
     print(json.dumps(result))
 

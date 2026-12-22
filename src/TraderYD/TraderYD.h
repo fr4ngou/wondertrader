@@ -33,6 +33,7 @@ public:
 	virtual ~TraderYD();
 
 public:
+	virtual void notifyAfterApiDestroy() override;
 	virtual void notifyReadyForLogin(bool hasLoginFailed) override;
 
 
@@ -155,8 +156,10 @@ protected:
 	typedef std::queue<CommonExecuter>	QueryQue;
 	QueryQue				m_queQuery;
 	StdUniqueMutex			m_mtxQuery;
-	bool					m_bStopped;
+	std::atomic<bool>			m_bStopped;
 	StdThreadPtr			m_thrdWorker;
+	StdCondVariable			m_destroyed;
+	bool					m_apiStarted = false;
 
 	std::string		m_strModule;
 	DllHandle		m_hInstYD;

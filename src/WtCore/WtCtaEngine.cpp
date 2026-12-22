@@ -12,7 +12,6 @@
 #include "WtCtaEngine.h"
 #include "WtDtMgr.h"
 #include "WtCtaTicker.h"
-#include "WtDaySessionTicker.h"
 #include "WtHelper.h"
 #include "TraderAdapter.h"
 #include "EventNotifier.h"
@@ -34,6 +33,7 @@ namespace rj = rapidjson;
 
 WtCtaEngine::WtCtaEngine()
 	: _tm_ticker(NULL)
+	, _cfg(NULL)
 {
 	
 }
@@ -41,34 +41,26 @@ WtCtaEngine::WtCtaEngine()
 
 WtCtaEngine::~WtCtaEngine()
 {
-	_day_ticker.reset();
-	if (_tm_ticker)
-	{
-		delete _tm_ticker;
-		_tm_ticker = NULL;
-	}
-
+	stop();
+	delete _tm_ticker;
 	if (_cfg)
 		_cfg->release();
 }
 
+void WtCtaEngine::stop()
+{
+	if (_ticker_ready.exchange(false) && _risk_mon)
+		_risk_mon->self()->stop();
+	if (_tm_ticker)
+		_tm_ticker->stop();
+	stop_tasks();
+}
+
 void WtCtaEngine::run()
 {
+	_tm_ticker = new WtCtaRtTicker(this);
 	WTSVariant* cfgProd = _cfg->get("product");
-	const bool rollover = cfgProd->getBoolean("rollover");
-	_data_mgr->enable_trading_day_rollover(rollover);
-	const char* session = cfgProd->getCString("session");
-	if (rollover)
-	{
-		auto ticker = std::make_unique<WtDaySessionTicker>(this);
-		ticker->init(_data_mgr->reader(), session);
-		_day_ticker = std::move(ticker);
-	}
-	else
-	{
-		_tm_ticker = new WtCtaRtTicker(this);
-		_tm_ticker->init(_data_mgr->reader(), session);
-	}
+	_tm_ticker->init(cfgProd->getCString("session"));
 
 	//启动之前,先把运行中的策略落地
 	{
@@ -112,10 +104,10 @@ void WtCtaEngine::run()
 		StdFile::write_file_content(filename.c_str(), sb.GetString());
 	}
 
-	if (_day_ticker)
-		_day_ticker->run();
-	else
-		_tm_ticker->run();
+	_tm_ticker->run();
+
+	// Publish the initialized ticker to parser threads.
+	_ticker_ready.store(true, std::memory_order_release);
 
 	if (_risk_mon)
 		_risk_mon->self()->run();
@@ -223,12 +215,6 @@ void WtCtaEngine::on_init()
 
 	if (_evt_listener)
 		_evt_listener->on_initialize_event();
-}
-
-void WtCtaEngine::prepare_closing_minute()
-{
-	for (auto& entry : _ctx_map)
-		entry.second->reset_closed_bars();
 }
 
 void WtCtaEngine::on_session_begin()
@@ -443,9 +429,9 @@ void WtCtaEngine::on_schedule(uint32_t curDate, uint32_t curTime)
 
 void WtCtaEngine::handle_push_quote(WTSTickData* newTick)
 {
-	if (_day_ticker)
-		_day_ticker->on_tick(newTick);
-	else if (_tm_ticker)
+	if (!_ticker_ready.load(std::memory_order_acquire))
+		return;
+	if (_tm_ticker)
 		_tm_ticker->on_tick(newTick);
 }
 
@@ -535,7 +521,6 @@ void WtCtaEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 			sids = sit->second;
 		}
 
-		uint32_t flag = get_adjusting_flag();
 		WTSTickData* adjTick = nullptr;
 
 		for (auto it = sids.begin(); it != sids.end(); it++)
@@ -581,52 +566,10 @@ void WtCtaEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 					}
 					else //(opt == 2)
 					{
-						if (adjTick == nullptr)
-						{
-							WTSTickData* adjTick = WTSTickData::create(curTick->getTickStruct());
-							WTSTickStruct& adjTS = adjTick->getTickStruct();
-							adjTick->setContractInfo(curTick->getContractInfo());
-
-							//这里做一个复权因子的处理
-							double factor = get_exright_factor(stdCode);
-							adjTS.open *= factor;
-							adjTS.high *= factor;
-							adjTS.low *= factor;
-							adjTS.price *= factor;
-
-							adjTS.settle_price *= factor;
-
-							adjTS.pre_close *= factor;
-							adjTS.pre_settle *= factor;
-
-							/*
-							 *	By Wesley @ 2022.08.15
-							 *	这里对tick的复权做一个完善
-							 */
-							if (flag & 1)
-							{
-								adjTS.total_volume /= factor;
-								adjTS.volume /= factor;
-							}
-
-							if (flag & 2)
-							{
-								adjTS.total_turnover *= factor;
-								adjTS.turn_over *= factor;
-							}
-
-							if (flag & 4)
-							{
-								adjTS.open_interest /= factor;
-								adjTS.diff_interest /= factor;
-								adjTS.pre_interest /= factor;
-							}
-
-							{
-								StdUniqueLock lock(_mtx_sub);
-								_price_map[wCode] = adjTS.price;
-							}
-						}
+						if (!adjTick)
+							adjTick = make_adjusted_tick(stdCode, curTick);
+						if (!adjTick)
+							continue;
 
 						if (_pool)
 						{
@@ -642,14 +585,11 @@ void WtCtaEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 			}				
 		}
 
-		if(nullptr != adjTick)
-			adjTick->release();
-		/*
-		 *	By Wesley @ 223.06.27
-		 *	这里一定要等待线程池全部调度完成
-		 */
+		// 线程池回调持有裸指针，须等待所有回调结束后再释放本次共用的后复权 Tick。
 		if (_pool)
 			_pool->wait();
+		if (adjTick)
+			adjTick->release();
 	}
 	
 }
@@ -696,12 +636,12 @@ void WtCtaEngine::on_bar(const char* stdCode, const char* period, uint32_t times
 
 bool WtCtaEngine::isInTrading()
 {
-	return _day_ticker ? _day_ticker->is_in_trading() : _tm_ticker->is_in_trading();
+	return _tm_ticker->is_in_trading();
 }
 
 uint32_t WtCtaEngine::transTimeToMin(uint32_t uTime)
 {
-	return _day_ticker ? _day_ticker->time_to_mins(uTime) : _tm_ticker->time_to_mins(uTime);
+	return _tm_ticker->time_to_mins(uTime);
 }
 
 WTSCommodityInfo* WtCtaEngine::get_comm_info(const char* stdCode)

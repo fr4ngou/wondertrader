@@ -106,7 +106,7 @@ export function StrategyGroups({ directory, selected, primary, choose, strategie
         <label>启动时间<input name="start" type="time" defaultValue={original?.start ?? ''} /></label>
         <label>停止时间<input name="stop" type="time" defaultValue={original?.stop ?? ''} /></label>
         <label>异常重启一次<input type="checkbox" name="guard" defaultChecked={original?.guard} /></label>
-        <small>只读或本地仿真首次手动启动后生效，手动停止即解除。请留意节假日。</small>
+        <small>首次手动启动后生效，手动停止即解除。实盘需启用托管采集，仅支持正常收盘后次交易日恢复，请关闭异常重启。</small>
       </fieldset>
       {message && <p role="alert">{message}</p>}
       <button disabled={busy || !enabled}>保存组合</button>

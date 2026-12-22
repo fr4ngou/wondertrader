@@ -219,6 +219,7 @@ TraderCTPOpt::TraderCTPOpt()
 	: m_pUserAPI(NULL)
 	, m_mapPosition(NULL)
 	, m_ayOrders(NULL)
+	, m_ayExecOrds(NULL)
 	, m_ayTrades(NULL)
 	, m_ayPosDetail(NULL)
 	, m_wrapperState(WS_NOTLOGIN)
@@ -228,7 +229,7 @@ TraderCTPOpt::TraderCTPOpt()
 	, m_optSink(NULL)
 	, m_bscSink(NULL)
 	, m_bInQuery(false)
-	, m_bStopped(NULL)
+	, m_bStopped(false)
 	, m_lastQryTime(0)
 {
 }
@@ -280,15 +281,32 @@ bool TraderCTPOpt::init(WTSVariant* params)
 
 void TraderCTPOpt::release()
 {
+	if (!m_thrdWorker && !m_pUserAPI)
+		return;
+
+	m_bStopped = true;
+	if (m_thrdWorker)
+	{
+		if (m_thrdWorker->get_id() == std::this_thread::get_id())
+			return;
+		m_thrdWorker->join();
+		m_thrdWorker.reset();
+	}
+
 	if (m_pUserAPI)
 	{
-		//m_pUserAPI->RegisterSpi(NULL);
+		m_pUserAPI->RegisterSpi(nullptr);
 		m_pUserAPI->Release();
 		m_pUserAPI = NULL;
 	}
 
+	m_queQuery = QueryQue();
+	m_wrapperState = WS_NOTLOGIN;
+
 	if (m_ayOrders)
 		m_ayOrders->clear();
+	if (m_ayExecOrds)
+		m_ayExecOrds->clear();
 
 	if (m_ayPosDetail)
 		m_ayPosDetail->clear();
@@ -302,6 +320,8 @@ void TraderCTPOpt::release()
 
 void TraderCTPOpt::connect()
 {
+	m_bStopped = false;
+	m_bInQuery = false;
 	std::stringstream ss;
 	ss << m_strFlowDir << "flows/" << m_strBroker << "/" << m_strUser << "/";
 	boost::filesystem::create_directories(ss.str().c_str());
@@ -330,8 +350,10 @@ void TraderCTPOpt::connect()
 		m_thrdWorker.reset(new StdThread([this]() {
 			while (!m_bStopped)
 			{
+				StdUniqueLock lock(m_mtxQuery);
 				if (m_queQuery.empty() || m_bInQuery)
 				{
+					lock.unlock();
 					std::this_thread::sleep_for(std::chrono::milliseconds(1));
 					continue;
 				}
@@ -339,19 +361,16 @@ void TraderCTPOpt::connect()
 				uint64_t curTime = TimeUtils::getLocalTimeNow();
 				if (curTime - m_lastQryTime < 1000)
 				{
+					lock.unlock();
 					std::this_thread::sleep_for(std::chrono::milliseconds(50));
 					continue;
 				}
 
-
 				m_bInQuery = true;
-				CommonExecuter& handler = m_queQuery.front();
+				CommonExecuter handler = std::move(m_queQuery.front());
+				m_queQuery.pop();
+				lock.unlock();
 				handler();
-
-				{
-					StdUniqueLock lock(m_mtxQuery);
-					m_queQuery.pop();
-				}
 
 				m_lastQryTime = TimeUtils::getLocalTimeNow();
 			}
@@ -361,15 +380,7 @@ void TraderCTPOpt::connect()
 
 void TraderCTPOpt::disconnect()
 {
-	m_queQuery.push([this]() {
-		release();
-	});
-
-	if (m_thrdWorker)
-	{
-		m_thrdWorker->join();
-		m_thrdWorker = NULL;
-	}
+	release();
 }
 
 bool TraderCTPOpt::makeEntrustID(char* buffer, int length)
@@ -393,12 +404,15 @@ bool TraderCTPOpt::makeEntrustID(char* buffer, int length)
 
 void TraderCTPOpt::registerSpi(ITraderSpi *listener)
 {
+	// Keep the listener valid until the worker and SDK callbacks have stopped.
+	if (!listener)
+		release();
+
 	m_bscSink = listener;
+	m_optSink = listener ? listener->getOptSpi() : nullptr;
 	if (m_bscSink)
 	{
 		m_bdMgr = listener->getBaseDataMgr();
-
-		m_optSink = listener->getOptSpi();
 	}
 }
 

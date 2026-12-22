@@ -77,11 +77,10 @@ bool WtBtDtReader::read_raw_bars(const char* exchg, const char* code, WTSKlinePe
 
 	pipe_btreader_log(_sink, LL_DEBUG, "Reading back {} bars from file {}...", PERIOD_NAME[period], filename);
 	StdFile::read_file_content(filename.c_str(), buffer);
-	bool bSucc = proc_block_data(buffer, true, false);
-	if(!bSucc)
-		pipe_btreader_log(_sink, LL_ERROR, "Processing back {} data from file {} failed", PERIOD_NAME[period], filename);
-
-	return bSucc;
+	// 文件存在但解码失败须与正常缺文件区分，避免回测缓存空结果。
+	if (!proc_block_data(buffer, true, false) || buffer.size() % sizeof(WTSBarStruct))
+		throw std::runtime_error("invalid DSB block: " + filename);
+	return true;
 }
 
 bool WtBtDtReader::read_raw_ticks(const char* exchg, const char* code, uint32_t uDate, std::string& buffer)

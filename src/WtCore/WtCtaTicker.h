@@ -16,16 +16,15 @@
 
 NS_WTP_BEGIN
 class WTSSessionInfo;
-class IDataReader;
 class WTSTickData;
 
-class WtEngine;
+class WtCtaEngine;
 //////////////////////////////////////////////////////////////////////////
 //生产时间步进器
 class WtCtaRtTicker
 {
 public:
-	WtCtaRtTicker(WtEngine* engine)
+	WtCtaRtTicker(WtCtaEngine* engine)
 		: _engine(engine)
 		, _stopped(false)
 		, _date(0)
@@ -35,7 +34,7 @@ public:
 		, _cur_pos(0){}
 
 public:
-	void	init(IDataReader* store, const char* sessionID);
+	void	init(const char* sessionID);
 	//void	set_time(uint32_t uDate, uint32_t uTime);
 	void	on_tick(WTSTickData* curTick);
 
@@ -49,11 +48,10 @@ private:
 	void	trigger_price(WTSTickData* curTick);
 private:
 	WTSSessionInfo*	_s_info;
-	WtEngine*	_engine;
-	IDataReader*	_store;
+	WtCtaEngine*	_engine;
 
 	uint32_t	_date;
-	uint32_t	_time;
+	std::atomic<uint32_t>	_time;
 
 	uint32_t	_cur_pos;
 

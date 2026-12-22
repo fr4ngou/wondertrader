@@ -17,7 +17,6 @@
 
 NS_WTP_BEGIN
 class WTSSessionInfo;
-class IDataReader;
 class WTSTickData;
 
 class WtSelEngine;
@@ -29,11 +28,12 @@ public:
 	~WtSelRtTicker();
 
 public:
-	void	init(IDataReader* store, const char* sessionID);
+	void	init(const char* sessionID);
 	void	on_tick(WTSTickData* curTick, uint32_t hotFlag = 0);
 
 	void	run();
 	void	stop();
+	static bool is_clock_thread();
 
 private:
 	void	trigger_price(WTSTickData* curTick, uint32_t hotFlag = 0);
@@ -41,7 +41,6 @@ private:
 private:
 	WTSSessionInfo*	_s_info;
 	WtSelEngine*	_engine;
-	IDataReader*		_store;
 
 	uint32_t	_date;
 	uint32_t	_time;
@@ -52,7 +51,7 @@ private:
 	std::atomic<uint64_t>	_next_check_time;
 	std::atomic<uint32_t>	_last_emit_pos;
 
-	bool			_stopped;
+	std::atomic<bool> _stopped;
 	StdThreadPtr	_thrd;
 };
 

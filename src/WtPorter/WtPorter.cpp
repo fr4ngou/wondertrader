@@ -108,14 +108,6 @@ void register_ext_data_loader(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawB
 	getRunner().registerExtDataLoader(fnlBarLoader, rawBarLoader, fctLoader, tickLoader);
 }
 
-bool register_ext_data_loader_v2(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader,
-	FuncLoadAdjFactors fctLoader, FuncLoadRawTicks tickLoader, FuncLoadBarsByRange rangeLoader, uint32_t barSize)
-{
-	if (!rangeLoader || barSize != sizeof(WTSBarStruct))
-		return false;
-	return getRunner().registerExtDataLoader(fnlBarLoader, rawBarLoader, fctLoader, tickLoader, rangeLoader);
-}
-
 void feed_raw_bars(WTSBarStruct* bars, WtUInt32 count)
 {
 	getRunner().feedRawBars(bars, count);
@@ -289,12 +281,6 @@ WtUInt32 cta_get_bars(CtxHandler cHandle, const char* stdCode, const char* perio
 	{
 		return 0;
 	}
-}
-
-bool cta_reload_adjustment_factors(CtxHandler cHandle)
-{
-	auto ctx = getRunner().getCtaContext(cHandle);
-	return ctx && ctx->reload_adjustment_factors();
 }
 
 WtUInt32	cta_get_ticks(CtxHandler cHandle, const char* stdCode, WtUInt32 tickCnt, FuncGetTicksCallback cb)
@@ -960,12 +946,6 @@ WtUInt32 hft_get_bars(CtxHandler cHandle, const char* stdCode, const char* perio
 	{
 		return 0;
 	}
-}
-
-bool hft_reload_adjustment_factors(CtxHandler cHandle)
-{
-	auto ctx = getRunner().getHftContext(cHandle);
-	return ctx && ctx->reload_adjustment_factors();
 }
 
 WtUInt32 hft_get_ticks(CtxHandler cHandle, const char* stdCode, WtUInt32 tickCnt, FuncGetTicksCallback cb)

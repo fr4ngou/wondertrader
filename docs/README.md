@@ -15,8 +15,8 @@
 - [WT 原生构建与升级](wt-native-build.md) · 全量与核心构建、Python 封装、运行包校验及迁移
 - [部署与验证](qmt-setup.md) · 构建插件、安装 Agent、配置观衡和运行回归
 - [全推采集与盘后归档](qmt-market-collection.md) · 配置独立采集通道、QuoteFactory 和 DSB 发布
+- [QMT 性能优化方案](specs/qmt-performance-optimization.md) · Proxy 并发准入、Agent 单次回调处理多请求、K 线二进制直传与区间补数验收
 - [策略示例](../strategies/wtpy_demos/README.md) · CTA 和 HFT 的在线、回测入口
-- [八 ETF 共振回测与在线 CTA](../strategies/strategy_v1_wtpy/README.md) · 基于本地原价 DSB 与复权因子运行原生 CTA 回测、在线调仓与仿真分账
 
 `WonderTrader`的官方文档地址：<https://wondertrader.github.io/#/>
 

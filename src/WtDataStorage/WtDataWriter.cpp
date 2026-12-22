@@ -46,7 +46,7 @@ extern "C"
 	{
 		if (writer != NULL)
 		{
-			delete writer;
+			delete static_cast<WtDataWriter*>(writer);
 			writer = NULL;
 		}
 	}
@@ -98,6 +98,7 @@ WtDataWriter::WtDataWriter()
 
 WtDataWriter::~WtDataWriter()
 {
+	release();
 }
 
 bool WtDataWriter::isSessionProceeded(const char* sid)
@@ -135,6 +136,10 @@ bool WtDataWriter::init(WTSVariant* params, IDataWriterSink* sink)
 
 	//禁用历史数据
 	_disable_his = params->getBoolean("disablehis");
+	_clear_after = params->getCString("clearafter");
+	_tick_staging = params->getCString("tickstaging");
+	if (!_tick_staging.empty())
+		_tick_staging = StrUtil::standardisePath(_tick_staging);
 
 	_disable_tick = params->getBoolean("disabletick");
 	_disable_min1 = params->getBoolean("disablemin1");
@@ -172,12 +177,19 @@ bool WtDataWriter::init(WTSVariant* params, IDataWriterSink* sink)
 
 void WtDataWriter::release()
 {
-	_terminated = true;
-	if (_proc_thrd)
 	{
-		_proc_cond.notify_all();
-		_proc_thrd->join();
+		std::scoped_lock lock(_proc_mtx, _task_mtx);
+		if (_terminated.exchange(true))
+			return;
 	}
+	_proc_cond.notify_all();
+	_task_cond.notify_all();
+	if (_proc_chk)
+		_proc_chk->join();
+	if (_task_thrd)
+		_task_thrd->join();
+	if (_proc_thrd)
+		_proc_thrd->join();
 
 	for(auto& v : _rt_ticks_blocks)
 	{
@@ -577,6 +589,8 @@ void WtDataWriter::pushTask(const TaskInfo& task)
 		return;
 
 	StdUniqueLock lck(_task_mtx);
+	if (_terminated)
+		return;
 	_tasks.emplace(task);
 	_task_cond.notify_all();
 
@@ -585,16 +599,12 @@ void WtDataWriter::pushTask(const TaskInfo& task)
 		_task_thrd.reset(new StdThread([this]() {
 			while (!_terminated)
 			{
-				if (_tasks.empty())
-				{
-					StdUniqueLock lck(_task_mtx);
-					_task_cond.wait(_task_mtx);
-					continue;
-				}
-
 				std::queue<TaskInfo> tempQueue;
 				{
 					StdUniqueLock lck(_task_mtx);
+					_task_cond.wait(lck, [this]() { return _terminated || !_tasks.empty(); });
+					if (_terminated)
+						return;
 					tempQueue.swap(_tasks);
 				}
 
@@ -1541,6 +1551,8 @@ bool WtDataWriter::updateCache(WTSContractInfo* ct, WTSTickData* curTick, uint32
 void WtDataWriter::transHisData(const char* sid)
 {
 	StdUniqueLock lock(_proc_mtx);
+	if (_terminated)
+		return;
 	if (strcmp(sid, CMD_CLEAR_CACHE) != 0)
 	{
 		CodeSet* pCommSet = _sink->getSessionComms(sid);
@@ -1576,13 +1588,8 @@ void WtDataWriter::transHisData(const char* sid)
 	}
 
 	if (_proc_thrd == NULL)
-	{
 		_proc_thrd.reset(new StdThread(boost::bind(&WtDataWriter::proc_loop, this)));
-	}
-	else
-	{
-		_proc_cond.notify_all();
-	}
+	_proc_cond.notify_all();
 }
 
 void WtDataWriter::check_loop()
@@ -1590,13 +1597,10 @@ void WtDataWriter::check_loop()
 	uint32_t expire_secs = 600;
 	while(!_terminated)
 	{
-		std::this_thread::sleep_for(std::chrono::seconds(10));
-		/*
-		 *	By Wesley @ 2022.04.18
-		 *	如果收盘作业线程已经启动，则直接退出检查线程
-		 */
-		if(_proc_thrd != NULL)
-			break;
+		// 收盘作业接管缓存或 Writer 退出时立即停止检查。
+		StdUniqueLock lock(_proc_mtx);
+		if (_proc_cond.wait_for(lock, std::chrono::seconds(10), [this]() { return _terminated || _proc_thrd; }))
+			return;
 
 		uint64_t now = TimeUtils::getLocalTimeNow() / 1000;
 		for (auto it = _rt_ticks_blocks.begin(); it != _rt_ticks_blocks.end(); it++)
@@ -2141,17 +2145,16 @@ void WtDataWriter::proc_loop()
 {
 	while (!_terminated)
 	{
-		if(_proc_que.empty())
-		{
-			StdUniqueLock lock(_proc_mtx);
-			_proc_cond.wait(_proc_mtx);
-			continue;
-		}
-
 		std::string fullcode;
 		try
 		{
 			StdUniqueLock lock(_proc_mtx);
+			_proc_cond.wait(lock, [this]() { return _terminated || !_proc_que.empty(); });
+			// Transfer also resets mapped blocks. Wait before touching even the first symbol.
+			while (!_terminated && !_clear_after.empty() && !BoostFile::exists(_clear_after.c_str()))
+				_proc_cond.wait_for(lock, std::chrono::seconds(1));
+			if (_terminated)
+				return;
 			fullcode = _proc_que.front().c_str();
 			_proc_que.pop();
 		}
@@ -2163,7 +2166,18 @@ void WtDataWriter::proc_loop()
 
 		if (fullcode.compare(CMD_CLEAR_CACHE) == 0)
 		{
-			//清理缓存
+			// 禁用历史或只转存 Tick 时，分钟文件仍由 Writer 映射。Windows 删除前须解映射。
+			auto unmap = [this](auto& blocks) {
+				for (auto& item : blocks)
+					releaseBlock(item.second);
+			};
+			unmap(_rt_min1_blocks);
+			unmap(_rt_min5_blocks);
+			unmap(_rt_ticks_blocks);
+			unmap(_rt_trans_blocks);
+			unmap(_rt_orddtl_blocks);
+			unmap(_rt_ordque_blocks);
+
 			SpinLock lock(_lck_tick_cache);
 
 			std::set<std::string> setCodes;
@@ -2306,7 +2320,9 @@ void WtDataWriter::proc_loop()
 				catch (...)
 				{
 					pipe_writer_log(_sink, LL_ERROR, "Error occured while clearing rt cache files，retry in 300s");
-					std::this_thread::sleep_for(std::chrono::seconds(300));
+					StdUniqueLock retry(_proc_mtx);
+					if (_proc_cond.wait_for(retry, std::chrono::seconds(300), [this]() { return _terminated.load(); }))
+						return;
 					continue;
 				}
 			} while (true);
@@ -2367,7 +2383,7 @@ void WtDataWriter::proc_loop()
 						{//////////////////////////////////////////////////////////////////////////
 							//dump tick data to dsb file
 							std::stringstream ss;
-							ss << _base_dir << "his/ticks/" << ct->getExchg() << "/" << tBlkPair->_block->_date << "/";
+							ss << (_tick_staging.empty() ? _base_dir : _tick_staging) << "his/ticks/" << ct->getExchg() << "/" << tBlkPair->_block->_date << "/";
 							std::string path = ss.str();
 							pipe_writer_log(_sink, LL_INFO, path.c_str());
 							BoostFile::create_directories(ss.str().c_str());
@@ -2611,9 +2627,12 @@ void WtDataWriter::proc_loop()
 			}
 
 			//转移历史K线
-			dump_bars_via_dumper(ct);
-
-			count += dump_bars_to_file(ct);
+			// Tick-only staging leaves historical bars to the external publisher.
+			if (_tick_staging.empty())
+			{
+				dump_bars_via_dumper(ct);
+				count += dump_bars_to_file(ct);
+			}
 
 			pipe_writer_log(_sink, LL_INFO, "ClosingTask of {}[{}] done, {} datas processed totally", ct->getCode(), ct->getExchg(), count);
 		}

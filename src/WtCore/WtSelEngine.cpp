@@ -20,18 +20,13 @@
 namespace rj = rapidjson;
 
 #include <atomic>
+#include "../Share/RetainedValue.hpp"
 
 USING_NS_WTP;
 
-inline uint32_t makeTaskId()
-{
-	static std::atomic<uint32_t> _auto_task_id{ 1 };
-	return _auto_task_id.fetch_add(1);
-}
-
-
 WtSelEngine::WtSelEngine()
-	: _terminated(false)
+	: _stop_requested(false)
+	, _tm_ticker(NULL)
 	, _cfg(NULL)
 {
 }
@@ -39,16 +34,36 @@ WtSelEngine::WtSelEngine()
 
 WtSelEngine::~WtSelEngine()
 {
+	stop();
+	if (_cfg)
+		_cfg->release();
+}
+
+void WtSelEngine::stop()
+{
+	stop_request();
+	std::unique_ptr<WtSelRtTicker> ticker;
+	{
+		std::lock_guard<std::mutex> lock(_ticker_mutex);
+		ticker.reset(_tm_ticker.exchange(nullptr));
+	}
+	if (ticker)
+		ticker->stop();
+	stop_tasks();
 }
 
 void WtSelEngine::on_session_end()
 {
+	if (_stop_requested)
+		return;
 	if (_evt_listener)
 		_evt_listener->on_session_event(get_trading_date(), false);
 }
 
 void WtSelEngine::on_session_begin()
 {
+	if (_stop_requested)
+		return;
 	if (_evt_listener)
 		_evt_listener->on_session_event(get_trading_date(), true);
 
@@ -57,18 +72,32 @@ void WtSelEngine::on_session_begin()
 
 void WtSelEngine::on_init()
 {
-	if (_evt_listener)
+	for (const auto& item : _ctx_map)
+	{
+		if (_stop_requested)
+			return;
+		item.second->on_init();
+	}
+	if (!_stop_requested && _evt_listener)
 		_evt_listener->on_initialize_event();
 }
 
 void WtSelEngine::handle_push_quote(WTSTickData* curTick)
 {
-	if (_tm_ticker)
-		_tm_ticker->on_tick(curTick);
+	if (auto ticker = _tm_ticker.load())
+	{
+		// SEL 宿主可在引擎析构前释放行情插件，缓存不能引用插件线程的对象池。
+		auto snapshot = retainedTick(curTick->getTickStruct());
+		snapshot->setContractInfo(curTick->getContractInfo());
+		ticker->on_tick(snapshot);
+		snapshot->release();
+	}
 }
 
 void WtSelEngine::on_bar(const char* stdCode, const char* period, uint32_t times, WTSBarStruct* newBar)
 {
+	if (_stop_requested)
+		return;
 	thread_local static char key[64] = { 0 };
 	fmtutil::format_to(key, "{}-{}-{}", stdCode, period, times);
 
@@ -95,6 +124,8 @@ void WtSelEngine::on_bar(const char* stdCode, const char* period, uint32_t times
 
 void WtSelEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 {
+	if (_stop_requested)
+		return;
 	WtEngine::on_tick(stdCode, curTick);
 
 	_data_mgr->handle_push_quote(stdCode, curTick);
@@ -140,7 +171,6 @@ void WtSelEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 			sids = sit->second;
 		}
 		{
-			uint32_t flag = get_adjusting_flag();
 
 			for (auto it = sids.begin(); it != sids.end(); it++)
 			{
@@ -167,45 +197,9 @@ void WtSelEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 						}
 						else //(opt == 2)
 						{
-							WTSTickData* newTick = WTSTickData::create(curTick->getTickStruct());
-							WTSTickStruct& newTS = newTick->getTickStruct();
-							newTick->setContractInfo(curTick->getContractInfo());
-
-							//这里做一个复权因子的处理
-							double factor = get_exright_factor(stdCode);
-							newTS.open *= factor;
-							newTS.high *= factor;
-							newTS.low *= factor;
-							newTS.price *= factor;
-
-							/*
-							 *	By Wesley @ 2022.08.15
-							 *	这里对tick的复权做一个完善
-							 */
-							if (flag & 1)
-							{
-								newTS.total_volume /= factor;
-								newTS.volume /= factor;
-							}
-
-							if (flag & 2)
-							{
-								newTS.total_turnover *= factor;
-								newTS.turn_over *= factor;
-							}
-
-							if (flag & 4)
-							{
-								newTS.open_interest /= factor;
-								newTS.diff_interest /= factor;
-								newTS.pre_interest /= factor;
-							}
-
-							{
-								StdUniqueLock lock(_mtx_sub);
-								_price_map[wCode] = newTS.price;
-							}
-
+							auto* newTick = make_adjusted_tick(stdCode, curTick);
+							if (!newTick)
+								continue;
 							ctx->on_tick(wCode.c_str(), newTick);
 							newTick->release();
 						}
@@ -222,6 +216,8 @@ void WtSelEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 
 void WtSelEngine::on_minute_end(uint32_t curDate, uint32_t curTime)
 {
+	if (_stop_requested)
+		return;
 	//要比较下一分钟的时间
 	uint32_t nextTime = TimeUtils::getNextMinute(curTime, 1);
 	if (nextTime < curTime)
@@ -236,7 +232,8 @@ void WtSelEngine::on_minute_end(uint32_t curDate, uint32_t curTime)
 			continue;
 
 		uint64_t now = (uint64_t)curDate * 10000 + nextTime;
-		if (tInfo->_last_exe_time >= now)
+		auto last = tInfo->_last_exe_time.load();
+		if (last >= now)
 			continue;
 
 		if (_base_data_mgr->isHoliday(tInfo->_trdtpl, curDate, true))
@@ -320,25 +317,22 @@ void WtSelEngine::on_minute_end(uint32_t curDate, uint32_t curTime)
 			break;
 		}
 
-		if (bIgnore)
+		if (bIgnore || _stop_requested || !tInfo->_last_exe_time.compare_exchange_strong(last, now))
 			continue;
 
-		//TODO: 回调任务
-		SelContextPtr ctx = getContext(tInfo->_id);
-		StdThreadPtr thrd(new StdThread([ctx, curDate, curTime, nextTime](){
-			if (ctx)
-				ctx->on_schedule(curDate, curTime, nextTime);
-		}));	
-
-		tInfo->_last_exe_time = now;
+		// Run on the dispatching thread so parser drain or clock join includes this task.
+		if (auto ctx = getContext(tInfo->_id))
+			ctx->on_schedule(curDate, curTime, nextTime);
 	}
 }
 
 void WtSelEngine::run()
 {
+	if (_stop_requested || _tm_ticker.load())
+		return;
 	WTSVariant* cfgProd = _cfg->get("product");
-	_tm_ticker = new WtSelRtTicker(this);
-	_tm_ticker->init(_data_mgr->reader(), cfgProd->getCString("session"));
+	auto ticker = std::make_unique<WtSelRtTicker>(this);
+	ticker->init(cfgProd->getCString("session"));
 
 	//启动之前,先把运行中的策略落地
 	{
@@ -374,7 +368,16 @@ void WtSelEngine::run()
 		StdFile::write_file_content(filename.c_str(), sb.GetString());
 	}
 
-	_tm_ticker->run();
+	// Parsers can already be running. Publish only a fully initialized ticker.
+	ticker->run();
+	{
+		std::lock_guard<std::mutex> lock(_ticker_mutex);
+		if (!_stop_requested && !_tm_ticker.load())
+			_tm_ticker.store(ticker.release());
+	}
+	// 若 on_init 请求了退出，只有尚未发布的时钟可以在此回收。
+	if (ticker)
+		ticker->stop();
 }
 
 void WtSelEngine::init(WTSVariant* cfg, IBaseDataMgr* bdMgr, WtDtMgr* dataMgr, IHotMgr* hotMgr, EventNotifier* notifier /* = NULL */)
@@ -405,7 +408,7 @@ void WtSelEngine::addContext(SelContextPtr ctx, uint32_t date, uint32_t time, Ta
 	tInfo->_time = time;
 	tInfo->_period = period;
 	tInfo->_strict_time = bStrict;
-	tInfo->_id = makeTaskId();
+	tInfo->_id = ctx->id();
 
 	_tasks[ctx->id()] = tInfo;
 

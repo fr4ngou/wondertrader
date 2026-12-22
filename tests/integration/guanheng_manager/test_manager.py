@@ -477,6 +477,7 @@ def test_deployed_backtests_use_shared_market_paths_and_configurable_archive(tmp
     assert generated['backtest_archive_root'] == str(archive)
     assert generated['market_data_config'] == str(folder / 'market_data.json')
     assert read(folder / 'market_data.json') == {
+        'collection_enabled': config['collection_enabled'],
         'storage_root': config['storage_root'], 'calendar_file': config['calendar_file'],
         'session_file': str(Path(__file__).resolve().parents[3] / 'dist/common/sessions.json'), 'version': version}
 
@@ -487,6 +488,20 @@ def test_windows_default_market_data_is_outside_the_build_tree(tmp_path, monkeyp
 
     monkeypatch.setattr(state, 'os', SimpleNamespace(name='nt'))
     assert state.defaults(tmp_path / 'guanheng-manager')['storage_root'] == r'D:\market-data'
+
+
+def test_upgrade_republishes_reader_lifecycle(tmp_path):
+    from guanheng_manager.configuration import initialize_settings
+
+    store = Store(tmp_path / 'deploy')
+    version = initialize_settings(store)
+    path = store.config / str(version) / 'market_data.json'
+    previous = read(path)
+    was_enabled = previous.pop('collection_enabled')
+    write(path, previous)
+    next_version = initialize_settings(store)
+    assert next_version == version + 1 and initialize_settings(store) == next_version
+    assert read(store.config / str(next_version) / path.name)['collection_enabled'] is was_enabled
 
 
 def test_collection_upgrade_keeps_the_existing_data_directory(tmp_path):

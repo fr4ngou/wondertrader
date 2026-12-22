@@ -348,10 +348,14 @@ void TraderXTP::OnDisconnected(uint64_t session_id, int reason)
 	if (_sink)
 		_sink->handleEvent(WTE_Close, reason);
 
-	_asyncio.post([this](){
+	if (!_asyncio || _asyncio->stopped())
+		return;
+
+	_asyncio->post([this](){
 		write_log(_sink, LL_WARN, "[TraderrXTP] Connection lost, relogin in 2 seconds...");
 		std::this_thread::sleep_for(std::chrono::seconds(2));
-		doLogin();
+		if (!_asyncio->stopped() && _api)
+			doLogin();
 	});
 }
 
@@ -623,12 +627,29 @@ bool TraderXTP::init(WTSVariant *params)
 
 void TraderXTP::release()
 {
+	if (!_asyncio)
+		return;
+
+	_asyncio->stop();
+	if (_thrd_worker)
+	{
+		if (_thrd_worker->get_id() == std::this_thread::get_id())
+			return;
+		_thrd_worker->join();
+		_thrd_worker.reset();
+	}
+
 	if (_api)
 	{
 		_api->RegisterSpi(NULL);
 		_api->Release();
 		_api = NULL;
 	}
+
+	// Discard pending retries and login callbacks from this connection.
+	_asyncio.reset();
+	_state = TS_NOTLOGIN;
+	_inited = false;
 
 	if (_orders)
 		_orders->clear();
@@ -642,6 +663,9 @@ void TraderXTP::release()
 
 void TraderXTP::registerSpi(ITraderSpi *listener)
 {
+	if (!listener)
+		release();
+
 	_sink = listener;
 	if (_sink)
 	{
@@ -668,11 +692,13 @@ void TraderXTP::reconnect()
 			_sink->handleEvent(WTE_Connect, -1);
 		write_log(_sink,LL_ERROR, "[TraderrXTP] Module initializing failed");
 
-		StdThreadPtr thrd(new StdThread([this](){
+		_asyncio->post([this](){
 			std::this_thread::sleep_for(std::chrono::seconds(2));
+			if (_asyncio->stopped())
+				return;
 			write_log(_sink,LL_WARN, "[TraderrXTP] {} reconnecting...", _user.c_str());
 			reconnect();
-		}));
+		});
 		return;
 	}
 
@@ -688,19 +714,15 @@ void TraderXTP::reconnect()
 
 void TraderXTP::connect()
 {
+	if (!_asyncio)
+		_asyncio.reset(new boost::asio::io_service());
 	reconnect();
 
 	if (_thrd_worker == NULL)
 	{
-		//boost::asio::io_service::work work(_asyncio);
-		_worker.reset(new boost::asio::io_service::work(_asyncio));
 		_thrd_worker.reset(new StdThread([this](){
-			while (true)
-			{
-				std::this_thread::sleep_for(std::chrono::milliseconds(2));
-				_asyncio.run_one();
-				//m_asyncIO.run();
-			}
+			boost::asio::io_service::work work(*_asyncio);
+			_asyncio->run();
 		}));
 	}
 }
@@ -763,7 +785,7 @@ void TraderXTP::doLogin()
 		write_log(_sink, LL_ERROR, "[TraderXTP] Login failed: {}", error_info->error_msg);
 		std::string msg = error_info->error_msg;
 		_state = TS_LOGINFAILED;
-		_asyncio.post([this, msg] {
+		_asyncio->post([this, msg] {
 			_sink->onLoginResult(false, msg.c_str(), 0);
 		});
 	}
@@ -804,7 +826,7 @@ void TraderXTP::doLogin()
 
 			_state = TS_LOGINED;
 			_inited = true;
-			_asyncio.post([this] {
+			_asyncio->post([this] {
 				_state = TS_ALLREADY;
 				_sink->onLoginResult(true, 0, _tradingday);				
 			});

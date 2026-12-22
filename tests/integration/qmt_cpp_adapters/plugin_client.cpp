@@ -1,5 +1,9 @@
 // 标准 WT 工厂 + mTLS RPC；写入只交给由 plugin_rpc.py 启动的临时替身。
-#include "../../../src/QmtAdapters/trader/Trader.h"
+#include "../../../src/QmtAdapters/common/AdapterTypes.h"
+#include "../../../src/Includes/ITraderApi.h"
+#include "../../../src/Includes/WTSTradeDef.hpp"
+#include "../../../src/Includes/WTSCollection.hpp"
+#include <thread>
 #include "../../../src/Includes/IParserApi.h"
 #include "../../../src/Includes/IBaseDataMgr.h"
 #include "../../../src/Includes/WTSContractInfo.hpp"
@@ -215,7 +219,6 @@ void recoveryProbe(const std::string& endpoint,const std::filesystem::path& path
     cfg->append("binding_id","offline-test");
     configureMockWrites(cfg.get());
     cfg->append("process_generation","mock-process");
-    cfg->append("keep_market_on_day_change",true);
     auto run = cfg->getString("run_id");
     std::string originalEntrust;
     for (int session = 0; session < 4; ++session)
@@ -269,7 +272,7 @@ void recoveryProbe(const std::string& endpoint,const std::filesystem::path& path
             expect(qmtChannelState(run.c_str())==20260105,"confirmed trading day unavailable");
             signal("rollover");
             awaitRecovery([&]{return sink.lost==1;}, "day change did not close the stale session");
-            expect(qmtChannelState(run.c_str())==-3, "day change did not quarantine the managed account channel");
+            expect(qmtChannelState(run.c_str())==-2, "day change did not quarantine the managed account channel");
             expect(sink.date==20260105 && trader->orderInsert(order.get())==0 && trader->orderAction(cancel.get())<0,
                 "old WT session remained writable after rollover");
             awaitRecovery([&]{return sink.failures==3;},"rollover placement not rejected");

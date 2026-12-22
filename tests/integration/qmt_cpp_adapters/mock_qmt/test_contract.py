@@ -32,7 +32,7 @@ from proxy.market import DEFAULTS
 from qmt.proxy.v1 import accounts_pb2 as accounts, common_pb2 as common, history_pb2 as hist
 from qmt.proxy.v1 import market_pb2 as market, orders_pb2 as orders, reference_pb2 as ref, reports_pb2 as reports
 from sdk.python_client import Client
-from history.bars import HistorySource, SHANGHAI, expected_recent, milliseconds
+from history.bars import BAR_METADATA, HistorySource, SHANGHAI, expected_recent, milliseconds
 
 SYMBOL = common.Instrument(stock_code=CODE)
 INVALID = grpc.StatusCode.INVALID_ARGUMENT
@@ -86,6 +86,50 @@ class AgentTimer(unittest.TestCase):
                     callback, interval, _ = fixture.terminal.run_time.call_args.args
                     self.assertEqual((callback, interval), ('agent_tick', f'{value or 100}nMilliSecond'))
                     fixture.namespace['stop'](fixture.terminal)
+
+
+class SourceSend(unittest.TestCase):
+    def test_reply_credit_counts_published_bytes_and_preserves_blocked_reply(self):
+        from types import SimpleNamespace
+        from guanheng_qmt_shm_agent.builtin_shm import BuiltinMemoryFramer, PendingIO
+        from guanheng_qmt_shm_agent.protocol import ProtocolError, canonical
+        from guanheng_qmt_shm_agent.source_connection import SourceConnection, TickCredit
+
+        sent = []
+        blocked = True
+
+        def publish(packet, deadline):
+            if blocked:
+                raise PendingIO()
+            sent.append((packet, deadline))
+
+        framer = SimpleNamespace(_check=lambda: None, _try_send_packet=publish)
+        framer.try_send = lambda value, deadline: BuiltinMemoryFramer.try_send(framer, value, deadline)
+        session = SimpleNamespace(framer=framer, outgoing=lambda packet: {'payload': packet}, _sent=0)
+        link = SourceConnection.__new__(SourceConnection)
+        link._check = lambda: None
+        link.session = session
+        link.pending = None
+        link.budget = SimpleNamespace(io_seconds=2)
+        credit = TickCredit(4096)
+        packet = {'result': [1, 2]}
+
+        with self.assertRaises(PendingIO):
+            link.send(packet, credit)
+        deadline = link.send_deadline
+        self.assertEqual((sent, session._sent, credit.frames, credit.bytes), ([], 0, 4, 0))
+        with self.assertRaisesRegex(ProtocolError, 'pending original source frame differs'):
+            link.send({'result': [1, 3]}, credit)
+
+        blocked = False
+        link.send(packet, credit)
+        encoded = canonical({'payload': packet})
+        self.assertEqual(sent, [(encoded, deadline)])
+        self.assertEqual((session._sent, credit.frames, credit.bytes), (1, 3, len(encoded)))
+        self.assertIsNone(link.pending)
+
+        link.send(packet, credit)
+        self.assertEqual((session._sent, credit.frames, credit.bytes), (2, 2, 2 * len(encoded)))
 
 
 class MockQmt(unittest.TestCase):
@@ -148,7 +192,7 @@ class MockQmt(unittest.TestCase):
                 stream.cancel()
 
     def call(self, name, req):
-        return self.rpcs[name](req, timeout=3)
+        return self.rpcs[name](req, timeout=3, metadata=BAR_METADATA if name.startswith('QueryBars') else ())
 
     def readonly_client(self):
         if not hasattr(self,'readonly'):
@@ -161,7 +205,7 @@ class MockQmt(unittest.TestCase):
 
     def assert_rpc_error(self, name, req, expected, rpc=None):
         with self.assertRaises(grpc.RpcError) as caught:
-            result = (rpc or self.rpcs[name])(req,timeout=3)
+            result = (rpc or self.rpcs[name])(req, timeout=3, metadata=BAR_METADATA if name.startswith('QueryBars') else ())
             if self.descriptors[name].server_streaming:
                 try:
                     next(result)
@@ -190,17 +234,12 @@ class MockQmt(unittest.TestCase):
             for adj,source_adj in adjustments.items():
                 with self.subTest(period=source_period, adjustment=source_adj):
                     start = MIDNIGHT if period == hist.BAR_PERIOD_DAY else OPEN + size
-                    req = hist.QueryBarsRequest(period=period, adjustment=adj, query=history_query(start,start+2*size))
-                    req.query.page_size = 1
+                    req = hist.QueryBarsRequest(period=period, adjustment=adj, instrument=SYMBOL, range=history_query(start,start+2*size).range)
                     page = self.call('QueryBars', req)
                     self.assertEqual((page.bars[0].time,page.bars[0].volume), (start // 1000,100))
                     self.assertEqual(self.term.reads[-1], (CODE, source_period, source_adj))
-                    self.assertTrue(page.info.next_page_token)
-                    req.query.page_token = page.info.next_page_token
-                    second = self.call('QueryBars',req)
-                    self.assertEqual(second.info.source_version, page.info.source_version)
-                    self.assertFalse(second.info.next_page_token)
-                    self.assertEqual(second.bars[0].time, (start + size) // 1000)
+                    self.assertEqual(len(page.bars), 2)
+                    self.assertEqual(page.bars[1].time, (start + size) // 1000)
         q = history_query()
         q.page_size = 1
         for name, field in [('QueryTicks','ticks'),('QueryAdjustmentFactors','factors')]:
@@ -221,17 +260,17 @@ class MockQmt(unittest.TestCase):
             self.assertEqual(list(self.call('GetTradingDays',query).days), [DAY,DAY+1])
         self.term.missing = True
         self.term.downloads.clear()
-        req = hist.QueryBarsRequest(query=history_query(), period=hist.BAR_PERIOD_DAY, adjustment=hist.ADJUSTMENT_RAW)
-        self.assertEqual(len(self.readonly_client().history.QueryBars(req, timeout=3).bars), 2)
+        req = hist.QueryBarsRequest(instrument=SYMBOL, range=history_query().range, period=hist.BAR_PERIOD_DAY, adjustment=hist.ADJUSTMENT_RAW)
+        self.assertEqual(len(self.readonly_client().history.QueryBars(req, timeout=3, metadata=BAR_METADATA).bars), 2)
         self.assertEqual(self.term.downloads, [(CODE, '1d', '20240104000000', '20240105235959')])
 
-    def test_batch_paginates_one_frozen_result_and_errors_as_a_batch(self):
+    def test_batch_returns_every_instrument_once_and_errors_as_a_batch(self):
         from unittest.mock import Mock
 
         second, empty = '000001.SZ', '510500.SH'
         req = hist.QueryBarsBatchRequest(
             instruments=[common.Instrument(stock_code=code) for code in (CODE, second, empty)],
-            range=history_query().range, period=hist.BAR_PERIOD_DAY, adjustment=hist.ADJUSTMENT_RAW, page_size=1)
+            range=history_query().range, period=hist.BAR_PERIOD_DAY, adjustment=hist.ADJUSTMENT_RAW)
         original = self.term.get_market_data_ex
 
         def read(**args):
@@ -243,29 +282,12 @@ class MockQmt(unittest.TestCase):
         wire = Mock(wraps=self.channel.call)
         self.channel.call = wire
         first = self.call('QueryBarsBatch', req)
-        self.assertEqual([(item.instrument.stock_code, len(item.bars)) for item in first.results], [(CODE, 1)])
+        self.assertEqual([(item.instrument.stock_code, len(item.bars)) for item in first.results], [(CODE, 2), (second, 2), (empty, 0)])
         self.assertEqual(self.term.downloads, [
             (code, '1d', '20240104000000', '20240105235959') for code in (CODE, second, empty)])
-        req.page_token = first.info.next_page_token
-        wrong = hist.QueryBarsBatchRequest()
-        wrong.CopyFrom(req)
-        wrong.page_size = 2
-        self.assert_rpc_error('QueryBarsBatch', wrong, DENIED)
-        client = self.readonly_client()
-        self.assert_rpc_error('QueryBarsBatch', req, DENIED, client.history.QueryBarsBatch)
-        all_results = list(first.results)
-        page = first
-        while page.info.next_page_token:
-            req.page_token = page.info.next_page_token
-            page = self.call('QueryBarsBatch', req)
-            self.assertEqual(page.info.source_version, first.info.source_version)
-            all_results.extend(page.results)
-        self.assertEqual([(item.instrument.stock_code, len(item.bars)) for item in all_results],
-                         [(CODE, 1), (CODE, 1), (second, 1), (second, 1), (empty, 0)])
         reads.assert_called_once()
         self.assertEqual([call.args[0] for call in wire.call_args_list if call.args[0] == 'QueryBars'], ['QueryBars'])
 
-        req.ClearField('page_token')
         def download(code, *_):
             if code == second:
                 raise RuntimeError('mock QMT download failure')
@@ -277,7 +299,7 @@ class MockQmt(unittest.TestCase):
     def test_single_and_batch_use_successful_readback_even_when_original_rows_disappear(self):
         period = hist.BAR_PERIOD_DAY
         query = history_query()
-        single_request = hist.QueryBarsRequest(query=query, period=period, adjustment=hist.ADJUSTMENT_RAW)
+        single_request = hist.QueryBarsRequest(instrument=query.instrument, range=query.range, period=period, adjustment=hist.ADJUSTMENT_RAW)
         batch_request = hist.QueryBarsBatchRequest(
             instruments=[SYMBOL], range=query.range, period=period, adjustment=hist.ADJUSTMENT_RAW)
         one_day = 86400000
@@ -302,9 +324,8 @@ class MockQmt(unittest.TestCase):
                     else:
                         rows = response.bars
                     self.assertEqual([bar.time for bar in rows], [stamp // 1000 for stamp in readback])
-                    self.assertEqual({f.name: f.number for f in response.info.DESCRIPTOR.fields},
-                                     {'source_version': 1, 'next_page_token': 2})
-                    self.assertTrue(response.info.source_version)
+                    self.assertEqual([(f.name, f.number) for f in response.DESCRIPTOR.fields],
+                                     [('results' if rpc == 'QueryBarsBatch' else 'bars', 1)])
                     self.assertEqual(self.term.downloads, expected_download)
             for verify in (False, True):
                 with self.subTest(verify=verify, readback=readback):
@@ -601,7 +622,6 @@ class MockQmt(unittest.TestCase):
 
     def test_minute_sources_share_wire_format_and_skip_only_the_opening_label(self):
         second = common.Instrument(stock_code='000001.SZ')
-        columns = ['time_ms', 'open', 'high', 'low', 'close', 'volume', 'amount']
         broken = set()
 
         def quotes(**args):
@@ -618,18 +638,9 @@ class MockQmt(unittest.TestCase):
                 (hist.BAR_PERIOD_MINUTE, '1m', 60000), (hist.BAR_PERIOD_MINUTE_5, '5m', 300000)):
             with self.subTest(period=source_period):
                 end = OPEN + 2 * size + 1
-                args = dict(code=CODE, period=source_period, adjustment='none', start_ms=OPEN, end_ms=end)
-                raw_single = self.channel.call('QueryBars', args, time.monotonic() + 2)
-                raw_batch = self.channel.call('QueryBars', dict(args, codes=[CODE, second.stock_code]),
-                                              time.monotonic() + 2)
-                self.assertEqual(raw_single['columns'], columns)
-                self.assertEqual(raw_batch['columns'], columns)
-                self.assertEqual(raw_single['bars'][CODE], raw_batch['bars'][CODE])
-                self.assertEqual(raw_single['bars'][CODE][0], [OPEN, 2, 3, 1, 2.1, 100, 210])
-                self.assertEqual(raw_batch['bars'][second.stock_code][0], [OPEN, 0, 0, 0, 0, 0, 0])
                 query = history_query(OPEN, end)
                 single = self.call('QueryBars', hist.QueryBarsRequest(
-                    query=query, period=period, adjustment=hist.ADJUSTMENT_RAW))
+                    instrument=query.instrument, range=query.range, period=period, adjustment=hist.ADJUSTMENT_RAW))
                 batch = self.call('QueryBarsBatch', hist.QueryBarsBatchRequest(
                     instruments=[SYMBOL, second], range=query.range, period=period,
                     adjustment=hist.ADJUSTMENT_RAW))
@@ -638,7 +649,7 @@ class MockQmt(unittest.TestCase):
                     self.assertEqual(list(item.bars), list(single.bars))
                 query.instrument.CopyFrom(second)
                 single_empty_open = self.call('QueryBars', hist.QueryBarsRequest(
-                    query=query, period=period, adjustment=hist.ADJUSTMENT_RAW))
+                    instrument=query.instrument, range=query.range, period=period, adjustment=hist.ADJUSTMENT_RAW))
                 self.assertEqual(list(single_empty_open.bars), list(single.bars))
                 broken.add(second.stock_code)
                 self.assert_rpc_error('QueryBarsBatch', hist.QueryBarsBatchRequest(
@@ -646,13 +657,24 @@ class MockQmt(unittest.TestCase):
                     adjustment=hist.ADJUSTMENT_RAW), grpc.StatusCode.DATA_LOSS)
                 broken.clear()
 
-    def test_proxy_rejects_invalid_shm_bar_timestamps(self):
-        from proxy.services import BAR_COLUMNS, read_bar_series
-        from shm.channel import SourceError
+    def test_opening_label_filter_is_specific_to_stock_and_etf_minutes(self):
+        from agent.market import encode_bar_response
+        index = '000001.SH'
+        row = (OPEN, 1., 2., 1., 2., 2**40, 1.)
+        for code, period, count in [(CODE, '1m', 0), ('000001.SZ', '5m', 0), (CODE, '1d', 1), (index, '1m', 1)]:
+            raw = encode_bar_response([code], {code: [row]}, period, 'single')
+            bars = hist.QueryBarsResponse.FromString(raw).bars
+            self.assertEqual(len(bars), count)
+            if count:
+                self.assertEqual(bars[0].volume, 2**40)
 
-        for stamp in (True, '1000', 1000., 0, -1000, 1001):
-            with self.subTest(stamp=stamp), self.assertRaisesRegex(SourceError, 'DATA_LOSS'):
-                read_bar_series(dict(history_version=2, columns=BAR_COLUMNS, bars={CODE: [[stamp, 2, 3, 1, 2, 100, 200]]}), [CODE])
+    def test_invalid_timestamp_is_rejected_by_agent(self):
+        req = hist.QueryBarsRequest(instrument=SYMBOL, range=history_query().range, period=hist.BAR_PERIOD_DAY,
+                                    adjustment=hist.ADJUSTMENT_RAW)
+        for stamp in (0, -1000, MIDNIGHT + 1):
+            self.term.get_market_data_ex = lambda **_: {CODE: Frame([
+                dict(time=stamp, open=2, high=3, low=1, close=2, volume=1, amount=200)])}
+            self.assert_rpc_error('QueryBars', req, grpc.StatusCode.DATA_LOSS)
 
     def test_each_request_field(self):
         """每个叶字段都有独立变体和可观察的期望，RPC/字段扩展时强制补例。"""
@@ -668,7 +690,8 @@ class MockQmt(unittest.TestCase):
         q = history_query()
         request = dict(GetInstrument=SYMBOL,GetTradingDays=ref.TradingDaysRequest(exchange='SH',first_day=DAY,last_day=DAY),
             ListInstruments=ref.ListInstrumentsRequest(),
-            QueryBars=hist.QueryBarsRequest(query=q,period=hist.BAR_PERIOD_DAY,adjustment=hist.ADJUSTMENT_RAW),
+            QueryBars=hist.QueryBarsRequest(instrument=SYMBOL, range=q.range,
+                                             period=hist.BAR_PERIOD_DAY, adjustment=hist.ADJUSTMENT_RAW),
             QueryBarsBatch=hist.QueryBarsBatchRequest(instruments=[SYMBOL], range=q.range, period=hist.BAR_PERIOD_DAY,
                                                      adjustment=hist.ADJUSTMENT_RAW),
             QueryDailySuspensions=hist.QueryDailySuspensionsRequest(instrument=SYMBOL, first_day=DAY, last_day=DAY),
@@ -692,10 +715,10 @@ class MockQmt(unittest.TestCase):
         cases = dict(GetInstrument=[('stock_code','510300.sh',INVALID)],
             ListInstruments=paging,
             GetTradingDays=[('exchange','SE',INVALID),('first_day',DAY+1,INVALID),('last_day',DAY-1,INVALID)],
-            QueryBars=prefix('query.',window)+bars,
+            QueryBars=window[:3]+bars+[('as_of_ms', -1, INVALID)],
             QueryBarsBatch=[('instruments.stock_code', '510300', INVALID),
                             ('range.start_ms', 0, INVALID), ('range.end_ms', MIDNIGHT, INVALID),
-                            ('period', 0, INVALID), ('adjustment', 0, INVALID), ('as_of_ms', -1, INVALID)] + paging,
+                            ('period', 0, INVALID), ('adjustment', 0, INVALID), ('as_of_ms', -1, INVALID)],
             QueryDailySuspensions=[('instrument.stock_code', '510300', INVALID),
                                    ('first_day', 0, INVALID), ('last_day', DAY-1, INVALID)],
             QueryTicks=prefix('query.',window),QueryAdjustmentFactors=window,
@@ -837,3 +860,190 @@ class MockQmt(unittest.TestCase):
             original_command_id=req.key.command_id,broker_order_id='broker-1',expires_at_ms=req.expires_at_ms)
         self.assertEqual(self.call('CancelOrder',cancel).phase,orders.COMMAND_PHASE_NOT_CALLED)
         self.assertFalse(self.term.cancelled)
+
+
+class HistoryTransport(unittest.TestCase):
+    def memory_sessions(self):
+        from types import SimpleNamespace
+        from guanheng_qmt_shm_agent import builtin_shm as shm
+        from guanheng_qmt_shm_agent.protocol import Session
+
+        profile = SimpleNamespace(agent_slots=2, max_frame=65536, slot_bytes=65600, profile_hash=b'x'*32)
+        view = bytearray(shm.HEADER_BYTES + 3 * profile.slot_bytes)
+        secret, generation = b'k'*32, uuid4().bytes
+        view[:56] = shm.MAGIC + generation + profile.profile_hash
+        view[56:88] = shm._mac(secret, b'header', bytes(view[:56]))
+        host, agent = [shm.BuiltinMemoryFramer(view, profile, secret, generation, role)
+                       for role in ('host', 'agent')]
+        until = time.monotonic() + 2
+        agent.begin_join(until)
+        host.wait_peer(until)
+        agent.try_join(until)
+        route = dict(route_id='test', executor_id='offline', route_epoch=1)
+        sender = Session(agent, secret, route, 'agent', generation.hex())
+        receiver = Session(host, secret, route, 'host', generation.hex())
+        a, h = sender.handshake_steps(), receiver.handshake_steps({})
+        next(a)
+        _, challenge = next(h)
+        next(h)
+        _, response = a.send(challenge)
+        next(a)
+        _, ready = h.send(response)
+        with self.assertRaises(StopIteration):
+            a.send(ready)
+        with self.assertRaises(StopIteration):
+            next(h)
+        return sender, receiver
+
+    def test_authenticated_binary_roundtrip_with_shared_memory_slots(self):
+        from guanheng_qmt_shm_agent.protocol import ProtocolError, wire_bytes, wire_message
+
+        sender, receiver = self.memory_sessions()
+        until = time.monotonic() + 2
+        for body in (b'', bytes(range(256)) * 128, b'abc'):
+            packet = dict(id=uid(), v=1, result=dict(shape='single', protobuf=body))
+            payload = sender.outgoing(packet)
+            raw = wire_bytes(payload)
+            self.assertTrue(raw.endswith(body))
+            with self.assertRaises(ProtocolError):
+                receiver.incoming(wire_message(raw + b'x'))
+            sender.send(packet, until)
+            self.assertEqual(receiver.receive(until), packet)
+
+    def test_channel_and_agent_exchange_binary_results_in_separate_ticks(self):
+        import threading
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+        from guanheng_qmt_shm_agent.builtin_shm import HISTORY_WIRE, PIPELINED_PROFILE_SCHEMA
+        from guanheng_qmt_shm_agent.source_connection import SourceConnection
+        from shm.channel import Channel, _RequestQueue
+
+        sender, receiver = self.memory_sessions()
+        transport = dict(schema_version=PIPELINED_PROFILE_SCHEMA, agent_slots=2)
+        env = AgentChannel(dict(operations=['QueryBars'], bar_volume_scale=100,
+                                calendar_coverage={'SH': [DAY, DAY+1]}), ADAPTER)
+        self.addCleanup(env.worker.shutdown)
+        ns = env.namespace
+        ns['_settings']['transport'] = transport
+        ns['init'](env.terminal)
+        link = SourceConnection.__new__(SourceConnection)
+        link.session, link.phase = sender, 'live'
+        link.pending, link.closed, link.stop = None, False, threading.Event()
+        link.owner, link.receive_deadline = threading.get_ident(), time.monotonic() + 2
+        link.budget = SimpleNamespace(io_seconds=2)
+        ns['_link'] = link
+        ticks = []
+
+        def send(packet, until):
+            receiver.send(packet, until)
+            ticks.append(packet['op'])
+            ns['agent_tick'](env.terminal)
+
+        session = SimpleNamespace(send=send, receive=receiver.receive)
+        channel = Channel.__new__(Channel)
+        channel.settings = dict(io_seconds=2, transport=transport, profile={}, max_frame=65536)
+        channel.pending = _RequestQueue(2)
+        deadline = time.monotonic() + 2
+        caps = channel._request(session, 'Ping', dict(history_wire=HISTORY_WIRE), deadline)
+        self.assertEqual(caps, dict(history_wire=HISTORY_WIRE))
+        channel.history_wire, channel._quotes_active = True, False
+        single, batch = Future(), Future()
+        for shape, target in [('single', single), ('batch', batch)]:
+            args = dict(as_of_ms=OPEN+120001, codes=[CODE], bar_shape=shape, period='1m',
+                        adjustment='none', start_ms=OPEN, end_ms=OPEN + 120001)
+            channel.pending.put_nowait(('QueryBars', args, deadline, target))
+        channel._exchange(session)
+        self.assertFalse(batch.done())
+        channel._exchange(session)
+        a = hist.QueryBarsResponse.FromString(single.result(timeout=0)['protobuf'])
+        b = hist.QueryBarsBatchResponse.FromString(batch.result(timeout=0)['protobuf'])
+        self.assertEqual(ticks, ['Ping', 'QueryBars', 'QueryBars'])
+        self.assertEqual(len(env.terminal.downloads), 2)
+        self.assertEqual(len(a.bars), 2)
+        self.assertEqual(list(a.bars), list(b.results[0].bars))
+
+    def test_window_budget_expiry_and_blocked_publish(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from guanheng_qmt_shm_agent.builtin_shm import PendingIO, PIPELINED_PROFILE_SCHEMA
+
+        for slow, blocked in ((False, False), (True, False), (False, True)):
+            with self.subTest(slow=slow, blocked=blocked):
+                env = AgentChannel(dict(operations=[]), ADAPTER)
+                self.addCleanup(env.worker.shutdown)
+                ns = env.namespace
+                ns['_settings']['transport'] = dict(schema_version=PIPELINED_PROFILE_SCHEMA, agent_slots=8)
+                clock = [0.]
+                replies = []
+                calls = []
+
+                def invoke(op, args):
+                    calls.append(op)
+                    if slow:
+                        clock[0] += .3
+                    return {}
+
+                def send(value, credit):
+                    if blocked and not replies:
+                        replies.append(None)
+                        raise PendingIO()
+                    replies.append(value)
+
+                ops = ('QueryDailySuspensions', 'QueryAdjustmentFactors')
+                children = [dict(op=op, id=str(i), v=1, args={}, expires_ms=200) for i, op in enumerate(ops)]
+                req = dict(op='ReadWindow', id='r', v=1, args=dict(requests=children), expires_ms=200)
+                link = Mock()
+                link.receive.return_value = req
+                link.send.side_effect = send
+                ns.update(_closed=False, _link=link, _native=SimpleNamespace(call=invoke),
+                          time=SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0]))
+                with self.assertRaises(ValueError):
+                    ns['_open_window'](req)
+                ns['_history_ready'] = True
+                for denied in ('CancelOrder', 'QueryBars'):
+                    with self.assertRaises(ValueError):
+                        ns['_open_window'](dict(req, args=dict(requests=[children[0], dict(children[1], op=denied)])))
+                ns['agent_tick'](None)
+                if slow or blocked:
+                    self.assertEqual(calls, [ops[0]])
+                    ns['agent_tick'](None)
+                self.assertEqual(calls, [ops[0]] if slow else list(ops))
+                self.assertEqual([r['id'] for r in replies if r], ['0', '1'])
+                self.assertEqual(replies[-1].get('error'), 'DEADLINE_EXCEEDED' if slow else None)
+                link.receive.assert_called_once()
+
+    def test_channel_selects_history_windows_and_fair_quote_polling(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+        from guanheng_qmt_shm_agent.builtin_shm import PIPELINED_PROFILE_SCHEMA
+        from shm.channel import Channel, _RequestQueue
+
+        for supported, active, slots, trade in ((True, False, 2, False), (True, True, 2, False),
+                                                 (False, False, 2, False), (True, False, 1, False),
+                                                 (True, False, 2, True)):
+            channel = Channel.__new__(Channel)
+            channel.history_wire, channel._quotes_active = supported, active
+            transport = dict(schema_version=PIPELINED_PROFILE_SCHEMA, agent_slots=slots) if slots > 1 else {}
+            channel.settings = dict(io_seconds=1, transport=transport, profile={'trade_binding': trade}, max_frame=8192)
+            pending = channel.pending = _RequestQueue(2)
+            targets = [Future(), Future()]
+            for target in targets:
+                pending.put_nowait(('QueryDailySuspensions', {}, time.monotonic()+2, target))
+            session = Mock()
+            def receive(_until):
+                packet = session.send.call_args.args[0]
+                child = packet['args']['requests'][session.receive.call_count-1] if packet['op']=='ReadWindow' else packet
+                return dict(v=1, id=child['id'], result={})
+            session.receive.side_effect = receive
+            channel._exchange(session)
+            self.assertTrue(targets[0].done())
+            self.assertEqual(targets[1].done(), supported and not active and slots > 1 and not trade)
+        queue = _RequestQueue(2)
+        queue.put_nowait(('QueryBars',))
+        queue.put_nowait(('QueryAdjustmentFactors',))
+        queue.put_poll(('PollQuotes',))
+        self.assertEqual(queue.get_nowait()[0], 'PollQuotes')
+        queue.put_poll(('PollQuotes',))
+        self.assertEqual(queue.get_nowait()[0], 'QueryBars')
+        self.assertEqual(queue.get_nowait()[0], 'PollQuotes')
+        self.assertEqual(queue.get_nowait()[0], 'QueryAdjustmentFactors')

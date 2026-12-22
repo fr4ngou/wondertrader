@@ -1,7 +1,7 @@
 ﻿#pragma once
 #include <string>
 #include <map>
-#include <deque>
+#include <vector>
 #include <stdint.h>
 
 #include "DataDefine.h"
@@ -22,95 +22,42 @@ public:
 	virtual ~WtDataReader();
 
 private:
-	typedef struct _RTKBlockPair
+	template<class Block, class Item>
+	struct RealtimeBlock
 	{
-		RTKlineBlock*	_block;
-		BoostMFPtr		_file;
-		uint64_t		_last_cap;
+		Block* _block = nullptr;
+		BoostMFPtr _file;
+		uint32_t _last_cap = 0;
 
-		_RTKBlockPair()
+		// 只使用本次校验过的记录数。Writer 可能在校验后扩容并追加新记录。
+		bool readSize(BlockType kind, uint32_t& size, bool checkFormat = false) const
 		{
-			_block = NULL;
-			_file = NULL;
-			_last_cap = 0;
+			if (!_block || _last_cap != _block->_capacity
+				|| _last_cap > (_file->size() - sizeof(Block)) / sizeof(Item))
+				return false;
+			if (checkFormat && (_block->_type != kind
+				|| _block->_version != BLOCK_VERSION_RAW_V2 || memcmp(_block->_blk_flag, BLK_FLAG, FLAG_SIZE)))
+				return false;
+			size = _block->_size;
+			return size <= _last_cap;
 		}
+	};
 
-	} RTKlineBlockPair;
-	typedef wt_hashmap<std::string, RTKlineBlockPair>	RTKBlockFilesMap;
+	using RTKlineBlockPair = RealtimeBlock<RTKlineBlock, WTSBarStruct>;
+	using TickBlockPair = RealtimeBlock<RTTickBlock, WTSTickStruct>;
+	using TransBlockPair = RealtimeBlock<RTTransBlock, WTSTransStruct>;
+	using OrdDtlBlockPair = RealtimeBlock<RTOrdDtlBlock, WTSOrdDtlStruct>;
+	using OrdQueBlockPair = RealtimeBlock<RTOrdQueBlock, WTSOrdQueStruct>;
 
-	typedef struct _TBlockPair
-	{
-		RTTickBlock*	_block;
-		BoostMFPtr		_file;
-		uint64_t		_last_cap;
+	wt_hashmap<std::string, RTKlineBlockPair> _rt_min1_map, _rt_min5_map;
+	wt_hashmap<std::string, TickBlockPair> _rt_tick_map;
+	wt_hashmap<std::string, TransBlockPair> _rt_trans_map;
+	wt_hashmap<std::string, OrdDtlBlockPair> _rt_orddtl_map;
+	wt_hashmap<std::string, OrdQueBlockPair> _rt_ordque_map;
 
-		_TBlockPair()
-		{
-			_block = NULL;
-			_file = NULL;
-			_last_cap = 0;
-		}
-	} TickBlockPair;
-	typedef wt_hashmap<std::string, TickBlockPair>	TBlockFilesMap;
-
-	typedef struct _TransBlockPair
-	{
-		RTTransBlock*	_block;
-		BoostMFPtr		_file;
-		uint64_t		_last_cap;
-
-		std::shared_ptr< std::ofstream>	_fstream;
-
-		_TransBlockPair()
-		{
-			_block = NULL;
-			_file = NULL;
-			_last_cap = 0;
-		}
-	} TransBlockPair;
-	typedef wt_hashmap<std::string, TransBlockPair>	TransBlockFilesMap;
-
-	typedef struct _OdrDtlBlockPair
-	{
-		RTOrdDtlBlock*	_block;
-		BoostMFPtr		_file;
-		uint64_t		_last_cap;
-
-		std::shared_ptr< std::ofstream>	_fstream;
-
-		_OdrDtlBlockPair()
-		{
-			_block = NULL;
-			_file = NULL;
-			_last_cap = 0;
-		}
-	} OrdDtlBlockPair;
-	typedef wt_hashmap<std::string, OrdDtlBlockPair>	OrdDtlBlockFilesMap;
-
-	typedef struct _OdrQueBlockPair
-	{
-		RTOrdQueBlock*	_block;
-		BoostMFPtr		_file;
-		uint64_t		_last_cap;
-
-		std::shared_ptr< std::ofstream>	_fstream;
-
-		_OdrQueBlockPair()
-		{
-			_block = NULL;
-			_file = NULL;
-			_last_cap = 0;
-		}
-	} OrdQueBlockPair;
-	typedef wt_hashmap<std::string, OrdQueBlockPair>	OrdQueBlockFilesMap;
-
-	RTKBlockFilesMap	_rt_min1_map;
-	RTKBlockFilesMap	_rt_min5_map;
-
-	TBlockFilesMap		_rt_tick_map;
-	TransBlockFilesMap	_rt_trans_map;
-	OrdDtlBlockFilesMap	_rt_orddtl_map;
-	OrdQueBlockFilesMap	_rt_ordque_map;
+	template<class Block, class Item>
+	std::pair<Block*, uint32_t> getRealtimeBlock(wt_hashmap<std::string, RealtimeBlock<Block, Item>>& files,
+		const char* subdir, BlockType kind, const char* exchg, const char* code, bool checkFormat = false);
 
 	typedef struct _HisTBlockPair
 	{
@@ -182,19 +129,15 @@ private:
 	HisTransBlockMap	_his_trans_map;
 
 private:
-	RTKlineBlockPair* getRTKilneBlock(const char* exchg, const char* code, WTSKlinePeriod period);
-	TickBlockPair* getRTTickBlock(const char* exchg, const char* code);
-	OrdQueBlockPair* getRTOrdQueBlock(const char* exchg, const char* code);
-	OrdDtlBlockPair* getRTOrdDtlBlock(const char* exchg, const char* code);
-	TransBlockPair* getRTTransBlock(const char* exchg, const char* code);
+	std::pair<RTKlineBlock*, uint32_t> getRTKlineBlock(const char* exchg, const char* code, WTSKlinePeriod period, bool checkFormat);
 
 	bool	cacheIntegratedBars(void* codeInfo, const std::string& key, const char* stdCode, WTSKlinePeriod period);
-	bool	cacheAdjustedStkBars(void* codeInfo, const std::string& key, const char* stdCode, WTSKlinePeriod period);
+	bool	cacheAdjustedStkBars(void* codeInfo, const std::string& key, const char* stdCode, WTSKlinePeriod period, uint32_t limit);
 
 	/*
 	 *	将历史数据放入缓存
 	 */
-	bool	cacheHisBarsFromFile(void* codeInfo, const std::string& key, const char* stdCode, WTSKlinePeriod period);
+	bool	cacheHisBarsFromFile(void* codeInfo, const std::string& key, const char* stdCode, WTSKlinePeriod period, uint32_t limit);
 	bool	cacheFinalBarsFromLoader(void* codeInfo, const std::string& key, const char* stdCode, WTSKlinePeriod period);
 
 
@@ -215,20 +158,10 @@ public:
 	virtual double getAdjFactorByDate(const char* stdCode, uint32_t date = 0) override;
 
 	virtual uint32_t getAdjustingFlag() override { return _adjust_flag; }
-	void onTradingDayBegin(uint32_t tradingDate) override;
-	void onTradingDayEnd(uint32_t tradingDate) override;
-	bool hasTradingDayCloseBars(uint32_t tradingDate, uint32_t closeTime) override;
-	bool reloadAdjustmentFactors() override;
 
 private:
-	struct RawWindow
-	{
-		uint64_t first = 0;
-		std::map<uint64_t, WTSBarStruct> prices;
-	};
-	std::map<std::string, RawWindow> _windows;
-	WTSKlineSlice* readRange(const char* stdCode, WTSKlinePeriod period, uint32_t count, uint64_t etime);
-	bool adjustRangeBar(WTSBarStruct& bar, const std::string& raw, uint8_t adjustment);
+	std::map<std::string, std::vector<uint32_t>> _session_closes;
+	bool adjustStockBar(WTSBarStruct& bar, const std::string& raw, uint8_t adjustment);
 
 	std::string		_rt_dir;
 	std::string		_his_dir;
@@ -250,27 +183,25 @@ private:
 		std::vector<WTSBarStruct>	_bars;
 		std::vector<WTSBarStruct> _adjusted_realtime;
 		double			_factor;
-		bool _range = false;
-		bool _refresh_history = false;
-		uint64_t _range_through = 0;
-		// on_bar 的指针须保持到 on_all_bar_updated。
-		std::deque<WTSBarStruct> _notifications;
+		// 同一品种和周期共享闭合标签。非沪深股票/ETF 继续走原生路径。
+		const std::vector<uint32_t>* _closes = nullptr;
+		// 本地 DSB 缓存的有效历史根数（不含今天）。UINT_MAX 表示不按根数重读。
+		uint32_t _archive_limit = UINT_MAX;
+		using FileStamp = std::pair<uintmax_t, int64_t>;
+		std::pair<FileStamp, FileStamp> _short_files{};
+		uint64_t _notified_through = 0;
 
 		_BarsList() :_rt_cursor(UINT_MAX), _factor(DBL_MAX){}
 	} BarsList;
 
-	void notifyRange(BarsList& list, RTKlineBlockPair& block, uint64_t now);
+	bool loadRawBars(const char* code, WTSKlinePeriod period, std::string& buffer);
+	bool readRawBars(BarsList& list, const std::string& rawCode, const std::string& path, uint32_t limit, std::string& buffer);
 	double realtimeBackFactor(const BarsList& bars, uint32_t day);
 
 	typedef wt_hashmap<std::string, BarsList> BarsCache;
 	BarsCache	_bars_cache;
 
 	uint64_t	_last_time;
-	uint32_t _active_trading_date = 0;
-	bool _rt_closed = false;
-	bool _has_rolled = false;
-	std::string _adj_factor_file;
-	void releaseRealtime();
 
 	//除权因子
 	typedef struct _AdjFactor
@@ -281,7 +212,6 @@ private:
 	typedef std::vector<AdjFactor> AdjFactorList;
 	typedef wt_hashmap<std::string, AdjFactorList>	AdjFactorMap;
 	AdjFactorMap	_adj_factors;
-
 	const AdjFactorList& getAdjFactors(const char* code, const char* exchg, const char* pid);
 	
 };

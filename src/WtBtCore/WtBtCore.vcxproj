@@ -24,7 +24,6 @@
     <ClCompile Include="ExecMocker.cpp" />
     <ClCompile Include="HftMocker.cpp" />
     <ClCompile Include="HisDataMgr.cpp" />
-    <ClCompile Include="RangeBars.cpp" />
     <ClCompile Include="HisDataReplayer.cpp" />
     <ClCompile Include="MatchEngine.cpp" />
     <ClCompile Include="SelMocker.cpp" />

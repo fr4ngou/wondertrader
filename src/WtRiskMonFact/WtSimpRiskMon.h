@@ -7,6 +7,7 @@
  * 
  */
 #pragma once
+#include <atomic>
 #include <thread>
 #include <memory>
 
@@ -33,7 +34,7 @@ public:
 private:
 	typedef std::shared_ptr<std::thread> ThreadPtr;
 	ThreadPtr		_thrd;
-	bool			_stopped;
+	std::atomic<bool> _stopped;
 	bool			_limited;
 
 	uint64_t		_last_time;

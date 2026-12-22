@@ -5,6 +5,7 @@
 #include "../Includes/FasterDefs.h"
 #include "../Includes/ISelStraCtx.h"
 
+#include <atomic>
 #include <memory>
 
 NS_WTP_BEGIN
@@ -29,7 +30,7 @@ typedef struct _TaskInfo
 	uint32_t	_time;			//时间,精确到分钟
 	bool		_strict_time;	//是否是严格时间,严格时间即只有时间相等才会执行,不是严格时间,则大于等于触发时间都会执行
 
-	uint64_t	_last_exe_time;	//上次执行时间,主要为了防止重复执行
+	std::atomic<uint64_t> _last_exe_time{0};	//上次执行时间,主要为了防止重复执行
 
 	TaskPeriodType	_period;	//任务周期
 } TaskInfo;
@@ -52,6 +53,13 @@ public:
 	virtual void init(WTSVariant* cfg, IBaseDataMgr* bdMgr, WtDtMgr* dataMgr, IHotMgr* hotMgr, EventNotifier* notifier) override;
 
 	virtual void run() override;
+
+	// Callbacks can request shutdown without joining the dispatching thread.
+	void stop_request() { _stop_requested = true; }
+	bool stop_requested() const { return _stop_requested.load(); }
+
+	// Called by the owner after parser callbacks have drained.
+	void stop();
 
 	virtual void on_tick(const char* stdCode, WTSTickData* curTick) override;
 
@@ -97,9 +105,10 @@ private:
 
 	WtExecuterMgr	_exec_mgr;
 
-	bool	_terminated;
+	std::atomic<bool> _stop_requested;
 
-	WtSelRtTicker*	_tm_ticker;
+	std::mutex _ticker_mutex;
+	std::atomic<WtSelRtTicker*> _tm_ticker;
 	WTSVariant*		_cfg;
 };
 

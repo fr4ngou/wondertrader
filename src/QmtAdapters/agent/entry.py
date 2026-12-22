@@ -6,9 +6,12 @@ from datetime import datetime, timedelta
 from guanheng_qmt_shm_agent.transport import LocalTransport
 from guanheng_qmt_shm_agent.protocol import TransportBudget, canonical
 from guanheng_qmt_shm_agent.source_connection import SourceConnection, TickCredit
-from guanheng_qmt_shm_agent.builtin_shm import PendingIO, READ_WINDOW_OPS, read_window_slots
+from guanheng_qmt_shm_agent.builtin_shm import (
+    HISTORY_WINDOW_OPS, HISTORY_WIRE, PendingIO, READ_WINDOW_OPS, read_window_slots,
+)
 
 _link = None
+_history_ready = False
 _reply = None
 # 同代已接纳的只读窗口或行情续帧。逆序存放，只在终端线程上消费。
 _pending_reads = []
@@ -32,6 +35,7 @@ def init(ContextInfo):
 
 
 def _dispatch(req):
+    global _history_ready
     reply = {'v': 1, 'id': req['id']}
     try:
         trade = req['op'] in ('PlaceLimitOrder', 'CancelOrder')
@@ -44,9 +48,18 @@ def _dispatch(req):
             # SDK 最迟进入时刻同时受原业务命令和这次 SHM/RPC 的剩余预算约束。
             args = dict(args, expires_ms=min(args['expires_ms'], req['expires_ms']))
         elif req['op'] == 'QueryBars':
+            if not _history_ready:
+                raise SourceFault('FAILED_PRECONDITION')
             args = dict(args, expires_ms=req['expires_ms'])
+        if req['op'] == 'Ping' and 'history_wire' in args:
+            _history_ready = args['history_wire'] == HISTORY_WIRE
+            return dict(reply, result={'history_wire': HISTORY_WIRE} if _history_ready else {})
         value = _native.call(req['op'], args)
-        if len(canonical(value)) + 1024 > _settings['max_frame']:
+        binary = req['op'] == 'QueryBars'
+        size = len(value['protobuf']) if binary else len(canonical(value))
+        if size + 1024 > _settings['max_frame']:
+            if binary:
+                raise SourceFault('BAR_LIMIT')
             raise SourceFault('RESOURCE_EXHAUSTED')
         reply['result'] = value
     except SourceFault as exc:
@@ -67,9 +80,14 @@ def _open_window(req):
             or not 2 <= len(requests) <= slots or not isinstance(req.get('id'), str)
             or not req['id'] or type(req.get('expires_ms')) is not int):
         raise ValueError('invalid read window')
+    first = requests[0]
+    history = isinstance(first, dict) and first.get('op') in HISTORY_WINDOW_OPS
+    if history and (not _history_ready or len(requests) > 2 or _settings['profile'].get('trade_binding')):
+        raise ValueError('unsupported history window')
+    allowed = HISTORY_WINDOW_OPS if history else READ_WINDOW_OPS
     ids = {req['id']}
     for item in requests:
-        if (not isinstance(item, dict) or item.get('op') not in READ_WINDOW_OPS
+        if (not isinstance(item, dict) or item.get('op') not in allowed
                 or type(item.get('v')) is not int or item['v'] != 1
                 or not isinstance(item.get('args'), dict) or type(item.get('expires_ms')) is not int
                 or item['expires_ms'] > req['expires_ms'] or not isinstance(item.get('id'), str)
@@ -111,7 +129,8 @@ def _quote_part(req):
 
 def _retire_source():
     """旧连接及全部订阅清理成功后才允许握手。失败时按已有重连间隔继续。"""
-    global _link, _cleanup_pending, _retry_at
+    global _link, _cleanup_pending, _retry_at, _history_ready
+    _history_ready = False
     try:
         if _link is not None:
             _link.close()
@@ -139,6 +158,7 @@ def agent_tick(ContextInfo):
                                    transport=_settings['transport'])
         _link = SourceConnection(transport, TransportBudget(_settings['connect_seconds'], _settings['io_seconds']),
                                  threading.Event())
+    slice_end = time.monotonic() + _settings['profile'].get('agent_tick_ms', 100) / 1000.0
     credit = TickCredit(_settings['max_frame'])
     try:
         _link.poll(credit)
@@ -158,9 +178,10 @@ def agent_tick(ContextInfo):
             return
         # 每回调沿用认证运输的四帧预算；慢的原生查询返回后交还终端，
         # 剩余条目下次继续。环满时保留已求值的回复，绝不重复调用券商。
-        slice_end = time.monotonic() + _settings['profile'].get('agent_tick_ms', 100) / 1000.0
         while True:
             if _reply is None:
+                if time.monotonic() >= slice_end:
+                    return
                 credit.require()
                 req = _pending_reads.pop()
                 _reply = _quote_part(req) if req['op'] == 'PollQuotes' else _dispatch(req)
@@ -188,7 +209,8 @@ def handlebar(ContextInfo):
 
 
 def stop(ContextInfo):
-    global _link, _reply, _closed, _cleanup_pending, _retry_at
+    global _link, _reply, _closed, _cleanup_pending, _retry_at, _history_ready
+    _history_ready = False
     _closed = True
     if _link is not None:
         _link.close()

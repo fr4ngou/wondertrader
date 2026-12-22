@@ -27,6 +27,47 @@ USING_NS_WTP;
 
 //////////////////////////////////////////////////////////////////////////
 //ParserAdapter
+namespace
+{
+	thread_local unsigned parserDepth = 0;
+	struct ParserScope
+	{
+		ParserScope() { ++parserDepth; }
+		~ParserScope() { --parserDepth; }
+	};
+}
+
+// A plugin may call back synchronously, and external quotes can outlive the
+// adapter lookup. Only hold the mutex while entering/leaving the callback.
+class ParserAdapter::Call : private ParserScope
+{
+public:
+	explicit Call(ParserAdapter& owner) : _owner(owner)
+	{
+		std::lock_guard<std::mutex> lock(_owner._mtx);
+		if (!_owner._stopped)
+		{
+			++_owner._active;
+			_entered = true;
+		}
+	}
+
+	~Call()
+	{
+		if (!_entered)
+			return;
+		std::lock_guard<std::mutex> lock(_owner._mtx);
+		if (--_owner._active == 0 && _owner._stopped)
+			_owner._drained.notify_all();
+	}
+
+	explicit operator bool() const { return _entered; }
+
+private:
+	ParserAdapter& _owner;
+	bool _entered = false;
+};
+
 ParserAdapter::ParserAdapter()
 	: _parser_api(NULL)
 	, _remover(NULL)
@@ -257,23 +298,50 @@ bool ParserAdapter::init(const char* id, WTSVariant* cfg, IParserStub* stub, IBa
 	return true;
 }
 
+void ParserAdapter::stop()
+{
+	std::lock_guard<std::mutex> lock(_mtx);
+	_stopped = true;
+}
+
+void ParserAdapter::drain()
+{
+	std::unique_lock<std::mutex> lock(_mtx);
+	_drained.wait(lock, [this] { return _active == 0; });
+}
+
 void ParserAdapter::release()
 {
-	_stopped = true;
-	if (_parser_api)
-	{
-		_parser_api->release();
-	}
+	stop();
+	if (parserDepth)
+		return;
 
-	if (_remover)
-		_remover(_parser_api);
-	else
-		delete _parser_api;
+	std::call_once(_release, [this] {
+		drain();
+
+		// Never join a plugin thread under the callback or registry lock.
+		ParserScope scope;
+		if (_parser_api)
+		{
+			_parser_api->release();
+			if (_remover)
+				_remover(_parser_api);
+			else
+				delete _parser_api;
+			_parser_api = nullptr;
+		}
+		if (_cfg)
+		{
+			_cfg->release();
+			_cfg = nullptr;
+		}
+	});
 }
 
 bool ParserAdapter::run()
 {
-	if (_parser_api == NULL)
+	Call call(*this);
+	if (!call || _parser_api == NULL)
 		return false;
 
 	_parser_api->connect();
@@ -284,7 +352,8 @@ bool ParserAdapter::run()
 const int RESONABLE_MILLISECS = 60 * 60 * 1000;
 void ParserAdapter::handleQuote(WTSTickData *quote, uint32_t procFlag)
 {
-	if (quote == NULL || _stopped || quote->actiondate() == 0 || quote->tradingdate() == 0)
+	Call call(*this);
+	if (!call || quote == NULL || quote->actiondate() == 0 || quote->tradingdate() == 0)
 		return;
 
 	if (!_exchg_filter.empty() && (_exchg_filter.find(quote->exchg()) == _exchg_filter.end()))
@@ -342,7 +411,8 @@ void ParserAdapter::handleQuote(WTSTickData *quote, uint32_t procFlag)
 
 void ParserAdapter::handleOrderQueue(WTSOrdQueData* ordQueData)
 {
-	if (_stopped)
+	Call call(*this);
+	if (!call)
 		return;
 
 	if (!_exchg_filter.empty() && (_exchg_filter.find(ordQueData->exchg()) == _exchg_filter.end()))
@@ -365,7 +435,8 @@ void ParserAdapter::handleOrderQueue(WTSOrdQueData* ordQueData)
 
 void ParserAdapter::handleOrderDetail(WTSOrdDtlData* ordDtlData)
 {
-	if (_stopped)
+	Call call(*this);
+	if (!call)
 		return;
 
 	if (!_exchg_filter.empty() && (_exchg_filter.find(ordDtlData->exchg()) == _exchg_filter.end()))
@@ -388,7 +459,8 @@ void ParserAdapter::handleOrderDetail(WTSOrdDtlData* ordDtlData)
 
 void ParserAdapter::handleTransaction(WTSTransData* transData)
 {
-	if (_stopped)
+	Call call(*this);
+	if (!call)
 		return;
 
 	if (!_exchg_filter.empty() && (_exchg_filter.find(transData->exchg()) == _exchg_filter.end()))
@@ -412,7 +484,8 @@ void ParserAdapter::handleTransaction(WTSTransData* transData)
 
 void ParserAdapter::handleParserLog(WTSLogLevel ll, const char* message)
 {
-	if (_stopped)
+	Call call(*this);
+	if (!call)
 		return;
 
 	WTSLogger::log_dyn_raw("parser", _id.c_str(), ll, message);
@@ -421,14 +494,45 @@ void ParserAdapter::handleParserLog(WTSLogLevel ll, const char* message)
 
 //////////////////////////////////////////////////////////////////////////
 //ParserAdapterMgr
-void ParserAdapterMgr::release()
+ParserAdapterMgr::~ParserAdapterMgr()
 {
-	for (auto it = _adapters.begin(); it != _adapters.end(); it++)
+	// Only owners that opted into the two-phase shutdown defer release here.
+	if (_stopping)
+		release();
+}
+
+bool ParserAdapterMgr::stop(bool wait)
+{
+	ParserAdapterMap adapters;
 	{
-		it->second->release();
+		std::lock_guard<std::mutex> lock(_mtx);
+		_stopping = true;
+		for (auto& entry : _adapters)
+			entry.second->stop();
+		// A callback cannot join its own worker. Keep ownership until the
+		// next host release or runner destructor, even for external feeds.
+		if (!wait || parserDepth)
+			return false;
+		adapters = _adapters;
 	}
 
-	_adapters.clear();
+	for (auto& entry : adapters)
+		entry.second->drain();
+	return true;
+}
+
+void ParserAdapterMgr::release()
+{
+	if (!stop())
+		return;
+
+	ParserAdapterMap adapters;
+	{
+		std::lock_guard<std::mutex> lock(_mtx);
+		adapters.swap(_adapters);
+	}
+	for (auto& entry : adapters)
+		entry.second->release();
 }
 
 bool ParserAdapterMgr::addAdapter(const char* id, ParserAdapterPtr& adapter)
@@ -436,6 +540,9 @@ bool ParserAdapterMgr::addAdapter(const char* id, ParserAdapterPtr& adapter)
 	if (adapter == NULL || strlen(id) == 0)
 		return false;
 
+	std::lock_guard<std::mutex> lock(_mtx);
+	if (_stopping)
+		return false;
 	auto it = _adapters.find(id);
 	if (it != _adapters.end())
 	{
@@ -451,6 +558,9 @@ bool ParserAdapterMgr::addAdapter(const char* id, ParserAdapterPtr& adapter)
 
 ParserAdapterPtr ParserAdapterMgr::getAdapter(const char* id)
 {
+	std::lock_guard<std::mutex> lock(_mtx);
+	if (_stopping)
+		return {};
 	auto it = _adapters.find(id);
 	if (it != _adapters.end())
 	{
@@ -462,10 +572,15 @@ ParserAdapterPtr ParserAdapterMgr::getAdapter(const char* id)
 
 void ParserAdapterMgr::run()
 {
-	for (auto it = _adapters.begin(); it != _adapters.end(); it++)
+	ParserAdapterMap adapters;
 	{
-		it->second->run();
+		std::lock_guard<std::mutex> lock(_mtx);
+		if (_stopping)
+			return;
+		adapters = _adapters;
 	}
+	for (auto& entry : adapters)
+		entry.second->run();
 
-	WTSLogger::info("{} parsers started", _adapters.size());
+	WTSLogger::info("{} parsers started", adapters.size());
 }

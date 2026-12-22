@@ -9,7 +9,6 @@
  */
 #pragma once
 #include <mutex>
-#include <set>
 #include <map>
 #include <string>
 #include <set>
@@ -105,8 +104,6 @@ typedef void(*FuncReadOrdQue)(void* obj, WTSOrdQueStruct* firstItem, uint32_t co
  */
 typedef void(*FuncReadTrans)(void* obj, WTSTransStruct* firstItem, uint32_t count);
 
-using FuncReadSuspendedDays = void(*)(void* obj, const uint32_t* days, uint32_t count);
-
 class IBtDataLoader
 {
 public:
@@ -135,9 +132,6 @@ public:
 	/*
 	 *	加载全部除权因子
 	 */
-	virtual bool supportsBarsByRange() const { return false; }
-	virtual bool loadBarsByRange(void*, const char*, WTSKlinePeriod, uint64_t, uint64_t, FuncReadBars, FuncReadSuspendedDays) { return false; }
-
 	virtual bool loadAllAdjFactors(void* obj, FuncReadFactors cb) = 0;
 
 	/*
@@ -194,7 +188,7 @@ private:
 		/*
 		 * By Wesley @ 2022.03.21
 		 * 游标，用于标记下一条数据的位置，或者说已经回放过的条数
-		 * 未初始化时，游标为UINT_MAX，一旦初始化，游标必然是大于0的
+		 * 未初始化时，游标为UINT_MAX，初始化后指向下一根待分发的线，取线时另按回放时钟判断可见范围
 		 */
 		uint32_t		_cursor;
 		uint32_t		_count;
@@ -274,12 +268,11 @@ private:
 	 *	从csv文件缓存历史数据
 	 */
 	bool		cacheRawBarsFromCSV(const std::string& key, const char* stdCode, WTSKlinePeriod period, bool bSubbed = true);
-	bool		readBarsFromCSV(const char* stdCode, WTSKlinePeriod period, BarsList& bars, bool autoTrans);
-	bool		usesRangeBars(const char* stdCode, WTSKlinePeriod period, uint32_t times) const;
-	bool		prepareRangeBars(const std::string& key, const char* stdCode, WTSKlinePeriod period,
-			uint32_t times, uint32_t count, bool subscribed);
-	bool		failRangeHistory(std::string error);
-	void		resetRangeHistory();
+	bool		readBarsFromCSV(const char* stdCode, WTSKlinePeriod period, BarsList& bars);
+	bool		usesLocalCache() const;
+	bool		readBarFile(const char* exchg, const char* code, WTSKlinePeriod period, std::string& buffer, bool cash);
+	bool		failHistory(std::string error);
+	void		resetHistory();
 
 	/*
 	 *	从自定义数据文件缓存历史tick数据
@@ -322,9 +315,9 @@ private:
 	bool		cacheIntegratedFutBarsFromBin(void* codeInfo, const std::string& key, const char* stdCode, WTSKlinePeriod period, bool bSubbed = true);
 
 	/*
-	 *	缓存复权股票K线数据
+	 *	读取复权股票K线数据
 	 */
-	bool		cacheAdjustedStkBarsFromBin(void* codeInfo, const std::string& key, const char* stdCode, WTSKlinePeriod period, bool bSubbed = true);
+	bool		readAdjustedStkBarsFromBin(void* codeInfo, const char* stdCode, WTSKlinePeriod period, BarsList& bars);
 
 	void		onMinuteEnd(uint32_t uDate, uint32_t uTime, uint32_t endTDate = 0, bool tickSimulated = true);
 
@@ -365,7 +358,8 @@ private:
 	void		dump_btstate(const char* stdCode, WTSKlinePeriod period, uint32_t times, uint64_t stime, uint64_t etime, double progress, int64_t elapse);
 	void		notify_state(const char* stdCode, WTSKlinePeriod period, uint32_t times, uint64_t stime, uint64_t etime, double progress);
 
-	uint32_t	locate_barindex(const std::string& key, uint64_t curTime, bool bUpperBound = false);
+	uint32_t	closedBarCount(const BarsList& list, WTSSessionInfo* session, uint64_t now, bool beforeClose) const;
+	uint32_t	visibleBarCount(BarsList& list, WTSSessionInfo* session);
 
 	/*
 	 *	按照K线进行回测
@@ -393,7 +387,7 @@ private:
 public:
 	bool init(WTSVariant* cfg, EventNotifier* notifier = NULL, IBtDataLoader* dataLoader = NULL);
 
-	std::string rangeHistoryError() const;
+	std::string historyError() const;
 	bool prepare();
 
 	/*
@@ -493,20 +487,15 @@ private:
 	OrdQueCache		_ordque_cache;	//order queue缓存
 	TransCache		_trans_cache;	//transaction缓存
 
-	struct RangePrices
-	{
-		uint64_t first = 0;
-		std::vector<WTSBarStruct> rows;
-		std::set<uint32_t> suspended;
-	};
-	std::map<std::string, RangePrices> _range_prices;
-	mutable std::mutex _range_error_mutex;
-	std::string _range_error;
-	bool _range_before_close = false;
+	mutable std::mutex _history_error_mutex;
+	std::string _history_error;
+	bool _simulating_ticks = false;
+	bool _dispatching_bars = false;
 	BarsCache		_bars_cache;	//K线缓存
 	BarsCache		_unbars_cache;	//未订阅的K线缓存
 	wt_hashset<std::string> _codes_in_subbed;
 	wt_hashset<std::string> _codes_in_unsubbed;
+	wt_hashset<std::string> _simulated_ticks; // 此次价格回调已由显式 K 线发出的辅助证券
 
 	TaskInfoPtr		_task;
 
@@ -599,7 +588,7 @@ private:
 	typedef wt_hashmap<std::string, AdjFactorList>	AdjFactorMap;
 	AdjFactorMap	_adj_factors;
 
-	const AdjFactorList& getAdjFactors(const char* code, const char* exchg, const char* pid);
+	const AdjFactorList& getAdjFactors(const std::string& key);
 
 	EventNotifier*	_notifier;
 

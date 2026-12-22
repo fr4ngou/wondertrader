@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import grpc
 import pytest
+from google.protobuf.json_format import ParseDict
 
 from .test_contract import (ADAPTER, AgentChannel, Client, CODE, DAY, DEFAULTS, OPEN, accounts, common,
                             credentials, hist, market, ref, serve)
@@ -21,8 +22,37 @@ from .mock_terminal import Frame, MIDNIGHT
 from history.bars import Bar as SourceBar, HistoryResult, HistorySource, SHANGHAI, expected_recent, milliseconds
 from history.factors import FIRST_DAY, query_events, revisions, wt_document
 from proxy.collection_archive import Bar, label, publish_day, take_day, verified_bars
+from history.bars import BAR_METADATA
 from proxy.collection_profile import HISTORY_BUSY, collection_profile, collection_symbols
 from proxy.identity import activate, initialize, issue
+from proxy.market import _source_quotes
+from shm.channel import SourceError
+
+
+def test_capture_tick_batch_preserves_levels_presence_and_integer_precision():
+    tick = dict(instrument={'stock_code': CODE}, time_ms=OPEN, trading_day=DAY,
+                volume=2**54 + 1, amount=123.4, last=2.3, open=2.2, high=2.4, low=2.1,
+                previous_close=2, source_stock_status=0,
+                bids={'levels': [dict(price=2.3 - i/100, quantity=i+1) for i in range(5)]},
+                asks={'levels': []})
+    payload = dict(ticks=[tick, dict(instrument=tick['instrument'], time_ms=OPEN+1)])
+    result = _source_quotes(payload, market.TickBatch, capture=True)
+    assert result == ParseDict(payload, market.TickBatch())
+    assert result.ticks[0].HasField('asks') and result.ticks[0].HasField('source_stock_status')
+    assert not result.ticks[1].HasField('asks') and not result.ticks[1].HasField('source_stock_status')
+
+
+@pytest.mark.parametrize('invalid', [
+    dict(instrument={'stock_code': 'bad'}), dict(time_ms=0), dict(volume=-1), dict(volume=2**64),
+    dict(time_ms=True), dict(volume=False), dict(source_stock_status=True), dict(trading_day=False),
+    dict(bids={'levels': [{'quantity': True}]}), dict(asks={'levels': {}}), dict(asks={'levels': ''}),
+    dict(bids={'levels': [None]}), dict(unknown=0),
+])
+def test_capture_invalid_tick_is_data_loss(invalid):
+    row = dict(instrument={'stock_code': CODE}, time_ms=OPEN)
+    with pytest.raises(SourceError) as error:
+        _source_quotes(dict(ticks=[row, {**row, **invalid}]), market.TickBatch, capture=True)
+    assert error.value.code == 'DATA_LOSS'
 
 
 def start(stack, root, profile, **overrides):
@@ -75,55 +105,6 @@ def test_collection_factor_events_and_incremental_wt_publication(tmp_path):
         unchanged, errors = revisions(sdk, [code], old, second + timedelta(days=2))
         assert unchanged == old and errors
         agent.terminal.get_divid_factors.assert_called()
-
-
-def test_verify_510300_uses_sdk_time_and_publishes_proof(tmp_path, monkeypatch):
-    from history.factors import PROOF, SNAPSHOT
-
-    root = ADAPTER.parents[1]
-    monkeypatch.syspath_prepend(str(root/'apps/guanheng_manager'))
-    module = spec_from_file_location('verify_qmt_factors', root/'scripts/verify_qmt_factors.py')
-    check = module_from_spec(module)
-    module.loader.exec_module(check)
-    check.ROOT = tmp_path
-    first, last = date(2024, 1, 31), date(2024, 2, 1)
-    days = 20240131, 20240201
-    events = [[days[-1], 2.]]
-    folder = tmp_path/'factors'
-    folder.mkdir()
-    (folder/SNAPSHOT).write_text(json.dumps(dict(schema=1, source_id='mock', records={
-        check.CODE: dict(events=events, through=days[-1])})))
-
-    def bars(request, **_):
-        page = hist.BarPage(info=dict(source_version='mock'))
-        prices = (5., 10.) if request.adjustment == hist.ADJUSTMENT_FORWARD_RATIO else (10., 10.)
-        for day, price in zip((first, last), prices):
-            stamp = int(datetime.combine(day, time.min, SHANGHAI).timestamp())
-            page.bars.add(time=stamp, open=price, high=price, low=price, close=price, volume=100, amount=1000)
-        return page
-
-    sdk = Mock(timeout=2)
-    sdk.reference.GetRuntimeInfo.return_value = ref.RuntimeInfo(role='business', agent_ready=True)
-    sdk.reference.GetTradingDays.return_value = ref.TradingDays(days=days)
-    sdk.history.QueryBars.side_effect = bars
-    sdk.history.QueryAdjustmentFactors.side_effect = lambda request, **_: hist.AdjustmentFactorPage(
-        info=dict(source_version='mock', scanned=request.range),
-        factors=[dict(effective_day=days[-1], source_factor=2.)])
-    monkeypatch.setattr('sdk.python_client.Client', lambda _path: sdk)
-
-    def worker(command, *, cwd, **_):
-        raw = json.loads((cwd/'input.json').read_bytes())['raw']
-        assert [row[0] for row in raw] == list(days)
-        front = [[raw[0][0], 5., 5., 5., 5., 100, 1000], raw[1]]
-        (cwd/'result.json').write_text(json.dumps(dict(rows=[raw, front], porter=command[-1], reader="mock-reader")))
-
-    check.subprocess = SimpleNamespace(run=worker)
-    check.verify(SimpleNamespace(client='mock', reader_dir=tmp_path, storage_root=tmp_path, start=first, end=last,
-                                 stubs=tmp_path, activate=True))
-    proof = json.loads((folder/PROOF).read_bytes())
-    assert proof['reader'] == 'mock-reader'
-    assert proof['rows'] == 2 and proof['porters'] == dict(online='online', backtest='backtest')
-    assert proof['max_ohlc_error'] == dict(online=0, backtest=0)
 
 
 def test_dynamic_collection_factor_capability_matches_pair(tmp_path):
@@ -391,6 +372,7 @@ def test_dynamic_history_runs_during_session_and_full_feed_keeps_its_cursor(tmp_
     profile = collection_profile(json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes()))
     entered, resume = threading.Event(), threading.Event()
     with ExitStack() as stack, patch.object(services, 'datetime', Clock):
+        stack.enter_context(patch('proxy.market.ParseDict', side_effect=AssertionError('全推应直接构造 TickBatch')))
         sdk, source = start(stack, tmp_path/'capture', profile, quote_poll_count=8)
         source.terminal.subscribe_whole_quote = Mock(return_value=1)
         source.terminal.unsubscribe_quote = Mock()
@@ -401,9 +383,8 @@ def test_dynamic_history_runs_during_session_and_full_feed_keeps_its_cursor(tmp_
         assert baseline.snapshot_complete
         _, push = source.terminal.subscribe_whole_quote.call_args.args
         req = hist.QueryBarsRequest(period=hist.BAR_PERIOD_MINUTE, adjustment=hist.ADJUSTMENT_RAW,
-                                    query=dict(instrument=dict(stock_code=CODE),
-                                               range=dict(start_ms=OPEN, end_ms=OPEN+120001)))
-        batch = hist.QueryBarsBatchRequest(instruments=[dict(stock_code=CODE)], range=req.query.range,
+                                    instrument=dict(stock_code=CODE), range=dict(start_ms=OPEN, end_ms=OPEN+120001))
+        batch = hist.QueryBarsBatchRequest(instruments=[dict(stock_code=CODE)], range=req.range,
                                           period=req.period, adjustment=req.adjustment)
         normal = source.terminal.get_market_data_ex
 
@@ -413,18 +394,18 @@ def test_dynamic_history_runs_during_session_and_full_feed_keeps_its_cursor(tmp_
             return normal(**kwargs)
 
         source.terminal.get_market_data_ex = slow_read
-        first = sdk.history.QueryBars.future(req, timeout=3)
+        first = sdk.history.QueryBars.future(req, timeout=3, metadata=BAR_METADATA)
         try:
             assert entered.wait(1)
             ticks = [dict(source.terminal.tick, time=source.terminal.tick['time'] + offset) for offset in range(19)]
             push({CODE: ticks})
-            with pytest.raises(grpc.RpcError) as busy:
-                sdk.history.QueryBarsBatch(batch, timeout=1)
-            assert busy.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
-            assert busy.value.details() == HISTORY_BUSY
+            second = sdk.history.QueryBarsBatch.future(batch, timeout=3, metadata=BAR_METADATA)
+            with pytest.raises(grpc.FutureTimeoutError):
+                second.result(timeout=.1)
         finally:
             resume.set()
         assert len(first.result().bars) == 2
+        assert len(second.result().results[0].bars) == 2
         times, cursor = [], baseline.cursor
         while len(times) < len(ticks):
             live = next_ticks(stream)
@@ -432,7 +413,7 @@ def test_dynamic_history_runs_during_session_and_full_feed_keeps_its_cursor(tmp_
             times.extend(tick.time_ms for tick in live.ticks)
             cursor = live.cursor
         assert times == [row['time'] for row in ticks]
-        assert len(sdk.history.QueryBarsBatch(batch, timeout=2).results[0].bars) == 2
+        assert len(sdk.history.QueryBarsBatch(batch, timeout=2, metadata=BAR_METADATA).results[0].bars) == 2
         source.terminal.subscribe_whole_quote.assert_called_once()
         source.terminal.unsubscribe_quote.assert_not_called()
 
@@ -534,14 +515,13 @@ def test_capture_history_uses_its_own_source_after_close(tmp_path, symbols):
         sdk, source = start(stack, tmp_path/'capture', collection_profile(base, symbols))
         source.terminal.missing = True
         req = hist.QueryBarsRequest(period=hist.BAR_PERIOD_MINUTE, adjustment=hist.ADJUSTMENT_RAW,
-                                    query=dict(instrument=dict(stock_code=CODE),
-                                               range=dict(start_ms=OPEN, end_ms=OPEN+120001)))
-        page = sdk.history.QueryBars(req, timeout=2)
+                                    instrument=dict(stock_code=CODE), range=dict(start_ms=OPEN, end_ms=OPEN+120001))
+        page = sdk.history.QueryBars(req, timeout=2, metadata=BAR_METADATA)
         assert len(page.bars) == 2
         assert len(source.terminal.downloads) == 1
-        req.query.instrument.stock_code = '159915.SZ'
+        req.instrument.stock_code = '159915.SZ'
         with pytest.raises(grpc.RpcError) as exc:
-            sdk.history.QueryBars(req, timeout=2)
+            sdk.history.QueryBars(req, timeout=2, metadata=BAR_METADATA)
         assert exc.value.code() == grpc.StatusCode.PERMISSION_DENIED
 
 
@@ -642,7 +622,7 @@ def test_daily_archive_keeps_suspensions_out_of_retry_and_dsb(tmp_path):
         by_day = {day: {(day, 0): Bar(date=day, open=2, high=3, low=1, close=2)} for day in (previous, DAY)}
         evidence = _evidence_path(old)
         publish_window(codec, old, 'd1', by_day.values(), set(by_day), evidence=evidence,
-                       verified={day: (rows, 'old', True) for day, rows in by_day.items()})
+                       verified={day: (rows, True) for day, rows in by_day.items()})
         assert _coverage(old, evidence) == {previous, DAY}
         before = old.read_bytes()
 
@@ -692,10 +672,12 @@ def test_batch_respects_collection_limits_and_detects_old_agent(tmp_path):
                                 adjustment='front_ratio')
         assert denied.value.code() == grpc.StatusCode.INVALID_ARGUMENT
         native = agent.namespace['_native']
-        native.bars = Mock(return_value=[])  # 旧 Agent 只返回首个证券的列表。
-        assert history.query_closed_batch(codes, 'd1', DAY) is None
-        assert history.query_closed_batch(codes, 'd1', DAY) is None
-        native.bars.assert_called_once()
+        agent.history_wire = False
+        native.bars = Mock()
+        from history.bars import HistoryProtocolError
+        with pytest.raises(HistoryProtocolError, match='协议不匹配'):
+            history.query_closed_batch(codes, 'd1', DAY)
+        native.bars.assert_not_called()
 
 
 @pytest.mark.parametrize(('period', 'minute', 'second', 'accepted'), [
@@ -730,15 +712,15 @@ def test_archive_checks_marker_and_preserves_previous_file_on_missing_source(tmp
     times = expected_recent([day], 'm1', start, start.replace(hour=11, minute=30))
     assert len(times) == 120
     source.query.return_value = HistoryResult(tuple(SourceBar(stamp, 2, 2, 2, 2, 100, 200)
-                                                     for stamp in times), 'qmt', True, 'short-session')
-    assert take_day(codec, source, workspace, final, day, CODE, 'm1') == (True, 'short-session')
+                                                     for stamp in times), 'qmt', True)
+    assert take_day(codec, source, workspace, final, day, CODE, 'm1') == (True, None)
     assert [row.time for row in codec.read(final/relative)] == [old.time, *(label(t, 'm1')[1] for t in times)]
     before = (final/relative).read_bytes()
 
     gap = milliseconds(times[1]), milliseconds(times[1]+timedelta(minutes=1))
     source.query.return_value = HistoryResult((SourceBar(times[0], 3, 3, 3, 3, 100, 300),),
-                                              'qmt', False, 'source-v1', (gap,))
-    assert take_day(codec, source, workspace, final, day, CODE, 'm1') == (False, 'source-v1')
+                                              'qmt', False, (gap,))
+    assert take_day(codec, source, workspace, final, day, CODE, 'm1') == (False, None)
     assert (final/relative).read_bytes() == before
 
 
@@ -754,7 +736,7 @@ def test_archive_retry_completes_only_pending_periods(tmp_path):
         if period in affected:
             return HistoryResult((), 'qmt', False)
         stamps = expected_recent([day], period, start, as_of, {'m1': 240, 'm5': 48, 'd1': 1}[period])
-        return HistoryResult(tuple(SourceBar(t, 2, 2, 2, 2, 12, 24) for t in stamps), 'qmt', True, 'v1')
+        return HistoryResult(tuple(SourceBar(t, 2, 2, 2, 2, 12, 24) for t in stamps), 'qmt', True)
 
     source = SimpleNamespace(query=Mock(side_effect=history))
     first = publish_day(Files(), source, stage, final, day, [CODE])
@@ -765,7 +747,7 @@ def test_archive_retry_completes_only_pending_periods(tmp_path):
     source.query.reset_mock()
     second = publish_day(Files(), source, stage, final, day, [CODE])
     assert second['state'] == 'published' and len(second['finished']) == 3
-    assert second['source_versions'] == {f'{CODE}/{period}': 'v1' for period in ('m1', 'm5', 'd1')}
+    assert not second.get('source_versions')
     assert [call.args[1] for call in source.query.call_args_list] == ['m5']
     assert json.loads(receipt.read_bytes())['state'] == 'published'
     source.query.reset_mock()
@@ -836,13 +818,17 @@ def test_prepare_native_factory_keeps_program_separate_from_market_data(tmp_path
     assert parser['proxy']['cert_file'] == str(client/'cert_file')
     assert parser['capture_status_dir'] == str(work/'capture-status')
     writer = native['writer']
-    assert writer['path'] == str(work/'market') and writer['module'] == 'WtDataStorage'
+    assert writer['path'] == str(work.parent/'history') and writer['module'] == 'WtDataStorage'
+    assert writer['clearafter'] == str(work/'strategy-drained-20261210')
+    assert not writer['tickstaging']
     assert writer['disablehis'] and writer['disabletick']
     assert not writer['disablemin1'] and not writer['disablemin5']
     collection._prepare(cfg, dict(spec, archive_tick=True), manifest, calendar)
     writer = json.loads((job/'dtcfg.json').read_bytes())['writer']
     assert writer['module'] == 'WtDataStorage'
     assert not writer['disablehis'] and not writer['disabletick']
+    assert writer['path'] == str(work.parent/'history')
+    assert writer['tickstaging'] == str(work/'market')
     assert not (work/'quote-factory').exists()
     assert '20261209' in json.loads((job/'holidays.json').read_bytes())['CHINA']
     assert (job/'parsers'/parser_name).is_file() and not (job/trader).exists()
@@ -888,7 +874,7 @@ def collector(tmp_path, monkeypatch):
         assert adjustment == 'none'
         day = int(start.strftime('%Y%m%d'))
         stamps = expected_recent([day], period, start, as_of, {'m1': 240, 'm5': 48, 'd1': 1}[period])
-        return HistoryResult(tuple(SourceBar(t, 2, 2, 2, 2, 12, 24) for t in stamps), 'qmt', True, 'qmt-v1')
+        return HistoryResult(tuple(SourceBar(t, 2, 2, 2, 2, 12, 24) for t in stamps), 'qmt', True)
 
     query = Mock(side_effect=history)
     with ExitStack() as stack:
@@ -1083,32 +1069,46 @@ def test_expired_calendar_still_runs_manual_requests_for_its_covered_dates(colle
     assert not request.exists()
 
 
-def test_stale_minute_cleanup_keeps_current_bars_and_non_minute_files(collector):
+def test_stale_dmb_cleanup_requires_stopped_strategies_and_keeps_current_bars(collector):
     c = collector
-    market = c.work / 'market'
+    market = c.archive
     old = market / 'rt/min1/SSE/510300.dmb'
     broken = old.with_name('600000.dmb')
     truncated = old.with_name('600001.dmb')
     fresh = market / 'rt/min5/SZSE/159919.dmb'
     tick = market / 'rt/ticks/SSE/510300.dmb'
+    truncated_tick = tick.with_name('600002.dmb')
+    fresh_tick = tick.with_name('600003.dmb')
     marker = market / 'marker.ini'
-    for path, kind, day in ((old, 1, 20261211), (fresh, 2, 20261214), (tick, 3, 20261211), (truncated, 1, 20261214)):
+    for path, kind, day in ((old, 1, 20261211), (fresh, 2, 20261214), (tick, 3, 20261211),
+                            (truncated, 1, 20261214), (truncated_tick, 3, 20261214), (fresh_tick, 3, 20261214)):
         path.parent.mkdir(parents=True, exist_ok=True)
         header = c.api.MINUTE_BLOCK_HEADER.pack(b'&^%$#@!\0', kind, 3, 1, 242, day)
-        payload = bytes(242 * c.api.MINUTE_BAR_BYTES) if path == fresh else b''
+        payload = bytes(242 * {fresh: 88, fresh_tick: 512}.get(path, 0))
         path.write_bytes(header + payload)
     marker.write_text('[markers]\n')
     broken.write_bytes(b'\0' * 12)
     original = old.read_bytes()
-    assert c.api._isolate_stale_minutes(c.work, 20261214)
-    assert not c.api._isolate_stale_minutes(c.work, 20261214)
+    required, recovered = (c.work / f'strategy-{step}-20261214' for step in ('recovery-required', 'recovered'))
+    (c.work / 'strategy-drained-20261211').touch()
+    recovered.touch()  # No current request, so this acknowledgement must not authorize cleanup.
+    with pytest.raises(RuntimeError, match='等待策略停止确认'):
+        c.api._isolate_stale_minutes(c.work, c.archive, 20261214)
+    assert required.exists() and not recovered.exists()
+    assert old.exists() and broken.exists() and tick.exists()
+    recovered.touch()
+    assert c.api._isolate_stale_minutes(c.work, c.archive, 20261214)
+    assert not required.exists() and not recovered.exists()
+    assert not c.api._isolate_stale_minutes(c.work, c.archive, 20261214)
     assert not old.exists() and not broken.exists() and not truncated.exists()
     [isolated] = list((c.work / 'stale-minute-cache').glob('*/20261211/min1/SSE/510300.dmb'))
     assert isolated.read_bytes() == original
     [invalid] = list((c.work / 'stale-minute-cache').glob('*/invalid/min1/SSE/600000.dmb'))
     assert invalid.read_bytes() == b'\0' * 12
     assert list((c.work / 'stale-minute-cache').glob('*/invalid/min1/SSE/600001.dmb'))
-    assert fresh.is_file() and tick.is_file() and marker.read_text() == '[markers]\n'
+    assert list((c.work / 'stale-minute-cache').glob('*/invalid/ticks/SSE/600002.dmb'))
+    assert fresh_tick.is_file() and not truncated_tick.exists()
+    assert fresh.is_file() and not tick.exists() and marker.read_text() == '[markers]\n'
 
 
 def test_startup_rechecks_capture_time_after_preparing_writer(collector):
@@ -1130,20 +1130,21 @@ def test_writer_closes_after_cleanup_and_qmt_archives_at_its_own_time(collector,
     c = collector
     c.native['archive_after'] = time(22)
     day = c.clock.return_value
-    market = c.work / 'market'
+    market = c.archive
     marker = market / 'marker.ini'
     snapshot = market / 'his/snapshot/20261209.csv'
     snapshot.parent.mkdir(parents=True)
     min1, min5, ticks = (market / 'rt' / period for period in ('min1', 'min5', 'ticks'))
-    for path in (min1, min5, ticks):
-        path.mkdir(parents=True)
-        (path / '510300.dmb').touch()
     first, second = Mock(), Mock()
     c.writer.side_effect = [first, second]
 
     def timeline():
         yield day.replace(hour=9)
         c.writer.assert_called_once()
+        for path in (min1, min5, ticks):
+            path.mkdir(parents=True)
+            (path / '510300.dmb').touch()
+        (c.work / 'strategy-drained-20261209').touch()
         marker.write_text('[markers]\nSD0930=20261208\n', encoding='ascii')
         yield day.replace(hour=16)
         first.stop.assert_not_called()
@@ -1206,6 +1207,76 @@ def test_writer_closes_after_cleanup_and_qmt_archives_at_its_own_time(collector,
     assert not (c.work / 'capture-status/20261209.log').exists()
 
 
+@pytest.mark.parametrize('drained, marker_bytes', [
+    (False, None), (True, None), (True, b'[markers'), (True, b'[markers]\nSD0930='),
+])
+def test_waiting_for_writer_does_not_block_22h_archive(collector, drained, marker_bytes):
+    c = collector
+    c.native.update(archive_after=time(22), archive_tick=True)
+    c.clock.return_value = c.clock.return_value.replace(hour=9)
+    (c.work / 'market').mkdir()
+    # A legacy marker cannot make the new Writer's ticks look ready.
+    (c.work / 'market/marker.ini').write_text('[markers]\nSD0930=20261209\n')
+    dmb = c.archive / 'rt/min1/SSE/510300.dmb'
+    marker = c.archive / 'marker.ini'
+    times = iter([(16, 0), (21, 59), (22, 0)])
+    clock = Mock(return_value=0)
+
+    def advance(_):
+        if (now := next(times, None)) is None:
+            c.event.is_set.return_value = True
+            return
+        c.query.assert_not_called()
+        if now[0] == 16:
+            c.writer.assert_called_once()
+            dmb.parent.mkdir(parents=True)
+            dmb.write_bytes(b'still mapped')
+            if drained:
+                (c.work / 'strategy-drained-20261209').touch()
+            if marker_bytes is not None:
+                marker.write_bytes(marker_bytes)
+        clock.return_value += 60
+        c.clock.return_value = c.clock.return_value.replace(hour=now[0], minute=now[1])
+
+    c.event.wait.side_effect = advance
+    with patch.object(c.api, 'monotonic', clock), patch.object(c.api, '_prepare'):
+        c.api.run(c.cfg)
+    assert c.query.call_count == 3 and dmb.read_bytes() == b'still mapped'
+    receipt = c.api.read(c.archive/'qmt-archive-20261209.json')
+    assert receipt['history_only'] and receipt['failures'] == {f'{CODE}/tick': 'missing_writer_archive'}
+    assert (marker.read_bytes() if marker.exists() else None) == marker_bytes
+
+    # Late Writer close still publishes the staged ticks after the real marker.
+    marker.write_text('[markers]\nSD0930=20261209\n')
+    c.clock.return_value = datetime.fromtimestamp(receipt['next_auto_retry_at_ms'] / 1000, SHANGHAI)
+    tick = Path('his/ticks/SSE/20261209/510300.dsb')
+    with patch.object(Files, 'publish_ticks', create=True) as publish_ticks:
+        assert c.api.archived(c.cfg, c.native)
+        publish_ticks.assert_called_once_with(c.work/'market'/tick, c.archive/tick)
+    assert c.api.read(c.archive/'qmt-archive-20261209.json')['state'] == 'published'
+
+
+def test_preopen_stale_recovery_precedes_strategy_start_even_offline(collector):
+    c = collector
+    c.clock.return_value = c.clock.return_value.replace(hour=7)
+    c.local_calendar.side_effect = RuntimeError('offline')
+    old = c.archive / 'rt/min1/SSE/510300.dmb'
+    old.parent.mkdir(parents=True)
+    old.write_bytes(c.api.MINUTE_BLOCK_HEADER.pack(b'&^%$#@!\0', 1, 3, 1, 1, 20261208))
+    ready = c.work / 'strategy-data-ready-20261209'
+    previous = c.work / 'strategy-drained-20261208'
+    previous.touch()
+    ready.touch()
+    c.api.run(c.cfg)
+    assert old.exists() and not ready.exists() and (c.work / 'strategy-recovery-required-20261209').is_file()
+    c.event.is_set.return_value = False
+    (c.work / 'strategy-recovered-20261209').touch()
+    c.api.run(c.cfg)
+    assert ready.is_file() and not old.exists() and not previous.exists()
+    assert not (c.work / 'strategy-recovery-required-20261209').exists()
+    c.writer.assert_not_called()
+
+
 @pytest.mark.parametrize('hour, minute', [(9, 30), (13, 0)])
 def test_no_false_gap_on_session_open(collector, hour, minute):
     c = collector
@@ -1243,7 +1314,7 @@ def test_collection_recovery_checks_saved_creation_time_before_wait_access(colle
 def test_first_start_after_close_queries_history_without_fabricating_marker_or_ticks(collector, archive_tick):
     c = collector
     c.native['archive_tick'] = archive_tick
-    marker = c.work / 'market/marker.ini'
+    marker = c.archive / 'marker.ini'
     marker.parent.mkdir()
     marker.write_text('[markers]\nSD0930=20261208\n')
     before = marker.read_bytes()
@@ -1269,7 +1340,8 @@ def test_daily_archive_uses_qmt_even_with_complete_writer_bars(collector, legacy
     manifest = c.api._manifest(c.cfg, c.native, day, c.calendar)
     staging = c.work / 'market'
     staging.mkdir()
-    (staging / 'marker.ini').write_text(f'[markers]\nSD0930={day}\n', encoding='ascii')
+    c.archive.mkdir()
+    (c.archive / 'marker.ini').write_text(f'[markers]\nSD0930={day}\n', encoding='ascii')
     status_dir = c.work / 'capture-status'
     status_dir.mkdir()
     (status_dir / f'{day}.log').write_text('data 1796903143000 17\n', encoding='ascii')
@@ -1315,7 +1387,8 @@ def test_daily_archive_uses_marker_without_native_dsb(collector):
     c.api._manifest(c.cfg, c.native, day, c.calendar)
     staging = c.work / 'market'
     staging.mkdir()
-    marker = staging / 'marker.ini'
+    c.archive.mkdir()
+    marker = c.archive / 'marker.ini'
     marker.write_text('[markers]\nSD0930=20261208\n', encoding='ascii')
     assert not c.api.archived(c.cfg, c.native, writer_idle=False)
     c.query.assert_not_called()
@@ -1336,7 +1409,7 @@ def test_manual_request_waits_for_window_and_does_not_block_prior_day(collector,
     c.native['archive_after'] = time(22)
     for day in (20261208, 20261209):
         c.api._manifest(c.cfg, c.native, day, c.calendar)
-    marker = c.work / 'market/marker.ini'
+    marker = c.archive / 'marker.ini'
     marker.parent.mkdir()
     marker.write_text('[markers]\nSD0930=20261208\n')
     request = c.work / ('quote-factory/archive-retry.json' if legacy else 'archive-retry.json')
@@ -1390,7 +1463,7 @@ def test_prior_day_manual_retry_yields_to_todays_archive_at_22(collector):
     c.native['archive_after'] = time(22)
     for day in (20261208, 20261209):
         c.api._manifest(c.cfg, c.native, day, c.calendar)
-    marker = c.work / 'market/marker.ini'
+    marker = c.archive / 'marker.ini'
     marker.parent.mkdir(parents=True)
     marker.write_text('[markers]\nSD0930=20261209\n', encoding='ascii')
     c.clock.return_value = c.clock.return_value.replace(hour=21, minute=59, second=59)
@@ -1431,7 +1504,7 @@ def test_slow_manual_batch_keeps_completed_empty_periods_between_slices(collecto
             elapsed.return_value += 26
             return {code: c.query(period) for code in codes}
 
-    c.query.side_effect = lambda _: HistoryResult((), 'qmt', True, 'qmt-v1')
+    c.query.side_effect = lambda _: HistoryResult((), 'qmt', True)
     with (patch.object(c.api, 'monotonic', elapsed),
           patch('history.bars.HistorySource', return_value=SlowBatch())):
         for period in ('m1', 'm5', 'd1'):
@@ -1782,29 +1855,36 @@ def test_range_budget_splits_time_then_symbols_without_dropping_tail():
                 (day, code) for day in window for code in symbols]
 
 
-def test_shm_batch_overflow_bisects_symbols_then_midnight_without_retrying_queue():
-    from proxy.services import Services, BAR_COLUMNS
-    from shm.channel import SourceError, SourceQueueFull
-    svc = object.__new__(Services)
+def test_sdk_batch_overflow_bisects_symbols_then_midnight_without_retrying_queue():
+    from history.bars import BAR_METADATA
+    from qmt.proxy.v1 import history_pb2 as hist
     calls = []
+    start = datetime(2024, 1, 4, tzinfo=SHANGHAI)
+    end = start + timedelta(days=2)
+    trailers = BAR_METADATA + (('x-qmt-as-of-ms', str(milliseconds(end))),)
+    error = grpc.RpcError()
+    error.code = lambda: grpc.StatusCode.RESOURCE_EXHAUSTED
+    error.trailing_metadata = lambda: trailers + (('x-qmt-error-code', 'BAR_LIMIT'),)
 
-    def reply(op, args, deadline):
-        calls.append(args)
-        if len(args['codes']) > 1 or args['end_ms'] - args['start_ms'] > 86400000:
-            raise SourceError('RESOURCE_EXHAUSTED')
-        return dict(history_version=2, columns=BAR_COLUMNS, bars={args['code']: [[args['start_ms'], 1, 1, 1, 1, 1, 1]]})
+    def reply(req, timeout, metadata):
+        calls.append(req.as_of_ms)
+        if len(req.instruments) > 1 or req.range.end_ms - req.range.start_ms > 86400000:
+            raise error
+        response = hist.QueryBarsBatchResponse(results=[
+            dict(instrument=req.instruments[0], bars=[dict(time=req.range.start_ms//1000)])])
+        return response, SimpleNamespace(trailing_metadata=lambda: trailers)
 
-    svc.channel = SimpleNamespace(call=reply)
-    start = OPEN - 570 * 60000
-    args = dict(start_ms=start, end_ms=start+172800000)
-    result = svc._batch_bars([CODE, '000001.SZ'], args, None)
-    assert len(calls) == 7
+    rpc = SimpleNamespace(with_call=reply)
+    source = HistorySource(SimpleNamespace(history=SimpleNamespace(QueryBarsBatch=rpc), timeout=2))
+    codes = ['SSE.510300', 'SZSE.000001']
+    result = source.query_batch(codes, 'd1', start, end)
+    assert calls == [0] + [milliseconds(end)] * 6
     for series in result.values():
-        assert [row['time_ms'] for row in series] == [start, start + 86400000]
-    svc.channel.call = Mock(side_effect=SourceQueueFull())
-    with pytest.raises(SourceQueueFull):
-        svc._batch_bars([CODE, '000001.SZ'], args, None)
-    svc.channel.call.assert_called_once()
+        assert [row.time for row in series.bars] == [start, start + timedelta(days=1)]
+    error.trailing_metadata = lambda: (('x-qmt-error-code', 'QUEUE_FULL'),)
+    with pytest.raises(grpc.RpcError):
+        source.query_batch(codes, 'd1', start, end)
+    assert len(calls) == 8
 
 
 @pytest.mark.parametrize('period', ['m1', 'm5', 'd1'])
@@ -1826,13 +1906,18 @@ def test_range_sdk_proxy_agent_and_dsb(tmp_path, period):
         clock.now.return_value = midnight.replace(day=5, hour=16)
         sdk, agent = start(stack, tmp_path/'proxy', profile)
         reads = agent.terminal.get_market_data_ex = Mock(side_effect=quotes)
-        codec = Files()
+        from proxy.collection_archive import Dsb
+        codec = Dsb(os.environ['WT_TEST_DSB']) if os.environ.get('WT_TEST_DSB') else Files()
         codec.publish = Mock(wraps=codec.publish)
         results = list(sync_batch(codec, HistorySource(sdk), tmp_path, codes, period, days, overwrite=False))
         assert len(results) == 4 and all(not error for _, _, error, _ in results)
         assert reads.call_count == 1 and codec.publish.call_count == 2
+        assert all(version is None for _, _, _, version in results)
         for code in codes:
-            assert len(codec.read(tmp_path/bar_path(code, period))) == len(stamps)
+            current = codec.read(tmp_path/bar_path(code, period))
+            assert len(current) == len(stamps)
+            assert all((row.open, row.high, row.low, row.close, row.vol, row.money)
+                       == (2, 3, 1, 2.1, 200, 420) for row in current)
 
 
 @pytest.mark.parametrize('overwrite', [True, False])
@@ -1847,7 +1932,7 @@ def test_range_trusts_batch_and_preserves_existing_bars_on_empty_day(tmp_path, o
 
     class Source:
         def query_batch(self, *args, **kwargs):
-            return {'SSE.510300': HistoryResult((day_bar,), 'qmt', True, 'v')}
+            return {'SSE.510300': HistoryResult((day_bar,), 'qmt', True)}
 
         query = Mock()
         query_daily_suspensions = Mock(return_value={days[1]: False})
@@ -1951,6 +2036,32 @@ def test_range_listing_change_isolates_one_denied_symbol(tmp_path):
     assert [item[2] for item in result] == [None, 'PERMISSION_DENIED']
 
 
+def test_batch_reuses_first_proxy_time_across_minute_boundary(tmp_path):
+    codes = ['%06d.SH' % n for n in range(600000, 600017)]
+    profile = collection_profile(json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes()), codes)
+    first = datetime(2024, 1, 4, 10, tzinfo=SHANGHAI)
+    next_minute = first + timedelta(minutes=1)
+    client_time = next_minute + timedelta(milliseconds=50)
+    observed = client_time - timedelta(milliseconds=150)
+    rows = Frame([dict(time=milliseconds(t), open=2, high=3, low=1, close=2, volume=1, amount=2)
+                  for t in (first, next_minute)])
+    with ExitStack() as stack, patch('proxy.services.datetime', wraps=datetime) as clock:
+        clock.now.return_value = observed
+        sdk, agent = start(stack, tmp_path/'clock', profile)
+        received = []
+
+        def read(**kwargs):
+            received.append(kwargs['stock_code'])
+            clock.now.return_value = observed + timedelta(milliseconds=300)
+            return {code: rows for code in kwargs['stock_code']}
+
+        agent.terminal.get_market_data_ex = read
+        result = HistorySource(sdk).query_batch(['SSE.' + s[:6] for s in codes], 'm1', first,
+                                                next_minute + timedelta(seconds=1), as_of=client_time)
+        assert received == [codes[:16], codes[16:]]
+        assert all([bar.time for bar in r.bars] == [first] for r in result.values())
+
+
 def test_one_minute_budget_real_grpc_boundary(tmp_path):
     from history.bars import day_number
     first = datetime(2024, 1, 4, tzinfo=SHANGHAI)
@@ -1959,6 +2070,8 @@ def test_one_minute_budget_real_grpc_boundary(tmp_path):
     days = [day_number(stamp) for stamp in sessions]
     end = sessions[40] + timedelta(days=1)
     profile = collection_profile(json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes()), [CODE])
+    # The synthetic 41/42-session boundary counts every weekday, including Spring Festival.
+    profile['calendar_weekday_closures'] = {'SH': [], 'SZ': []}
     with ExitStack() as stack, patch('proxy.services.datetime', wraps=datetime) as clock:
         clock.now.return_value = datetime(2024, 4, 1, 16, tzinfo=SHANGHAI)
         sdk, agent = start(stack, tmp_path/'proxy', profile, rpc_timeout_seconds=10)
@@ -1970,10 +2083,10 @@ def test_one_minute_budget_real_grpc_boundary(tmp_path):
         source = HistorySource(sdk)
         result = source.query_batch(['SSE.510300'], 'm1', first, end)
         assert len(result['SSE.510300'].bars) == 9840
-        with pytest.raises(grpc.RpcError) as denied:
-            source.query_batch(['SSE.510300'], 'm1', first, sessions[41] + timedelta(days=1))
-        assert denied.value.code() == grpc.StatusCode.INVALID_ARGUMENT
         reads.assert_called_once()
+        extended = source.query_batch(['SSE.510300'], 'm1', first, sessions[41] + timedelta(days=1))
+        assert extended == result
+        assert reads.call_count == 3
 
 
 def test_management_range_endpoint_runs_on_collection_cycle(collector):
@@ -2045,10 +2158,10 @@ def test_daily_range_grpc_splits_after_731_days(tmp_path):
         rows = [dict(time=milliseconds(t), open=2, high=3, low=1, close=2, volume=1, amount=2) for t in stamps]
         reads = agent.terminal.get_market_data_ex = Mock(return_value={code: Frame(rows) for code in codes})
         source = HistorySource(sdk)
-        with pytest.raises(grpc.RpcError) as denied:
-            source.query_batch(['SSE.510300'], 'd1', first, first + timedelta(days=732))
-        assert denied.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-        reads.assert_not_called()
+        extended = source.query_batch(['SSE.510300'], 'd1', first, first + timedelta(days=732))
+        assert len(extended['SSE.510300'].bars) == sum(t < first + timedelta(days=732) for t in stamps)
+        assert reads.call_count == 2
+        reads.reset_mock()
         codec = Files()
         for period, window, group in archive_batches(codes, days, ['d1']):
             results = list(sync_batch(codec, source, tmp_path, group, period, window, overwrite=False))
@@ -2124,7 +2237,7 @@ def test_range_counts_suspensions_and_successful_empty_results(collector):
 
     class Source:
         def query_batch(self, codes, period, *args, **kwargs):
-            return {code: HistoryResult((), 'qmt', True, 'empty-but-verified') for code in codes}
+            return {code: HistoryResult((), 'qmt', True) for code in codes}
 
         query_daily_suspensions = Mock(return_value={days[1]: True})
         query = c.query
@@ -2259,7 +2372,7 @@ def test_range_resumes_from_last_committed_batch(collector, rpc_status, batch):
         retry = ar.status(c.cfg)
         assert retry['state'] == 'queued' and retry['id'] == job['id']
         assert retry['checked'] == len(symbols) and retry['failed'] == 0
-        reason = '锁暂时占用' if rpc_status == grpc.StatusCode.RESOURCE_EXHAUSTED else rpc_status.name
+        reason = '通道繁忙' if rpc_status == grpc.StatusCode.RESOURCE_EXHAUSTED else rpc_status.name
         assert reason in retry['reason']
         ar.process(c.cfg, c.native, lambda: False)
         finished = ar.status(c.cfg)
@@ -2359,3 +2472,146 @@ def test_staged_daily_publish_preserves_prior_verified_coverage(tmp_path):
     assert not any(r[2] for r in result)
     assert source.query.call_count == 2
     assert source.query.call_args.args[2] == datetime(2026, 12, 10, tzinfo=SHANGHAI)
+
+
+def test_prefetch_skips_covered_days_and_overlaps_suspension_check(tmp_path):
+    from guanheng_manager.archive_range import _RangeReader
+    from proxy.collection_archive import batch_bounds, sync_batch
+    started, checked = threading.Event(), threading.Event()
+    symbols, codes = [CODE, '000001.SZ'], ['SSE.510300', 'SZSE.000001']
+    days = [20261208, 20261209]
+    codec = Files()
+    requests = []
+
+    class Source:
+        def query_batch(self, items, period, start, end, **kw):
+            requests.append((items, period, start, end))
+            if period == 'm1':
+                return {items[0]: HistoryResult((), 'qmt', True)}
+            if self is worker and start.day == 8:
+                started.set()
+                assert checked.wait(2)
+            return {code: HistoryResult((SourceBar(start, 2, 2, 2, 2, 10, 20),), 'qmt', True) for code in items}
+
+        def query_daily_suspensions(self, *args):
+            assert self is main and started.wait(2)
+            checked.set()
+            return {days[0]: True}
+
+    main, worker = Source(), Source()
+    # 首只证券已覆盖首日，次日两只都缺。预取和消费都应切成两个窗口。
+    list(sync_batch(codec, main, tmp_path, symbols[:1], 'd1', days[:1], overwrite=False))
+    requests.clear()
+    with patch('history.bars.HistorySource', return_value=worker), closing(
+            _RangeReader(main, Mock, tmp_path, False, lambda: False)) as reader:
+        for period, window, group in reader.batches([('m1', days[:1], symbols[:1]), ('d1', days, symbols)]):
+            outcomes = list(sync_batch(codec, reader, tmp_path, group, period, window, overwrite=False))
+            assert len(outcomes) == len(window) * len(group)
+            if period == 'd1':
+                assert all(error is None for _, _, error, _ in outcomes)
+    assert checked.is_set()
+    assert requests == [(codes[:1], 'm1', *batch_bounds(days[:1])),
+                        (codes[1:], 'd1', *batch_bounds(days[:1])),
+                        (codes, 'd1', *batch_bounds(days[1:]))]
+
+
+def test_range_prefetch_overlaps_publication_and_never_commits_the_next_batch(collector):
+    from guanheng_manager import archive_range as ar
+    from proxy.collection_archive import bar_path
+
+    c = collector
+    started, published = threading.Event(), threading.Event()
+    calls = []
+    codec = Files()
+    write = codec.publish
+
+    def publish(path, rows, period):
+        if period == 'm1':
+            assert started.wait(2)
+            assert ar.status(c.cfg)['checked'] == 0
+            write(path, rows, period)
+            published.set()
+        else:
+            write(path, rows, period)
+
+    class Source:
+        def query_batch(self, codes, period, start, end, **kw):
+            calls.append(period)
+            if period == 'd1':
+                started.set()
+                assert published.wait(2)
+            return {code: c.query.side_effect(code, period, start, end, adjustment='none', **kw) for code in codes}
+
+    codec.publish = publish
+    payload = dict(start=20261208, end=20261208, symbols=[CODE], periods=['m1', 'd1'], overwrite=True)
+    ready = dict(source_id='mock', role='fullpush', agent_ready=True, calendar_version='v1')
+    with patch.object(ar, '_calendar', return_value=c.calendar), patch.object(ar, '_clock', c.clock), \
+            patch.object(ar, 'runtime', return_value=ready), patch('proxy.collection_archive.Dsb', return_value=codec), \
+            patch('history.bars.HistorySource', side_effect=lambda _: Source()):
+        ar.submit(c.cfg, payload)
+        ar.process(c.cfg, c.native, lambda: False)
+        assert ar.status(c.cfg)['state'] == 'completed'
+        assert ar.status(c.cfg)['checked'] == 2
+        assert calls == ['m1', 'd1']
+        assert len(codec.read(c.archive/bar_path(CODE, 'm1'))) == 240
+        assert len(codec.read(c.archive/bar_path(CODE, 'd1'))) == 1
+
+
+@pytest.mark.parametrize('reason', [HISTORY_BUSY, 'QMT channel queue full', 'QMT workers in use', 'BAR_LIMIT'])
+def test_busy_transport_is_distinct_from_oversized_bar_reply(reason):
+    from proxy.collection_archive import history_query_busy
+    error = grpc.RpcError()
+    error.code = lambda: grpc.StatusCode.RESOURCE_EXHAUSTED
+    error.details = lambda: reason
+    assert history_query_busy(error) == (reason != 'BAR_LIMIT')
+
+
+@pytest.mark.parametrize('failure', ['init', 'sqlite', 'busy', 'cancel'])
+def test_range_prefetch_failure_does_not_invalidate_published_batch(collector, failure):
+    from guanheng_manager import archive_range as ar
+    from proxy.collection_archive import bar_path
+
+    c = collector
+    ready = dict(source_id='mock', role='fullpush', agent_ready=True, calendar_version='v1')
+    payload = dict(start=20261208, end=20261208, symbols=[CODE], periods=['m1', 'd1'], overwrite=True)
+    calls = []
+    waiting = threading.Event()
+    release = threading.Event()
+
+    class Source:
+        def query_batch(self, codes, period, start, end, **kw):
+            calls.append(period)
+            if period == 'd1' and calls.count('d1') == 1:
+                if failure == 'busy':
+                    error = grpc.RpcError()
+                    error.code = lambda: grpc.StatusCode.RESOURCE_EXHAUSTED
+                    error.details = lambda: 'QMT channel queue full'
+                    raise error
+                if failure == 'cancel':
+                    waiting.set()
+                    assert release.wait(2)
+            return {code: c.query.side_effect(code, period, start, end, adjustment='none', **kw) for code in codes}
+
+    def client(_):
+        if failure == 'sqlite' and calls:
+            import sqlite3
+            raise sqlite3.OperationalError('subscription database locked')
+        if failure == 'init' and calls:
+            raise OSError('cannot open another connection')
+        return SimpleNamespace(close=release.set)
+
+    with patch.object(ar, '_calendar', return_value=c.calendar), patch.object(ar, '_clock', c.clock), \
+            patch.object(ar, 'runtime', return_value=ready), patch('sdk.python_client.Client', client), \
+            patch('history.bars.HistorySource', side_effect=lambda _: Source()):
+        ar.submit(c.cfg, payload)
+        ar.process(c.cfg, c.native, waiting.is_set)
+        job = ar.status(c.cfg)
+        assert job['failed'] == 0
+        assert (c.archive/bar_path(CODE, 'm1')).exists()
+        if failure in ('init', 'sqlite'):
+            assert job['state'] == 'completed' and calls == ['m1', 'd1']
+        else:
+            assert job['state'] in ('paused', 'queued') and job['checked'] == 1
+            assert not (c.archive/bar_path(CODE, 'd1')).exists()
+            ar.process(c.cfg, c.native, lambda: False)
+            assert ar.status(c.cfg)['state'] == 'completed' and calls == ['m1', 'd1', 'd1']

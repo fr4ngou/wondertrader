@@ -16,6 +16,7 @@
 #include "ExpExecuter.h"
 
 #include "../WtCore/WtHelper.h"
+#include "../WtCore/WtSelTicker.h"
 #include "../WtCore/CtaStraContext.h"
 #include "../WtCore/HftStraContext.h"
 #include "../WtCore/SelStraContext.h"
@@ -25,6 +26,7 @@
 #include "../WTSUtils/SignalHook.hpp"
 
 #include "../Share/TimeUtils.hpp"
+#include "../Share/RetainedValue.hpp"
 #include "../Share/ModuleHelper.hpp"
 
 #include "../Includes/WTSContractInfo.hpp"
@@ -47,6 +49,19 @@ const char* getModuleName()
 	return MODULE_NAME;
 }
 #endif
+
+namespace
+{
+	thread_local unsigned loaderDepth = 0;
+	// WtPorter owns a single runner. Only its run thread may synchronously join
+	// CTA/HFT workers; a strategy or SPI callback may be running on one of them.
+	thread_local bool runThread = false;
+	struct LoaderScope
+	{
+		LoaderScope() { ++loaderDepth; }
+		~LoaderScope() { --loaderDepth; }
+	};
+}
 
 WtRtRunner::WtRtRunner()
 	: _data_store(NULL)
@@ -98,6 +113,16 @@ WtRtRunner::WtRtRunner()
 
 WtRtRunner::~WtRtRunner()
 {
+	_to_exit = true;
+	_sel_engine.stop_request();
+	_parsers.stop();
+	// Stop the clocks before draining reports, while all strategy sinks still exist.
+	_cta_engine.stop();
+	_hft_engine.stop();
+	_sel_engine.stop();
+	_traders.stop();
+	// The embedding runtime may already have destroyed its callback objects.
+	_cb_parser_evt = nullptr;
 }
 
 bool WtRtRunner::init(const char* logCfg /* = "logcfg.prop" */, bool isFile /* = true */, const char* genDir)
@@ -198,6 +223,7 @@ void WtRtRunner::registerHftCallbacks(FuncStraInitCallback cbInit, FuncStraTickC
 
 bool WtRtRunner::loadFinalHisBars(void* obj, const char* stdCode, WTSKlinePeriod period, FuncReadBars cb)
 {
+	LoaderScope scope;
 	StdUniqueLock lock(_feed_mtx);
 	if (_ext_fnl_bar_loader == NULL)
 		return false;
@@ -223,6 +249,7 @@ bool WtRtRunner::loadFinalHisBars(void* obj, const char* stdCode, WTSKlinePeriod
 
 bool WtRtRunner::loadRawHisBars(void* obj, const char* stdCode, WTSKlinePeriod period, FuncReadBars cb)
 {
+	LoaderScope scope;
 	StdUniqueLock lock(_feed_mtx);
 	if (_ext_raw_bar_loader == NULL)
 		return false;
@@ -246,26 +273,9 @@ bool WtRtRunner::loadRawHisBars(void* obj, const char* stdCode, WTSKlinePeriod p
 	}
 }
 
-bool WtRtRunner::loadBarsByRange(void* obj, const char* stdCode, WTSKlinePeriod period,
-	uint64_t firstLabel, uint64_t lastLabel, FuncReadBars cb)
-{
-	if (!_ext_range_loader || !cb || firstLabel > lastLabel)
-		return false;
-
-	// 与固定区间加载不同，直接透传 Reader 的本次请求，避免复用 _feed_obj。
-	const char* name;
-	switch (period)
-	{
-	case KP_DAY: name = "d1"; break;
-	case KP_Minute1: name = "m1"; break;
-	case KP_Minute5: name = "m5"; break;
-	default: return false;
-	}
-	return _ext_range_loader(stdCode, name, firstLabel, lastLabel, obj, cb);
-}
-
 bool WtRtRunner::loadAllAdjFactors(void* obj, FuncReadFactors cb)
 {
+	LoaderScope scope;
 	StdUniqueLock lock(_feed_mtx);
 	if (_ext_adj_fct_loader == NULL)
 		return false;
@@ -278,6 +288,7 @@ bool WtRtRunner::loadAllAdjFactors(void* obj, FuncReadFactors cb)
 
 bool WtRtRunner::loadAdjFactors(void* obj, const char* stdCode, FuncReadFactors cb)
 {
+	LoaderScope scope;
 	StdUniqueLock lock(_feed_mtx);
 	if (_ext_adj_fct_loader == NULL)
 		return false;
@@ -296,9 +307,9 @@ void WtRtRunner::feedAdjFactors(const char* stdCode, uint32_t* dates, double* fa
 
 void WtRtRunner::feedRawBars(WTSBarStruct* bars, uint32_t count)
 {
-	if (_ext_fnl_bar_loader == NULL)
+	if (!_ext_fnl_bar_loader && !_ext_raw_bar_loader)
 	{
-		WTSLogger::error("Cannot feed bars because of no extented bar loader registered.");
+		WTSLogger::error("Cannot feed bars without an extended bar loader.");
 		return;
 	}
 
@@ -311,7 +322,11 @@ bool WtRtRunner::createExtParser(const char* id)
 	ParserAdapterPtr adapter(new ParserAdapter);
 	ExpParser* parser = new ExpParser(id);
 	adapter->initExt(id, parser, _engine, _engine->get_basedata_mgr(), _engine->get_hot_mgr());
-	_parsers.addAdapter(id, adapter);
+	if (!_parsers.addAdapter(id, adapter))
+	{
+		adapter->release();
+		return false;
+	}
 	WTSLogger::info("Extended parser created");
 	return true;
 }
@@ -1108,6 +1123,7 @@ void WtRtRunner::run(bool bAsync /* = false */)
 		_traders.run();
 
 		_engine->run();
+		runThread = true;
 
 		if (!bAsync)
 		{
@@ -1118,13 +1134,14 @@ void WtRtRunner::run(bool bAsync /* = false */)
 				if (_to_exit)
 					return;
 				_to_exit = toExit;
-				WTSLogger::info("Exit flag is {}", _to_exit);
+				WTSLogger::info("Exit flag is {}", _to_exit.load());
 			});
 
 			while (!_to_exit)
 			{
 				std::this_thread::sleep_for(std::chrono::milliseconds(10));
 			}
+			release();
 		}
 	}
 	catch (...)
@@ -1152,7 +1169,22 @@ void WtRtRunner::handleLogAppend(WTSLogLevel ll, const char* msg)
 
 void WtRtRunner::release()
 {
-	WTSLogger::stop();
+	_to_exit = true;
+	if (_is_sel)
+		_sel_engine.stop_request();
+	const bool owner = _is_sel ? !WtSelRtTicker::is_clock_thread() : runThread;
+	if (!_parsers.stop(owner && !loaderDepth))
+		return;
+	std::call_once(_shutdown, [this] {
+		LoaderScope scope; // release callbacks may request shutdown again
+		_cta_engine.stop();
+		_hft_engine.stop();
+		_sel_engine.stop();
+		_traders.stop();
+		if (_is_sel)
+			_parsers.release();
+		WTSLogger::stop();
+	});
 }
 
 bool WtRtRunner::initActionPolicy()
@@ -1246,11 +1278,11 @@ void WtRtRunner::on_ext_parser_quote(const char* id, WTSTickStruct* curTick, uin
 	ParserAdapterPtr adapter = _parsers.getAdapter(id);
 	if (adapter)
 	{
-		WTSTickData* newTick = WTSTickData::create(*curTick);
+		auto newTick = retainedTick(*curTick);
 		adapter->handleQuote(newTick, uProcFlag);
 		newTick->release();
 	}
-	else
+	else if (!_to_exit)
 	{
 		WTSLogger::warn("Parser {} not exists", id);
 	}

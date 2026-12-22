@@ -82,18 +82,31 @@ bool ParserShm::init( WTSVariant* config )
 
 void ParserShm::release()
 {
-	
+	disconnect();
+	if (_thrd_parser && _thrd_parser->joinable())
+		_thrd_parser->join();
 }
 
 bool ParserShm::connect()
 {
 	_thrd_parser.reset(new StdThread([this]() {
+		// A missing file or a long checkspan must not hold up shutdown.
+		auto pause = [this](uint32_t micros) {
+			while (micros && !_stopped)
+			{
+				auto step = micros > 100000 ? 100000u : micros;
+				std::this_thread::sleep_for(std::chrono::microseconds(step));
+				micros -= step;
+			}
+		};
 
 		write_log(_sink, LL_INFO, "[ParserShm] loading {} ...", _path);
 		while (!StdFile::exists(_path.c_str()))
 		{
+			if (_stopped)
+				return;
 			write_log(_sink, LL_WARN, "[ParserShm] {} not exist yet, waiting for 2 seconds", _path);
-			std::this_thread::sleep_for(std::chrono::seconds(2));
+			pause(2000000);
 			continue;
 		}
 
@@ -124,7 +137,7 @@ bool ParserShm::connect()
 			{
 				lastIdx = NODATA_FLAG;
 				if(_check_span != 0)
-					std::this_thread::sleep_for(std::chrono::microseconds(_check_span));
+					pause(_check_span);
 				continue;
 			}
 
@@ -132,7 +145,7 @@ bool ParserShm::connect()
 			{
 				lastIdx = _queue->_readable;
 				if (_check_span != 0)
-					std::this_thread::sleep_for(std::chrono::microseconds(_check_span));
+					pause(_check_span);
 				continue;
 			}
 			else if (lastIdx == NODATA_FLAG)	//之前没数据的时候检查了一次，现在有数据了，从0开始读取
@@ -142,7 +155,7 @@ bool ParserShm::connect()
 			else if (lastIdx >= _queue->_readable)	//没有新的数据进来
 			{
 				if (_check_span != 0)
-					std::this_thread::sleep_for(std::chrono::microseconds(_check_span));
+					pause(_check_span);
 				continue;
 			}
 			else

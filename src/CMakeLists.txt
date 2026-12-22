@@ -95,7 +95,16 @@ if(WT_BUILD_TESTS)
   add_executable(TestTraderAdapterReject TestUnits/integration/trader_adapter_reject.cpp)
   wt_component(TestTraderAdapterReject tests)
   target_link_libraries(TestTraderAdapterReject WtCore)
+  add_executable(TestWriterClose TestUnits/integration/writer_close.cpp)
+  wt_component(TestWriterClose tests)
+  target_link_libraries(TestWriterClose WTSTools WtDataStorage)
   enable_testing()
+  foreach(mode bars ticks shutdown)
+    add_test(NAME writer-close-${mode} COMMAND TestWriterClose
+      "${CMAKE_CURRENT_SOURCE_DIR}/../tests/integration/qmt_cpp_adapters/fixtures/native_history" ${mode})
+    set_tests_properties(writer-close-${mode} PROPERTIES TIMEOUT 15
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:WtDataStorage>")
+  endforeach()
   add_test(NAME hft-owned-slice COMMAND TestHftOwnedSlice
     "$<TARGET_FILE_DIR:WtDataStorage>"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tests/integration/qmt_cpp_adapters/fixtures/native_history")
@@ -104,6 +113,12 @@ if(WT_BUILD_TESTS)
   add_test(NAME trader-adapter-reject COMMAND TestTraderAdapterReject
     "${CMAKE_CURRENT_SOURCE_DIR}/../tests/integration/qmt_cpp_adapters/fixtures/native_history")
   set_tests_properties(trader-adapter-reject PROPERTIES TIMEOUT 30)
+  if(WT_BUILD_BROKERS)
+    add_dependencies(TestTraderAdapterReject ParserUDP ParserXeleSkt ParserShm ParserXTP)
+    add_test(NAME parser-worker-shutdown COMMAND TestTraderAdapterReject --parser-workers
+      "$<TARGET_FILE:ParserUDP>" "$<TARGET_FILE:ParserXeleSkt>" "$<TARGET_FILE:ParserShm>" "$<TARGET_FILE:ParserXTP>")
+    set_tests_properties(parser-worker-shutdown PROPERTIES TIMEOUT 15)
+  endif()
   file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/test-work")
   add_test(NAME native-units COMMAND TestUnits)
   set_tests_properties(native-units PROPERTIES WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/test-work"

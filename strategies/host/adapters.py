@@ -285,10 +285,6 @@ class GuardedCtaContext:
     def stra_get_bars(self, stdCode: str, period: str, count: int, isMain: bool = False):
         return self._adapter._handle_get_bars(self._raw, stdCode, period, count, isMain)
 
-    def stra_reload_adjustment_factors(self) -> bool:
-        reload_fn = getattr(self._raw, 'stra_reload_adjustment_factors', None)
-        return bool(reload_fn()) if callable(reload_fn) else False
-
     def stra_get_position(self, stdCode: str = '', bonlyvalid: bool = False, usertag: str = '') -> float:
         if self._managed_account:
             if bonlyvalid:
@@ -589,7 +585,6 @@ def build_managed_cta_adapter(
     allocation: AllocationBatchCoordinator | None = None,
     member_id: str | None = None,
     replay_trace=None,
-    custom_managed_strategy: bool = False,
     order_port=None,
 ):
     """创建继承自当前环境 `wtpy.BaseCtaStrategy` 的透明 CTA 宿主适配器实例。"""
@@ -609,7 +604,7 @@ def build_managed_cta_adapter(
             self._allocation = allocation
             self.member_id = member_id or user_strategy.name()
             self._replay = replay_trace
-            self._custom_managed = custom_managed_strategy
+            self._backtest_context = None
             self._order_port = order_port
             if order_port is not None:
                 user_strategy.bind_host(order_port)
@@ -618,7 +613,7 @@ def build_managed_cta_adapter(
             self._user_tick_subs: set[str] = set()
             self._internal_tick_subs: set[str] = set()
             self._main_bars = None
-            self.main_bars_ready = online_bars_fn is None or custom_managed_strategy
+            self.main_bars_ready = online_bars_fn is None
             self.captured_error: BaseException | None = None
             self._turn_bar_label: int | None = None
             self._turn_target_shares: int | None = None
@@ -702,7 +697,7 @@ def build_managed_cta_adapter(
                 cache.pop(f'{std_code}#{period}', None)
 
         def _handle_prepare_bars(self, raw_ctx, std_code: str, period: str, bar_cnt: int, is_main: bool):
-            if self.mode == 'online' and is_main and self._online_bars_fn is not None and not self._custom_managed:
+            if self.mode == 'online' and is_main and self._online_bars_fn is not None:
                 from market_data import MainBars
 
                 self._main_bars = MainBars(std_code, period, bar_cnt, self._online_bars_fn)
@@ -717,7 +712,7 @@ def build_managed_cta_adapter(
             return raw_ctx.stra_prepare_bars(std_code, period, bar_cnt, is_main)
 
         def _handle_get_bars(self, raw_ctx, std_code: str, period: str, bar_cnt: int, is_main: bool):
-            if self.mode == 'online' and is_main and self._online_bars_fn is not None and not self._custom_managed:
+            if self.mode == 'online' and is_main and self._online_bars_fn is not None:
                 try:
                     bars = self._online_bars_fn(raw_ctx, std_code, period, bar_cnt)
                 except Exception as exc:
@@ -814,7 +809,10 @@ def build_managed_cta_adapter(
             if not callable(fn):
                 return
             try:
-                fn(self._wrap_ctx(raw_ctx), *args)
+                # 维持 WT 回调上下文的对象身份，策略可能在 on_init 将其绑定到账户适配器。
+                if self._backtest_context is None or self._backtest_context._raw is not raw_ctx:
+                    self._backtest_context = self._wrap_ctx(raw_ctx)
+                fn(self._backtest_context, *args)
             except BaseException as exc:
                 self.captured_error = exc
 
@@ -865,7 +863,7 @@ def build_managed_cta_adapter(
                 return
             if self.heartbeat is not None and self.heartbeat.stop.is_set():
                 return
-            user_subbed = self._is_user_tick_subscribed(stdCode) or self._custom_managed
+            user_subbed = self._is_user_tick_subscribed(stdCode)
             if self.heartbeat is not None and (user_subbed or not self.main_bars_ready):
                 self.heartbeat.market()
             if self._main_bars is not None and not self.main_bars_ready:
@@ -969,7 +967,7 @@ def build_managed_cta_adapter(
                         )
                     return
 
-                if not self._custom_managed and self.heartbeat is not None:
+                if self.heartbeat is not None:
                     self.heartbeat.decision('evaluated')
 
                 if self._allocation is not None and not self.observe_only:
@@ -1031,10 +1029,6 @@ class GuardedHftContext:
 
     def __getattr__(self, name: str):
         return getattr(self._raw, name)
-
-    def stra_reload_adjustment_factors(self) -> bool:
-        reload_fn = getattr(self._raw, 'stra_reload_adjustment_factors', None)
-        return bool(reload_fn()) if callable(reload_fn) else False
 
     def stra_get_position(self, stdCode: str, bonlyvalid: bool = False) -> float:
         return self._raw.stra_get_position(stdCode, bonlyvalid)

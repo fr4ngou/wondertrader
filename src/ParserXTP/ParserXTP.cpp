@@ -134,6 +134,9 @@ bool ParserXTP::init(WTSVariant* config)
 
 void ParserXTP::release()
 {
+	_asyncio.stop();
+	if (_thrd_worker && _thrd_worker->joinable())
+		_thrd_worker->join();
 	disconnect();
 }
 
@@ -146,7 +149,7 @@ bool ParserXTP::connect()
 		//boost::asio::io_service::work work(_asyncio);
 		_worker.reset(new boost::asio::io_service::work(_asyncio));
 		_thrd_worker.reset(new StdThread([this]() {
-			while (true)
+			while (!_asyncio.stopped())
 			{
 				std::this_thread::sleep_for(std::chrono::milliseconds(2));
 				_asyncio.run_one();
@@ -189,7 +192,8 @@ void ParserXTP::OnDisconnected(int nReason)
 	_asyncio.post([this]() {
 		write_log(m_sink, LL_WARN, "[ParserXTP] Connection lost, relogin in 2 seconds...");
 		std::this_thread::sleep_for(std::chrono::seconds(2));
-		DoLogin();
+		if (!_asyncio.stopped())
+			DoLogin();
 	});
 }
 

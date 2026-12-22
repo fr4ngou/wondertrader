@@ -224,7 +224,6 @@ protected:
 	IBaseDataMgr*				m_bdMgr;
 
 	bool						m_bQryOnline;
-	bool						m_bStopped;
 
 	boost::asio::io_service		m_asyncIO;
 	boost::asio::io_service::strand*	m_strandIO;
@@ -232,7 +231,7 @@ protected:
 
 	typedef std::queue<CommonExecuter>	QueryQue;
 	QueryQue				m_queQuery;
-	bool					m_bInQuery;
+	std::atomic<bool>			m_bInQuery;
 	StdUniqueMutex		m_mtxQuery;
 	uint64_t				m_lastQryTime;
 

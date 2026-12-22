@@ -27,12 +27,12 @@ def installation(tmp_path, monkeypatch):
         for name in names:
             (base / name).write_bytes(name.encode())
         files = {name: sha256(name.encode()).hexdigest() for name in names}
-        (base / 'manifest.json').write_text(json.dumps(dict(files=files, schema=1, wtpy_abi_revision=7)))
+        (base / 'manifest.json').write_text(json.dumps(dict(files=files, schema=1, wtpy_abi_revision=11)))
     return runtime, wheel
 
 
-@pytest.mark.parametrize('revision', [1, 2, 3, 4, 5, 6])
-def test_old_range_build_requires_upgrade(installation, revision):
+@pytest.mark.parametrize('revision', range(1, 11))
+def test_old_build_requires_upgrade(installation, revision):
     runtime, wheel = installation
     for directory in (runtime, wheel):
         path = directory / 'manifest.json'

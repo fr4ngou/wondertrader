@@ -305,17 +305,24 @@ class StrategyControl:
                         sdk = self._driver._open_sdk(dep_path, dep_cfg, proxy_cfg, Path(probe_dir), probe_stack)
                         info, before, after = self._driver._query_runtime_info(sdk, timeout=3.0)
 
-                expected, _, _ = self._driver.verify_runtime_info_response(
-                    info, before, after, dep_cfg, writable
-                )
+                try:
+                    expected, _, _ = self._driver.verify_runtime_info_response(
+                        info, before, after, dep_cfg, writable
+                    )
+                except ValueError as exc:
+                    # A ready gateway with a committed, incompatible identity
+                    # must not be treated as a transient connection failure.
+                    if strict and info.agent_ready and info.HasField('account') and info.account.route_committed:
+                        raise problem(409, 'execution_target_changed', 'Proxy 身份或执行条件与部署不符，请重新核实') from exc
+                    raise
                 identity_digest = canonical_digest([1, *(expected[k] for k in IDENTITY_FIELDS)])
                 scope_digest = ledger_digest(expected) if allocation_seeds else identity_digest
                 rec_id = calc_recovery_id(scope_digest, proxy_cfg)
                 exec_mode = expected['active_trade_route'] if writable else 'read_only'
                 pin = (
                     digest([1, *(expected[k] for k in IDENTITY_FIELDS), rec_id, dep_digest])
-                    if exec_mode == 'local_paper'
-                    else (digest(['read_only', rec_id, dep_digest]) if exec_mode == 'read_only' else None)
+                    if writable
+                    else digest(['read_only', rec_id, dep_digest])
                 )
                 return dict(
                     execution_mode=exec_mode,
@@ -326,6 +333,8 @@ class StrategyControl:
                     deployment_digest=dep_digest,
                     expected_identity=expected,
                 )
+            except HTTPException:
+                raise
             except Exception:
                 pass
 
@@ -445,6 +454,11 @@ class StrategyControl:
                     if key in report
                 }
                 return failed_summary, False, False
+            if report and report.get('runtime_state') == 'stopping':
+                if report.get('daily_stop') is True:
+                    return {'daily_stop': True}, False, False
+                if report.get('stop_ready') is True and report.get('stop_operation_id'):
+                    return {'stop_operation_id': report['stop_operation_id']}, False, False
             return None, False, False
         if report is None:
             if previous:
@@ -675,6 +689,10 @@ class StrategyControl:
                             current['state'] = 'stopped'
                     elif running is False and alive is False:
                         current['state'] = 'stopped'
+                        if report and report.get('daily_stop'):
+                            current['daily_stop'] = True
+                        if report and report.get('stop_operation_id'):
+                            current['stop_operation_id'] = report['stop_operation_id']
                     elif running is True and report is None:
                         current['state'] = 'awaiting_report'
                     elif running is True and alive and fresh:

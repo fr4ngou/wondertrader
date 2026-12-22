@@ -54,6 +54,18 @@ def resolve_deployment_path(
     )
 
 
+def require_live_automation_target(target: dict, mode: str | None) -> None:
+    """柜台自动恢复必须带齐观衡核实的部署、账户和恢复目录身份。"""
+    if not target.get('automation_only') or mode != 'qmt_counter':
+        return
+    expected = target.get('expected')
+    if (target.get('execution_mode') != mode or not isinstance(target.get('deployment_digest'), str)
+            or not target['deployment_digest']
+            or not target.get('recovery_id') or not isinstance(expected, dict)
+            or expected.get('active_trade_route') != mode or not all(k in expected for k in IDENTITY_FIELDS)):
+        raise ValueError('实盘自动恢复缺少完整的部署或账户身份，已阻断启动')
+
+
 def load_deployment_config_with_digest(deployment_path: Path) -> tuple[dict, str]:
     """单次读取部署文件字节，同时完成 JSON 解析、字段校验与 SHA-256 摘要计算，消除二次读取 TOCTOU。"""
     raw_bytes = Path(deployment_path).read_bytes()
@@ -124,6 +136,7 @@ class DriverSession:
     trader_channel: object | None = None
     paper_channel: object | None = None
     changed: Event | None = None
+    collection_enabled: bool = False
 
 
 class ChannelDriver(Protocol):
@@ -382,7 +395,7 @@ class QmtProxyDriver:
         cfg: dict,
         state_root_override: Path | None,
         repo_root: Path,
-    ) -> tuple[Path, Path, Path, Path | None]:
+    ) -> tuple[Path, Path, Path, Path | None, bool]:
         raw_state = state_root_override or cfg.get('state_root')
         if raw_state:
             state_root = (
@@ -395,7 +408,10 @@ class QmtProxyDriver:
 
         shared_market = QmtProxyDriver._load_shared_market_data(deployment_path, cfg, state_root)
         shared_paths = (shared_market or {}).get('paths') or (shared_market or {})
-        raw_storage = cfg.get('storage_root') or shared_paths.get('storage_root')
+        # 受管模式下 Reader、Writer 和调度器必须使用同一目录、交易日历和时段。
+        collection_enabled = bool(shared_paths.get('collection_enabled'))
+        overrides = {} if collection_enabled else cfg
+        raw_storage = overrides.get('storage_root') or shared_paths.get('storage_root')
         if not raw_storage:
             raise ValueError('部署配置须提供 storage_root（或通过 state_root 发布 market_data.json）')
         storage_root = (
@@ -404,7 +420,7 @@ class QmtProxyDriver:
             else (deployment_path.parent / raw_storage).resolve(strict=True)
         )
 
-        raw_cal = cfg.get('calendar_file') or shared_paths.get('calendar_file')
+        raw_cal = overrides.get('calendar_file') or shared_paths.get('calendar_file')
         if raw_cal:
             calendar_file = (
                 Path(raw_cal).resolve(strict=True)
@@ -418,8 +434,8 @@ class QmtProxyDriver:
             calendar_file = default_cal.resolve(strict=True)
 
         raw_session = (
-            cfg.get('session_file')
-            or cfg.get('cta_session_file')
+            overrides.get('session_file')
+            or overrides.get('cta_session_file')
             or shared_paths.get('session_file')
             or shared_paths.get('cta_session_file')
         )
@@ -442,7 +458,7 @@ class QmtProxyDriver:
                     session_file = candidate_sess.resolve(strict=True)
                     break
 
-        return state_root, storage_root, calendar_file, session_file
+        return state_root, storage_root, calendar_file, session_file, collection_enabled
 
     def verify_and_lock(
         self,
@@ -460,7 +476,7 @@ class QmtProxyDriver:
         stack: ExitStack,
         launch_target: dict | None = None,
     ) -> DriverSession:
-        state_root, storage_root, calendar_file, session_file = self._resolve_market_and_state_paths(
+        state_root, storage_root, calendar_file, session_file, collection_enabled = self._resolve_market_and_state_paths(
             deployment_path, deployment, state_root_override, self.repo_root
         )
         client_path = self.locate(deployment_path, deployment, 'client')
@@ -488,8 +504,7 @@ class QmtProxyDriver:
             pinned_mode = launch_target.get('execution_mode')
             if pinned_mode and pinned_mode != 'unverified' and actual_exec_mode != pinned_mode:
                 raise ValueError(f'实际执行方式 {actual_exec_mode} 与启动确认目标 {pinned_mode} 不符，已阻断启动')
-            if launch_target.get('automation_only') and actual_exec_mode not in ('read_only', 'local_paper'):
-                raise ValueError('定时自动任务禁止进入实盘柜台执行，已阻断启动')
+            require_live_automation_target(launch_target, actual_exec_mode)
             pinned_expected = launch_target.get('expected')
             if isinstance(pinned_expected, dict):
                 if expected != pinned_expected:
@@ -544,6 +559,7 @@ class QmtProxyDriver:
             storage_root=storage_root,
             calendar_file=calendar_file,
             session_file=session_file,
+            collection_enabled=collection_enabled,
             client_path=client_path,
             proxy_config=proxy_cfg,
             client_id=client_id,
@@ -1047,10 +1063,8 @@ class QmtProxyDriver:
         session: DriverSession,
         writable: bool,
         *,
-        keep_market_on_day_change: bool = True,
         use_paper_channel: bool = False,
         calendar: dict | None = None,
-        custom_loader=None,
     ) -> None:
         wt_config['parsers'] = [
             dict(active=True, id='qmt', module='ParserQmtProxy', proxy=session.proxy_config)
@@ -1063,34 +1077,22 @@ class QmtProxyDriver:
                 'active': True,
                 'id': 'qmt',
                 'module': 'TraderQmtProxy',
-                **({'keep_market_on_day_change': True} if keep_market_on_day_change else {}),
                 **self.trader_config_dict(session),
                 'writes_enabled': bool(writable),
             }
             wt_config['traders'] = [trader_entry]
 
         if calendar is not None:
-            from datetime import datetime
-            from zoneinfo import ZoneInfo
-
             qmt_dir = str(self.repo_root / 'src/QmtAdapters')
             if qmt_dir not in sys.path:
                 sys.path.insert(0, qmt_dir)
-            from history.bars import HistorySource
-            from history.wtpy_loader import QmtHistoryLoader, prepare_live_history
+            from history.wtpy_loader import prepare_live_history
 
-            shanghai = ZoneInfo('Asia/Shanghai')
             runtime_lib_dir = self.locate(session.deployment_path, session.deployment, 'parser_library').parent
             prepare_live_history(engine, wt_config, calendar, runtime_lib_dir)
-            loader = custom_loader or QmtHistoryLoader(
-                HistorySource(session.sdk),
-                as_of=lambda: datetime.now(shanghai),
-                calendar=calendar,
-            )
-            engine.set_extended_data_loader(loader)
 
-    def allow_write(self, session: DriverSession, *, stop_requested: bool = False, account_day_changed: bool = False) -> bool:
-        if stop_requested or not session.writable or account_day_changed:
+    def allow_write(self, session: DriverSession, *, stop_requested: bool = False) -> bool:
+        if stop_requested or not session.writable:
             return False
         if session.changed is not None and session.changed.is_set():
             return False
@@ -1107,11 +1109,9 @@ class QmtProxyDriver:
             and channel.state() > 0
         )
 
-    def channel_state(self, session: DriverSession, *, account_day_changed: bool = False) -> tuple[str, str | None]:
+    def channel_state(self, session: DriverSession) -> tuple[str, str | None]:
         if session.changed is not None and session.changed.is_set():
             return 'identity_changed', None
-        if account_day_changed:
-            return 'lost', 'trading_day_changed'
         channel = session.paper_channel or session.trader_channel
         if channel is None:
             return 'unverified', None

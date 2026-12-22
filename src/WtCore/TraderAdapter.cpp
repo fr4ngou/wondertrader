@@ -400,9 +400,41 @@ const TraderAdapter::RiskParams* TraderAdapter::getRiskParams(const char* stdCod
 	return &it->second;
 }
 
+// Count outbound operations without holding the lock during a synchronous
+// trader call. The trader can call back on this thread or a different owner.
+class TraderAdapter::ApiCall : private boost::noncopyable
+{
+public:
+	explicit ApiCall(TraderAdapter& owner) : _owner(owner)
+	{
+		std::lock_guard<std::mutex> lock(_owner._api_mutex);
+		if (!_owner._stopping && _owner._trader_api)
+		{
+			++_owner._active;
+			_entered = true;
+		}
+	}
+
+	~ApiCall()
+	{
+		if (!_entered)
+			return;
+		std::lock_guard<std::mutex> lock(_owner._api_mutex);
+		if (--_owner._active == 0 && _owner._stopping)
+			_owner._drained.notify_one();
+	}
+
+	explicit operator bool() const { return _entered; }
+
+private:
+	TraderAdapter& _owner;
+	bool _entered = false;
+};
+
 bool TraderAdapter::run()
 {
-	if (_trader_api == NULL)
+	ApiCall call(*this);
+	if (!call)
 		return false;
 
 	if (_stat_map == NULL)
@@ -410,18 +442,30 @@ bool TraderAdapter::run()
 
 	_trader_api->registerSpi(this);
 
-	_trader_api->connect();
 	_state = AS_LOGINING;
+	_trader_api->connect();
 	return true;
 }
 
 void TraderAdapter::release()
 {
-	if (_trader_api)
-	{
-		_trader_api->registerSpi(NULL);
-		_trader_api->release();
-	}
+	_stopping = true;
+	std::call_once(_release, [this] {
+		std::unique_lock<std::mutex> lock(_api_mutex);
+		_drained.wait(lock, [this] { return _active == 0; });
+		lock.unlock();
+		if (_trader_api)
+		{
+			_trader_api->registerSpi(nullptr);
+			_trader_api->release();
+		}
+		// No API calls or broker callbacks remain. Snapshots keep their own references.
+		if (_orders)
+		{
+			_orders->release();
+			_orders = nullptr;
+		}
+	});
 }
 
 double TraderAdapter::getPosition(const char* stdCode, bool bValidOnly, int32_t flag /* = 3 */)
@@ -465,12 +509,13 @@ void TraderAdapter::enumPosition(FuncEnumChnlPosCallBack cb)
 
 OrderMap* TraderAdapter::getOrders(const char* stdCode)
 {
-	if (_orders == NULL)
-		return NULL;
-
-	bool isAll = strlen(stdCode) == 0;
-
+	ApiCall call(*this);
+	if (!call)
+		return nullptr;
 	SpinLock lock(_mtx_orders);
+	if (!_orders)
+		return nullptr;
+	bool isAll = strlen(stdCode) == 0;
 	OrderMap* ret = OrderMap::create();
 	for (auto it = _orders->begin(); it != _orders->end(); it++)
 	{
@@ -485,6 +530,9 @@ OrderMap* TraderAdapter::getOrders(const char* stdCode)
 
 uint32_t TraderAdapter::doEntrust(const char* stdCode, WTSEntrust* entrust, const EntrustRegistration& registration)
 {
+	ApiCall call(*this);
+	if (!call)
+		return UINT_MAX;
 	_trader_api->makeEntrustID(entrust->getEntrustID(), 64);
 
 	WTSContractInfo* cInfo = entrust->getContractInfo();
@@ -1264,9 +1312,17 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 	return ret;
 }
 
+auto TraderAdapter::grabOrder(uint32_t localid)
+{
+	auto release = [](WTSOrderInfo* order) { order->release(); };
+	SpinLock lock(_mtx_orders);
+	auto order = _orders ? static_cast<WTSOrderInfo*>(_orders->grab(localid)) : nullptr;
+	return std::unique_ptr<WTSOrderInfo, decltype(release)>(order, release);
+}
+
 bool TraderAdapter::doCancel(WTSOrderInfo* ordInfo)
 {
-	if (ordInfo == NULL || !ordInfo->isAlive())
+	if (!ordInfo->isAlive())
 		return false;
 
 	WTSContractInfo* cInfo = ordInfo->getContractInfo();
@@ -1293,61 +1349,62 @@ bool TraderAdapter::doCancel(WTSOrderInfo* ordInfo)
 
 bool TraderAdapter::cancel(uint32_t localid)
 {
-	if (_orders == NULL || _orders->size() == 0)
+	// A retained broker order may come from the broker thread's local pool.
+	// Release it before the call guard allows that thread to shut down.
+	ApiCall call(*this);
+	if (!call)
 		return false;
-
-	WTSOrderInfo* ordInfo = NULL;
-	{
-		SpinLock lock(_mtx_orders);
-		ordInfo = (WTSOrderInfo*)_orders->grab(localid);
-		if (ordInfo == NULL)
-			return false;
-	}
-	
-	bool bRet = doCancel(ordInfo);
-
-	_cancel_time_cache[ordInfo->getCode()].emplace_back(TimeUtils::getLocalTimeNow());
-
-	ordInfo->release();
-
-	return bRet;
+	auto order = grabOrder(localid);
+	if (!order)
+		return false;
+	bool sent = doCancel(order.get());
+	_cancel_time_cache[order->getCode()].emplace_back(TimeUtils::getLocalTimeNow());
+	return sent;
 }
 
 OrderIDs TraderAdapter::cancel(const char* stdCode, bool isBuy, double qty /* = 0 */)
 {
-	CodeHelper::CodeInfo cInfo = CodeHelper::extractStdCode(stdCode, NULL);
-
+	ApiCall call(*this);
 	OrderIDs ret;
+	if (!call)
+		return ret;
+
+	// An orderAction callback can synchronously erase this or a later order.
+	// Snapshot only IDs and recheck each order before submitting without the lock.
+	OrderIDs candidates;
+	const bool isAll = !*stdCode;
+	const auto info = isAll ? CodeHelper::CodeInfo{} : CodeHelper::extractStdCode(stdCode, nullptr);
+	{
+		SpinLock lock(_mtx_orders);
+		if (!_orders)
+			return ret;
+		for (const auto& item : *_orders)
+		{
+			auto order = static_cast<WTSOrderInfo*>(item.second);
+			const bool buy = (order->getDirection() == WDT_LONG && order->getOffsetType() == WOT_OPEN)
+				|| (order->getDirection() == WDT_SHORT && order->getOffsetType() != WOT_OPEN);
+			if (buy == isBuy && (isAll || strcmp(order->getCode(), info._code) == 0))
+				candidates.push_back(item.first);
+		}
+	}
 
 	double actQty = 0;
-	bool isAll = strlen(stdCode) == 0;
-	if (_orders != NULL && _orders->size() > 0)
+	for (auto localid : candidates)
 	{
-		for (auto it = _orders->begin(); it != _orders->end(); it++)
+		if (_stopping)
+			break;
+		auto order = grabOrder(localid);
+		if (!order)
+			continue;
+		const double left = order->getVolLeft();
+		if (doCancel(order.get()))
 		{
-			WTSOrderInfo* orderInfo = (WTSOrderInfo*)it->second;
-			if(!orderInfo->isAlive())
-				continue;
-
-			bool bBuy = (orderInfo->getDirection() == WDT_LONG && orderInfo->getOffsetType() == WOT_OPEN) || (orderInfo->getDirection() == WDT_SHORT && orderInfo->getOffsetType() != WOT_OPEN);
-			if(bBuy != isBuy)
-				continue;
-
-			if (isAll || strcmp(orderInfo->getCode(), cInfo._code) == 0)
-			{
-				if(doCancel(orderInfo))
-				{
-					actQty += orderInfo->getVolLeft();
-					ret.emplace_back(it->first);
-					//_cancel_time_cache[orderInfo->getCode()].emplace_back(TimeUtils::getLocalTimeNow());
-				}
-			}
-
+			actQty += left;
+			ret.push_back(localid);
 			if (!decimal::eq(qty, 0) && decimal::ge(actQty, qty))
 				break;
 		}
 	}
-
 	return ret;
 }
 
@@ -1431,7 +1488,9 @@ void TraderAdapter::handleEvent(WTSTraderEvent e, int32_t ec)
 	{
 		if(ec == 0)
 		{
-			_trader_api->login(_cfg->getCString("user"), _cfg->getCString("pass"), WT_PRODUCT);
+			// initExt 由外部提供已配置的交易接口，没有 WT 配置对象。
+			if (ApiCall call{*this})
+				_trader_api->login(_cfg ? _cfg->getCString("user") : "", _cfg ? _cfg->getCString("pass") : "", WT_PRODUCT);
 		}
 		else
 		{
@@ -1461,7 +1520,8 @@ void TraderAdapter::onLoginResult(bool bSucc, const char* msg, uint32_t tradingd
 		_state = AS_LOGINED;
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_INFO,"[{}] Trader login succeed, trading date: {}", _id.c_str(), tradingdate);
 		_trading_day = tradingdate;
-		_trader_api->queryPositions();	//查持仓
+		if (ApiCall call{*this})
+			_trader_api->queryPositions();	//查持仓
 	}
 }
 
@@ -1597,7 +1657,8 @@ void TraderAdapter::onRspPosition(const WTSArray* ayPositions)
 	{
 		_state = AS_POSITION_QRYED;
 
-		_trader_api->queryOrders();
+		if (ApiCall call{*this})
+			_trader_api->queryOrders();
 	}
 }
 
@@ -1605,8 +1666,11 @@ void TraderAdapter::onRspOrders(const WTSArray* ayOrders)
 {
 	if (ayOrders)
 	{
-		if (_orders == NULL)
-			_orders = OrderMap::create();
+		{
+			SpinLock lock(_mtx_orders);
+			if (!_orders)
+				_orders = OrderMap::create();
+		}
 
 		decltype(_undone_qty) observedUndone;
 		wt_hashset<uint32_t> observedIds;
@@ -1721,7 +1785,8 @@ void TraderAdapter::onRspOrders(const WTSArray* ayOrders)
 	{
 		_state = AS_ORDERS_QRYED;
 
-		_trader_api->queryTrades();
+		if (ApiCall call{*this})
+			_trader_api->queryTrades();
 	}
 }
 
@@ -1805,7 +1870,8 @@ void TraderAdapter::onRspTrades(const WTSArray* ayTrades)
 	{
 		_state = AS_TRADES_QRYED;
 
-		_trader_api->queryAccount();
+		if (ApiCall call{*this})
+			_trader_api->queryAccount();
 	}
 }
 
@@ -2259,7 +2325,8 @@ void TraderAdapter::onPushTrade(WTSTradeInfo* tradeRecord)
 	if (_notifier)
 		_notifier->notify(id(), localid, stdCode.c_str(), tradeRecord);
 
-	_trader_api->queryAccount();
+	if (ApiCall call{*this})
+		_trader_api->queryAccount();
 }
 
 void TraderAdapter::onTraderError(WTSError* err, void* pData /* = NULL */)
@@ -2286,7 +2353,8 @@ void TraderAdapter::queryFund()
 	if (_state != AS_ALLREADY)
 		return;
 
-	_trader_api->queryAccount();
+	if (ApiCall call{*this})
+		_trader_api->queryAccount();
 }
 
 #pragma endregion "ITraderSpi接口"
@@ -2332,13 +2400,19 @@ void TraderAdapterMgr::run()
 	WTSLogger::info("{} trading channels started", _adapters.size());
 }
 
+void TraderAdapterMgr::stop()
+{
+	// Close all channels first, including submissions re-entering from a sibling's reports.
+	for (auto& item : _adapters)
+		item.second->_stopping = true;
+	// Executors and HFT contexts retain raw adapter pointers until their own destruction.
+	for (auto& item : _adapters)
+		item.second->release();
+}
+
 void TraderAdapterMgr::release()
 {
-	for (auto it = _adapters.begin(); it != _adapters.end(); it++)
-	{
-		it->second->release();
-	}
-
+	stop();
 	_adapters.clear();
 }
 

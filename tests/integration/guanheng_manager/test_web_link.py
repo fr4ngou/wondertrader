@@ -65,7 +65,7 @@ def test_web_service_drain_roundtrip(tmp_path):
         assert err.value.status == 409
         assert loopback_http(port, 'DELETE', '/internal/drain/'+key, token)['active_drain_id'] is None
         catalog = loopback_http(port, 'GET', '/v1/ui/strategy-catalog')
-        assert {row['strategy_id'] for row in catalog['strategies']} >= {'resonance_v1','dual_thrust_etf','hft_if'}
+        assert {row['strategy_id'] for row in catalog['strategies']} >= {'dual_thrust_etf', 'hft_if'}
         assert manager.exit('prepare')['state'] == 'prepared'
         assert manager.exit('continue')['state'] == 'completed', log.read_text(errors='replace')
         assert web.poll() is not None

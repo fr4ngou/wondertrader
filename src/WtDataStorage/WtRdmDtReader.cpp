@@ -1177,7 +1177,8 @@ bool WtRdmDtReader::cacheHisBarsFromFile(void* codeInfo, const std::string& key,
 				break;
 			}
 
-			proc_block_data(content, true, false);
+			if (!proc_block_data(content, true, false) || content.empty() || content.size() % sizeof(WTSBarStruct))
+				break;
 			uint32_t barcnt = content.size() / sizeof(WTSBarStruct);
 
 			hotAy = new std::vector<WTSBarStruct>();
@@ -1272,9 +1273,7 @@ bool WtRdmDtReader::cacheHisBarsFromFile(void* codeInfo, const std::string& key,
 					return false;
 				}
 				
-				proc_block_data(content, true, false);
-
-				if(content.empty())
+				if (!proc_block_data(content, true, false) || content.empty() || content.size() % sizeof(WTSBarStruct))
 					break;
 
 				uint32_t barcnt = content.size() / sizeof(WTSBarStruct);
@@ -1466,8 +1465,7 @@ bool WtRdmDtReader::cacheHisBarsFromFile(void* codeInfo, const std::string& key,
 					return false;
 				}
 
-				proc_block_data(content, true, false);
-				if(content.empty())
+				if (!proc_block_data(content, true, false) || content.empty() || content.size() % sizeof(WTSBarStruct))
 					break;
 
 				uint32_t barcnt = content.size() / sizeof(WTSBarStruct);
@@ -1573,9 +1571,7 @@ bool WtRdmDtReader::cacheHisBarsFromFile(void* codeInfo, const std::string& key,
 				return false;
 			}
 
-			proc_block_data(content, true, false);
-
-			if (content.empty())
+			if (!proc_block_data(content, true, false) || content.empty() || content.size() % sizeof(WTSBarStruct))
 				return false;
 
 			uint32_t barcnt = content.size() / sizeof(WTSBarStruct);

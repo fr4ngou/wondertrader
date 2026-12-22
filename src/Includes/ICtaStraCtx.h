@@ -182,9 +182,6 @@ public:
 	 */
 	virtual const char* stra_get_last_entertag(const char* stdCode) = 0;
 
-	virtual void reset_closed_bars() {}
-	virtual bool reload_adjustment_factors() { return false; }
-
 protected:
 	std::string _name;
 };

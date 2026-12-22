@@ -44,7 +44,7 @@ $repo = (Get-Location).Path
 $env:PYTHONPATH = "$repo\src\QmtAdapters;$client\sdk"
 ```
 
-`Client` 提供六组生成的 gRPC 存根，`market`、`history`、`reference`、`accounts`、`orders`、`reports`。常用行情流程通过以下封装管理订阅意图。每份订阅选一名应用消费者，处理完整批次后返回。保存游标与业务结果有跨进程事务要求时，消费方需要具备幂等性。给普通 RPC 指定 timeout，查询分页沿用 next_page_token。
+`Client` 提供六组生成的 gRPC 存根，`market`、`history`、`reference`、`accounts`、`orders`、`reports`。常用行情流程通过以下封装管理订阅意图。每份订阅选一名应用消费者，处理完整批次后返回。保存游标与业务结果有跨进程事务要求时，消费方需要具备幂等性。给普通 RPC 指定 timeout，仅分页接口使用 next_page_token。
 
 ```python
 from threading import Event
@@ -74,21 +74,21 @@ finally:
 
 ### 批量查询历史 K 线
 
-业务 Proxy 和全推 Proxy 都提供 `client.history.QueryBarsBatch(request, timeout=client.timeout)`。可用 `history.bars.HistorySource(client).query_batch(codes, period, start, end)` 传入 WT 标准证券代码和带时区的起止时间。每批最多 16 只证券，共用周期、时间窗口与复权口径。1 分钟、5 分钟和日线每批分别最多跨 90、366 和 731 个上海自然日（日线约两年）。每批按交易日估算最多 10,000 根，单个交易日按 240、48、1 根估算。更新 Proxy 和全推 Agent 后再使用扩大后的窗口。业务端支持原有复权选项。全推端仅提供原价，沿用原有证券范围和查询时段限制。
+通过 `history.bars.HistorySource(client)` 的 `query` 和 `query_batch` 传入 WT 标准证券代码和带时区的起止时间。业务 Proxy 和全推 Proxy 统一使用 `QueryBars` 和 `QueryBarsBatch`。Agent 同步下载并读取 K 线，过滤分钟线的北京时间 09:30 标签，直接编码 Protobuf。每个请求一次返回，单查读 `bars`，批查按请求证券顺序读 `results`。允许部分记录和空结果。K 线没有分页令牌和来源版本。调用方按需核对停牌和覆盖范围。
 
-单查和批查在 Agent 的同一次请求里同步下载后读取 K 线。成功时以 QMT 返回的实际记录为准，允许部分记录和空结果。实际下载、读取或数据校验失败通过 gRPC 状态报告。两者的 `response.info` 使用相同的 `BarPageInfo`。批查的 `page_size` 按整个页面的 K 线根数计，续页沿用请求参数和 `page_token`。Python `HistorySource.query_batch` 自动续页并按证券合并。
+单次最多 16 只证券，共用周期、时间窗口与复权口径。1 分钟、5 分钟和日线每批分别最多跨 90、366 和 731 个上海自然日。每批按交易日估算最多 10,000 根，单个交易日按 240、48、1 根估算。SDK 按证券和日期拆分，共用总超时。只有明确的 `BAR_LIMIT` 会触发进一步拆分。队列满或工作线程满应稍后重试。全推端全天可查获授权证券的原价，业务端支持原有复权选项。
+
+直接使用生成桩时，单查的 `instrument` 和批查的 `instruments` 都与 `range`、`period`、`adjustment`、`as_of_ms` 同级。必须发送请求 metadata `x-qmt-bars-wire: bars-protobuf-v2`。在成功和 `BAR_LIMIT` 响应中核对同名尾部字段，并读取 `x-qmt-as-of-ms`。实时查询首次传 0，后续请求沿用首段返回的截止时间。缺少标识或截止时间不一致时整次失败。建议直接用上述封装完成分段和检查。
 
 `HistoryService.QueryDailySuspensions` 查询一只证券的日线停牌标记。请求用北京时间 `YYYYMMDD` 指定起止范围（含首尾，最多 731 个自然日）。Agent 用 `fill_data=True` 取得停牌标记，Proxy 只返回实际日期和布尔值 `suspended`。需要判断日期是否为交易日时，调用方可使用 `GetTradingDays`。Python 用 `HistorySource(client).query_daily_suspensions(code, first_day, last_day)` 返回按实际日期索引的状态。
 
 更新 Proxy、SDK 协议桩与采集端。用管理器原地刷新配对，安装新版 Agent 后再启动查询。
 
-Agent 的共享内存回包对单只和批量使用同一格式。`columns` 只在回包中出现一次，`bars` 按证券代码保存数值行数组。共享内存中的 `time_ms` 保留 QMT 的原始毫秒值。
+Agent 在共享内存认证帧中携带响应类型和原始 Protobuf 字节。Proxy 核验帧后直接返回。SDK 校验证券集合和顺序、时间边界以及跨段重复。
 
-两种查询的 `Bar.time` 都是 Unix 秒，沿用 QMT 的原始时间标签。分钟线按结束时间标记，日线沿用来源的上海日期标签。查询窗口、分页覆盖与缺口仍为 Unix 毫秒半开区间，窗口按来源标签筛选。例如查询至 15:00 且需要包含结束于 15:00 的分钟线，右界要晚于 15:00。交易日从 `time` 按北京时间推导。
+两种查询的 `Bar.time` 都是 Unix 秒，沿用 QMT 的原始时间标签。分钟线按结束时间标记，日线沿用来源的上海日期标签。查询窗口为 Unix 毫秒半开区间，窗口按来源标签筛选。例如查询至 15:00 且需要包含结束于 15:00 的分钟线，右界要晚于 15:00。交易日从 `time` 按北京时间推导。
 
-Proxy 当前在单查和批查中都跳过 1 分钟、5 分钟 K 线里北京时间 `09:30:00` 的开盘记录。Agent 保留 QMT 返回的该条记录及成交量。后续需要取开盘集合竞价数据时，在 `proxy/services.py` 的 `continuous_bars()` 调整过滤即可，现有 `Bar` 字段可以承载该记录。
-
-这次时间字段变更需要同步部署 Proxy、配对生成的 Agent 脚本和客户端 SDK 存根。现有配对包含生成当时的 Agent 脚本，需用新版配对重新安装。
+沪深股票和 ETF 分钟线的开盘占位记录由 Agent 统一过滤。更新时需同步刷新配对中的 `strategy.py` 和生成桩。旧分页协议无法混用，详见[性能优化方案](../../../docs/specs/qmt-performance-optimization.md)。
 
 ## WT 原生插件的连接和账户恢复
 

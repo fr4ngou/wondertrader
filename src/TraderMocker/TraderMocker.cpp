@@ -11,6 +11,7 @@
 #include "../Share/decimal.h"
 #include "../Share/StrUtil.hpp"
 
+#include <memory>
 #include <boost/bind.hpp>
 #include <boost/filesystem.hpp>
 
@@ -100,6 +101,9 @@ TraderMocker::~TraderMocker()
 	if (_orders)
 		_orders->release();
 
+	if (_awaits)
+		_awaits->release();
+
 	if (_trades)
 		_trades->release();
 
@@ -143,7 +147,10 @@ int TraderMocker::orderInsert(WTSEntrust* entrust)
 	}
 
 	entrust->retain();
-	_io_service.post([this, entrust](){
+	// A stopped service can discard a queued handler without invoking it.
+	std::shared_ptr<WTSEntrust> held(entrust, [](WTSEntrust* p) { p->release(); });
+	_io_service.post([this, held](){
+		auto* entrust = held.get();
 		StdUniqueLock lock(_mutex_api);
 
 		WTSContractInfo* ct = entrust->getContractInfo();
@@ -319,7 +326,6 @@ int TraderMocker::orderInsert(WTSEntrust* entrust)
 			}
 			err->release();
 		}
-		entrust->release();
 	});
 
 	return 0;
@@ -639,28 +645,22 @@ void TraderMocker::save_positions()
 
 void TraderMocker::release()
 {
-	if (_terminated)
-		return;
-
 	_terminated = true;
-
-	if (_thrd_match)
-	{
+	// The matcher reads Tick and order objects owned by the IO thread's pool.
+	if (_thrd_match && _thrd_match->joinable())
 		_thrd_match->join();
-	}
-
-	if (_thrd_worker)
-	{
-		_io_service.stop();
+	_io_service.stop();
+	if (_thrd_worker && _thrd_worker->joinable())
 		_thrd_worker->join();
-	}
 }
 
 void TraderMocker::registerSpi(ITraderSpi *listener)
 {
+	// The matcher and IO worker must finish their callbacks before detaching the SPI.
+	if (!listener)
+		release();
 	_listener = listener;
-
-	_bd_mgr = listener->getBaseDataMgr();
+	_bd_mgr = listener ? listener->getBaseDataMgr() : nullptr;
 }
 
 void TraderMocker::reconn_udp()
@@ -749,11 +749,14 @@ int TraderMocker::logout()
 
 int TraderMocker::orderAction(WTSEntrustAction* action)
 {
+	if (!action)
+		return -1;
 	action->retain();
-	
-	_io_service.post([this, action](){
+	std::shared_ptr<WTSEntrustAction> held(action, [](WTSEntrustAction* p) { p->release(); });
+	_io_service.post([this, held](){
+		auto* action = held.get();
 		StdUniqueLock lck(_mtx_awaits);	//一定要把awaits锁起来,不然可能会导致一边撮合一边撤单
-		WTSOrderInfo* ordInfo = (WTSOrderInfo*)_awaits->grab(action->getOrderID());
+		WTSOrderInfo* ordInfo = _awaits ? (WTSOrderInfo*)_awaits->grab(action->getOrderID()) : nullptr;
 
 		/*
 		 *	撤单也要考虑几个问题
@@ -816,10 +819,8 @@ int TraderMocker::orderAction(WTSEntrustAction* action)
 			_listener->onPushOrder(ordInfo);
 		}
 
-		ordInfo->release();
-		action->release();
-
 		_awaits->remove(action->getOrderID());
+		ordInfo->release();
 
 		save_positions();
 	});

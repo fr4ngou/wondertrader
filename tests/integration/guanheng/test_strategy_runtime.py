@@ -25,12 +25,10 @@ def heartbeat_report(path):
 def runtime(monkeypatch):
     strategies = Path(__file__).resolve().parents[3]/'strategies'
     monkeypatch.syspath_prepend(str(strategies))
-    monkeypatch.syspath_prepend(str(strategies/'strategy_v1_wtpy'))
     import online_runtime
     import market_data
-    import online_account
     monkeypatch.setitem(sys.modules, 'qmt.proxy.v1.reference_pb2', Obj(RuntimeInfoRequest=Obj))
-    return Obj(online=online_runtime, market=market_data, account=online_account)
+    return Obj(online=online_runtime, market=market_data)
 
 
 @pytest.fixture
@@ -107,21 +105,6 @@ def test_changed_route_blocks_start(launch, field, value):
         verified.check(launch.sdk)
 
 
-def test_page_generation_rejected(runtime, launch):
-    verified = launch.start()
-    account = runtime.account.Account.__new__(runtime.account.Account)
-    account.launch, account.sdk, account.binding, account.timeout = verified, launch.sdk, 'test', 1
-    account.messages = Obj(AccountRequest=Obj, AccountListRequest=Obj)
-    observation = Obj(**verified.expected, process_generation='p1', trading_day=20260901, observed_at_ms=0)
-    balance = Obj(observation=observation, HasField=lambda _:True)
-    other = Obj(**(vars(observation) | dict(process_generation='p2')))
-    pages = [Obj(info=Obj(observation=obs,next_page_token=token),positions=[])
-             for obs,token in ((observation,b'a'),(other,b''))]
-    account.api = Obj(GetAccount=Mock(return_value=balance), ListPositions=Mock(side_effect=pages))
-    with pytest.raises(ValueError, match='账户观测'):
-        account.snapshot(20260901)
-
-
 def test_atomic_heartbeat_survives_attribution_failure(runtime, launch, tmp_path, monkeypatch):
     verified = launch.start()
     state_db = tmp_path/'commands.sqlite'
@@ -153,22 +136,27 @@ def test_sources_cannot_fall_back_to_samples(runtime):
     assert runtime.market.market_config(demo, 'backtest')['mode'] == 'sample_csv'
     with pytest.raises(ValueError):
         runtime.market.market_config(demo, 'online', {'market_data':sample})
-    etf = dict(demo, id='resonance_v1')
+    production = dict(demo, id='production_cta')
     for cfg in (sample, {}, dict(mode='wt_local',adjustment='none'),
-                dict(mode='qmt_proxy',adjustment='none',analysis_adjustment='front_ratio')):
+                dict(mode='qmt_proxy', adjustment='none')):
         with pytest.raises(ValueError):
-            runtime.market.market_config(etf, 'backtest', {'market_data':cfg})
+            runtime.market.market_config(production, 'backtest', {'market_data':cfg})
     with pytest.raises(ValueError, match='Tick'):
         runtime.market.market_config(dict(demo,id='hft_if',engine='hft'), 'backtest',
                                      {'market_data':dict(mode='wt_local', adjustment='none', archive_tick=False)})
 
 
-@pytest.mark.parametrize('native, missing', [
-    ([202609011000], 202609010955),
-    ([202609010950,202609011000], 202609010955),
+@pytest.mark.parametrize('native, error', [
+    ([202609011000], '窗口不完整'),
+    ([202609010950,202609011000], None),
+    ([202608271500,202609011000], None),
     ([202609010955,202609011000], None),
+    ([202609010950,202609010955], '末根'),
+    ([202609011000,202609011005], '末根'),
+    ([202609011000,202609011000], '乱序或重复'),
+    ([202609011005,202609011000], '乱序或重复'),
 ])
-def test_local_window_reports_gaps(runtime, native, missing, monkeypatch):
+def test_local_window_checks_count_order_and_freshness(runtime, native, error, monkeypatch):
     clock = Mock(wraps=runtime.market.datetime)
     clock.now.return_value = runtime.market.datetime(2026, 9, 1, 10, 4, 55, tzinfo=runtime.market.SHANGHAI)
     monkeypatch.setattr(runtime.market, 'datetime', clock)
@@ -178,11 +166,11 @@ def test_local_window_reports_gaps(runtime, native, missing, monkeypatch):
     # Tick 显示 10:05，真实时间仍在 10:04，最后一根已闭合的 m5 是 10:00。
     ctx = Obj(stra_get_date=lambda:20260901, stra_get_time=lambda:1005, stra_get_bars=Mock(return_value=bars))
     cfg = dict(mode='wt_local',calendar=calendar)
-    if missing is None:
-        assert runtime.market.online_bars(cfg, ctx, 'SSE.ETF.510300', 'm5', 2, 1) is bars
+    if error is None:
+        assert runtime.market.online_bars(cfg, ctx, 'SSE.ETF.510300', 'm5', 2) is bars
     else:
-        with pytest.raises(ValueError, match=f'首根缺失时间 {missing}'):
-            runtime.market.online_bars(cfg, ctx, 'SSE.ETF.510300', 'm5', 2, 1)
+        with pytest.raises(ValueError, match=error):
+            runtime.market.online_bars(cfg, ctx, 'SSE.ETF.510300', 'm5', 2)
     ctx.stra_get_bars.assert_called_once_with('SSE.ETF.510300', 'm5', 2, isMain=True)
 
 
@@ -200,41 +188,17 @@ def test_only_caught_up_channel_can_write(runtime, launch, tmp_path):
     assert not status.allow_write()
 
 
-@pytest.mark.parametrize(('keep_market', 'channel_state', 'stops'), [
-    (True, -3, False), (False, -3, True), (True, -2, True),
-])
-def test_trading_day_quarantine_only_keeps_enabled_market_loop_running(runtime, launch, tmp_path,
-                                                                      keep_market, channel_state, stops):
-    status = runtime.online.Heartbeat(launch.start(), tmp_path/'commands.sqlite',
-                                      keep_market_on_day_change=keep_market)
+@pytest.mark.parametrize('channel_state', [-3, -2])
+def test_trading_day_change_stops_market_and_trading(runtime, launch, tmp_path, channel_state):
+    status = runtime.online.Heartbeat(launch.start(), tmp_path/'commands.sqlite')
     status.sdk = launch.sdk
     status.channel = Mock()
     status.channel.state.return_value = channel_state
     assert not status.allow_write()
-    assert status.stop.is_set() is stops
-    assert status.channel_failed is stops
-    assert status.account_day_changed is (not stops)
+    assert status.stop.is_set() and status.channel_failed
     status.channel.state.return_value = 20260902
     # 昨日账户基线失效后，不把随后出现的旧实例 ready 当成当日授权。
     assert not status.allow_write()
-
-
-def test_trading_day_quarantine_heartbeat_keeps_publishing_market(runtime, launch, tmp_path):
-    status = runtime.online.Heartbeat(launch.start(), tmp_path/'commands.sqlite', interval=.01,
-                                      keep_market_on_day_change=True)
-    status.sdk, status.channel = launch.sdk, Mock()
-    status.channel.state.return_value = -3
-    with status:
-        status.callback(status.market)
-        deadline = monotonic()+2
-        while monotonic() < deadline:
-            report = heartbeat_report(status.target)
-            if report.get('trade_channel_reason') == 'trading_day_changed':
-                break
-            sleep(.01)
-        assert report['trade_channel'] == 'lost' and report['trade_channel_reason'] == 'trading_day_changed'
-        assert report['market'] == 'received' and not status.stop.is_set()
-        assert not status.allow_write()
 
 
 @pytest.mark.parametrize('reason', ['manual', 'generation', 'restart'])

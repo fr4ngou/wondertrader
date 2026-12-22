@@ -14,6 +14,7 @@
 #include "../WTSUtils/WTSCmpHelper.hpp"
 #include "../WTSUtils/WTSCfgLoader.h"
 
+#include <filesystem>
 #include <rapidjson/document.h>
 namespace rj = rapidjson;
 
@@ -50,6 +51,8 @@ extern "C"
  */
 bool proc_block_data(std::string& content, bool isBar, bool bKeepHead /* = true */)
 {
+	if (content.size() < BLOCK_HEADER_SIZE)
+		return false;
 	BlockHeader* header = (BlockHeader*)content.data();
 
 	bool bCmped = header->is_compressed();
@@ -68,7 +71,7 @@ bool proc_block_data(std::string& content, bool isBar, bool bKeepHead /* = true 
 	{
 		BlockHeaderV2* blkV2 = (BlockHeaderV2*)content.c_str();
 
-		if (content.size() != (sizeof(BlockHeaderV2) + blkV2->_size))
+		if (content.size() < sizeof(BlockHeaderV2) || content.size() - sizeof(BlockHeaderV2) != blkV2->_size)
 		{
 			return false;
 		}
@@ -96,6 +99,8 @@ bool proc_block_data(std::string& content, bool isBar, bool bKeepHead /* = true 
 		if (isBar)
 		{
 			std::string bufV2;
+			if (buffer.size() % sizeof(WTSBarStructOld))
+				return false;
 			uint32_t barcnt = buffer.size() / sizeof(WTSBarStructOld);
 			bufV2.resize(barcnt * sizeof(WTSBarStruct));
 			WTSBarStruct* newBar = (WTSBarStruct*)bufV2.data();
@@ -181,148 +186,25 @@ void WtDataReader::init(WTSVariant* cfg, IDataReaderSink* sink, IHisDataLoader* 
 	 */
 	bool bLoaded = loadStkAdjFactorsFromLoader();
 
-	_adj_factor_file = cfg->getCString("adjfactor");
-	if (!bLoaded && !_adj_factor_file.empty())
-		loadStkAdjFactorsFromFile(_adj_factor_file.c_str());
+	if (!bLoaded && cfg->has("adjfactor"))
+		loadStkAdjFactorsFromFile(cfg->getCString("adjfactor"));
 	else
 		pipe_reader_log(sink, LL_INFO, "No adjusting factor file configured, loading skipped");
 }
 
-void WtDataReader::releaseRealtime()
-{
-	_rt_min1_map.clear();
-	_rt_min5_map.clear();
-	_rt_tick_map.clear();
-	_rt_trans_map.clear();
-	_rt_orddtl_map.clear();
-	_rt_ordque_map.clear();
-}
-
-void WtDataReader::onTradingDayBegin(uint32_t tradingDate)
-{
-	if (!tradingDate || tradingDate <= _active_trading_date)
-		return;
-
-	_has_rolled = _active_trading_date != 0;
-	_active_trading_date = tradingDate;
-	_rt_closed = false;
-	if (!_has_rolled)
-		return;
-
-	releaseRealtime();
-	_windows.clear();
-	_last_time = 0;
-	for (auto& item : _bars_cache)
-	{
-		auto& bars = item.second;
-		// 保留已订阅的周期与代码，换日只丢弃数据和读取位置。
-		bars._bars.clear();
-		bars._adjusted_realtime.clear();
-		bars._notifications.clear();
-		bars._rt_cursor = UINT_MAX;
-		bars._range_through = uint64_t(tradingDate) * 10000;
-		bars._refresh_history = true;
-		bars._factor = DBL_MAX;
-	}
-
-	_adj_factors.clear();
-	if (!loadStkAdjFactorsFromLoader())
-	{
-		_adj_factors.clear();
-		if (!_adj_factor_file.empty())
-			loadStkAdjFactorsFromFile(_adj_factor_file.c_str());
-	}
-}
-
-void WtDataReader::onTradingDayEnd(uint32_t tradingDate)
-{
-	if (!tradingDate || _rt_closed || (_active_trading_date && tradingDate != _active_trading_date))
-		return;
-
-	_active_trading_date = tradingDate;
-	_rt_closed = true;
-	releaseRealtime();
-}
-
-bool WtDataReader::hasTradingDayCloseBars(uint32_t tradingDate, uint32_t closeTime)
-{
-	if (_rt_closed || tradingDate != _active_trading_date)
-		return true;
-
-	const uint64_t expected = TimeUtils::timeToMinBar(tradingDate, closeTime);
-	for (const auto& item : _bars_cache)
-	{
-		const auto& list = item.second;
-		if (list._raw_code.empty() || (list._period != KP_Minute1 && list._period != KP_Minute5))
-			continue;
-		auto pair = getRTKilneBlock(list._exchg.c_str(), list._raw_code.c_str(), list._period);
-		if (!pair)
-			return false;
-		auto block = pair->_block;
-		const auto count = block->_size;
-		if (!count || count > (pair->_file->size() - sizeof(RTKlineBlock)) / sizeof(WTSBarStruct))
-			return false;
-		const auto& last = block->_bars[count - 1];
-		if (last.date != tradingDate || last.time != expected || !BarHistory::valid(last, false))
-			return false;
-	}
-	return true;
-}
-
 bool WtDataReader::loadStkAdjFactorsFromLoader()
 {
-	if (NULL == _loader)
+	if (!_loader)
 		return false;
 
 	AdjFactorMap factors;
-	bool ret = _loader->loadAllAdjFactors(&factors, [](void* obj, const char* stdCode, uint32_t* dates, double* factors, uint32_t count) {
-		AdjFactorMap* fact_map = (AdjFactorMap*)obj;
-		AdjFactorList& fctrLst = (*fact_map)[stdCode];
-
-		for(uint32_t i = 0; i < count; i++)
-		{
-			AdjFactor adjFact;
-			adjFact._date = dates[i];
-			adjFact._factor = factors[i];
-
-			fctrLst.emplace_back(adjFact);
-		}
-
-		//一定要把第一条加进去，不然如果是前复权的话，可能会漏处理最早的数据
-		AdjFactor adjFact;
-		adjFact._date = 19900101;
-		adjFact._factor = 1;
-		fctrLst.emplace_back(adjFact);
-
-		std::sort(fctrLst.begin(), fctrLst.end(), [](const AdjFactor& left, const AdjFactor& right) {
-			return left._date < right._date;
-		});
-	});
-
+	const bool ret = _loader->loadAllAdjFactors(&factors, BarHistory::collectFactors<AdjFactorMap>);
 	if (ret)
 	{
 		_adj_factors.swap(factors);
 		pipe_reader_log(_sink, LL_INFO, "Adjusting factors of {} contracts loaded via extended loader", _adj_factors.size());
 	}
 	return ret;
-}
-
-bool WtDataReader::reloadAdjustmentFactors()
-{
-	if (_rt_closed || !loadStkAdjFactorsFromLoader())
-		return false;
-	for (auto& item : _bars_cache)
-	{
-		auto& bars = item.second;
-		if (bars._code.empty() || (bars._code.back() != SUFFIX_QFQ && bars._code.back() != SUFFIX_HFQ))
-			continue;
-		// Keep both notification cursors and the raw range cache for this session.
-		bars._bars.clear();
-		bars._adjusted_realtime.clear();
-		bars._refresh_history = true;
-		bars._factor = DBL_MAX;
-	}
-	return true;
 }
 
 bool WtDataReader::loadStkAdjFactorsFromFile(const char* adjfile)
@@ -348,7 +230,7 @@ bool WtDataReader::loadStkAdjFactorsFromFile(const char* adjfile)
 		for(const std::string& code : itemExchg->memberNames())
 		{
 			WTSVariant* ayFacts = itemExchg->get(code);
-			if(!ayFacts->isArray() )
+			if(!ayFacts || !ayFacts->isArray() || !ayFacts->size())
 				continue;
 
 			/*
@@ -367,6 +249,8 @@ bool WtDataReader::loadStkAdjFactorsFromFile(const char* adjfile)
 			stk_cnt++;
 
 			AdjFactorList& fctrLst = _adj_factors[key];
+			if (fctrLst.empty())
+				fctrLst.push_back({BarHistory::FirstDate, 1.});
 			for (uint32_t i = 0; i < ayFacts->size(); i++)
 			{
 				WTSVariant* fItem = ayFacts->get(i);
@@ -378,13 +262,7 @@ bool WtDataReader::loadStkAdjFactorsFromFile(const char* adjfile)
 				fct_cnt++;
 			}
 
-			//一定要把第一条加进去，不然如果是前复权的话，可能会漏处理最早的数据
-			AdjFactor adjFact;
-			adjFact._date = 19900101;
-			adjFact._factor = 1;
-			fctrLst.emplace_back(adjFact);
-
-			std::sort(fctrLst.begin(), fctrLst.end(), [](const AdjFactor& left, const AdjFactor& right) {
+			std::stable_sort(fctrLst.begin(), fctrLst.end(), [](const AdjFactor& left, const AdjFactor& right) {
 				return left._date < right._date;
 			});
 		}
@@ -419,7 +297,7 @@ WTSTickSlice* WtDataReader::readTickSlice(const char* stdCode, uint32_t count, u
 	}
 
 	uint32_t endTDate = _base_data_mgr->calcTradingDate(stdPID, curDate, curTime, false);
-	uint32_t curTDate = _active_trading_date ? _active_trading_date : _base_data_mgr->calcTradingDate(stdPID, 0, 0, false);
+	uint32_t curTDate = _base_data_mgr->calcTradingDate(stdPID, 0, 0, false);
 
 	bool isToday = (endTDate == curTDate);
 
@@ -442,16 +320,10 @@ WTSTickSlice* WtDataReader::readTickSlice(const char* stdCode, uint32_t count, u
 
 	if (isToday)
 	{
-		TickBlockPair* tPair = getRTTickBlock(cInfo._exchg, curCode.c_str());
-		if (tPair == NULL)
-			return NULL;
-
-		RTTickBlock* tBlock = tPair->_block;
-		const auto size = tBlock->_size;
+		auto [block, size] = getRealtimeBlock(_rt_tick_map, "ticks", BT_RT_Ticks, cInfo._exchg, curCode.c_str());
 		if (!size)
 			return nullptr;
-
-		auto first = tBlock->_ticks;
+		auto first = block->_ticks;
 		auto end = std::upper_bound(first, first + size, eTick, earlier);
 		uint32_t cnt = min(static_cast<uint32_t>(end - first), count);
 		return cnt ? WTSTickSlice::create(stdCode, end - cnt, cnt) : nullptr;
@@ -524,7 +396,7 @@ WTSOrdQueSlice* WtDataReader::readOrdQueSlice(const char* stdCode, uint32_t coun
 	}
 
 	uint32_t endTDate = _base_data_mgr->calcTradingDate(stdPID, curDate, curTime, false);
-	uint32_t curTDate = _active_trading_date ? _active_trading_date : _base_data_mgr->calcTradingDate(stdPID, 0, 0, false);
+	uint32_t curTDate = _base_data_mgr->calcTradingDate(stdPID, 0, 0, false);
 
 	bool isToday = (endTDate == curTDate);
 
@@ -543,16 +415,10 @@ WTSOrdQueSlice* WtDataReader::readOrdQueSlice(const char* stdCode, uint32_t coun
 
 	if (isToday)
 	{
-		OrdQueBlockPair* tPair = getRTOrdQueBlock(cInfo._exchg, curCode.c_str());
-		if (tPair == NULL)
-			return NULL;
-
-		RTOrdQueBlock* rtBlock = tPair->_block;
-		const auto size = rtBlock->_size;
+		auto [block, size] = getRealtimeBlock(_rt_ordque_map, "queue", BT_RT_OrdQueue, cInfo._exchg, curCode.c_str());
 		if (!size)
 			return nullptr;
-
-		auto first = rtBlock->_queues;
+		auto first = block->_queues;
 		auto end = std::upper_bound(first, first + size, eTick,
 			[](const WTSOrdQueStruct& a, const WTSOrdQueStruct& b) {
 				return a.action_date != b.action_date ? a.action_date < b.action_date : a.action_time < b.action_time;
@@ -657,7 +523,7 @@ WTSOrdDtlSlice* WtDataReader::readOrdDtlSlice(const char* stdCode, uint32_t coun
 	}
 
 	uint32_t endTDate = _base_data_mgr->calcTradingDate(stdPID, curDate, curTime, false);
-	uint32_t curTDate = _active_trading_date ? _active_trading_date : _base_data_mgr->calcTradingDate(stdPID, 0, 0, false);
+	uint32_t curTDate = _base_data_mgr->calcTradingDate(stdPID, 0, 0, false);
 
 	bool isToday = (endTDate == curTDate);
 
@@ -676,16 +542,10 @@ WTSOrdDtlSlice* WtDataReader::readOrdDtlSlice(const char* stdCode, uint32_t coun
 
 	if (isToday)
 	{
-		OrdDtlBlockPair* tPair = getRTOrdDtlBlock(cInfo._exchg, curCode.c_str());
-		if (tPair == NULL)
-			return NULL;
-
-		RTOrdDtlBlock* rtBlock = tPair->_block;
-		const auto size = rtBlock->_size;
+		auto [block, size] = getRealtimeBlock(_rt_orddtl_map, "orders", BT_RT_OrdDetail, cInfo._exchg, curCode.c_str());
 		if (!size)
 			return nullptr;
-
-		auto first = rtBlock->_details;
+		auto first = block->_details;
 		auto end = std::upper_bound(first, first + size, eTick,
 			[](const WTSOrdDtlStruct& a, const WTSOrdDtlStruct& b) {
 				return a.action_date != b.action_date ? a.action_date < b.action_date : a.action_time < b.action_time;
@@ -790,7 +650,7 @@ WTSTransSlice* WtDataReader::readTransSlice(const char* stdCode, uint32_t count,
 	}
 
 	uint32_t endTDate = _base_data_mgr->calcTradingDate(stdPID, curDate, curTime, false);
-	uint32_t curTDate = _active_trading_date ? _active_trading_date : _base_data_mgr->calcTradingDate(stdPID, 0, 0, false);
+	uint32_t curTDate = _base_data_mgr->calcTradingDate(stdPID, 0, 0, false);
 
 	bool isToday = (endTDate == curTDate);
 
@@ -809,16 +669,10 @@ WTSTransSlice* WtDataReader::readTransSlice(const char* stdCode, uint32_t count,
 
 	if (isToday)
 	{
-		TransBlockPair* tPair = getRTTransBlock(cInfo._exchg, curCode.c_str());
-		if (tPair == NULL)
-			return NULL;
-
-		RTTransBlock* rtBlock = tPair->_block;
-		const auto size = rtBlock->_size;
+		auto [block, size] = getRealtimeBlock(_rt_trans_map, "trans", BT_RT_Trnsctn, cInfo._exchg, curCode.c_str());
 		if (!size)
 			return nullptr;
-
-		auto first = rtBlock->_trans;
+		auto first = block->_trans;
 		auto end = std::upper_bound(first, first + size, eTick,
 			[](const WTSTransStruct& a, const WTSTransStruct& b) {
 				return a.action_date != b.action_date ? a.action_date < b.action_date : a.action_time < b.action_time;
@@ -923,19 +777,40 @@ bool WtDataReader::cacheFinalBarsFromLoader(void* codeInfo, const std::string& k
 
 	pipe_reader_log(_sink,LL_INFO, "Reading final bars of {} via extended loader...", stdCode);
 
-	bool ret = _loader->loadFinalHisBars(&barList, stdCode, period, [](void* obj, WTSBarStruct* firstBar, uint32_t count) {
-		BarsList* bars = (BarsList*)obj;
-		bars->_factor = 1.0;
-		bars->_bars.resize(count);
-		memcpy(bars->_bars.data(), firstBar, sizeof(WTSBarStruct)*count);
+	barList._bars.clear();
+	// 保留原生语义，显式交付空批次也设置因子，未调用 feeder 时仍为未知。
+	bool ret = _loader->loadFinalHisBars(&barList, stdCode, period, [](void* obj, WTSBarStruct* bars, uint32_t count) {
+		auto& list = *static_cast<BarsList*>(obj);
+		list._factor = 1.0;
+		BarHistory::appendBars(&list._bars, bars, count);
 	});
-
-	if(ret)
+	if (ret && !BarHistory::ordered(barList._bars.data(), barList._bars.size(), period == KP_DAY))
+	{
+		pipe_reader_log(_sink, LL_WARN, "{} duplicate or out-of-order final Loader bars", stdCode);
+		ret = false;
+	}
+	if (ret)
 		pipe_reader_log(_sink,LL_INFO, "{} items of back {} data of {} loaded via extended loader", barList._bars.size(), pname.c_str(), stdCode);
-
+	else
+	{
+		barList._bars.clear();
+		barList._factor = DBL_MAX;
+	}
 	return ret;
 }
 
+
+bool WtDataReader::loadRawBars(const char* code, WTSKlinePeriod period, std::string& buffer)
+{
+	if (_loader && _loader->loadRawHisBars(&buffer, code, period, BarHistory::appendRaw))
+	{
+		if (BarHistory::ordered(buffer.data(), buffer.size() / sizeof(WTSBarStruct), period == KP_DAY))
+			return true;
+		pipe_reader_log(_sink, LL_WARN, "{} duplicate or out-of-order raw Loader bars", code);
+	}
+	buffer.clear();
+	return false;
+}
 
 bool WtDataReader::cacheIntegratedBars(void* codeInfo, const std::string& key, const char* stdCode, WTSKlinePeriod period)
 {
@@ -994,9 +869,7 @@ bool WtDataReader::cacheIntegratedBars(void* codeInfo, const std::string& key, c
 			pipe_reader_log(_sink, LL_ERROR, "历史K线数据文件{}大小校验失败", filename);
 			break;
 		}
-		proc_block_data(content, true, false);
-
-		if (content.empty())
+		if (!proc_block_data(content, true, false) || content.empty() || content.size() % sizeof(WTSBarStruct))
 			break;
 
 		uint32_t barcnt = content.size() / sizeof(WTSBarStruct);
@@ -1088,11 +961,7 @@ bool WtDataReader::cacheIntegratedBars(void* codeInfo, const std::string& key, c
 		if (NULL != _loader)
 		{
 			std::string wCode = fmt::format("{}.{}.{}", cInfo->_exchg, cInfo->_product, (char*)curCode + strlen(cInfo->_product));
-			bLoaded = _loader->loadRawHisBars(&buffer, wCode.c_str(), period, [](void* obj, WTSBarStruct* bars, uint32_t count) {
-				std::string* buff = (std::string*)obj;
-				buff->resize(sizeof(WTSBarStruct)*count);
-				memcpy((void*)buff->c_str(), bars, sizeof(WTSBarStruct)*count);
-			});
+			bLoaded = loadRawBars(wCode.c_str(), period, buffer);
 		}
 
 		if (!bLoaded)
@@ -1110,7 +979,8 @@ bool WtDataReader::cacheIntegratedBars(void* codeInfo, const std::string& key, c
 				pipe_reader_log(_sink, LL_ERROR, "Sizechecking of his dta file {} failed", filename.c_str());
 				return false;
 			}
-			proc_block_data(content, true, false);	
+			if (!proc_block_data(content, true, false) || content.size() % sizeof(WTSBarStruct))
+				break;
 			buffer.swap(content);
 		}
 		
@@ -1222,269 +1092,120 @@ bool WtDataReader::cacheIntegratedBars(void* codeInfo, const std::string& key, c
 	return true;
 }
 
-bool WtDataReader::cacheAdjustedStkBars(void* codeInfo, const std::string& key, const char* stdCode, WTSKlinePeriod period)
+namespace
+{
+	bool readBarFile(const std::string& path, WTSKlinePeriod period, std::string& content, IDataReaderSink* sink, bool cash)
+	{
+		try
+		{
+			if (!StdFile::exists(path.c_str()))
+				return false;
+			StdFile::read_file_content(path.c_str(), content);
+			if (content.size() < sizeof(BlockHeader))
+				return false;
+			auto header = reinterpret_cast<const BlockHeader*>(content.data());
+			auto kind = period == KP_DAY ? BT_HIS_Day : (period == KP_Minute1 ? BT_HIS_Minute1 : BT_HIS_Minute5);
+			if (memcmp(header->_blk_flag, BLK_FLAG, FLAG_SIZE) || header->_type != kind
+				|| header->_version < BLOCK_VERSION_RAW || header->_version > BLOCK_VERSION_CMP_V2
+				|| (header->is_compressed() && content.size() < sizeof(BlockHeaderV2))
+				|| !proc_block_data(content, true, false) || content.empty() || content.size() % sizeof(WTSBarStruct))
+				return false;
+			if (cash && !BarHistory::filterArchive(content, period == KP_DAY))
+			{
+				pipe_reader_log(sink, LL_ERROR, "{} duplicate or out-of-order DSB bars", path);
+				return false;
+			}
+			return !content.empty();
+		}
+		catch (const std::exception& error)
+		{
+			pipe_reader_log(sink, LL_WARN, "Cannot read {}: {}", path, error.what());
+			return false;
+		}
+	}
+}
+
+bool WtDataReader::readRawBars(BarsList& list, const std::string& rawCode, const std::string& path,
+	uint32_t limit, std::string& buffer)
+{
+	if (list._archive_limit == UINT_MAX && loadRawBars(rawCode.c_str(), list._period, buffer))
+		return !buffer.empty();
+
+	buffer.clear();
+	if (limit)
+		list._archive_limit = 0;
+	return readBarFile(path, list._period, buffer, _sink, limit != 0);
+}
+
+bool WtDataReader::cacheAdjustedStkBars(void* codeInfo, const std::string& key, const char* stdCode, WTSKlinePeriod period, uint32_t limit)
 {
 	CodeHelper::CodeInfo* cInfo = (CodeHelper::CodeInfo*)codeInfo;
 
-	uint32_t curDate = TimeUtils::getCurDate();
-	uint32_t curTime = TimeUtils::getCurMin() / 100;
+	auto& list = _bars_cache[key];
+	const bool daily = period == KP_DAY;
+	const char* pname = daily ? "day" : period == KP_Minute1 ? "min1" : "min5";
+	const auto path = _his_dir + pname + "/" + cInfo->_exchg + "/" + cInfo->_code;
+	const auto raw = fmt::format("{}.{}.{}", cInfo->_exchg, cInfo->_product, cInfo->_code);
 
-	uint32_t endTDate = _base_data_mgr->calcTradingDate(cInfo->stdCommID(), curDate, curTime, false);
-
-	std::string pname;
-	switch (period)
+	// 沪深前复权随基准日变化，旧的预复权文件没有基准日，必须从原价重算。
+	const bool cash = BarHistory::isCashEquity(cInfo->_exchg, cInfo->_product);
+	const auto today = _sink->get_date();
+	std::vector<WTSBarStruct> history;
+	std::string buffer;
+	const char suffix = cInfo->isForwardAdj() ? SUFFIX_QFQ : SUFFIX_HFQ;
+	if (!(cash && cInfo->isForwardAdj()) && readBarFile(path + suffix + ".dsb", period, buffer, _sink, cash))
 	{
-	case KP_Minute1: pname = "min1"; break;
-	case KP_Minute5: pname = "min5"; break;
-	default: pname = "day"; break;
+		history.resize(buffer.size() / sizeof(WTSBarStruct));
+		memcpy(history.data(), buffer.data(), buffer.size());
 	}
-
-	BarsList& barList = _bars_cache[key];
-	barList._code = stdCode;
-	barList._period = period;
-	barList._exchg = cInfo->_exchg;
-
-	std::vector<std::vector<WTSBarStruct>*> barsSections;
-
-	uint32_t realCnt = 0;
-
-	std::vector<WTSBarStruct>* ayAdjusted = NULL;
-	uint64_t lastQTime = 0;
-
-	do
+	const uint64_t covered = history.empty() ? 0 : BarHistory::label(history.back(), daily);
+	buffer.clear();
+	if (readRawBars(list, raw, path + ".dsb", limit, buffer))
 	{
-		/*
-		 *	By Wesley @ 2021.12.20
-		 *	本来这里是要先调用_loader->loadRawHisBars从外部加载器读取复权数据的
-		 *	但是上层会调用一次loadFinalHisBars，这里再调用loadRawHisBars就冗余了，所以直接跳过
-		 */
-		char flag = cInfo->_exright == 1 ? SUFFIX_QFQ : SUFFIX_HFQ;
-		std::stringstream ss;
-		ss << _his_dir << pname << "/" << cInfo->_exchg << "/" << cInfo->_code << flag << ".dsb";
-		std::string filename = ss.str();
-		if (!StdFile::exists(filename.c_str()))
-			break;
-
-		std::string content;
-		StdFile::read_file_content(filename.c_str(), content);
-		if (content.size() < sizeof(HisKlineBlock))
-		{
-			pipe_reader_log(_sink,LL_ERROR, "历史K线数据文件{}大小校验失败", filename.c_str());
-			break;
-		}
-
-		proc_block_data(content, true, false);
-
-		uint32_t barcnt = content.size() / sizeof(WTSBarStruct);
-
-		ayAdjusted = new std::vector<WTSBarStruct>();
-		ayAdjusted->resize(barcnt);
-		memcpy(ayAdjusted->data(), content.data(), content.size());
-
-		if (period != KP_DAY)
-			lastQTime = ayAdjusted->at(barcnt - 1).time;
-		else
-			lastQTime = ayAdjusted->at(barcnt - 1).date;
-
-		pipe_reader_log(_sink,LL_INFO, "{} items of adjusted back {} data of stock {} directly loaded", barcnt, pname.c_str(), stdCode);
-	} while (false);
-
-
-	bool bAllCovered = false;
-	do
-	{
-		const char* curCode = cInfo->_code;
-
-		//要先将日期转换为边界时间
-		WTSBarStruct sBar;
-		if (period != KP_DAY)
-		{
-			sBar.date = TimeUtils::minBarToDate(lastQTime);
-
-			sBar.time = lastQTime + 1;
-		}
-		else
-		{
-			sBar.date = (uint32_t)lastQTime + 1;
-		}
-
-		/*
-		 *	By Wesley @ 2021.12.20
-		 *	先从extloader读取
-		 *	如果没有读到，再从文件读取
-		 */
-		bool bLoaded = false;
-		std::string buffer;
-		std::string rawCode = fmt::format("{}.{}.{}", cInfo->_exchg, cInfo->_product, curCode);
-		if (NULL != _loader)
-		{
-			bLoaded = _loader->loadRawHisBars(&buffer, rawCode.c_str(), period, [](void* obj, WTSBarStruct* bars, uint32_t count) {
-				std::string* buff = (std::string*)obj;
-				buff->resize(sizeof(WTSBarStruct)*count);
-				memcpy((void*)buff->c_str(), bars, sizeof(WTSBarStruct)*count);
-			});
-		}
-
-		bool bOldVer = false;
-		if (!bLoaded)
-		{
-			std::stringstream ss;
-			ss << _his_dir << pname << "/" << cInfo->_exchg << "/" << curCode << ".dsb";
-			std::string filename = ss.str();
-			if (!StdFile::exists(filename.c_str()))
-				continue;
-
-			std::string content;
-			StdFile::read_file_content(filename.c_str(), content);
-			if (content.size() < sizeof(HisKlineBlock))
-			{
-				pipe_reader_log(_sink,LL_ERROR, "历史K线数据文件{}大小校验失败", filename.c_str());
-				return false;
-			}
-
-			proc_block_data(content, true, false);
-			buffer.swap(content);
-		}
-
-		if(buffer.empty())
-			break;
-
-		uint32_t barcnt = buffer.size() / sizeof(WTSBarStruct);
-
-		WTSBarStruct* firstBar = (WTSBarStruct*)buffer.data();
-
-		WTSBarStruct* pBar = std::lower_bound(firstBar, firstBar + (barcnt - 1), sBar, [period](const WTSBarStruct& a, const WTSBarStruct& b) {
-			if (period == KP_DAY)
-			{
-				return a.date < b.date;
-			}
-			else
-			{
-				return a.time < b.time;
-			}
+		const auto first = reinterpret_cast<const WTSBarStruct*>(buffer.data());
+		const auto end = first + buffer.size() / sizeof(WTSBarStruct);
+		auto it = std::upper_bound(first, end, covered, [daily](uint64_t stamp, const WTSBarStruct& row) {
+			return stamp < BarHistory::label(row, daily);
 		});
-
-		if (pBar != NULL)
+		const bool local = list._archive_limit != UINT_MAX;
+		const bool unadjusted = !cash && getAdjFactors(cInfo->_code, cInfo->_exchg, cInfo->_product).empty();
+		const auto prefix = history.size();
+		bool invalid = false;
+		// 从尾部回溯，只有成功复权且早于今天的行才抵扣历史根数。
+		for (auto cursor = end; cursor != it && (!local || list._archive_limit < limit); )
 		{
-			uint32_t sIdx = pBar - firstBar;
-			uint32_t curCnt = barcnt - sIdx;
-
-			const auto& ayFactors = getAdjFactors(cInfo->_code, cInfo->_exchg, cInfo->_product);
-			if (_has_rolled && cInfo->_exright == 2 && ayFactors.empty())
-				break;
-
-			std::vector<WTSBarStruct>* ayRaw = new std::vector<WTSBarStruct>();
-			ayRaw->resize(curCnt);
-			memcpy(ayRaw->data(), &firstBar[sIdx], sizeof(WTSBarStruct)*curCnt);
-			realCnt += curCnt;
-
-			if (!ayFactors.empty())
+			auto row = *--cursor;
+			if (!unadjusted && !adjustStockBar(row, raw, cInfo->_exright))
 			{
-				//做复权处理
-				int32_t lastIdx = curCnt;
-				WTSBarStruct bar;
-				firstBar = ayRaw->data();
-
-				//根据复权类型确定基础因子
-				//如果是前复权，则历史数据会变小，以最后一个复权因子为基础因子
-				//如果是后复权，则新数据会变大，基础因子为1
-				double baseFactor = 1.0;
-				if (cInfo->_exright == 1)
-					baseFactor = ayFactors.back()._factor;
-				else if (cInfo->_exright == 2)
-					barList._factor = ayFactors.back()._factor;
-
-				for (auto it = ayFactors.rbegin(); it != ayFactors.rend(); it++)
-				{
-					const AdjFactor& adjFact = *it;
-					bar.date = adjFact._date;
-
-					//调整因子
-					double factor = adjFact._factor / baseFactor;
-
-					WTSBarStruct* pBar = NULL;
-					pBar = std::lower_bound(firstBar, firstBar + lastIdx - 1, bar, [period](const WTSBarStruct& a, const WTSBarStruct& b) {
-						return a.date < b.date;
-					});
-
-					if (pBar->date < bar.date)
-						continue;
-
-					WTSBarStruct* endBar = pBar;
-					if (pBar != NULL)
-					{
-						int32_t curIdx = pBar - firstBar;
-						while (pBar && curIdx < lastIdx)
-						{
-							pBar->open *= factor;
-							pBar->high *= factor;
-							pBar->low *= factor;
-							pBar->close *= factor;
-
-							if (_adjust_flag & 1)
-								pBar->vol /= factor;
-
-							if (_adjust_flag & 2)
-								pBar->money *= factor;
-
-							if (_adjust_flag & 4)
-							{
-								pBar->hold /= factor;
-								pBar->add /= factor;
-							}
-
-							pBar++;
-							curIdx++;
-						}
-						lastIdx = endBar - firstBar;
-					}
-
-					if (lastIdx == 0)
-						break;
-				}
+				invalid = true;
+				continue;
 			}
-
-			barsSections.emplace_back(ayRaw);
+			history.emplace_back(row);
+			if (local && row.date < today)
+				++list._archive_limit;
 		}
-	} while (false);
-
-	if (ayAdjusted)
-	{
-		barsSections.emplace_back(ayAdjusted);
-		realCnt += ayAdjusted->size();
+		std::reverse(history.begin() + prefix, history.end());
+		if (invalid)
+			pipe_reader_log(_sink, LL_WARN, "Skipped bars with invalid or missing adjustment factors for {}", stdCode);
 	}
-
-	if (realCnt > 0)
+	if (list._archive_limit != UINT_MAX)
 	{
-		barList._bars.resize(realCnt);
-
-		uint32_t curIdx = 0;
-		for (auto it = barsSections.rbegin(); it != barsSections.rend(); it++)
-		{
-			std::vector<WTSBarStruct>* tempAy = *it;
-			memcpy(barList._bars.data() + curIdx, tempAy->data(), tempAy->size() * sizeof(WTSBarStruct));
-			curIdx += tempAy->size();
-			delete tempAy;
-		}
-		barsSections.clear();
+		auto end = std::lower_bound(history.begin(), history.end(), today,
+			[](const WTSBarStruct& bar, uint32_t day) { return bar.date < day; });
+		list._archive_limit = std::min(limit, static_cast<uint32_t>(end - history.begin()));
+		history.erase(history.begin(), end - list._archive_limit);
 	}
-
-	pipe_reader_log(_sink,LL_INFO, "{} items of back {} data of {} cached", realCnt, pname.c_str(), stdCode);
-
-	return !_has_rolled || realCnt > 0;
+	if (history.empty())
+		return false;
+	list._bars.swap(history);
+	pipe_reader_log(_sink, LL_INFO, "{} items of back {} data of {} cached", list._bars.size(), pname, stdCode);
+	return true;
 }
 
-bool WtDataReader::cacheHisBarsFromFile(void* codeInfo, const std::string& key, const char* stdCode, WTSKlinePeriod period)
+bool WtDataReader::cacheHisBarsFromFile(void* codeInfo, const std::string& key, const char* stdCode, WTSKlinePeriod period, uint32_t limit)
 {
 	CodeHelper::CodeInfo* cInfo = (CodeHelper::CodeInfo*)codeInfo;
 	WTSCommodityInfo* commInfo = _base_data_mgr->getCommodity(cInfo->_exchg, cInfo->_product);
-	const char* stdPID = commInfo->getFullPid();
-
-	uint32_t curDate = TimeUtils::getCurDate();
-	uint32_t curTime = TimeUtils::getCurMin() / 100;
-
-	uint32_t endTDate = _base_data_mgr->calcTradingDate(stdPID, curDate, curTime, false);
-
 	std::string pname;
 	switch (period)
 	{
@@ -1498,133 +1219,84 @@ bool WtDataReader::cacheHisBarsFromFile(void* codeInfo, const std::string& key, 
 	barList._period = period;
 	barList._exchg = cInfo->_exchg;
 
-	std::vector<std::vector<WTSBarStruct>*> barsSections;
-
-	uint32_t realCnt = 0;
 	const char* ruleTag = cInfo->_ruletag;
 	if (strlen(ruleTag) > 0)
 	{
 		//如果是读取期货主力连续数据
 		return cacheIntegratedBars(cInfo, key, stdCode, period);
 	}
-	else if(cInfo->isExright() && commInfo->isStock())
+	const auto stem = _his_dir + pname + "/" + cInfo->_exchg + "/" + cInfo->_code;
+	const auto path = stem + ".dsb";
+	// 历史不足时可能同日补档。完整读过的短文件未变化时，避免每次重解压和复权。
+	if (limit)
 	{
-		//如果是读取股票复权数据
-		return cacheAdjustedStkBars(cInfo, key, stdCode, period);
+		auto stamp = [](const std::string& file) -> BarsList::FileStamp {
+			std::error_code ec;
+			const auto modified = std::filesystem::last_write_time(file, ec);
+			if (ec)
+				return {};
+			const auto size = std::filesystem::file_size(file, ec);
+			return ec ? BarsList::FileStamp{} : BarsList::FileStamp{size, modified.time_since_epoch().count()};
+		};
+		const auto files = std::make_pair(stamp(path),
+			cInfo->isBackwardAdj() ? stamp(stem + SUFFIX_HFQ + ".dsb") : BarsList::FileStamp{});
+		if (barList._archive_limit != UINT_MAX && files != decltype(files){} && files == barList._short_files)
+			return true;
+		barList._short_files = files;
 	}
 
-	
-	//直接原始数据直接加载
+	if (cInfo->isExright() && (commInfo->isStock() || BarHistory::isCashEquity(cInfo->_exchg, cInfo->_product)))
+	{
+		const bool loaded = cacheAdjustedStkBars(cInfo, key, stdCode, period, limit);
+		if (!loaded || barList._archive_limit >= limit)
+			barList._short_files = {};
+		return loaded;
+	}
 
-	/*
-	 *	By Wesley @ 2021.12.20
-	 *	先从extloader读取
-	 *	如果没有读到，再从文件读取
-	 */
-	bool bLoaded = false;
 	std::string buffer;
-	if (NULL != _loader)
+	if (!readRawBars(barList, stdCode, path, limit, buffer))
 	{
-		bLoaded = _loader->loadRawHisBars(&buffer, stdCode, period, [](void* obj, WTSBarStruct* bars, uint32_t count) {
-			std::string* buff = (std::string*)obj;
-			buff->resize(sizeof(WTSBarStruct)*count);
-			memcpy((void*)buff->c_str(), bars, sizeof(WTSBarStruct)*count);
-		});
-	}
-
-	if (!bLoaded)
-	{
-		//读取历史的
-		std::stringstream ss;
-		ss << _his_dir << pname << "/" << cInfo->_exchg << "/" << cInfo->_code << ".dsb";
-		std::string filename = ss.str();
-		if (StdFile::exists(filename.c_str()))
-		{
-			//如果有格式化的历史数据文件, 则直接读取
-			std::string content;
-			StdFile::read_file_content(filename.c_str(), content);
-			if (content.size() < sizeof(HisKlineBlock))
-			{
-				pipe_reader_log(_sink,LL_ERROR, "历史K线数据文件{}大小校验失败", filename.c_str());
-				return false;
-			}
-
-			proc_block_data(content, true, false);
-			buffer.swap(content);
-		}
-	}
-
-	if (buffer.empty())
+		barList._short_files = {};
 		return false;
-
-	uint32_t barcnt = buffer.size() / sizeof(WTSBarStruct);
-
-	WTSBarStruct* firstBar = (WTSBarStruct*)buffer.data();
-
-	if (barcnt > 0)
-	{
-		uint32_t sIdx = 0;
-		uint32_t idx = barcnt - 1;
-		uint32_t curCnt = (idx - sIdx + 1);
-
-		std::vector<WTSBarStruct>* tempAy = new std::vector<WTSBarStruct>();
-		tempAy->resize(curCnt);
-		memcpy(tempAy->data(), &firstBar[sIdx], sizeof(WTSBarStruct)*curCnt);
-		realCnt += curCnt;
-
-		barsSections.emplace_back(tempAy);
 	}
-
-	if (realCnt > 0)
+	const auto first = reinterpret_cast<const WTSBarStruct*>(buffer.data());
+	auto begin = first;
+	const auto end = first + buffer.size() / sizeof(WTSBarStruct);
+	if (barList._archive_limit != UINT_MAX)
 	{
-		barList._bars.resize(realCnt);
-
-		uint32_t curIdx = 0;
-		for (auto it = barsSections.rbegin(); it != barsSections.rend(); it++)
-		{
-			std::vector<WTSBarStruct>* tempAy = *it;
-			memcpy(barList._bars.data() + curIdx, tempAy->data(), tempAy->size()*sizeof(WTSBarStruct));
-			curIdx += tempAy->size();
-			delete tempAy;
-		}
-		barsSections.clear();
+		const auto today = _sink->get_date();
+		const auto prior = std::lower_bound(first, end, today,
+			[](const WTSBarStruct& bar, uint32_t day) { return bar.date < day; });
+		barList._archive_limit = std::min(limit, static_cast<uint32_t>(prior - first));
+		begin = prior - barList._archive_limit;
+		if (barList._archive_limit >= limit)
+			barList._short_files = {};
 	}
-
-	pipe_reader_log(_sink,LL_INFO, "{} items of back {} data of {} cached", realCnt, pname.c_str(), stdCode);
+	barList._bars.assign(begin, end);
+	pipe_reader_log(_sink, LL_INFO, "{} items of back {} data of {} cached", barList._bars.size(), pname.c_str(), stdCode);
 	return true;
 }
 
 WTSKlineSlice* WtDataReader::readKlineSlice(const char* stdCode, WTSKlinePeriod period, uint32_t count, uint64_t etime /* = 0 */)
 {
-	if ((period == KP_Minute1 || period == KP_Minute5 || period == KP_DAY)
-		&& (strncmp(stdCode, "SSE.", 4) == 0 || strncmp(stdCode, "SZSE.", 5) == 0)
-		&& _loader && _loader->supportsBarsByRange())
-		return readRange(stdCode, period, count, etime);
-
 	CodeHelper::CodeInfo cInfo = CodeHelper::extractStdCode(stdCode, _hot_mgr);
+	auto commodity = _base_data_mgr->getCommodity(cInfo._exchg, cInfo._product);
+	if (!count || !commodity)
+		return nullptr;
+	const bool cash = (period == KP_Minute1 || period == KP_Minute5 || period == KP_DAY)
+		&& BarHistory::isCashEquity(cInfo._exchg, cInfo._product);
 	const char* stdPID = cInfo.stdCommID();
 
 	thread_local static char key[64] = { 0 };
 	fmtutil::format_to(key, "{}#{}", stdCode, period);
 	auto it = _bars_cache.find(key);
-	bool bHasHisData = false;
-	if (it == _bars_cache.end() || it->second._refresh_history)
-	{
-		/*
-		 *	By Wesley @ 2021.12.20
-		 *	先从extloader加载最终的K线数据（如果是复权）
-		 *	如果加载失败，则再从文件加载K线数据
-		 */
-		bHasHisData = cacheFinalBarsFromLoader(&cInfo, key, stdCode, period);
-
-		if(!bHasHisData)
-			bHasHisData = cacheHisBarsFromFile(&cInfo, key, stdCode, period);
-		_bars_cache[key]._refresh_history = _has_rolled && !bHasHisData;
-	}
-	else
-	{
-		bHasHisData = true;
-	}
+	const bool newSubscription = it == _bars_cache.end();
+	// 指定截止时间时需要从完整历史序列定位，而非截取文件末尾。
+	const auto today = _sink->get_date();
+	const uint32_t historyCount = cash && etime ? UINT_MAX : count;
+	if ((newSubscription && !cacheFinalBarsFromLoader(&cInfo, key, stdCode, period))
+		|| (!newSubscription && it->second._archive_limit < historyCount))
+		cacheHisBarsFromFile(&cInfo, key, stdCode, period, cash ? historyCount : 0);
 
 	uint32_t curDate, curTime;
 	if (etime == 0)
@@ -1640,26 +1312,36 @@ WTSKlineSlice* WtDataReader::readKlineSlice(const char* stdCode, WTSKlinePeriod 
 	}
 
 	uint32_t endTDate = _base_data_mgr->calcTradingDate(stdPID, curDate, curTime, false);
-	uint32_t curTDate = _active_trading_date ? _active_trading_date : _base_data_mgr->calcTradingDate(stdPID, 0, 0, false);
+	uint32_t curTDate = _base_data_mgr->calcTradingDate(stdPID, 0, 0, false);
 
 	BarsList& barsList = _bars_cache[key];
-	WTSKlineSlice* slice = WTSKlineSlice::create(stdCode, period, 1, NULL, 0);;
-	WTSBarStruct* head = NULL;
-	uint32_t hisCnt = 0;
+	WTSKlineSlice* slice = WTSKlineSlice::create(stdCode, period, 1);
+	auto& history = barsList._bars;
+	auto historyEnd = history.end();
+	WTSBarStruct* realtime = nullptr;
 	uint32_t rtCnt = 0;
-	uint32_t totalCnt = 0;
-	std::string pname;
-	switch (period)
-	{
-	case KP_Minute1: pname = "min1"; break;
-	case KP_Minute5: pname = "min5"; break;
-	default: pname = "day"; break;
-	}
-
-	uint32_t left = count;
 
 	//是否包含当天的
-	bool bHasToday = (endTDate == curTDate);
+	bool bHasToday = cash ? curDate == today : endTDate == curTDate;
+	if (cash && commodity->getSessionInfo() && !barsList._closes)
+	{
+		auto& slots = _session_closes[fmt::format("{}#{}", stdPID, period)];
+		if (slots.empty())
+			slots = BarHistory::sessionCloses(commodity->getSessionInfo(),
+				period == KP_DAY ? 0 : period == KP_Minute1 ? 1 : 5);
+		barsList._closes = &slots;
+	}
+	// 首次查询可能是 SEL 的历史快照，通知游标始终按实时时钟初始化。
+	if (barsList._closes && !barsList._notified_through)
+		barsList._notified_through = uint64_t(today) * 10000 + _sink->get_min_time();
+	if (cash)
+	{
+		// 日线标签是零点，历史快照在当天收盘前不能读到当天收盘价。
+		const auto cutoff = period == KP_DAY && barsList._closes && !barsList._closes->empty()
+			&& curTime < barsList._closes->back() ? uint64_t(curDate) * 10000 - 1 : etime;
+		historyEnd = std::upper_bound(history.begin(), history.end(), cutoff,
+			[period](uint64_t stamp, const WTSBarStruct& row) { return stamp < BarHistory::label(row, period == KP_DAY); });
+	}
 
 	//By Wesley @ 2022.05.28
 	//不需要区分是否是期货了
@@ -1674,36 +1356,6 @@ WTSKlineSlice* WtDataReader::readKlineSlice(const char* stdCode, WTSKlinePeriod 
 		barsList._raw_code = cInfo._code;
 	}
 
-	/*
-	if (commInfo->isFuture())
-	{
-		const char* ruleTag = cInfo._ruletag;
-		if (strlen(ruleTag) > 0)
-		{
-			barsList._raw_code = _hot_mgr->getCustomRawCode(ruleTag, cInfo.stdCommID(), curTDate);
-			pipe_reader_log(_sink, LL_INFO, "{} contract on {} confirmed with rule {}: {} -> {}", ruleTag, curTDate, stdCode, barsList._raw_code.c_str());
-		}
-		//else if (cInfo.isHot())
-		//{
-		//	barsList._raw_code = _hot_mgr->getRawCode(cInfo._exchg, cInfo._product, curTDate);
-		//	pipe_reader_log(_sink, LL_INFO, "Hot contract on {}  confirmed: {} -> {}", curTDate, stdCode, barsList._raw_code.c_str());
-		//}
-		//else if (cInfo.isSecond())
-		//{
-		//	barsList._raw_code = _hot_mgr->getSecondRawCode(cInfo._exchg, cInfo._product, curTDate);
-		//	pipe_reader_log(_sink, LL_INFO, "Second contract on {} confirmed: {} -> {}", curTDate, stdCode, barsList._raw_code.c_str());
-		//}
-		else
-		{
-			barsList._raw_code = cInfo._code;
-		}
-	}
-	else
-	{
-		barsList._raw_code = cInfo._code;
-	}
-	*/
-
 	if (bHasToday)
 	{
 		WTSBarStruct bar;
@@ -1713,429 +1365,156 @@ WTSKlineSlice* WtDataReader::readKlineSlice(const char* stdCode, WTSKlinePeriod 
 		const char* curCode = barsList._raw_code.c_str();
 
 		//读取实时的
-		RTKlineBlockPair* kPair = getRTKilneBlock(cInfo._exchg, curCode, period);
-		if (kPair != NULL && kPair->_block && kPair->_block->_size>0)
+		auto [block, size] = getRTKlineBlock(cInfo._exchg, curCode, period, barsList._closes != nullptr);
+		if (barsList._closes && size)
 		{
-			auto first = kPair->_block->_bars;
-			auto end = std::upper_bound(first, first + kPair->_block->_size, bar,
-				[period](const WTSBarStruct& a, const WTSBarStruct& b) {
-					return period == KP_DAY ? a.date < b.date : a.time < b.time;
-				});
-			uint32_t available = static_cast<uint32_t>(end - first);
-			rtCnt = min(available, left);
-			uint32_t sIdx = available - rtCnt;
-			uint32_t idx = available ? available - 1 : UINT_MAX;
-			hisCnt = bHasHisData ? left - rtCnt : 0;
-			//By Wesley @ 2022.05.28
-			//连续合约也要支持复权
-			if(cInfo._exright == 2/* && commInfo->isStock()*/)
+			const auto raw = barsList._code.substr(0, barsList._code.size() - (cInfo.isExright() ? 1 : 0));
+			auto& rows = barsList._adjusted_realtime;
+			rows.clear();
+			for (auto i = size; i && rows.size() < count; --i)
 			{
-				//后复权数据要把最新的数据进行复权处理，所以要作为历史数据追加到尾部
-				//虽然后复权数据要进行复权处理，但是实时数据的位置标记也要更新到最新，不然OnMinuteEnd会从开盘开始回放的
-				//复权数据是创建副本后修改
-				if (_has_rolled)
-				{
-					const double factor = rtCnt ? realtimeBackFactor(barsList, curTDate) : DBL_MAX;
-					if (rtCnt && factor == DBL_MAX)
-					{
-						pipe_reader_log(_sink, LL_WARN, "Missing back adjustment factor for {}", stdCode);
-						rtCnt = 0;
-						hisCnt = bHasHisData ? left : 0;
-					}
-					hisCnt = min(hisCnt, (uint32_t)barsList._bars.size());
-					if (hisCnt)
-						slice->appendBlock(barsList._bars.data() + barsList._bars.size() - hisCnt, hisCnt);
-					if (rtCnt)
-					{
-						auto& snapshot = barsList._adjusted_realtime;
-						snapshot.assign(first + sIdx, end);
-						for (auto& row : snapshot)
-						{
-							row.open *= factor;
-							row.high *= factor;
-							row.low *= factor;
-							row.close *= factor;
-						}
-						slice->appendBlock(snapshot.data(), rtCnt);
-					}
-				}
-				else if (rtCnt && (barsList._rt_cursor == UINT_MAX || idx > barsList._rt_cursor))
-				{
-					barsList._rt_cursor = idx;
-					double factor = barsList._factor;
-					uint32_t oldSize = barsList._bars.size();
-					uint32_t newSize = oldSize + rtCnt;
-					barsList._bars.resize(newSize);
-					memcpy(&barsList._bars[oldSize], first + sIdx, sizeof(WTSBarStruct) * rtCnt);
-					for(uint32_t thisIdx = oldSize; thisIdx < newSize; thisIdx++)
-					{
-						WTSBarStruct* pBar = &barsList._bars[thisIdx];
-						pBar->open *= factor;
-						pBar->high *= factor;
-						pBar->low *= factor;
-						pBar->close *= factor;
-					}
-				}
-				totalCnt = hisCnt + rtCnt;
-				totalCnt = min(totalCnt, (uint32_t)barsList._bars.size());
-				// 传统非跨日路径仍使用缓存尾部的实时后复权数据。
-				if (!_has_rolled && totalCnt > 0)
-				{
-					head = &barsList._bars[barsList._bars.size() - totalCnt];
-					slice->appendBlock(head, totalCnt);
-				}
+				auto row = block->_bars[i - 1];
+				const auto stamp = BarHistory::label(row, false);
+				if (row.date != curDate || stamp > etime || !BarHistory::valid(row, false)
+					|| !std::binary_search(barsList._closes->begin(), barsList._closes->end(), stamp % 10000))
+					continue;
+				if (adjustStockBar(row, raw, cInfo._exright))
+					rows.push_back(row);
 			}
-			else
+			std::reverse(rows.begin(), rows.end());
+			realtime = rows.data();
+			rtCnt = static_cast<uint32_t>(rows.size());
+			if (rtCnt)
+				historyEnd = std::lower_bound(history.begin(), historyEnd, curDate,
+					[](const WTSBarStruct& item, uint32_t day) { return item.date < day; });
+		}
+		else if (size)
+		{
+			auto first = block->_bars;
+			auto end = std::upper_bound(first, first + size, bar,
+				[](const WTSBarStruct& a, const WTSBarStruct& b) { return a.time < b.time; });
+			auto available = static_cast<uint32_t>(end - first);
+			rtCnt = min(available, count);
+			if (newSubscription)
+				barsList._rt_cursor = available ? available - 1 : UINT_MAX;
+			realtime = end - rtCnt;
+			// 连续合约等保留原生历史因子，后复权不修改文件映射或历史缓存。
+			if (rtCnt && cInfo.isBackwardAdj())
 			{
-				// 普通数据由历史和rt拼接，其中rt直接引用
-				if (!_has_rolled)
-					barsList._rt_cursor = idx;
-				hisCnt = min(hisCnt, (uint32_t)barsList._bars.size());
-				if (hisCnt > 0)
+				const double factor = realtimeBackFactor(barsList, curTDate);
+				if (factor == DBL_MAX)
 				{
-					head = &barsList._bars[barsList._bars.size() - hisCnt];
-					slice->appendBlock(head, hisCnt);
+					pipe_reader_log(_sink, LL_WARN, "Missing back adjustment factor for {}", stdCode);
+					rtCnt = 0;
 				}
-				// 添加rt
-				if (rtCnt > 0)
+				else
 				{
-					head = &kPair->_block->_bars[sIdx];
-					slice->appendBlock(head, rtCnt);
+					auto& snapshot = barsList._adjusted_realtime;
+					snapshot.assign(realtime, end);
+					for (auto& row : snapshot)
+					{
+						row.open *= factor;
+						row.high *= factor;
+						row.low *= factor;
+						row.close *= factor;
+					}
+					realtime = snapshot.data();
 				}
 			}
 		}
-		else
-		{
-			rtCnt = 0;
-			hisCnt = count;
-			hisCnt = min(hisCnt, (uint32_t)barsList._bars.size());
-			if (hisCnt)
-				slice->appendBlock(barsList._bars.data() + barsList._bars.size() - hisCnt, hisCnt);
-		}
 	}
-	else
-	{
-		rtCnt = 0;
-		hisCnt = count;
-		hisCnt = min(hisCnt, (uint32_t)barsList._bars.size());
-		if (hisCnt)
-			slice->appendBlock(barsList._bars.data() + barsList._bars.size() - hisCnt, hisCnt);
-	}
+
+	const auto hisCnt = std::min(count - rtCnt, static_cast<uint32_t>(historyEnd - history.begin()));
+	if (hisCnt)
+		slice->appendBlock(&*(historyEnd - hisCnt), hisCnt);
+	if (rtCnt)
+		slice->appendBlock(realtime, rtCnt);
 
 	pipe_reader_log(_sink, LL_DEBUG, "His {} bars of {} loaded, {} from history, {} from realtime", PERIOD_NAME[period], stdCode, hisCnt, rtCnt);
 	return slice;
 }
 
-namespace
+template<class Block, class Item>
+std::pair<Block*, uint32_t> WtDataReader::getRealtimeBlock(
+	wt_hashmap<std::string, RealtimeBlock<Block, Item>>& files,
+	const char* subdir, BlockType kind, const char* exchg, const char* code, bool checkFormat)
 {
-	// 文件由另一进程创建和扩容。跨日时拒绝旧日期、未初始化的头部和超出映射范围的记录。
-	template<class Block, class Item, class Pair>
-	Pair* activeRealtimeBlock(Pair& entry, const char* path, uint32_t tradingDate, BlockType kind)
+	const auto path = fmt::format("{}{}/{}/{}.dmb", _rt_dir, subdir, exchg, code);
+	if (!StdFile::exists(path.c_str()))
+		return {};
+
+	auto& entry = files[fmt::format("{}.{}", exchg, code)];
+	// 兼容旧头的分钟映射仅供本轮使用，下一次按文件路径重开，以识别同名替换。
+	if (!entry._block || entry._last_cap != entry._block->_capacity
+		|| (checkFormat && entry._block->_date != _sink->get_date()))
 	{
-		if (!entry._block || entry._last_cap != entry._block->_capacity)
+		entry = {};
+		auto file = std::make_shared<BoostMappingFile>();
+		try
 		{
-			entry._block = nullptr;
-			entry._file.reset();
-			auto file = std::make_shared<BoostMappingFile>();
-			try
-			{
-				if (!file->map(path, boost::interprocess::read_only, boost::interprocess::read_only)
-					|| file->size() < sizeof(Block))
-					return nullptr;
-			}
-			catch (const boost::interprocess::interprocess_exception&)
-			{
-				return nullptr;
-			}
-			entry._block = static_cast<Block*>(file->addr());
-			entry._last_cap = entry._block->_capacity;
-			entry._file = std::move(file);
+			if (!file->map(path.c_str(), boost::interprocess::read_only, boost::interprocess::read_only)
+				|| file->size() < sizeof(Block))
+				return {};
 		}
-		const auto& block = *entry._block;
-		if (block._date != tradingDate || block._type != kind || block._version != BLOCK_VERSION_RAW_V2
-			|| memcmp(block._blk_flag, BLK_FLAG, FLAG_SIZE)
-			|| block._capacity > (entry._file->size() - sizeof(Block)) / sizeof(Item))
+		catch (const boost::interprocess::interprocess_exception&)
 		{
-			// 务必解除映射，否则会阻挡 Windows 上的旧文件回收。
-			entry._block = nullptr;
-			entry._file.reset();
-			return nullptr;
+			return {};
 		}
-		auto size = block._size;
-		return size && size <= block._capacity ? &entry : nullptr;
+		entry._block = static_cast<Block*>(file->addr());
+		entry._last_cap = entry._block->_capacity;
+		entry._file = std::move(file);
 	}
+
+	uint32_t size;
+	if (!entry.readSize(kind, size, checkFormat))
+	{
+		// 拒绝旧日期或无效的头部时立即解除映射，避免阻挡 Windows 回收旧文件。
+		entry = {};
+		return {};
+	}
+	return {entry._block, size};
 }
 
-WtDataReader::TickBlockPair* WtDataReader::getRTTickBlock(const char* exchg, const char* code)
+std::pair<RTKlineBlock*, uint32_t> WtDataReader::getRTKlineBlock(const char* exchg, const char* code, WTSKlinePeriod period, bool checkFormat)
 {
-	if (_rt_closed)
-		return nullptr;
-
-	thread_local static char key[64] = { 0 };
-	fmtutil::format_to(key, "{}#{}", exchg, code);
-
-	thread_local static char path[256] = { 0 };
-	fmtutil::format_to(path, "{}ticks/{}/{}.dmb", _rt_dir.c_str(), exchg, code);
-
-	if (_active_trading_date)
-		return activeRealtimeBlock<RTTickBlock, WTSTickStruct>(_rt_tick_map[key], path, _active_trading_date, BT_RT_Ticks);
-
-	if (!StdFile::exists(path))
-		return NULL;
-
-	TickBlockPair& block = _rt_tick_map[key];
-	if (block._file == NULL || block._block == NULL)
-	{
-		if (block._file == NULL)
-		{
-			block._file.reset(new BoostMappingFile());
-		}
-
-		if (!block._file->map(path, boost::interprocess::read_only, boost::interprocess::read_only))
-			return NULL;
-
-		block._block = (RTTickBlock*)block._file->addr();
-		block._last_cap = block._block->_capacity;
-	}
-	else if (block._last_cap != block._block->_capacity)
-	{
-		//说明文件大小已变, 需要重新映射
-		block._file.reset(new BoostMappingFile());
-		block._last_cap = 0;
-		block._block = NULL;
-
-		if (!block._file->map(path, boost::interprocess::read_only, boost::interprocess::read_only))
-			return NULL;
-
-		block._block = (RTTickBlock*)block._file->addr();
-		block._last_cap = block._block->_capacity;
-	}
-
-	return &block;
-}
-
-WtDataReader::OrdDtlBlockPair* WtDataReader::getRTOrdDtlBlock(const char* exchg, const char* code)
-{
-	if (_rt_closed)
-		return nullptr;
-
-	thread_local static char key[64] = { 0 };
-	fmtutil::format_to(key, "{}#{}", exchg, code);
-
-	thread_local static char path[256] = { 0 };
-	fmtutil::format_to(path, "{}orders/{}/{}.dmb", _rt_dir.c_str(), exchg, code);
-
-	if (_active_trading_date)
-		return activeRealtimeBlock<RTOrdDtlBlock, WTSOrdDtlStruct>(_rt_orddtl_map[key], path, _active_trading_date, BT_RT_OrdDetail);
-
-	if (!StdFile::exists(path))
-		return NULL;
-
-	OrdDtlBlockPair& block = _rt_orddtl_map[key];
-	if (block._file == NULL || block._block == NULL)
-	{
-		if (block._file == NULL)
-		{
-			block._file.reset(new BoostMappingFile());
-		}
-
-		if (!block._file->map(path, boost::interprocess::read_only, boost::interprocess::read_only))
-			return NULL;
-
-		block._block = (RTOrdDtlBlock*)block._file->addr();
-		block._last_cap = block._block->_capacity;
-	}
-	else if (block._last_cap != block._block->_capacity)
-	{
-		//说明文件大小已变, 需要重新映射
-		block._file.reset(new BoostMappingFile());
-		block._last_cap = 0;
-		block._block = NULL;
-
-		if (!block._file->map(path, boost::interprocess::read_only, boost::interprocess::read_only))
-			return NULL;
-
-		block._block = (RTOrdDtlBlock*)block._file->addr();
-		block._last_cap = block._block->_capacity;
-	}
-
-	return &block;
-}
-
-WtDataReader::OrdQueBlockPair* WtDataReader::getRTOrdQueBlock(const char* exchg, const char* code)
-{
-	if (_rt_closed)
-		return nullptr;
-
-	thread_local static char key[64] = { 0 };
-	fmtutil::format_to(key, "{}#{}", exchg, code);
-
-	thread_local static char path[256] = { 0 };
-	fmtutil::format_to(path, "{}queue/{}/{}.dmb", _rt_dir.c_str(), exchg, code);
-
-	if (_active_trading_date)
-		return activeRealtimeBlock<RTOrdQueBlock, WTSOrdQueStruct>(_rt_ordque_map[key], path, _active_trading_date, BT_RT_OrdQueue);
-
-	if (!StdFile::exists(path))
-		return NULL;
-
-	OrdQueBlockPair& block = _rt_ordque_map[key];
-	if (block._file == NULL || block._block == NULL)
-	{
-		if (block._file == NULL)
-		{
-			block._file.reset(new BoostMappingFile());
-		}
-
-		if (!block._file->map(path, boost::interprocess::read_only, boost::interprocess::read_only))
-			return NULL;
-
-		block._block = (RTOrdQueBlock*)block._file->addr();
-		block._last_cap = block._block->_capacity;
-	}
-	else if (block._last_cap != block._block->_capacity)
-	{
-		//说明文件大小已变, 需要重新映射
-		block._file.reset(new BoostMappingFile());
-		block._last_cap = 0;
-		block._block = NULL;
-
-		if (!block._file->map(path, boost::interprocess::read_only, boost::interprocess::read_only))
-			return NULL;
-
-		block._block = (RTOrdQueBlock*)block._file->addr();
-		block._last_cap = block._block->_capacity;
-	}
-
-	return &block;
-}
-
-WtDataReader::TransBlockPair* WtDataReader::getRTTransBlock(const char* exchg, const char* code)
-{
-	if (_rt_closed)
-		return nullptr;
-
-	thread_local static char key[64] = { 0 };
-	fmtutil::format_to(key, "{}#{}", exchg, code);
-
-	thread_local static char path[256] = { 0 };
-	fmtutil::format_to(path, "{}trans/{}/{}.dmb", _rt_dir.c_str(), exchg, code);
-
-	if (_active_trading_date)
-		return activeRealtimeBlock<RTTransBlock, WTSTransStruct>(_rt_trans_map[key], path, _active_trading_date, BT_RT_Trnsctn);
-
-	if (!StdFile::exists(path))
-		return NULL;
-
-	TransBlockPair& block = _rt_trans_map[key];
-	if (block._file == NULL || block._block == NULL)
-	{
-		if (block._file == NULL)
-		{
-			block._file.reset(new BoostMappingFile());
-		}
-
-		if (!block._file->map(path, boost::interprocess::read_only, boost::interprocess::read_only))
-			return NULL;
-
-		block._block = (RTTransBlock*)block._file->addr();
-		block._last_cap = block._block->_capacity;
-	}
-	else if (block._last_cap != block._block->_capacity)
-	{
-		//说明文件大小已变, 需要重新映射
-		block._file.reset(new BoostMappingFile());
-		block._last_cap = 0;
-		block._block = NULL;
-
-		if (!block._file->map(path, boost::interprocess::read_only, boost::interprocess::read_only))
-			return NULL;
-
-		block._block = (RTTransBlock*)block._file->addr();
-		block._last_cap = block._block->_capacity;
-	}
-
-	return &block;
-}
-
-WtDataReader::RTKlineBlockPair* WtDataReader::getRTKilneBlock(const char* exchg, const char* code, WTSKlinePeriod period)
-{
-	if (_rt_closed)
-		return nullptr;
-
 	if (period != KP_Minute1 && period != KP_Minute5)
-		return NULL;
-
-	thread_local static char key[64] = { 0 };
-	fmtutil::format_to(key, "{}.{}", exchg, code);
-
-	RTKBlockFilesMap* cache_map = NULL;
-	std::string subdir = "";
-	BlockType bType;
-	switch (period)
+		return {};
+	const bool minute = period == KP_Minute1;
+	auto& files = minute ? _rt_min1_map : _rt_min5_map;
+	auto result = getRealtimeBlock(files, minute ? "min1" : "min5", minute ? BT_RT_Minute1 : BT_RT_Minute5,
+		exchg, code, checkFormat);
+	if (checkFormat && result.first)
 	{
-	case KP_Minute1:
-		cache_map = &_rt_min1_map;
-		subdir = "min1";
-		bType = BT_RT_Minute1;
-		break;
-	case KP_Minute5:
-		cache_map = &_rt_min5_map;
-		subdir = "min5";
-		bType = BT_RT_Minute5;
-		break;
-	default: break;
+		// 可复用旧头，但整份文件仍是昨日数据时必须解映射，允许 Writer 换文件。
+		const auto day = _sink->get_date();
+		const auto rows = result.first->_bars;
+		if (result.first->_date != day && std::none_of(rows, rows + result.second,
+			[day](const WTSBarStruct& bar) { return bar.date == day && BarHistory::valid(bar, false); }))
+		{
+			files.erase(fmt::format("{}.{}", exchg, code));
+			return {};
+		}
 	}
+	return result;
+}
 
-	const std::string filename = fmt::format("{}{}/{}/{}.dmb", _rt_dir, subdir, exchg, code);
-	const char* path = filename.c_str();
-
-	if (_active_trading_date)
-		return activeRealtimeBlock<RTKlineBlock, WTSBarStruct>((*cache_map)[key], path, _active_trading_date, bType);
-
-	if (!StdFile::exists(path))
-		return NULL;
-
-	RTKlineBlockPair& block = (*cache_map)[key];
-	if (block._file == NULL || block._block == NULL)
+bool WtDataReader::adjustStockBar(WTSBarStruct& bar, const std::string& raw, uint8_t adjustment)
+{
+	if (!adjustment)
+		return true;
+	auto it = _adj_factors.find(raw);
+	if (it == _adj_factors.end())
 	{
-		if (block._file == NULL)
-		{
-			block._file.reset(new BoostMappingFile());
-		}
-
-		if (!block._file->map(path, boost::interprocess::read_only, boost::interprocess::read_only)
-			|| block._file->size() < sizeof(RTKlineBlock))
-		{
-			block._file.reset();
-			return NULL;
-		}
-
-		block._block = (RTKlineBlock*)block._file->addr();
-		block._last_cap = block._block->_capacity;
-		pipe_reader_log(_sink, LL_DEBUG, "RT {} block of {}.{} loaded", subdir.c_str(), exchg, code);
+		auto info = CodeHelper::extractStdCode(raw.c_str(), _hot_mgr);
+		getAdjFactors(info._code, info._exchg, info._product);
+		it = _adj_factors.find(raw);
 	}
-	else if (block._last_cap != block._block->_capacity)
-	{
-		//说明文件大小已变, 需要重新映射
-		pipe_reader_log(_sink, LL_DEBUG, "RT {} block of {}.{} expanded to {}, remapping...", subdir.c_str(), exchg, code, block._block->_capacity);
-
-		block._file.reset(new BoostMappingFile());
-		block._last_cap = 0;
-		block._block = NULL;
-
-		if (!block._file->map(path, boost::interprocess::read_only, boost::interprocess::read_only)
-			|| block._file->size() < sizeof(RTKlineBlock))
-		{
-			block._file.reset();
-			return NULL;
-		}
-
-		block._block = (RTKlineBlock*)block._file->addr();
-		block._last_cap = block._block->_capacity;
-	}	
-
-	return &block;
+	if (it == _adj_factors.end() || it->second.empty())
+		return false;
+	const auto& factors = it->second;
+	const auto day = _sink->get_date();
+	const auto base = adjustment == 1 ? BarHistory::factorAt(factors, day) : 1.;
+	return BarHistory::adjustStockBar(bar, BarHistory::factorAt(factors, bar.date), base, _adjust_flag);
 }
 
 double WtDataReader::realtimeBackFactor(const BarsList& bars, uint32_t day)
@@ -2143,12 +1522,11 @@ double WtDataReader::realtimeBackFactor(const BarsList& bars, uint32_t day)
 	auto info = CodeHelper::extractStdCode(bars._code.c_str(), _hot_mgr);
 	auto commodity = _base_data_mgr->getCommodity(info._exchg, info._product);
 	double factor = bars._factor;
-	if (commodity && commodity->isStock())
+	const bool cash = BarHistory::isCashEquity(info._exchg, info._product);
+	if (commodity && (commodity->isStock() || cash))
 	{
 		const auto& factors = getAdjFactors(info._code, info._exchg, info._product);
-		auto after = std::upper_bound(factors.begin(), factors.end(), day,
-			[](uint32_t date, const AdjFactor& item) { return date < item._date; });
-		factor = after == factors.begin() ? DBL_MAX : (after - 1)->_factor;
+		factor = !cash && factors.empty() ? 1.0 : BarHistory::factorAt(factors, day);
 	}
 	return std::isfinite(factor) && factor > 0 ? factor : DBL_MAX;
 }
@@ -2157,121 +1535,65 @@ void WtDataReader::onMinuteEnd(uint32_t uDate, uint32_t uTime, uint32_t endTDate
 {
 	//这里应该触发检查
 	uint64_t nowTime = (uint64_t)uDate * 10000 + uTime;
-	if (nowTime <= _last_time || _rt_closed || (_active_trading_date && uDate != _active_trading_date))
+	if (nowTime <= _last_time)
 		return;
 
-	for (auto it = _bars_cache.begin(); it != _bars_cache.end(); it++)
+	for (auto& item : _bars_cache)
 	{
-		BarsList& barsList = (BarsList&)it->second;
-		if (barsList._period != KP_DAY)
+		auto& list = item.second;
+		if (list._period == KP_DAY || list._raw_code.empty())
+			continue;
+
+		auto [block, n] = getRTKlineBlock(list._exchg.c_str(), list._raw_code.c_str(), list._period,
+			list._closes != nullptr);
+		uint32_t i = list._rt_cursor == UINT_MAX || list._rt_cursor >= n ? 0 : list._rt_cursor + 1;
+		// 同名替换可使相同行号指向更新的分钟，按已通知时间重新定位。
+		if (list._closes && i && BarHistory::label(block->_bars[i - 1], false) > list._notified_through)
+			i = 0;
+		if (i >= n)
+			continue;
+
+		auto info = CodeHelper::extractStdCode(list._code.c_str(), _hot_mgr);
+		const auto raw = list._code.substr(0, list._code.size() - (info.isExright() ? 1 : 0));
+		for (; i < n; ++i)
 		{
-			if (!barsList._raw_code.empty())
+			auto bar = block->_bars[i];
+			const auto stamp = BarHistory::label(bar, false);
+			if (stamp > nowTime)
+				break;
+			if (list._closes)
 			{
-				RTKlineBlockPair* kBlk = getRTKilneBlock(barsList._exchg.c_str(), barsList._raw_code.c_str(), barsList._period);
-				if (kBlk == NULL)
+				// Writer 可能先增长 size。未完成的尾行不能推进通知游标。
+				const bool valid = BarHistory::valid(bar, false);
+				if (!valid && i + 1 == n)
+					break;
+				if (stamp <= list._notified_through || bar.date != uDate || !valid
+					|| !std::binary_search(list._closes->begin(), list._closes->end(), stamp % 10000))
+				{
+					list._rt_cursor = i;
 					continue;
-
-				if (barsList._range)
-				{
-					notifyRange(barsList, *kBlk, nowTime);
-					continue;
 				}
-
-				barsList._notifications.clear();
-				//确定上一次的读取过的实时K线条数
-				uint32_t preCnt = 0;
-				//如果实时K线没有初始化过，则已读取的条数为0
-				//如果已经初始化过，则已读取的条数为光标+1
-				if (barsList._rt_cursor == UINT_MAX)
-					preCnt = 0;
-				else
-					preCnt = barsList._rt_cursor + 1;
-
-				const bool refreshBackFactor = _has_rolled && !barsList._code.empty()
-					&& barsList._code.back() == SUFFIX_HFQ;
-				double factor = barsList._factor;
-				if (refreshBackFactor && preCnt < kBlk->_block->_size
-					&& 199000000000 + kBlk->_block->_bars[preCnt].time <= nowTime)
+				if (!adjustStockBar(bar, raw, info._exright))
 				{
-					factor = realtimeBackFactor(barsList, uDate);
-					if (factor == DBL_MAX)
-					{
-						pipe_reader_log(_sink, LL_WARN, "Missing back adjustment factor for {}", barsList._code);
-						continue;
-					}
+					pipe_reader_log(_sink, LL_WARN, "Missing adjustment factor for {}", list._code);
+					break;
 				}
-
-				for (;;)
-				{
-					if (kBlk->_block->_size <= preCnt)
-						break;
-
-					WTSBarStruct& nextBar = kBlk->_block->_bars[preCnt];
-					if (_active_trading_date && nextBar.date != _active_trading_date)
-						break;
-
-					uint64_t barTime = 199000000000 + nextBar.time;
-					if (barTime <= nowTime)
-					{
-						//如果不是后复权，则直接回调onbar
-						//如果是后复权，则将最新bar复权处理以后，添加到cache中，再回调onbar
-						if(factor == DBL_MAX)
-						{
-							_sink->on_bar(barsList._code.c_str(), barsList._period, &nextBar);
-						}
-						else
-						{
-							WTSBarStruct cpBar = nextBar;
-							cpBar.open *= factor;
-							cpBar.high *= factor;
-							cpBar.low *= factor;
-							cpBar.close *= factor;
-
-							if (!_has_rolled)
-								barsList._bars.emplace_back(cpBar);
-							barsList._notifications.push_back(cpBar);
-							_sink->on_bar(barsList._code.c_str(), barsList._period, &barsList._notifications.back());
-						}
-					}
-					else
-					{
-						break;
-					}
-
-					preCnt++;
-				}
-
-				//如果已处理的K线条数不为0，则修改光标位置
-				if (preCnt > 0)
-					barsList._rt_cursor = preCnt - 1;
+				list._notified_through = stamp;
 			}
+			else if (info.isBackwardAdj())
+			{
+				const auto factor = realtimeBackFactor(list, uDate);
+				if (factor == DBL_MAX)
+					break;
+				bar.open *= factor;
+				bar.high *= factor;
+				bar.low *= factor;
+				bar.close *= factor;
+			}
+			list._rt_cursor = i;
+			// WtDtMgr::NotifyItem 在 on_bar 内按值复制，Reader 无需另存一份。
+			_sink->on_bar(list._code.c_str(), list._period, &bar);
 		}
-		//这一段逻辑没有用了，在实盘中日线是不会闭合的，所以也不存在当日K线闭合的情况
-		//实盘中都通过ontick处理当日实时数据
-		//else if (barsList._period == KP_DAY)
-		//{
-		//	if (barsList._his_cursor != UINT_MAX && barsList._bars.size() - 1 > barsList._his_cursor)
-		//	{
-		//		for (;;)
-		//		{
-		//			WTSBarStruct& nextBar = barsList._bars[barsList._his_cursor + 1];
-
-		//			if (nextBar.date <= endTDate)
-		//			{
-		//				_sink->on_bar(barsList._code.c_str(), barsList._period, &nextBar);
-		//			}
-		//			else
-		//			{
-		//				break;
-		//			}
-
-		//			barsList._his_cursor++;
-
-		//			if (barsList._his_cursor == barsList._bars.size() - 1)
-		//				break;
-		//		}
-		//	}
-		//}
 	}
 
 	if (_sink)
@@ -2282,80 +1604,26 @@ void WtDataReader::onMinuteEnd(uint32_t uDate, uint32_t uTime, uint32_t endTDate
 
 double WtDataReader::getAdjFactorByDate(const char* stdCode, uint32_t date /* = 0 */)
 {
-	CodeHelper::CodeInfo cInfo = CodeHelper::extractStdCode(stdCode, _hot_mgr);
-	WTSCommodityInfo* commInfo = _base_data_mgr->getCommodity(cInfo._exchg, cInfo._product);
-	if (!commInfo->isStock())
+	auto info = CodeHelper::extractStdCode(stdCode, _hot_mgr);
+	auto commodity = _base_data_mgr->getCommodity(info._exchg, info._product);
+	const bool cash = BarHistory::isCashEquity(info._exchg, info._product);
+	if (!commodity || (!commodity->isStock() && !cash))
 		return 1.0;
-
-	AdjFactor factor = { date, 1.0 };
-
-	std::string key = stdCode;
-	if (cInfo.isExright())
-		key = key.substr(0, key.size() - 1);
-	const AdjFactorList& factList = _adj_factors[key];
-	if (factList.empty())
-		return 1.0;
-
-	auto it = std::lower_bound(factList.begin(), factList.end(), factor, [](const AdjFactor& a, const AdjFactor&b) {
-		return a._date < b._date;
-	});
-
-	if(it == factList.end())
-	{
-		//找不到，则说明目标日期大于最后一条的日期，直接返回最后一条除权因子
-		return factList.back()._factor;
-	}
-	else
-	{
-		//如果找到了，但是命中的日期大于目标日期，则用上一条
-		//如果等于目标日期，则用命中这一条
-		if ((*it)._date > date)
-			it--;
-
-		return (*it)._factor;
-	}
+	const auto factor = BarHistory::factorAt(getAdjFactors(info._code, info._exchg, info._product), date);
+	return (cash || factor > 0) ? factor : 1.0;
 }
 
 const WtDataReader::AdjFactorList& WtDataReader::getAdjFactors(const char* code, const char* exchg, const char* pid)
 {
-	thread_local static char key[20] = { 0 };
-	fmtutil::format_to(key, "{}.{}.{}", exchg, pid, code);
-
+	const auto key = fmt::format("{}.{}.{}", exchg, pid, code);
 	auto it = _adj_factors.find(key);
-	if (it == _adj_factors.end())
+	if (it != _adj_factors.end())
+		return it->second;
+	if (_loader)
 	{
-		//By Wesley @ 2021.12.21
-		//如果没有复权因子，就从extloader按需读一次
-		if (_loader)
-		{
-			if(_sink) pipe_reader_log(_sink,LL_INFO, "No adjusting factors of {} cached, searching via extented loader...", key);
-			_loader->loadAdjFactors(this, key, [](void* obj, const char* stdCode, uint32_t* dates, double* factors, uint32_t count) {
-				WtDataReader* self = (WtDataReader*)obj;
-				AdjFactorList& fctrLst = self->_adj_factors[stdCode];
-
-				for (uint32_t i = 0; i < count; i++)
-				{
-					AdjFactor adjFact;
-					adjFact._date = dates[i];
-					adjFact._factor = factors[i];
-
-					fctrLst.emplace_back(adjFact);
-				}
-
-				//一定要把第一条加进去，不然如果是前复权的话，可能会漏处理最早的数据
-				AdjFactor adjFact;
-				adjFact._date = 19900101;
-				adjFact._factor = 1;
-				fctrLst.emplace_back(adjFact);
-
-				std::sort(fctrLst.begin(), fctrLst.end(), [](const AdjFactor& left, const AdjFactor& right) {
-					return left._date < right._date;
-				});
-
-				pipe_reader_log(self->_sink, LL_INFO, "{} items of adjusting factors of {} loaded via extended loader", count, stdCode);
-			});
-		}
+		AdjFactorMap pending;
+		if (_loader->loadAdjFactors(&pending, key.c_str(), BarHistory::collectFactors<AdjFactorMap>))
+			_adj_factors[key].swap(pending[key]);
 	}
-
 	return _adj_factors[key];
 }

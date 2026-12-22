@@ -113,7 +113,13 @@ bool ParserUDP::init( WTSVariant* config )
 
 void ParserUDP::release()
 {
-	
+	_io_service.stop();
+	if (_thrd_parser && _thrd_parser->joinable())
+		_thrd_parser->join();
+	delete _b_socket;
+	_b_socket = nullptr;
+	delete _s_socket;
+	_s_socket = nullptr;
 }
 
 bool ParserUDP::reconnect(uint32_t flag /* = 3 */)
@@ -236,7 +242,7 @@ void ParserUDP::handle_write(const boost::system::error_code& e)
 	{
 		StdUniqueLock lock(_mtx_queue);
 		_send_queue.pop();
-
+		lock.unlock();
 		do_send();
 	}
 }
@@ -317,7 +323,8 @@ void ParserUDP::handle_read(const boost::system::error_code& e, std::size_t byte
 		if (!_stopped && !_connecting)
 		{
 			std::this_thread::sleep_for(std::chrono::seconds(2));
-			reconnect(isBroad?1:2);
+			if (!_io_service.stopped())
+				reconnect(isBroad?1:2);
 			return;
 		}
 	}

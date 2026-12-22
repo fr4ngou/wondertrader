@@ -145,14 +145,27 @@ bool TraderCTP::init(WTSVariant* params)
 
 void TraderCTP::release()
 {
+	if (!m_thrdWorker && !m_pUserAPI)
+		return;
+
 	m_bStopped = true;
+	if (m_thrdWorker)
+	{
+		if (m_thrdWorker->get_id() == std::this_thread::get_id())
+			return;
+		m_thrdWorker->join();
+		m_thrdWorker.reset();
+	}
 
 	if (m_pUserAPI)
 	{
-		//m_pUserAPI->RegisterSpi(NULL);
+		m_pUserAPI->RegisterSpi(nullptr);
 		m_pUserAPI->Release();
 		m_pUserAPI = NULL;
 	}
+
+	m_queQuery = QueryQue();
+	m_wrapperState = WS_NOTLOGIN;
 
 	if (m_ayOrders)
 		m_ayOrders->clear();
@@ -169,6 +182,8 @@ void TraderCTP::release()
 
 void TraderCTP::connect()
 {
+	m_bStopped = false;
+	m_bInQuery = false;
 	std::stringstream ss;
 	ss << m_strFlowDir << "flows/" << m_strBroker << "/" << m_strUser << "/";
 	boost::filesystem::create_directories(ss.str().c_str());
@@ -201,8 +216,10 @@ void TraderCTP::connect()
 		m_thrdWorker.reset(new StdThread([this](){
 			while (!m_bStopped)
 			{
-				if(m_queQuery.empty() || m_bInQuery)
+				StdUniqueLock lock(m_mtxQuery);
+				if (m_queQuery.empty() || m_bInQuery)
 				{
+					lock.unlock();
 					std::this_thread::sleep_for(std::chrono::milliseconds(1));
 					continue;
 				}
@@ -210,19 +227,16 @@ void TraderCTP::connect()
 				uint64_t curTime = TimeUtils::getLocalTimeNow();
 				if (curTime - m_lastQryTime < 1000)
 				{
+					lock.unlock();
 					std::this_thread::sleep_for(std::chrono::milliseconds(50));
 					continue;
 				}
 
-
 				m_bInQuery = true;
-				CommonExecuter& handler = m_queQuery.front();
+				CommonExecuter handler = std::move(m_queQuery.front());
+				m_queQuery.pop();
+				lock.unlock();
 				handler();
-
-				{
-					StdUniqueLock lock(m_mtxQuery);
-					m_queQuery.pop();
-				}
 
 				m_lastQryTime = TimeUtils::getLocalTimeNow();
 			}
@@ -232,15 +246,7 @@ void TraderCTP::connect()
 
 void TraderCTP::disconnect()
 {
-	m_queQuery.push([this]() {
-		release();
-	});
-
-	if (m_thrdWorker)
-	{
-		m_thrdWorker->join();
-		m_thrdWorker = NULL;
-	}
+	release();
 }
 
 bool TraderCTP::makeEntrustID(char* buffer, int length)
@@ -265,6 +271,10 @@ bool TraderCTP::makeEntrustID(char* buffer, int length)
 
 void TraderCTP::registerSpi(ITraderSpi *listener)
 {
+	// Keep the listener valid until the worker and SDK callbacks have stopped.
+	if (!listener)
+		release();
+
 	m_sink = listener;
 	if (m_sink)
 	{

@@ -164,8 +164,6 @@ public:
 
 	virtual const char* stra_load_user_data(const char* key, const char* defVal = "") { return defVal; }
 
-	virtual bool reload_adjustment_factors() { return false; }
-
 protected:
 	std::string _name;
 };

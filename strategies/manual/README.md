@@ -4,9 +4,9 @@
 
 ## 部署参数
 
-使用现有 strategies.host run manual 入口。用 --strategy-root 指定包含此策略的扫描根，用 --deployment 指定 online.local.json，用 --state-root 指定持久化状态根，用 --params 指定参数文件。保留已有的客户端、行情、合约和交易时段配置。可用参数文件顶层 instruments 覆盖默认七只 ETF，允许增减，须为非空且无重复的列表。随附合约表覆盖共振策略的全部八只 ETF（含 SSE.ETF.588000），新增标的须在部署的 contracts 中有对应合约。
+使用现有 strategies.host run manual 入口。用 --strategy-root 指定包含此策略的扫描根，用 --deployment 指定 online.local.json，用 --state-root 指定持久化状态根，用 --params 指定参数文件。保留已有的客户端、行情、合约和交易时段配置。可用参数文件顶层 instruments 覆盖默认七只 ETF，允许增减，须为非空且无重复的列表。新增标的须在部署的 contracts 中有对应合约。
 
-- execution.position_policy 取 allocation。旧的 paper_allocation 策略仍限仿真。实盘部署明确指定 trade_route 为 qmt_counter，使用绑定该账户且获准交易的策略客户端。写入需 enable_execution 为 true，定时任务的实盘限制保持不变。
+- execution.position_policy 取 allocation。旧的 paper_allocation 策略仍限仿真。实盘部署明确指定 trade_route 为 qmt_counter，使用绑定该账户且获准交易的策略客户端。写入需 enable_execution 为 true，观衡首次启动实盘分账须人工确认。启用托管采集并正常排空退出后，可按原账户在下一交易日重新核验并启动。手动停止、异常退出或账户变更时不会自动恢复。CLI 不自动重启。
 - 实盘部署额外提供 live_allocation_rules 对象，包含 minimum_fee（元）、commission_bps 和 sell_tax_bps（基点）、t0_etfs（完整 QMT 代码数组）。按实际账户填写。费率只用于预留资金。实盘按 QMT 每笔成交返回的费用（元，精确到厘）入账，合单按本笔各成员实际成交量分摊。逐笔金额四舍五入到厘。费用缺失或为零时自动核对当天同一笔成交，仍缺失或为零则暂停该账户分账，保留回报游标重试。真实免佣亦需人工核对。跨日未取得费用或费用冲突需人工核对。此版本不导入盘后交割单，未自动调整盘后费用差额。Agent、Proxy 和策略端须同步更新成交协议。
 - 参数文件的 parameters 对象中，initial_cash 为正数（元），仅代表分配给此成员的现金。signal_path 和 result_path 分别指定信号文件、回执文件的不同绝对路径。更改这两个参数即可切换读写位置。使用本机私有目录，信号文件写权限等同于向该策略发送交易指令。不要将未确认的草稿写到信号路径。
 - 运行参数解析后的标的为允许范围。首次建账通过参数文件顶层 inventory_quantities 指定归属，例如 {"manual/manual":{"510300.SH":300}}，键为独立运行时的成员名，值为要划入的份额。数量按启动时账户重新检查，未划入的份额仍留在账户。可用 inventory_baseline 固定预览基线。启动前核实交易日、持仓、冻结与未结委托；以同日行情作为期初估值，不推算历史买入价。后续启动去掉一次性的 inventory_quantities 和 inventory_baseline，沿用同一状态目录。
@@ -14,7 +14,7 @@
 
 ## 同进程混跑
 
-用顶层策略加 members 定义组合。各成员的 strategy 缺省时继承顶层策略，可指定 version 锁定版本。各成员按自己的清单配置标的、基准和参数。手动策略和八 ETF 共振各限一个实例，Dual Thrust 可以多实例，按交易标的与主周期分组合单。
+用顶层策略加 members 定义组合。各成员的 strategy 缺省时继承顶层策略，可指定 version 锁定版本。各成员按自己的清单配置标的、基准和参数。手动策略限一个实例，Dual Thrust 可以多实例，按交易标的与主周期分组合单。
 
 例如，以 dual_thrust_etf 为顶层策略，参数文件可按下列模板填写。将占位符换成各自的绝对路径，按实际预算填写现金。示例金额只供说明。
 

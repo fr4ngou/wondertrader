@@ -9,13 +9,15 @@
  */
 #include "WtEngine.h"
 #include "WtDtMgr.h"
-#include "WtDaySessionTicker.h"
 #include "WtHelper.h"
 
 #include "../Share/TimeUtils.hpp"
+#include "../Share/RetainedValue.hpp"
 #include "../Share/StrUtil.hpp"
 #include "../Share/decimal.h"
 #include "../Share/CodeHelper.hpp"
+#include "../Share/BarHistory.hpp"
+#include <cfloat>
 
 #include "../Includes/IBaseDataMgr.h"
 #include "../Includes/IHotMgr.h"
@@ -78,19 +80,6 @@ void WtEngine::set_trading_date(uint32_t curTDate)
 	_cur_tdate = curTDate; 
 
 	WtHelper::setTDate(curTDate);
-}
-
-void WtEngine::set_trading_day_clock(uint32_t curTDate, uint32_t curDate, uint32_t curTime, uint32_t curSecs /* = 0 */, uint32_t rawTime /* = 0 */)
-{
-	StdUniqueLock lock(_mtx_clock);
-	_cur_tdate = curTDate;
-	_cur_date = curDate;
-	_cur_time = curTime;
-	_cur_secs = curSecs;
-	_cur_raw_time = rawTime == 0 ? curTime : rawTime;
-
-	WtHelper::setTDate(_cur_tdate);
-	WtHelper::setTime(_cur_date, _cur_raw_time, _cur_secs);
 }
 
 void WtEngine::get_clock_snapshot(uint32_t& curDate, uint32_t& curTime, uint32_t& curSecs, uint32_t* curTDate /* = nullptr */, uint32_t* rawTime /* = nullptr */) const
@@ -380,38 +369,10 @@ std::unique_lock<std::recursive_mutex> WtEngine::lock_data()
 	return _data_mgr ? _data_mgr->lock_data() : std::unique_lock<std::recursive_mutex>();
 }
 
-void WtEngine::init_trading_day(uint32_t day, bool closed)
-{
-	if (_data_mgr)
-		_data_mgr->init_trading_day(day, closed);
-}
-
-void WtEngine::prepare_trading_day(uint32_t day)
-{
-	_data_mgr->begin_trading_day(day);
-}
-
-void WtEngine::finish_trading_day(uint32_t day)
-{
-	on_session_end();
-	_data_mgr->end_trading_day(day);
-	_ready = false;
-}
-
-bool WtEngine::has_trading_day_close_bars(uint32_t day, uint32_t closeTime)
-{
-	return !_data_mgr || _data_mgr->has_trading_day_close_bars(day, closeTime);
-}
-
-void WtEngine::on_minute_end_rollover(uint32_t uDate, uint32_t uTime, uint32_t endTDate)
+void WtEngine::update_minute_bars(uint32_t uDate, uint32_t uTime, uint32_t endTDate)
 {
 	if (_data_mgr)
 		_data_mgr->on_minute_end(uDate, uTime, endTDate);
-}
-
-bool WtEngine::reload_adjustment_factors()
-{
-	return WtDaySessionTicker::is_dispatching(this) && _data_mgr->reload_adjustment_factors();
 }
 
 void WtEngine::on_session_end()
@@ -699,7 +660,19 @@ WTSTickSlice* WtEngine::get_tick_slice(uint32_t sid, const char* code, uint32_t 
 
 WTSTickData* WtEngine::get_last_tick(uint32_t sid, const char* stdCode)
 {
-	return _data_mgr->grab_last_tick(stdCode);
+	const size_t len = strlen(stdCode);
+	if (!len)
+		return nullptr;
+	const char suffix = stdCode[len - 1];
+	if (suffix != SUFFIX_QFQ && suffix != SUFFIX_HFQ)
+		return _data_mgr->grab_last_tick(stdCode);
+	const std::string raw(stdCode, len - 1);
+	auto* tick = _data_mgr->grab_last_tick(raw.c_str());
+	if (!tick || suffix == SUFFIX_QFQ)
+		return tick;
+	auto* adjusted = make_adjusted_tick(raw.c_str(), tick);
+	tick->release();
+	return adjusted;
 }
 
 WTSKlineSlice* WtEngine::get_kline_slice(uint32_t sid, const char* stdCode, const char* period, uint32_t count, uint32_t times /* = 1 */, uint64_t etime /* = 0 */)
@@ -734,7 +707,14 @@ WTSKlineSlice* WtEngine::get_kline_slice(uint32_t sid, const char* stdCode, cons
 		kp = KP_DAY;
 	}
 
-	return _data_mgr->get_kline_slice(stdCode, kp, times, count, etime);
+	auto slice = _data_mgr->get_kline_slice(stdCode, kp, times, count, etime);
+	// 合成周期可能只有未闭合的首根。不能把空切片交给策略读取末价。
+	if (slice && !slice->size())
+	{
+		slice->release();
+		return nullptr;
+	}
+	return slice;
 }
 
 
@@ -751,7 +731,7 @@ void WtEngine::handle_push_quote(WTSTickData* curTick)
 	if(!cInfo->isFlat())
 	{
 		const char* hotCode = cInfo->getHotCode();
-		WTSTickData* hotTick = WTSTickData::create(curTick->getTickStruct());
+		WTSTickData* hotTick = retainedTick(curTick->getTickStruct());
 		hotTick->setCode(hotCode);
 		hotTick->setContractInfo(curTick->getContractInfo());
 
@@ -776,50 +756,42 @@ void WtEngine::handle_push_quote(WTSTickData* curTick)
 
 double WtEngine::get_cur_price(const char* stdCode)
 {
-	auto len = strlen(stdCode);
-	char lastChar = stdCode[len - 1];
-	//前复权直接读取标准合约代码
-	bool bAdjusted = (lastChar == SUFFIX_QFQ || lastChar == SUFFIX_HFQ);
-	//前复权需要去掉－，后复权和未复权都直接查找
-	std::string sCode = (lastChar == SUFFIX_QFQ) ? std::string(stdCode, len - 1) : stdCode;
+	const auto len = strlen(stdCode);
+	if (!len)
+		return 0;
+	const char suffix = stdCode[len - 1];
+	const bool adjusted = suffix == SUFFIX_QFQ || suffix == SUFFIX_HFQ;
+	const std::string raw(stdCode, adjusted ? len - 1 : len);
+	double price = 0;
 	{
 		StdUniqueLock lock(_mtx_sub);
-		auto it = _price_map.find(sCode);
+		auto it = _price_map.find(raw);
 		if (it != _price_map.end())
-			return it->second;
+			price = it->second;
 	}
-	//找不到的时候，先读取未复权的tick数据
-	std::string fCode = bAdjusted ? std::string(stdCode, len - 1) : stdCode;
-	WTSTickData* lastTick = _data_mgr->grab_last_tick(fCode.c_str());
-	if (lastTick == NULL)
-		return 0.0;
-
-	WTSContractInfo* cInfo = lastTick->getContractInfo();
-
-	double ret = lastTick->price();
-	lastTick->release();
-
-	//如果是后复权，则进行复权处理
-	if (lastChar == SUFFIX_HFQ)
+	if (!price)
 	{
-		ret *= get_exright_factor(stdCode, cInfo->getCommInfo());
+		auto* tick = _data_mgr->grab_last_tick(raw.c_str());
+		if (!tick)
+			return 0;
+		price = tick->price();
+		tick->release();
 	}
 
-	{
-		StdUniqueLock lock(_mtx_sub);
-		_price_map[sCode] = ret;
-	}
-	return ret;
+	// 只缓存原价，避免复权因子刷新后返回旧价。
+	if (suffix == SUFFIX_HFQ)
+		price *= get_exright_factor(raw.c_str());
+	return std::isfinite(price) ? price : 0;
 }
 
 double WtEngine::get_day_price(const char* stdCode, int flag /* = 0 */)
 {
 	auto len = strlen(stdCode);
+	if (!len)
+		return 0.0;
 	char lastChar = stdCode[len - 1];
 	//前复权直接读取标准合约代码
 	bool bAdjusted = (lastChar == SUFFIX_QFQ || lastChar == SUFFIX_HFQ);
-	//前复权需要去掉－，后复权和未复权都直接查找
-	std::string sCode = (lastChar == SUFFIX_QFQ) ? std::string(stdCode, len - 1) : stdCode;
 
 	//找不到的时候，先读取未复权的tick数据
 	std::string fCode = bAdjusted ? std::string(stdCode, len - 1) : stdCode;
@@ -848,10 +820,10 @@ double WtEngine::get_day_price(const char* stdCode, int flag /* = 0 */)
 	//如果是后复权，则进行复权处理
 	if (lastChar == SUFFIX_HFQ)
 	{
-		ret *= get_exright_factor(stdCode, commInfo);
+		ret *= get_exright_factor(fCode.c_str(), commInfo);
 	}
 
-	return ret;
+	return std::isfinite(ret) ? ret : 0;
 }
 
 double WtEngine::get_exright_factor(const char* stdCode, WTSCommodityInfo* commInfo /* = NULL */)
@@ -862,8 +834,11 @@ double WtEngine::get_exright_factor(const char* stdCode, WTSCommodityInfo* commI
 	if (commInfo == NULL)
 		return 1.0;
 
-	if (commInfo->isStock())
-		return _data_mgr->get_adjusting_factor(stdCode, get_trading_date());
+	if (commInfo->isStock() || BarHistory::isCashEquity(commInfo->getExchg(), commInfo->getProduct()))
+	{
+		const auto factor = _data_mgr->get_adjusting_factor(stdCode, get_trading_date());
+		return factor > 0 && factor < DBL_MAX ? factor : 0.0;
+	}
 	else
 	{
 		const char* ruleTag = _hot_mgr->getRuleTag(stdCode);
@@ -876,80 +851,31 @@ double WtEngine::get_exright_factor(const char* stdCode, WTSCommodityInfo* commI
 
 uint32_t WtEngine::get_adjusting_flag()
 {
-	if (_data_mgr)
-		_data_mgr->get_adjusting_flag();
-
-	return 0;
+	return _data_mgr ? _data_mgr->get_adjusting_flag() : 0;
 }
 
 void WtEngine::sub_tick(uint32_t sid, const char* stdCode)
 {
-	//如果是主力合约代码, 如SHFE.ag.HOT, 那么要转换成原合约代码, SHFE.ag.1912
-	//因为执行器只识别原合约代码
-	const char* ruleTag = _hot_mgr->getRuleTag(stdCode);
-	if(strlen(ruleTag) > 0)
-	{
-		//SubList& sids = _tick_sub_map[stdCode];
-		//sids[sid] = std::make_pair(sid, 0);
+	// 主力代码和普通代码均按原始 Tick 的代码分发，复权方式保存在订阅上。
+	const std::size_t length = strlen(stdCode);
+	if (!length)
+		return;
+	const char suffix = stdCode[length - 1];
+	const uint32_t flag = suffix == SUFFIX_QFQ ? 1 : suffix == SUFFIX_HFQ ? 2 : 0;
+	StdUniqueLock lock(_mtx_sub);
+	SubList& sids = _tick_sub_map[std::string(stdCode, flag ? length - 1 : length)];
+	sids[sid] = std::make_pair(sid, flag);
+}
 
-		std::size_t length = strlen(stdCode);
-		uint32_t flag = 0;
-		if (stdCode[length - 1] == SUFFIX_QFQ || stdCode[length - 1] == SUFFIX_HFQ)
-		{
-			length--;
-
-			flag = (stdCode[length] == SUFFIX_QFQ) ? 1 : 2;
-		}
-
-		{
-			StdUniqueLock lock(_mtx_sub);
-			SubList& sids = _tick_sub_map[std::string(stdCode, length)];
-			sids[sid] = std::make_pair(sid, flag);
-		}
-
-		CodeHelper::CodeInfo cInfo = CodeHelper::extractStdCode(stdCode, _hot_mgr);
-		std::string rawCode = _hot_mgr->getCustomRawCode(ruleTag, cInfo.stdCommID(), get_trading_date());
-		std::string stdRawCode = CodeHelper::rawMonthCodeToStdCode(rawCode.c_str(), cInfo._exchg);
-	}
-	//if (CodeHelper::isStdFutHotCode(stdCode))
-	//{
-	//	SubList& sids = _tick_sub_map[stdCode];
-	//	sids[sid] = std::make_pair(sid, 0);
-
-	//	CodeHelper::CodeInfo cInfo = CodeHelper::extractStdCode(stdCode);
-	//	std::string rawCode = _hot_mgr->getRawCode(cInfo._exchg, cInfo._product, _cur_tdate);
-	//	std::string stdRawCode = CodeHelper::rawMonthCodeToStdCode(rawCode.c_str(), cInfo._exchg);
-	//	//_ticksubed_raw_codes.insert(stdRawCode);
-	//}
-	//else if (CodeHelper::isStdFut2ndCode(stdCode))
-	//{
-	//	SubList& sids = _tick_sub_map[stdCode];
-	//	sids[sid] = std::make_pair(sid, 0);
-
-	//	CodeHelper::CodeInfo cInfo = CodeHelper::extractStdCode(stdCode);
-	//	std::string rawCode = _hot_mgr->getSecondRawCode(cInfo._exchg, cInfo._product, _cur_tdate);
-	//	std::string stdRawCode = CodeHelper::rawMonthCodeToStdCode(rawCode.c_str(), cInfo._exchg);
-	//	//_ticksubed_raw_codes.insert(stdRawCode);
-	//}
-	else
-	{
-		std::size_t length = strlen(stdCode);
-		uint32_t flag = 0;
-		if (stdCode[length - 1] == SUFFIX_QFQ || stdCode[length - 1] == SUFFIX_HFQ)
-		{
-			length--;
-
-			flag = (stdCode[length - 1] == SUFFIX_QFQ) ? 1 : 2;
-		}
-
-		{
-			StdUniqueLock lock(_mtx_sub);
-			SubList& sids = _tick_sub_map[std::string(stdCode, length)];
-			sids[sid] = std::make_pair(sid, flag);
-		}
-
-		//_ticksubed_raw_codes.insert(std::string(stdCode, length));
-	}
+WTSTickData* WtEngine::make_adjusted_tick(const char* stdCode, WTSTickData* tick)
+{
+	const double factor = get_exright_factor(stdCode);
+	auto adjusted = WTSTickData::create(tick->getTickStruct());
+	adjusted->setContractInfo(tick->getContractInfo());
+	if (_data_mgr->adjust_tick(adjusted->getTickStruct(), factor))
+		return adjusted;
+	adjusted->release();
+	return nullptr;
 }
 
 void WtEngine::load_fees(const char* filename)
@@ -1204,43 +1130,45 @@ void WtEngine::push_task(TaskItem task)
 {
 	{
 		StdUniqueLock lock(_mtx_task);
-		_task_queue.push(task);
+		if (_terminated)
+			return;
+		if (!_thrd_task)
+			_thrd_task = std::make_shared<StdThread>(&WtEngine::task_loop, this);
+		_task_queue.push(std::move(task));
 	}
-	
+	_cond_task.notify_one();
+}
 
-	if (_thrd_task == NULL)
+void WtEngine::stop_tasks()
+{
+	StdThreadPtr worker;
 	{
-		_thrd_task.reset(new StdThread([this]{
-			task_loop();
-		}));
+		StdUniqueLock lock(_mtx_task);
+		_terminated = true;
+		worker.swap(_thrd_task);
 	}
-
-	_cond_task.notify_all();
+	_cond_task.notify_one();
+	if (worker)
+		worker->join();
 }
 
 void WtEngine::task_loop()
 {
-	while (!_terminated)
+	for (;;)
 	{
 		TaskQueue temp;
 		{
 			StdUniqueLock lock(_mtx_task);
-			if(_task_queue.empty())
-			{
-				_cond_task.wait(_mtx_task);
-				continue;
-			}
-
+			_cond_task.wait(lock, [this] { return _terminated || !_task_queue.empty(); });
+			// Complete accepted portfolio updates before releasing engine state.
+			if (_task_queue.empty())
+				return;
 			temp.swap(_task_queue);
 		}
 
-		for (;;)
+		while (!temp.empty())
 		{
-			if(temp.empty())
-				break;
-
-			TaskItem& item = temp.front();
-			item();
+			temp.front()();
 			temp.pop();
 		}
 	}

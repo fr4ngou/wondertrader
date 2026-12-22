@@ -54,6 +54,7 @@ public:
 	virtual double get_adjusting_factor(const char* stdCode, uint32_t uDate) override;
 
 	virtual uint32_t get_adjusting_flag() override;
+	bool adjust_tick(WTSTickStruct& tick, double factor);
 
 	//////////////////////////////////////////////////////////////////////////
 	//IDataReaderSink
@@ -71,13 +72,7 @@ public:
 	inline IDataReader*	reader() { return _reader; }
 	inline IHisDataLoader*	loader() { return _loader; }
 	std::unique_lock<std::recursive_mutex> lock_data() { return std::unique_lock<std::recursive_mutex>(_mtx_data); }
-	void enable_trading_day_rollover(bool enabled) { _rollover = enabled; }
-	void init_trading_day(uint32_t day, bool closed);
-	void begin_trading_day(uint32_t day);
-	void end_trading_day(uint32_t day);
-	bool has_trading_day_close_bars(uint32_t day, uint32_t closeTime);
 	void on_minute_end(uint32_t uDate, uint32_t uTime, uint32_t endTDate);
-	bool reload_adjustment_factors();
 
 private:
 	IDataReader*	_reader;
@@ -96,14 +91,12 @@ private:
 		std::string code;
 		WTSKlinePeriod period;
 		uint32_t times;
-		uint32_t count;
 		uint64_t lastInput = 0;
 		uint64_t lastOutput = 0;
 		bool needsHistory = false;
+		bool cash = false;
 	};
 	std::map<std::string, BarRequest> _bar_requests;
-	bool _rollover = false;
-	uint32_t _bar_day = 0;
 	DataCacheMap*	_rt_tick_map;	//实时tick缓存
 	//By Wesley @ 2022.02.11
 	//这个只有后复权tick数据
@@ -125,9 +118,12 @@ private:
 		}
 	} NotifyItem;
 
+	void dispatch_bars(std::vector<NotifyItem>& pending);
+
 	std::vector<NotifyItem> _bar_notifies;
 	std::recursive_mutex _mtx_data;
 	bool _defer_bar_notifies = false;
+	uint64_t _last_closed_minute = 0;
 	struct ClockSnapshot
 	{
 		bool active = false;
@@ -140,7 +136,7 @@ private:
 	{
 		WtDtMgr& mgr;
 		ClockSnapshot prev;
-		explicit ClockSnapshotGuard(WtDtMgr& m);
+		explicit ClockSnapshotGuard(WtDtMgr& m, bool closedBars = false);
 		~ClockSnapshotGuard();
 	};
 };

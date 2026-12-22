@@ -171,6 +171,7 @@ test('实盘柜台部署目标展示风险提示，启动失败回显宿主 stat
   await waitFor(() => expect(previewBtn).toBeEnabled())
   fireEvent.click(previewBtn)
   expect(await screen.findByText(/可能发送真实委托/)).toBeVisible()
+  expect(screen.getByText(/下一交易日重新核验并自动启动/)).toBeVisible()
   fireEvent.click(screen.getByRole('button', { name: '确认启动策略组' }))
   expect(await screen.findByText('启动 · 失败')).toBeVisible()
   expect(screen.getByText('目标资金账户已有可写策略在运行中')).toBeVisible()

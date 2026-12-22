@@ -13,9 +13,9 @@ guanheng.local.json
 
 .guanheng-runs/
 
-/strategies/strategy_v1_wtpy/online.local.json
-/strategies/strategy_v1_wtpy/.online/
-/strategies/strategy_v1_wtpy/generated/
+/strategies/*/online.local.json
+/strategies/*/.online/
+/strategies/*/generated/
 
 /strategies/wtpy_demos/*/online.local.json
 /strategies/wtpy_demos/*/.online/

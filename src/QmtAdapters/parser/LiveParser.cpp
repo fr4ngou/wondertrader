@@ -1,4 +1,6 @@
-#include "Parser.h"
+#include "../common/AdapterTypes.h"
+#include "../../Includes/IParserApi.h"
+#include <thread>
 #include "QuoteConversion.h"
 #include "../common/ClientState.h"
 #include "../common/RetainedValue.h"
@@ -440,5 +442,15 @@ private:
     grpc::ClientContext* reading_ = nullptr;             // 受锁保护，在流结束前可请求取消。
 };
 
-wtp::IParserApi* createLiveParser() { return new LiveParser(); }
+extern "C" EXPORT_FLAG wtp::IParserApi* createParser()
+{
+    try { return new LiveParser(); }
+    catch (...) { return nullptr; }
+}
+
+extern "C" EXPORT_FLAG void deleteParser(wtp::IParserApi*& api)
+{
+    delete api;
+    api = nullptr;
+}
 }

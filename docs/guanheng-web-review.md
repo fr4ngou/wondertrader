@@ -24,7 +24,7 @@
 
 ### P0 · 启动前要知道这次策略会用哪个账户
 
-[顶栏](../apps/guanheng/console/src/workspace/ObserverLayout.tsx#L71)固定写着“只读”。[能力接口](../apps/guanheng/guanheng_app/app.py#L272)返回全局只读，[策略控制接口](../apps/guanheng/guanheng_app/wt_run_control.py#L210)却可以单独开放启停。两者同时为真在权限上说得通，但用户容易把观察端只读理解成策略也不能发单。[确认框](../apps/guanheng/console/src/workspace/WtRunControls.tsx#L122)只说使用当前交易通道。[八 ETF](../strategies/strategy_v1_wtpy/run.py#L96)和[示例策略](../strategies/wtpy_demos/qmt_online.py#L43)另读本机执行开关。
+[顶栏](../apps/guanheng/console/src/workspace/ObserverLayout.tsx#L71)固定写着“只读”。[能力接口](../apps/guanheng/guanheng_app/app.py#L272)返回全局只读，[策略控制接口](../apps/guanheng/guanheng_app/wt_run_control.py#L210)却可以单独开放启停。两者同时为真在权限上说得通，但用户容易把观察端只读理解成策略也不能发单。[确认框](../apps/guanheng/console/src/workspace/WtRunControls.tsx#L122)只说使用当前交易通道。八 ETF和[示例策略](../strategies/wtpy_demos/qmt_online.py#L43)另读本机执行开关。
 
 - 顶栏分别标注当前查看的账户、数据时间与可执行操作。区分本地仿真、券商模拟、券商实盘和待核验。仅有配对标签时注明“配置标记”，不能据此认定券商实际环境。
 - 点击启动或复用已有登记时，服务端预览实际策略、版本、标的、资金限制、参数差异、执行账户及通道。显示“仅观察”“允许交易”或具体阻断原因。观察证书的权限不能用来推断策略证书的权限。

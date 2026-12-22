@@ -4,13 +4,20 @@ import logging
 import threading
 import time
 import uuid
-from concurrent.futures import Future, TimeoutError as FutureTimeout
+from contextvars import ContextVar
+from concurrent.futures import CancelledError, Future, TimeoutError as FutureTimeout
 
 from guanheng_qmt_shm_agent.transport import LocalTransport
-from guanheng_qmt_shm_agent.builtin_shm import READ_WINDOW_OPS, read_window_slots
+from guanheng_qmt_shm_agent.builtin_shm import HISTORY_WINDOW_OPS, HISTORY_WIRE, READ_WINDOW_OPS, read_window_slots
 from guanheng_qmt_shm_agent.protocol import canonical
 from shm.logon import interactive_session, verify_pinned_session
 
+# 仅在当前 RPC 的同步调用栈内可见。取消尚在队列的历史读，不中止已派发的帧。
+history_cancel_hook = ContextVar('history_cancel_hook', default=None)
+
+HISTORY_OPS = ('QueryBars', 'QueryDailySuspensions', 'QueryAdjustmentFactors')
+POLL_OVERTAKE_OPS = HISTORY_OPS
+CANCELLABLE_OPS = HISTORY_OPS
 _TRADE_OPS = ('PlaceLimitOrder', 'CancelOrder')
 
 
@@ -70,12 +77,36 @@ def _snapshot_rows(result, expected):
 
 
 class _RequestQueue(queue.Queue):
-    def take_adjacent_reads(self, limit):
-        """只取已经排队的轻量只读操作，第一条其他操作保留在队首。"""
+    _last_poll = False
+
+    def put_poll(self, item):
+        # 行情维护线程只有一个在途轮询，额外保留一个名额。
+        with self.not_empty:
+            if self.maxsize and self._qsize() >= self.maxsize + 1:
+                raise queue.Full
+            self._put(item)
+            self.not_empty.notify()
+
+    def _get(self):
+        # 只允许一次轮询越过连续的历史查询，下一次优先推进队首。
+        if not self._last_poll and self.queue[0][0] in POLL_OVERTAKE_OPS:
+            for i, item in enumerate(self.queue):
+                if item[0] == 'PollQuotes':
+                    del self.queue[i]
+                    self._last_poll = True
+                    return item
+                if item[0] not in POLL_OVERTAKE_OPS:
+                    break
+        item = super()._get()
+        self._last_poll = item[0] == 'PollQuotes'
+        return item
+
+    def take_adjacent_reads(self, limit, allowed=READ_WINDOW_OPS):
+        """只取已经排队的同类只读操作，第一条其他操作保留在队首。"""
         reads = []
         with self.mutex:
-            while len(reads) < limit and self.queue and self.queue[0][0] in READ_WINDOW_OPS:
-                reads.append(self._get())
+            while len(reads) < limit and self.queue and self.queue[0][0] in allowed:
+                reads.append(super()._get())
             if reads:
                 self.not_full.notify_all()
         return reads
@@ -113,6 +144,8 @@ class Channel:
         self.ready = threading.Event()
         self.pending = _RequestQueue(maxsize=settings["max_pending"])
         self.generation = 0
+        self.history_wire = False
+        self._quotes_active = False
         self.worker = threading.Thread(target=self._run, name="qmt-proxy-shm")
         self.listener = None
         self.lock = threading.Lock()
@@ -134,9 +167,15 @@ class Channel:
 
     def call(self, operation, args, deadline):
         future = Future()
+        register = history_cancel_hook.get()
+        if operation in CANCELLABLE_OPS and register is not None:
+            if not register(future.cancel):
+                raise SourceNotDispatched('CANCELLED')
         self._enqueue(operation, args, deadline, future)
         try:
             result = future.result(timeout=max(0, deadline - time.monotonic()))
+        except CancelledError:
+            raise SourceNotDispatched('CANCELLED') from None
         except FutureTimeout:
             if future.cancel():
                 raise SourceNotDispatched("DEADLINE_EXCEEDED")
@@ -152,8 +191,15 @@ class Channel:
         with self.lock:
             if self.stop.is_set() or not self.ready.is_set():
                 raise SourceNotDispatched("UNAVAILABLE")
+            # RPC 做完权限检查后，连接可能已重建并换成旧 Agent。
+            if operation == 'QueryBars' and not self.history_wire:
+                raise SourceNotDispatched('FAILED_PRECONDITION')
             try:
-                self.pending.put_nowait((operation, args, deadline, future))
+                item = (operation, args, deadline, future)
+                if operation == 'PollQuotes':
+                    self.pending.put_poll(item)
+                else:
+                    self.pending.put_nowait(item)
             except queue.Full:
                 raise SourceQueueFull() from None
 
@@ -180,6 +226,7 @@ class Channel:
         failed = []
         with self.lock:
             self.ready.clear()
+            self.history_wire = False
             self.listener = None
             while True:
                 try:
@@ -202,15 +249,20 @@ class Channel:
             try:
                 session = listener.accept(time.monotonic() + self.settings["connect_seconds"])
                 session.handshake(time.monotonic() + self.settings["io_seconds"], self.settings["profile"])
+                # 认证完成、开放入队前协商。旧 Agent 的空响应禁止派发 K 线。
+                caps = self._request(session, 'Ping', {'history_wire': HISTORY_WIRE},
+                                     time.monotonic() + self.settings['io_seconds'])
                 with self.lock:
                     if self.stop.is_set():
                         return
+                    self.history_wire = caps == {'history_wire': HISTORY_WIRE}
+                    self._quotes_active = False
                     self.generation += 1
                     self.ready.set()
                 logging.info("QMT Agent authenticated SHM generation=%d", self.generation)
                 while not self.stop.is_set():
                     self._exchange(session)
-            except (OSError, ValueError, TimeoutError) as error:
+            except (OSError, ValueError, TimeoutError, SourceError) as error:
                 if self.ready.is_set():
                     logging.warning("QMT SHM generation=%d disconnected (%s)", self.generation, type(error).__name__)
             finally:
@@ -231,6 +283,10 @@ class Channel:
             slots = read_window_slots(self.settings.get('transport', {}))
             if slots > 1:
                 group.extend(self.pending.take_adjacent_reads(slots - 1))
+        elif (op in HISTORY_WINDOW_OPS and self.history_wire and not self._quotes_active
+              and not self.settings['profile'].get('trade_binding')
+              and read_window_slots(self.settings.get('transport', {})) > 1):
+            group.extend(self.pending.take_adjacent_reads(1, HISTORY_WINDOW_OPS))
         live = []
         for item in group:
             target = item[3]
@@ -242,7 +298,7 @@ class Channel:
         try:
             if live and isinstance(future, _QuotePoll):
                 self._quote_window(session, *live[0])
-            elif len(live) > 1 and op in READ_WINDOW_OPS:
+            elif len(live) > 1 and op in READ_WINDOW_OPS + HISTORY_WINDOW_OPS:
                 self._read_window(session, live)
             elif len(live) > 1:
                 self._snapshots(session, live)
@@ -287,6 +343,10 @@ class Channel:
             tick_seconds = self.settings['profile'].get('agent_tick_ms', 100) / 1000
             wire_until = until + min(2 * tick_seconds, 1.0)
             return self._result(session.receive(wire_until), packet['id'], op)
+        # 历史读的业务期限仍写入 expires_ms。开始传输后按独立的 I/O 期限收完整帧，
+        # 否则一次排队后只剩几毫秒的读请求就会使同代的其他请求全部断开。
+        if op in HISTORY_OPS:
+            wire_until = time_limit
         session.send(packet, wire_until)
         return self._result(session.receive(wire_until), packet['id'])
 
@@ -338,6 +398,8 @@ class Channel:
             for req, (deadline, future) in zip(requests, waiting):
                 self._single(session, req['op'], req['args'], deadline, future, exchange_deadline=until)
             return
+        if requests[0]['op'] in HISTORY_WINDOW_OPS:
+            until = time_limit
         session.send(window, until)
         for req, (deadline, future) in zip(requests, waiting):
             try:
@@ -352,6 +414,8 @@ class Channel:
     def _single(self, session, op, args, deadline, future, exchange_deadline=None):
         try:
             result = self._request(session, op, args, deadline, exchange_deadline)
+            if op == 'SetSymbols':
+                self._quotes_active = bool(args.get('codes') or args.get('markets'))
             if op not in _TRADE_OPS and deadline <= time.monotonic():
                 raise SourceError('DEADLINE_EXCEEDED')
             if op == 'GetSnapshot':

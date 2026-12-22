@@ -11,7 +11,6 @@
 
 #include "WtHftEngine.h"
 #include "WtHftTicker.h"
-#include "WtDaySessionTicker.h"
 #include "WtDtMgr.h"
 #include "TraderAdapter.h"
 #include "WtHelper.h"
@@ -39,16 +38,18 @@ WtHftEngine::WtHftEngine()
 
 WtHftEngine::~WtHftEngine()
 {
-	_day_ticker.reset();
-	if (_tm_ticker)
-	{
-		_tm_ticker->stop();
-		delete _tm_ticker;
-		_tm_ticker = NULL;
-	}
-
+	stop();
+	delete _tm_ticker;
 	if (_cfg)
 		_cfg->release();
+}
+
+void WtHftEngine::stop()
+{
+	_ticker_ready = false;
+	if (_tm_ticker)
+		_tm_ticker->stop();
+	stop_tasks();
 }
 
 void WtHftEngine::init(WTSVariant* cfg, IBaseDataMgr* bdMgr, WtDtMgr* dataMgr, IHotMgr* hotMgr, EventNotifier* notifier /* = NULL */)
@@ -59,7 +60,7 @@ void WtHftEngine::init(WTSVariant* cfg, IBaseDataMgr* bdMgr, WtDtMgr* dataMgr, I
 	_cfg->retain();
 }
 
-void WtHftEngine::init_contexts()
+void WtHftEngine::on_init()
 {
 	for (auto it = _ctx_map.begin(); it != _ctx_map.end(); it++)
 	{
@@ -68,31 +69,11 @@ void WtHftEngine::init_contexts()
 	}
 }
 
-void WtHftEngine::on_init()
-{
-	// The day-session ticker initializes the Reader and clock before the strategy.
-	if (_day_ticker)
-		init_contexts();
-}
-
 void WtHftEngine::run()
 {
+	_tm_ticker = new WtHftRtTicker(this);
 	WTSVariant* cfgProd = _cfg->get("product");
-	const auto session = cfgProd->getCString("session");
-	const bool rollover = cfgProd->getBoolean("rollover");
-	_data_mgr->enable_trading_day_rollover(rollover);
-	if (rollover)
-	{
-		auto ticker = std::make_unique<WtDaySessionTicker>(this);
-		ticker->init(_data_mgr->reader(), session);
-		_day_ticker = std::move(ticker);
-	}
-	else
-	{
-		init_contexts();
-		_tm_ticker = new WtHftRtTicker(this);
-		_tm_ticker->init(_data_mgr->reader(), session);
-	}
+	_tm_ticker->init(cfgProd->getCString("session"));
 
 	//启动之前,先把运行中的策略落地
 	{
@@ -128,22 +109,24 @@ void WtHftEngine::run()
 		StdFile::write_file_content(filename.c_str(), sb.GetString());
 	}
 
-	if (_day_ticker)
-		_day_ticker->run();
-	else
-		_tm_ticker->run();
+	_tm_ticker->run();
+
+	// Publish the initialized ticker to parser threads.
+	_ticker_ready.store(true, std::memory_order_release);
 }
 
 void WtHftEngine::handle_push_quote(WTSTickData* newTick)
 {
-	if (_day_ticker)
-		_day_ticker->on_tick(newTick);
-	else if (_tm_ticker)
+	if (!_ticker_ready.load(std::memory_order_acquire))
+		return;
+	if (_tm_ticker)
 		_tm_ticker->on_tick(newTick);
 }
 
 void WtHftEngine::handle_push_order_detail(WTSOrdDtlData* curOrdDtl)
 {
+	if (!_ticker_ready.load(std::memory_order_acquire))
+		return;
 	const char* stdCode = curOrdDtl->code();
 	SubList sids;
 	{
@@ -170,6 +153,8 @@ void WtHftEngine::handle_push_order_detail(WTSOrdDtlData* curOrdDtl)
 
 void WtHftEngine::handle_push_order_queue(WTSOrdQueData* curOrdQue)
 {
+	if (!_ticker_ready.load(std::memory_order_acquire))
+		return;
 	const char* stdCode = curOrdQue->code();
 	SubList sids;
 	{
@@ -196,6 +181,8 @@ void WtHftEngine::handle_push_order_queue(WTSOrdQueData* curOrdQue)
 
 void WtHftEngine::handle_push_transaction(WTSTransData* curTrans)
 {
+	if (!_ticker_ready.load(std::memory_order_acquire))
+		return;
 	const char* stdCode = curTrans->code();
 	SubList sids;
 	{
@@ -300,22 +287,9 @@ void WtHftEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 					}
 					else //(opt == 2)
 					{
-						WTSTickData* newTick = WTSTickData::create(curTick->getTickStruct());
-						WTSTickStruct& newTS = newTick->getTickStruct();
-						newTick->setContractInfo(curTick->getContractInfo());
-
-						//这里做一个复权因子的处理
-						double factor = get_exright_factor(stdCode, curTick->getContractInfo()->getCommInfo());
-						newTS.open *= factor;
-						newTS.high *= factor;
-						newTS.low *= factor;
-						newTS.price *= factor;
-
-						{
-							StdUniqueLock lock(_mtx_sub);
-							_price_map[wCode] = newTS.price;
-						}
-
+						auto* newTick = make_adjusted_tick(stdCode, curTick);
+						if (!newTick)
+							continue;
 						ctx->on_tick(wCode.c_str(), newTick);
 						newTick->release();
 					}

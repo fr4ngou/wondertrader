@@ -76,7 +76,6 @@ TraderFemas::TraderFemas()
 	, m_uLastQryTime(0)
 	, m_iRequestID(0)
 	, m_bQuickStart(false)
-	, m_bStopped(false)
 	, m_bQryOnline(false)
 	, m_uLocalOrdID(1)
 	, m_bInQuery(false)
@@ -137,7 +136,17 @@ bool TraderFemas::init(WTSVariant* params)
 
 void TraderFemas::release()
 {
-	m_bStopped = true;
+	if (!m_thrdWorker && !m_pUserAPI)
+		return;
+
+	m_asyncIO.stop();
+	if (m_thrdWorker)
+	{
+		if (m_thrdWorker->get_id() == std::this_thread::get_id())
+			return;
+		m_thrdWorker->join();
+		m_thrdWorker.reset();
+	}
 
 	if(m_pUserAPI)
 	{
@@ -146,10 +155,11 @@ void TraderFemas::release()
 		m_pUserAPI = NULL;
 	}
 
-	if (m_thrdWorker)
-	{
-		m_asyncIO.stop();
-	}
+	delete m_strandIO;
+	m_strandIO = nullptr;
+
+	m_queQuery = QueryQue();
+	m_wrapperState = WS_NOTLOGIN;
 
 	if(m_ayOrders)
 		m_ayOrders->clear();
@@ -166,6 +176,9 @@ void TraderFemas::release()
 
 void TraderFemas::connect()
 {
+	m_asyncIO.reset();
+	m_strandIO = new boost::asio::io_service::strand(m_asyncIO);
+	m_bInQuery = false;
 	std::stringstream ss;
 	ss << m_strFlowDir << "flows/" << m_strBroker << "/" << m_strUser << "/";
 	std::string path = ss.str();
@@ -196,24 +209,16 @@ void TraderFemas::connect()
 
 	if (m_thrdWorker == NULL)
 	{
-		m_strandIO = new boost::asio::io_service::strand(m_asyncIO);
-		boost::asio::io_service::work work(m_asyncIO);
 		m_thrdWorker.reset(new StdThread([this](){
-			while (true)
-			{
-				std::this_thread::sleep_for(std::chrono::milliseconds(2));
-				m_asyncIO.run_one();
-				//m_asyncIO.run();
-			}
+			boost::asio::io_service::work work(m_asyncIO);
+			m_asyncIO.run();
 		}));
 	}
 }
 
 void TraderFemas::disconnect()
 {
-	m_asyncIO.post([this](){
-		release();
-	});
+	release();
 }
 
 bool TraderFemas::makeEntrustID(char* buffer, int length)
@@ -238,6 +243,10 @@ bool TraderFemas::makeEntrustID(char* buffer, int length)
 
 void TraderFemas::registerSpi( ITraderSpi *listener )
 {
+	// Keep the listener valid until the worker and SDK callbacks have stopped.
+	if (!listener)
+		release();
+
 	m_sink = listener;
 	if(m_sink)
 	{
@@ -458,6 +467,7 @@ int TraderFemas::queryPositions()
 		m_pUserAPI->ReqQryInvestorPosition(&req, genRequestID());
 	});
 
+	triggerQuery();
 	return 0;
 }
 
@@ -479,6 +489,7 @@ int TraderFemas::queryOrders()
 		m_pUserAPI->ReqQryOrder(&req, genRequestID());
 	});
 
+	triggerQuery();
 	return 0;
 }
 
@@ -500,6 +511,7 @@ int TraderFemas::queryTrades()
 		m_pUserAPI->ReqQryTrade(&req, genRequestID());
 	});
 
+	triggerQuery();
 	return 0;
 }
 
@@ -1149,12 +1161,14 @@ const char* TraderFemas::wrapExchg(const char* exchg)
 void TraderFemas::triggerQuery()
 {
 	m_strandIO->post([this](){
+		StdUniqueLock lock(m_mtxQuery);
 		if (m_queQuery.empty() || m_bInQuery)
 			return;
 
 		uint64_t curTime = TimeUtils::getLocalTimeNow();
 		if (curTime - m_lastQryTime < 1000)
 		{
+			lock.unlock();
 			std::this_thread::sleep_for(std::chrono::milliseconds(50));
 			m_strandIO->post([this](){
 				triggerQuery();
@@ -1162,15 +1176,11 @@ void TraderFemas::triggerQuery()
 			return;
 		}
 
-
 		m_bInQuery = true;
-		CommonExecuter& handler = m_queQuery.front();
+		CommonExecuter handler = std::move(m_queQuery.front());
+		m_queQuery.pop();
+		lock.unlock();
 		handler();
-
-		{
-			StdUniqueLock lock(m_mtxQuery);
-			m_queQuery.pop();
-		}
 
 		m_lastQryTime = TimeUtils::getLocalTimeNow();
 	});
