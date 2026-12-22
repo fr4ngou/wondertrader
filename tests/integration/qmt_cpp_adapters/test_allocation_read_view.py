@@ -424,6 +424,84 @@ class AllocationReadViewTests(unittest.TestCase):
         )
         self.assertNotIn("security_names", overview.model_dump(mode="json"))
 
+    def test_qmt_market_caches_dynamic_profile_and_retries_unavailable(self):
+        gh_root = str((REPO_ROOT / "apps/guanheng").resolve())
+        if gh_root not in sys.path:
+            sys.path.insert(0, gh_root)
+        from datetime import date, datetime, timezone
+        from threading import Lock
+        from time import monotonic, time_ns
+        import grpc
+        from guanheng_app import qmt_market as qm_mod
+        from guanheng_app.qmt_market import QmtMarket
+
+        class UnavailableError(grpc.RpcError):
+            def code(self):
+                return grpc.StatusCode.UNAVAILABLE
+
+        calls = {"runtime": 0, "snapshot": 0}
+        now_ms = time_ns() // 1_000_000
+        info = SimpleNamespace(
+            api_version=2,
+            role="business",
+            process_generation="gen-1",
+            server_time_ms=now_ms,
+            HasField=lambda _: False,
+            operations=["GetSnapshot", "QueryBars", "GetTradingDays"],
+            calendar_coverage={"SH": SimpleNamespace(first_day=20250101, last_day=20261231)},
+        )
+
+        def get_runtime(_req, timeout):
+            calls["runtime"] += 1
+            return info
+
+        def get_snapshot(_req, timeout):
+            calls["snapshot"] += 1
+            if calls["snapshot"] == 1:
+                raise UnavailableError()
+            return SimpleNamespace(
+                ticks=[
+                    SimpleNamespace(
+                        instrument=SimpleNamespace(stock_code="510050.SH"),
+                        last=2.84,
+                        time_ms=now_ms - 5000,
+                        trading_day=int(datetime.fromtimestamp((now_ms - 5000) / 1000, qm_mod.SH).strftime("%Y%m%d")),
+                        open=2.83,
+                        high=2.85,
+                        low=2.82,
+                        previous_close=2.83,
+                        volume=1000,
+                        bids=SimpleNamespace(levels=[]),
+                        asks=SimpleNamespace(levels=[]),
+                    )
+                ]
+            )
+
+        market = QmtMarket.__new__(QmtMarket)
+        market.grpc = grpc
+        market.timeout = 15.0
+        market.dynamic = True
+        market.coverage = {}
+        market.history_supported = market.snapshot_supported = False
+        market._profile_lock = Lock()
+        market._profile_until = 0.0
+        market.reference_pb = SimpleNamespace(RuntimeInfoRequest=lambda: object())
+        market.reference = SimpleNamespace(GetRuntimeInfo=get_runtime)
+        market.market_pb = SimpleNamespace(GetSnapshotRequest=lambda **kw: SimpleNamespace(**kw))
+        market.market = SimpleNamespace(GetSnapshot=get_snapshot)
+
+        # First call fetches profile once; UNAVAILABLE retries without invalidating _profile_until
+        res = market.quote("510050.SH", monotonic() + 10)
+        self.assertTrue(res["data_available"])
+        self.assertEqual(calls["snapshot"], 2)
+        self.assertEqual(calls["runtime"], 1)
+        res2 = market.quote("510050.SH", monotonic() + 10)
+        self.assertTrue(res2["data_available"])
+        self.assertEqual(calls["runtime"], 1)
+        res3 = market.quote("510050.SH", monotonic() + 10)
+        self.assertTrue(res3["data_available"])
+        self.assertEqual(calls["runtime"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

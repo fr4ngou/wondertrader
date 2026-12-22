@@ -6,7 +6,8 @@ from math import isfinite
 from pathlib import Path
 import re
 import sys
-from time import monotonic, time as epoch_time
+from threading import Lock
+from time import monotonic, sleep, time as epoch_time
 
 from .contracts.market import (
     MINUTE_SESSION_ROWS, MarketChartBundle, MarketChartCandle, MarketChartMinuteWindow, MarketChartQmtProxySource,
@@ -15,6 +16,7 @@ from .contracts.market import (
 from .native_chart import _calendar_projection, utc_now
 
 QUOTE_FRESH_SECONDS = 15
+_PROFILE_TTL_SECONDS = 30.0
 DAILY = ('1d', '1w', '1mo')
 ERRORS = {
     'PERMISSION_DENIED': 'QMT Proxy 拒绝当前行情客户端，请核对客户端证书与配对授权',
@@ -93,6 +95,8 @@ class QmtMarket:
         self.dynamic = profile is None
         self.history_supported = self.snapshot_supported = False
         self.coverage = {}
+        self._profile_lock = Lock()
+        self._profile_until = 0.0 if profile is None else float('inf')
         if profile is not None:
             self._set_profile(profile['operations'], profile['calendar_coverage'])
         config_path = Path(client_config).resolve(strict=True)
@@ -123,7 +127,7 @@ class QmtMarket:
         from time import time_ns
         before_ms = time_ns() // 1_000_000
         info = self.reference.GetRuntimeInfo(self.reference_pb.RuntimeInfoRequest(),
-                                             timeout=min(1.5, self.remaining(deadline)))
+                                             timeout=min(4.0, self.remaining(deadline)))
         if info.api_version != 2 or info.role != 'business' or not info.process_generation:
             raise ValueError('需要业务 QMT Proxy v2')
         if not before_ms - 2000 <= info.server_time_ms <= time_ns() // 1_000_000 + 2000:
@@ -133,7 +137,34 @@ class QmtMarket:
         if self.dynamic:
             self._set_profile(info.operations, {k: (v.first_day, v.last_day)
                                                for k, v in info.calendar_coverage.items()})
+            self._profile_until = monotonic() + _PROFILE_TTL_SECONDS
         return info
+
+    def _ensure_profile(self, deadline):
+        if not getattr(self, 'dynamic', False):
+            return
+        if self.coverage and monotonic() < getattr(self, '_profile_until', 0.0):
+            return
+        lock = getattr(self, '_profile_lock', None)
+        if lock is None:
+            self.runtime(deadline)
+            return
+        with lock:
+            if self.coverage and monotonic() < getattr(self, '_profile_until', 0.0):
+                return
+            self.runtime(deadline)
+
+    def _call_with_unavailable_retry(self, fn, deadline):
+        delays = (0.5, 1.0, 1.5, 2.0)
+        for attempt in range(len(delays) + 1):
+            try:
+                return fn()
+            except self.grpc.RpcError as error:
+                if (error.code() != self.grpc.StatusCode.UNAVAILABLE
+                        or attempt >= len(delays)
+                        or deadline - monotonic() <= delays[attempt] + 1.5):
+                    raise
+                sleep(delays[attempt])
 
     def close(self):
         self.channel.close()
@@ -176,7 +207,7 @@ class QmtMarket:
             return {}
         if getattr(self, 'dynamic', False):
             try:
-                self.runtime(deadline)
+                self._ensure_profile(deadline)
             except (self.grpc.RpcError, ValueError, TimeoutError):
                 return {}
         if not self.snapshot_supported:
@@ -220,7 +251,7 @@ class QmtMarket:
             return {}
         if getattr(self, 'dynamic', False):
             try:
-                self.runtime(deadline)
+                self._ensure_profile(deadline)
             except (self.grpc.RpcError, ValueError, TimeoutError):
                 return {}
         if not self.history_supported:
@@ -291,14 +322,17 @@ class QmtMarket:
             return dict(result, missing_reason='当前 QMT Proxy 行情支持沪深证券')
         if getattr(self, 'dynamic', False):
             try:
-                self.runtime(deadline)
+                self._ensure_profile(deadline)
             except (self.grpc.RpcError, ValueError, TimeoutError) as error:
                 return dict(result, missing_reason=self.error(error))
         if not self.snapshot_supported:
             return dict(result, missing_reason='当前 QMT 配对未启用报价快照')
         try:
             request = self.market_pb.GetSnapshotRequest(instruments=[dict(stock_code=symbol)])
-            response = self.market.GetSnapshot(request, timeout=self.remaining(deadline))
+            response = self._call_with_unavailable_retry(
+                lambda: self.market.GetSnapshot(request, timeout=self.remaining(deadline)),
+                deadline,
+            )
             if not response.ticks:
                 return result
             tick, = response.ticks
@@ -357,7 +391,7 @@ class QmtMarket:
             return empty_chart(symbol, period, '当前 QMT Proxy 历史支持沪深证券')
         if getattr(self, 'dynamic', False):
             try:
-                self.runtime(deadline)
+                self._ensure_profile(deadline)
             except (self.grpc.RpcError, ValueError, TimeoutError) as error:
                 return empty_chart(symbol, period, self.error(error))
         if not self.history_supported or symbol[-2:] not in self.coverage:
@@ -486,11 +520,17 @@ class QmtMarket:
     def _first_history_page(self, request, today_ms, deadline):
         """当日尚未进入 Agent 的日历时，仍可查询当日以前的已闭合历史。"""
         try:
-            return self.history.QueryBars(request, timeout=self.remaining(deadline)), False
+            return self._call_with_unavailable_retry(
+                lambda: self.history.QueryBars(request, timeout=self.remaining(deadline)),
+                deadline,
+            ), False
         except self.grpc.RpcError as error:
             bounds = request.query.range
             if (error.code() != self.grpc.StatusCode.FAILED_PRECONDITION
                     or not bounds.start_ms < today_ms < bounds.end_ms):
                 raise
         bounds.end_ms = today_ms
-        return self.history.QueryBars(request, timeout=self.remaining(deadline)), True
+        return self._call_with_unavailable_retry(
+            lambda: self.history.QueryBars(request, timeout=self.remaining(deadline)),
+            deadline,
+        ), True

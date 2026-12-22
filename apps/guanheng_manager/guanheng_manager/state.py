@@ -378,7 +378,8 @@ class Store:
             'archive_receipts_dir': receipts, 'runs_root': str(root / 'runs'),
         }
         if roles['business']:
-            web.update(qmt_market_client_config=str(roles['business']), account_source='qmt_proxy')
+            web.update(qmt_market_client_config=str(roles['business']), account_source='qmt_proxy',
+                       wondertrader_market_timeout_seconds=15)
         write(stage / 'guanheng.local.json', web)
         write(stage / 'collection.json', {'version': version, 'enabled': config['collection_enabled'],
                                            'client_config': str(roles['fullpush'] or ''),

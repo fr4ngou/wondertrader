@@ -35,9 +35,10 @@ function WatchlistRow({ symbol, selected, held, model, onView, ready, dailySuppo
     observer.observe(element.current)
     return () => observer.disconnect()
   }, [])
-  const identity = useSecurityIdentity(symbol, visible && ready, true, timeoutMs)
+  const previewTimeoutMs = Math.min(60_000, Math.max(timeoutMs * 3, 45_000))
+  const identity = useSecurityIdentity(symbol, visible && ready, true, previewTimeoutMs)
   const history = useQuery({ queryKey: ['watchlist-five-days', symbol],
-    queryFn: ({ signal }) => fetchMarketChart(symbol, '1d', undefined, signal, 5, undefined, timeoutMs, { preview: true }),
+    queryFn: ({ signal }) => fetchMarketChart(symbol, '1d', undefined, signal, 5, undefined, previewTimeoutMs, { preview: true }),
     enabled: visible && ready && dailySupported, staleTime: 60_000, retry: false, refetchOnWindowFocus: false })
   useEffect(() => {
     // 退出视口或主图开始读取时，撤下低优先级排队；不碰主图自己的查询身份。

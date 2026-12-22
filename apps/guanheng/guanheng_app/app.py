@@ -93,6 +93,11 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
                authentication=None, access_middleware=None, account_equity_file=None):
     """构造只读消费者；生命周期只拥有Web读池、个人自选和独立观察读取。"""
     configured = settings if settings is not None else ConsoleSettings.load()
+    market_timeout = (
+        max(configured.wondertrader_market_timeout_seconds, 15.0)
+        if configured.uses_qmt_market and configured.wondertrader_market_timeout_seconds == 2.0
+        else configured.wondertrader_market_timeout_seconds
+    )
     securities = SecurityCatalog(configured.security_catalog_file)
     native_monitor = NativeWtMonitor(configured.native_wt_monitor_config) if configured.native_wt_monitor_config else None
 
@@ -103,7 +108,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
         application.state.reader = BoundedReader()
         # 柜台直查、行情和运行状态分别限流，状态请求一次最多并发五项。
         application.state.account_reader = BoundedReader(name="account")
-        application.state.market_reader = BoundedReader(name="market")
+        application.state.market_reader = BoundedReader(workers=3, capacity=32, name="market")
         application.state.status_reader = BoundedReader(workers=5, capacity=10, name="status")
         # 切换报告时，原两项读取可能仍在收尾；为新绩效和记录各留等待位。
         # 继续单线程读取原件，避免与行情/账户共用读取线程。
@@ -339,7 +344,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
     ):
         from .strategy_allocation_view import build_strategy_allocation_view
 
-        deadline = monotonic() + max(configured.wondertrader_market_timeout_seconds, 8)
+        deadline = monotonic() + max(market_timeout, 15.0)
         ctrl = getattr(application.state, 'strategy_control', None)
         qmt = application.state.qmt_market
         result = await _interactive_read(
@@ -398,7 +403,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
                              "需要观衡管理器与已授权的 WT 监控服务"))
         access['strategy']['managed'] = native_monitor is not None
         return {"read_only":True,"permissions":access,"features":{
-            "minute_chart":{"available":available,"periods":periods,"timeout_seconds":configured.wondertrader_market_timeout_seconds,
+            "minute_chart":{"available":available,"periods":periods,"timeout_seconds":market_timeout,
                             "reason":None if available else "QMT Proxy 行情配置不可用" if proxy else "尚未配置WT行情读取连接",
                             **source_settings},
             "daily_chart":{"available":available and (proxy or configured.wondertrader_history_semantics=="source"),"periods":["1d","1w","1mo"],"read_only":True,"reason":None if available else "尚未配置WT日线读取连接"},
@@ -441,7 +446,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
             if not configured.uses_qmt_market:
                 raise HTTPException(501, UNMIGRATED_REASON)
             raise HTTPException(503, "QMT Proxy 行情配置不可用")
-        deadline = monotonic() + configured.wondertrader_market_timeout_seconds
+        deadline = monotonic() + market_timeout
         result = await _interactive_read(application.state.market_reader, lambda _: qmt.quote(symbol, deadline), deadline)
         if result is None:
             raise HTTPException(503, "QMT Proxy 报价读取繁忙或超时")
@@ -526,7 +531,7 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
         if feature_version is not None or (before is not None and before.utcoffset() is None):
             raise HTTPException(422, "行情查询须使用带时区的时间，且不接受旧feature_version")
         # 主图与基准共享同一绝对截止；每个worker真正执行时再次扣除排队时间。
-        deadline = monotonic() + configured.wondertrader_market_timeout_seconds
+        deadline = monotonic() + market_timeout
         chart = await read_chart(symbol, period, limit, before, daily_limit, years, deadline,
                                  calendar_days, calendar_months, from_date, archive_bounds, trading_days)
         unavailable = {"strategy", "bridge"}

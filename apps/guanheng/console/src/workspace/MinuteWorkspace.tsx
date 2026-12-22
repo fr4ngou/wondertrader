@@ -1,5 +1,5 @@
 import { WorkspaceDock } from './WorkspaceDock'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import SourceHistoryStatus from '../components/SourceHistoryStatus'
 import { Keyboard, RefreshCw, Star } from 'lucide-react'
@@ -11,6 +11,7 @@ import type { Capabilities } from './IndependentApp'
 import PersonalWatchlist, { useSecurityIdentity } from './PersonalWatchlist'
 import { accountFills, heldAccountSymbols } from './marketAccountFacts'
 import { useAccountReadView } from './useAccountReadView'
+import { useWorkspaceAccess } from './workspaceAccess'
 import { LastUpdate } from './LastUpdate'
 import { useReadRefresh } from './useReadRefresh'
 import { usePersonalWatchlist } from './usePersonalWatchlist'
@@ -39,9 +40,26 @@ export default function MinuteWorkspace({ capability, capabilityPending = false,
   const navigate = useNavigate()
   const watchlist = usePersonalWatchlist(watchlistCapability)
   const account = useAccountReadView(accountCapability)
+  const { directAccount, account: verifiedAccount, accountGeneration } = useWorkspaceAccess()
   const positionGroup = account.data?.complete.position ?? account.data?.current.groups.position
-  const held = useMemo(() => heldAccountSymbols(positionGroup), [positionGroup])
-  const heldTime = positionGroup?.freshness === 'stale' && positionGroup.observed_at
+  const heldScope = directAccount
+    ? (verifiedAccount?.scope_id ? `direct:${accountGeneration}:${verifiedAccount.scope_id}` : '')
+    : (accountCapability?.available !== false ? 'legacy' : '')
+  const currentHeld = useMemo(() => heldAccountSymbols(positionGroup), [positionGroup])
+  const lastHeldRef = useRef<{ scope: string; symbols: string[] }>({ scope: '', symbols: [] })
+  const held = useMemo(() => {
+    if (!heldScope) {
+      lastHeldRef.current = { scope: '', symbols: [] }
+      return []
+    }
+    if (positionGroup?.status === 'complete') {
+      lastHeldRef.current = { scope: heldScope, symbols: currentHeld }
+      return currentHeld
+    }
+    return lastHeldRef.current.scope === heldScope ? lastHeldRef.current.symbols : []
+  }, [heldScope, positionGroup?.status, currentHeld])
+  const positionPrevious = account.data?.current.groups.position.status === 'unavailable' && positionGroup?.status === 'complete'
+  const heldTime = positionPrevious && positionGroup?.observed_at
     ? absoluteChinaTime(positionGroup.observed_at) : undefined
   const proxy = capability.source === 'qmt_proxy'
   const firstSymbol = watchlist.symbols[0] ?? held[0] ?? (proxy && capability.available ? '000300.SH' : '')
