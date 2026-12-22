@@ -20,3 +20,6 @@ guanheng.local.json
 /strategies/wtpy_demos/*/online.local.json
 /strategies/wtpy_demos/*/.online/
 /strategies/wtpy_demos/*/generated/
+
+# Local research notes and experiments
+/research/
