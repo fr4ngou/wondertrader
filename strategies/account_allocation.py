@@ -869,3 +869,582 @@ class Allocation:
             )
             if cursor is not None:
                 self.db.execute("UPDATE account SET cursor=?", (cursor,))
+
+
+def _open_readonly_ledger(path):
+    from pathlib import Path
+
+    resolved = Path(path).resolve(strict=True)
+    db = sqlite3.connect(
+        resolved.as_uri() + "?mode=ro",
+        uri=True,
+        timeout=0.5,
+        isolation_level=None,
+    )
+    db.row_factory = sqlite3.Row
+    return db
+
+
+def _order_state_from_row(row, total, filled):
+    if row["closed"]:
+        return "filled" if total == filled else "partial_closed" if filled else "unfilled"
+    if row["terminal"] is not None:
+        return "reconciling"
+    if row["cancel_id"]:
+        return "cancel_pending"
+    if row["attempted"] == 1 and not row["broker"] and not filled:
+        return "unknown"
+    return "partial" if filled else "pending"
+
+
+def _reserve_for_read(side, price, remaining, symbol, gross, fee_fn, sell_reserve):
+    if side == 2 and sell_reserve is not None:
+        return sell_reserve(price, symbol, gross, member=True)
+    if fee_fn is None:
+        return AccountLedger.reserve(side, price, remaining, 0)
+    future = gross + price * (remaining if side == 1 else 1)
+    fee = fee_fn(future, symbol, side) - fee_fn(gross, symbol, side)
+    return AccountLedger.reserve(side, price, remaining, max(0, fee))
+
+
+def ledger_member_ids(path) -> list[str]:
+    """只读返回账本内全部成员编号（按登记顺序）。"""
+    db = _open_readonly_ledger(path)
+    try:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='members'"
+        ).fetchone():
+            return []
+        return [row["id"] for row in db.execute("SELECT id FROM members ORDER BY rowid")]
+    finally:
+        db.close()
+
+
+def ledger_has_members(path, member_ids) -> bool:
+    """只读检查账本是否包含指定成员集合中的任一成员。"""
+    wanted = {m for m in member_ids if isinstance(m, str) and m}
+    if not wanted:
+        return False
+    db = _open_readonly_ledger(path)
+    try:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='members'"
+        ).fetchone():
+            return False
+        placeholders = ",".join("?" for _ in wanted)
+        return (
+            db.execute(
+                f"SELECT 1 FROM members WHERE id IN ({placeholders}) LIMIT 1",
+                tuple(wanted),
+            ).fetchone()
+            is not None
+        )
+    finally:
+        db.close()
+
+
+def ledger_symbols(path, member_ids=None) -> tuple[set[str], int | None]:
+    """只读提取账本（或指定成员）涉及的全部证券代码及最早交易日 YYYYMMDD。"""
+    wanted = None if member_ids is None else {m for m in member_ids if isinstance(m, str) and m}
+    if wanted is not None and not wanted:
+        return set(), None
+    db = _open_readonly_ledger(path)
+    try:
+        db.execute("BEGIN DEFERRED")
+        try:
+            tables = {
+                row[0]
+                for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            if "members" not in tables or "account" not in tables:
+                return set(), None
+            symbols: set[str] = set()
+            first_day: int | None = None
+
+            def note_day(day):
+                nonlocal first_day
+                if type(day) is int and day > 0:
+                    first_day = day if first_day is None else min(first_day, day)
+
+            matched_members: set[str] = set()
+            for row in db.execute("SELECT id, book FROM members ORDER BY rowid"):
+                mid = row["id"]
+                if wanted is not None and mid not in wanted:
+                    continue
+                matched_members.add(mid)
+                book = restore(row["book"])
+                symbols.update(book.positions.keys())
+                for lots in book.positions.values():
+                    for lot in lots:
+                        if lot.day > 0:
+                            note_day(lot.day)
+
+            if not matched_members:
+                return set(), None
+
+            if "opening" in tables:
+                opening = db.execute("SELECT day, plan FROM opening WHERE id=1").fetchone()
+                if opening:
+                    plan_obj = json.loads(opening["plan"])
+                    used = False
+                    for holding in plan_obj.get("holdings", ()):
+                        if any(
+                            p.get("member") in matched_members and p.get("quantity", 0) > 0
+                            for p in holding.get("parts", ())
+                        ):
+                            symbols.add(holding["symbol"])
+                            used = True
+                    if used:
+                        note_day(opening["day"])
+
+            if "plans" in tables:
+                for row in db.execute("SELECT symbol, day, original FROM plans ORDER BY rowid"):
+                    if any(name in matched_members for name, _ in json.loads(row["original"])):
+                        symbols.add(row["symbol"])
+                        note_day(row["day"])
+
+            if "fills" in tables:
+                for row in db.execute("SELECT event, allocations FROM fills ORDER BY rowid"):
+                    if any(name in matched_members for name, _, _ in json.loads(row["allocations"])):
+                        event = json.loads(row["event"])
+                        if event and type(event[0]) is int:
+                            note_day(event[0])
+
+            return symbols, first_day
+        finally:
+            db.execute("COMMIT")
+    finally:
+        db.close()
+
+
+def read_allocation_ledger(
+    path,
+    *,
+    trading_day=None,
+    marks=None,
+    daily_closes=None,
+    trading_days=None,
+    t0=(),
+    fee_fn=None,
+    sell_reserve=None,
+    member_ids=None,
+) -> dict:
+    """只读读取分账账本的持仓、委托、全量成交与日级收益回放（全部金额/价格为整数厘）。"""
+    t0_set = frozenset(t0)
+    marks_map = {k: int(v) for k, v in (marks or {}).items() if type(v) is int and v > 0}
+    closes_map = {
+        sym: {int(d): int(p) for d, p in day_map.items() if type(d) is int and type(p) is int and p > 0}
+        for sym, day_map in (daily_closes or {}).items()
+    }
+    wanted = None if member_ids is None else {m for m in member_ids if isinstance(m, str) and m}
+
+    db = _open_readonly_ledger(path)
+    try:
+        db.execute("BEGIN DEFERRED")
+        try:
+            tables = {
+                row[0]
+                for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if "account" not in tables or "members" not in tables:
+                return dict(available=False, live=False, unallocated=0, members=[])
+            acct = db.execute("SELECT identity, unallocated FROM account WHERE id=1").fetchone()
+            if acct is None:
+                return dict(available=False, live=False, unallocated=0, members=[])
+            identity = persistent_identity(json.loads(acct["identity"])) or {}
+            live = identity.get("active_trade_route") == "qmt_counter"
+
+            opening_row = (
+                db.execute("SELECT day, stamp, plan, marks FROM opening WHERE id=1").fetchone()
+                if "opening" in tables
+                else None
+            )
+            opening_day = opening_row["day"] if opening_row else None
+            opening_plan = json.loads(opening_row["plan"]) if opening_row else None
+            opening_marks = json.loads(opening_row["marks"]) if opening_row else {}
+
+            raw_members = [
+                (row["id"], restore(row["book"]))
+                for row in db.execute("SELECT id, book FROM members ORDER BY rowid")
+                if wanted is None or row["id"] in wanted
+            ]
+            member_set = {mid for mid, _ in raw_members}
+
+            plans_by_cmd = {}
+            plan_rows = []
+            if "plans" in tables:
+                has_dispatch = "dispatch" in tables
+                sql = (
+                    "SELECT plans.rowid AS seq, plans.*, dispatch.broker, dispatch.attempted, "
+                    "dispatch.accepted, dispatch.cancel_id "
+                    "FROM plans LEFT JOIN dispatch USING(command) ORDER BY plans.rowid"
+                    if has_dispatch
+                    else "SELECT rowid AS seq, *, NULL AS broker, 0 AS attempted, "
+                    "NULL AS accepted, NULL AS cancel_id FROM plans ORDER BY rowid"
+                )
+                for row in db.execute(sql):
+                    plan_rows.append(row)
+                    plans_by_cmd[row["command"]] = row
+
+            fill_rows = (
+                list(db.execute("SELECT rowid AS seq, event, fact, allocations FROM fills ORDER BY rowid"))
+                if "fills" in tables
+                else []
+            )
+
+            opened_by_member = {mid: {} for mid, _ in raw_members}
+            if "opened" in tables:
+                for row in db.execute("SELECT member, symbol, stamp FROM opened"):
+                    if row["member"] in opened_by_member:
+                        opened_by_member[row["member"]][row["symbol"]] = row["stamp"]
+
+            # 计算基准评估日：保证不早于账本内任意持仓批次/委托/成交日
+            max_day = opening_day or 0
+            for _, book in raw_members:
+                for lots in book.positions.values():
+                    for lot in lots:
+                        if lot.day > max_day:
+                            max_day = lot.day
+            for prow in plan_rows:
+                if prow["day"] > max_day:
+                    max_day = prow["day"]
+            parsed_fills = []
+            for frow in fill_rows:
+                event = json.loads(frow["event"])
+                fact = json.loads(frow["fact"])
+                allocs = json.loads(frow["allocations"])
+                fday = event[0] if event and type(event[0]) is int else 0
+                if fday > max_day:
+                    max_day = fday
+                parsed_fills.append((frow["seq"], fday, event, fact, allocs))
+            eval_day = max(trading_day or 0, max_day) if (trading_day or max_day) else None
+
+            # 汇总每个成员的在途预留与委托记录
+            frozen_cash = {mid: 0 for mid in member_set}
+            frozen_sell = {}
+            onroad_buy = {}
+            orders_by_member = {mid: [] for mid in member_set}
+            for prow in plan_rows:
+                orig_map = dict(json.loads(prow["original"]))
+                parts_map = dict(json.loads(prow["parts"]))
+                symbol = prow["symbol"]
+                side = prow["side"]
+                price = prow["price"]
+                for name, orig_qty in orig_map.items():
+                    if name not in member_set:
+                        continue
+                    rem_qty = parts_map.get(name, 0)
+                    filled_qty = orig_qty - rem_qty
+                    if not prow["closed"] and rem_qty > 0:
+                        frozen_cash[name] += _reserve_for_read(
+                            side, price, rem_qty, symbol, prow["gross"], fee_fn, sell_reserve
+                        )
+                        if side == 2:
+                            frozen_sell[(name, symbol)] = frozen_sell.get((name, symbol), 0) + rem_qty
+                        else:
+                            onroad_buy[(name, symbol)] = onroad_buy.get((name, symbol), 0) + rem_qty
+                    orders_by_member[name].append(
+                        dict(
+                            seq=prow["seq"],
+                            command=prow["command"],
+                            decision=prow["decision"],
+                            symbol=symbol,
+                            day=prow["day"],
+                            side=side,
+                            price=price,
+                            quantity=orig_qty,
+                            filled=filled_qty,
+                            remaining=rem_qty,
+                            state=_order_state_from_row(prow, orig_qty, filled_qty),
+                            broker_order_id=prow["broker"],
+                            accepted_ms=prow["accepted"],
+                            terminal=prow["terminal"],
+                            closed=bool(prow["closed"]),
+                            cancel_requested=bool(prow["cancel_id"]),
+                        )
+                    )
+
+            # 汇总每个成员的成交明细（按流水正序用于回放，输出倒序）
+            fills_by_member = {mid: [] for mid in member_set}
+            for seq, fday, event, fact, allocs in parsed_fills:
+                cmd = fact[0]
+                price = fact[2]
+                order_fee = fact[3] if len(fact) > 3 else None
+                prow = plans_by_cmd.get(cmd)
+                symbol = prow["symbol"] if prow else ""
+                side = prow["side"] if prow else 0
+                decision = prow["decision"] if prow else ""
+                exec_id = event[2] if len(event) > 2 else ""
+                shared = len(allocs) > 1
+                for name, qty, fee in allocs:
+                    if name not in member_set:
+                        continue
+                    fills_by_member[name].append(
+                        dict(
+                            seq=seq,
+                            event_id=exec_id,
+                            day=fday,
+                            command=cmd,
+                            decision=decision,
+                            symbol=symbol,
+                            side=side,
+                            quantity=qty,
+                            price=price,
+                            amount=price * qty,
+                            fee=fee,
+                            order_fee=order_fee,
+                            shared=shared,
+                        )
+                    )
+
+            calendar_set = {int(d) for d in (trading_days or ()) if type(d) is int and d > 0}
+            member_results = []
+            for name, book in raw_members:
+                f_cash = frozen_cash.get(name, 0)
+                positions = []
+                total_cost = 0
+                cost_complete = True
+                for symbol in sorted(book.positions):
+                    lots = book.positions[symbol]
+                    pos_info = (
+                        book.position(symbol, eval_day, symbol in t0_set, frozen_sell.get((name, symbol), 0))
+                        if eval_day
+                        else dict(
+                            quantity=sum(lot.quantity for lot in lots),
+                            yesterday_quantity=0,
+                            sellable_quantity=0,
+                            frozen_quantity=frozen_sell.get((name, symbol), 0),
+                        )
+                    )
+                    lot_costs = [lot.cost for lot in lots]
+                    sym_cost = None if None in lot_costs else sum(lot_costs)
+                    if sym_cost is None:
+                        cost_complete = False
+                    else:
+                        total_cost += sym_cost
+                    mark = marks_map.get(symbol)
+                    mv = mark * pos_info["quantity"] if mark is not None else None
+                    fp = (mv - sym_cost) if (mv is not None and sym_cost is not None) else None
+                    positions.append(
+                        dict(
+                            symbol=symbol,
+                            quantity=pos_info["quantity"],
+                            yesterday_quantity=pos_info["yesterday_quantity"],
+                            sellable_quantity=pos_info["sellable_quantity"],
+                            frozen_quantity=pos_info["frozen_quantity"],
+                            onroad_buy_quantity=onroad_buy.get((name, symbol), 0),
+                            total_cost=sym_cost,
+                            mark_price=mark,
+                            market_value=mv,
+                            float_profit=fp,
+                            opened_stamp=opened_by_member[name].get(symbol),
+                        )
+                    )
+
+                marks_complete = all(sym in marks_map for sym in book.positions)
+                if marks_complete:
+                    val = book.valuation(marks_map)
+                else:
+                    val = dict(
+                        market_value=None,
+                        equity=None,
+                        pnl=None,
+                        unrealized=None,
+                        realized=None,
+                    )
+
+                m_fills_asc = fills_by_member[name]
+                fees_paid = sum(f["fee"] for f in m_fills_asc)
+
+                # 按开账基线与成交流水正序回放日级曲线
+                replay_book = AccountLedger(book.initial, book.initial)
+                has_opening_for_member = False
+                if opening_plan and opening_day:
+                    for holding in opening_plan.get("holdings", ()):
+                        sym = holding["symbol"]
+                        for part in holding.get("parts", ()):
+                            if part.get("member") != name or not part.get("quantity"):
+                                continue
+                            has_opening_for_member = True
+                            qty = part["quantity"]
+                            carried = part["yesterday"]
+                            op_price = opening_marks.get(sym)
+                            if type(op_price) is int and op_price > 0:
+                                replay_book.opening_value += op_price * qty
+                                replay_book.positions[sym] = [
+                                    Lot(d, q, q * op_price)
+                                    for d, q in ((0, carried), (opening_day, qty - carried))
+                                    if q
+                                ]
+
+                fills_by_day: dict[int, list[dict]] = {}
+                for f in m_fills_asc:
+                    fills_by_day.setdefault(f["day"], []).append(f)
+
+                member_first = min(
+                    [
+                        *(d for d in ([opening_day] if has_opening_for_member else []) if d),
+                        *(d for d in fills_by_day if d),
+                        *(lot.day for lots in book.positions.values() for lot in lots if lot.day > 0),
+                        *([eval_day] if eval_day else []),
+                    ],
+                    default=eval_day,
+                )
+
+                curve_days = set(fills_by_day.keys())
+                if has_opening_for_member and opening_day:
+                    curve_days.add(opening_day)
+                if eval_day:
+                    curve_days.add(eval_day)
+                for d in calendar_set:
+                    if member_first and eval_day and member_first <= d <= eval_day:
+                        curve_days.add(d)
+                for day_map in closes_map.values():
+                    for d in day_map:
+                        if member_first and eval_day and member_first <= d <= eval_day:
+                            curve_days.add(d)
+
+                daily = []
+                last_known_price = {
+                    sym: int(p) for sym, p in opening_marks.items() if type(p) is int and p > 0
+                }
+                replay_failed = False
+                for d in sorted(curve_days):
+                    day_fills = fills_by_day.get(d, [])
+                    buy_count = sell_count = 0
+                    day_fees = day_turnover = 0
+                    for f in day_fills:
+                        try:
+                            replay_book.apply_fill(
+                                f["symbol"],
+                                d,
+                                f["side"],
+                                f["quantity"],
+                                f["price"],
+                                f["fee"],
+                                t0=f["symbol"] in t0_set,
+                            )
+                        except ValueError:
+                            replay_failed = True
+                            break
+                        if f["side"] == 1:
+                            buy_count += 1
+                        elif f["side"] == 2:
+                            sell_count += 1
+                        day_fees += f["fee"]
+                        day_turnover += f["amount"]
+                    if replay_failed:
+                        break
+
+                    # 更新当日估值参考价
+                    day_marks = {}
+                    for sym in replay_book.positions:
+                        close_px = closes_map.get(sym, {}).get(d)
+                        if close_px is not None:
+                            last_known_price[sym] = close_px
+                        if d == eval_day and sym in marks_map:
+                            day_marks[sym] = marks_map[sym]
+                        elif close_px is not None:
+                            day_marks[sym] = close_px
+                        elif sym in last_known_price:
+                            day_marks[sym] = last_known_price[sym]
+
+                    complete = all(sym in day_marks for sym in replay_book.positions)
+                    if complete:
+                        dv = replay_book.valuation(day_marks)
+                    else:
+                        dv = dict(
+                            market_value=None,
+                            equity=None,
+                            pnl=None,
+                            unrealized=None,
+                            realized=None,
+                        )
+                    daily.append(
+                        dict(
+                            day=d,
+                            cash=replay_book.cash,
+                            market_value=dv["market_value"],
+                            equity=dv["equity"],
+                            pnl=dv["pnl"],
+                            unrealized=dv["unrealized"],
+                            realized=dv["realized"],
+                            valuation_complete=complete,
+                            position_count=len(replay_book.positions),
+                            buy_count=buy_count,
+                            sell_count=sell_count,
+                            fill_count=len(day_fills),
+                            fees=day_fees,
+                            turnover=day_turnover,
+                        )
+                    )
+
+                replay_ok = (
+                    not replay_failed
+                    and replay_book.cash == book.cash
+                    and replay_book.positions == book.positions
+                )
+                if not replay_ok:
+                    today_fills = fills_by_day.get(eval_day, []) if eval_day else []
+                    daily = (
+                        [
+                            dict(
+                                day=eval_day,
+                                cash=book.cash,
+                                market_value=val["market_value"],
+                                equity=val["equity"],
+                                pnl=val["pnl"],
+                                unrealized=val["unrealized"],
+                                realized=val["realized"],
+                                valuation_complete=marks_complete,
+                                position_count=len(book.positions),
+                                buy_count=sum(1 for f in today_fills if f["side"] == 1),
+                                sell_count=sum(1 for f in today_fills if f["side"] == 2),
+                                fill_count=len(today_fills),
+                                fees=sum(f["fee"] for f in today_fills),
+                                turnover=sum(f["amount"] for f in today_fills),
+                            )
+                        ]
+                        if eval_day
+                        else []
+                    )
+
+                member_results.append(
+                    dict(
+                        id=name,
+                        initial=book.initial,
+                        opening_value=book.opening_value,
+                        cash=book.cash,
+                        frozen_cash=f_cash,
+                        available_cash=book.available(f_cash),
+                        total_cost=total_cost if cost_complete else None,
+                        market_value=val["market_value"],
+                        equity=val["equity"],
+                        pnl=val["pnl"],
+                        unrealized=val["unrealized"],
+                        realized=val["realized"],
+                        fees_paid=fees_paid,
+                        marks_complete=marks_complete,
+                        curve_replayed=replay_ok,
+                        positions=positions,
+                        orders=list(reversed(orders_by_member[name])),
+                        fills=list(reversed(m_fills_asc)),
+                        daily=daily,
+                        opened=opened_by_member[name],
+                    )
+                )
+
+            return dict(
+                available=True,
+                live=live,
+                trading_day=eval_day,
+                opening_day=opening_day,
+                unallocated=acct["unallocated"],
+                members=member_results,
+            )
+        finally:
+            db.execute("COMMIT")
+    finally:
+        db.close()

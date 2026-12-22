@@ -1,0 +1,277 @@
+"""Tests for read-only allocation ledger queries and daily replay parity."""
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import asdict
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+for _rel in ("strategies", "src/QmtAdapters"):
+    _path = str((REPO_ROOT / _rel).resolve())
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+from account_allocation import (  # noqa: E402
+    Allocation,
+    encode,
+    ledger_has_members,
+    ledger_member_ids,
+    ledger_symbols,
+    read_allocation_ledger,
+)
+from account_ledger import cumulative_fee  # noqa: E402
+
+FEE_CFG = {"commission_bps": "2.5", "sell_tax_bps": "0", "minimum_fee": "5"}
+IDENTITY = {
+    "source_id": "src-test",
+    "binding_id": "bind-test",
+    "active_trade_route": "local_paper",
+    "paper_ledger_generation": "gen-1",
+}
+
+
+def _fee(gross, _symbol, _side):
+    return cumulative_fee(gross, FEE_CFG, taxable=False)
+
+
+def _snapshot(day, available, positions, sellable, *, yesterday=None, working=0, frozen=0, order_rows=()):
+    return {
+        "identity": IDENTITY,
+        "day": day,
+        "available": available,
+        "positions": dict(positions),
+        "sellable": dict(sellable),
+        "yesterday": dict(sellable if yesterday is None else yesterday),
+        "working": working,
+        "frozen": frozen,
+        "order_rows": list(order_rows),
+    }
+
+
+class AllocationReadViewTests(unittest.TestCase):
+    def test_opening_multi_day_shared_fill_and_pending_orders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "ledger.sqlite"
+            alloc = Allocation(str(db_path), IDENTITY, _fee)
+            try:
+                snap0 = _snapshot(
+                    20261221,
+                    1_000_000_000,
+                    {"510300.SH": 1000},
+                    {"510300.SH": 600},
+                    yesterday={"510300.SH": 600},
+                )
+                seeds = {"g1/a": 200000, "g1/b": 200000}
+                inv = {
+                    "instruments": ["SSE.ETF.510300", "SZSE.ETF.159780"],
+                }
+                preview = alloc.inventory(snap0, seeds, inv)
+                inv["quantities"] = {"g1/a": {"510300.SH": 1000}}
+                inv["baseline"] = preview["baseline"]
+                alloc.start(
+                    seeds,
+                    lambda: snap0,
+                    inventory=inv,
+                    baseline=preview["baseline"],
+                    stamp=1766280000000,
+                    marks={"510300.SH": 4000},
+                )
+
+                # Day 1: merged buy 159780.SZ (a: 200, b: 100) @ 1.000
+                cmd = alloc.prepare(
+                    "dec-buy-1",
+                    "159780.SZ",
+                    20261221,
+                    1000,
+                    {"g1/a": 200, "g1/b": 100},
+                    lambda: snap0,
+                )
+                alloc.apply(
+                    cmd["command_id"],
+                    20261221,
+                    "159780.SZ",
+                    1,
+                    execution="fill-1",
+                    quantity=300,
+                    price=1000,
+                    executed_ms=1766281000000,
+                )
+                alloc.apply(
+                    cmd["command_id"],
+                    20261221,
+                    "159780.SZ",
+                    1,
+                    terminal=300,
+                )
+
+                # Day 2: a sells 200 shares of 510300.SH @ 4.100
+                a_book = alloc.books()["g1/a"]
+                b_book = alloc.books()["g1/b"]
+                snap2 = _snapshot(
+                    20261222,
+                    a_book.cash + b_book.cash + 600_000_000,
+                    {"510300.SH": 1000, "159780.SZ": 300},
+                    {"510300.SH": 1000, "159780.SZ": 300},
+                )
+                cmd2 = alloc.prepare(
+                    "dec-sell-2",
+                    "510300.SH",
+                    20261222,
+                    4100,
+                    {"g1/a": 800},
+                    lambda: snap2,
+                )
+                alloc.apply(
+                    cmd2["command_id"],
+                    20261222,
+                    "510300.SH",
+                    2,
+                    execution="fill-2",
+                    quantity=200,
+                    price=4100,
+                    executed_ms=1766367000000,
+                )
+                alloc.apply(
+                    cmd2["command_id"],
+                    20261222,
+                    "510300.SH",
+                    2,
+                    terminal=200,
+                )
+
+                # Day 2: open pending buy for a (100 @ 1.050) and pending sell for b (100 @ 1.100)
+                a_book = alloc.books()["g1/a"]
+                b_book = alloc.books()["g1/b"]
+                snap3 = _snapshot(
+                    20261222,
+                    a_book.cash + b_book.cash + 600_000_000,
+                    {"510300.SH": 800, "159780.SZ": 300},
+                    {"510300.SH": 800, "159780.SZ": 300},
+                )
+                cmd_pb = alloc.prepare(
+                    "dec-open-buy",
+                    "159780.SZ",
+                    20261222,
+                    1050,
+                    {"g1/a": 300},
+                    lambda: snap3,
+                    dispatch=("owner", 1800000000000),
+                )
+                alloc.accepted(
+                    cmd_pb["command_id"],
+                    20261222,
+                    SimpleNamespace(
+                        instrument=SimpleNamespace(stock_code="159780.SZ"),
+                        side=1,
+                        broker_order_id="BRK-1",
+                        created_at_ms=1766368000000,
+                        ordered_quantity=100,
+                    ),
+                    b"cur-1",
+                )
+                expected_a = alloc.view("g1/a", 20261222, {"510300.SH": 4200, "159780.SZ": 1020})
+            finally:
+                alloc.close()
+
+            self.assertEqual(ledger_member_ids(db_path), ["g1/a", "g1/b"])
+            self.assertTrue(ledger_has_members(db_path, ["g1/a"]))
+            self.assertFalse(ledger_has_members(db_path, ["other/x"]))
+
+            symbols, first_day = ledger_symbols(db_path, ["g1/a"])
+            self.assertEqual(symbols, {"510300.SH", "159780.SZ"})
+            self.assertEqual(first_day, 20261221)
+
+            result = read_allocation_ledger(
+                db_path,
+                trading_day=20261222,
+                marks={"510300.SH": 4200, "159780.SZ": 1020},
+                daily_closes={
+                    "510300.SH": {20261221: 4050, 20261222: 4200},
+                    "159780.SZ": {20261221: 1010, 20261222: 1020},
+                },
+                trading_days=[20261221, 20261222],
+                fee_fn=_fee,
+                member_ids=["g1/a", "g1/b"],
+            )
+            self.assertTrue(result["available"])
+            self.assertFalse(result["live"])
+            by_id = {m["id"]: m for m in result["members"]}
+            a = by_id["g1/a"]
+            b = by_id["g1/b"]
+
+            # Parity with Allocation.view()
+            self.assertEqual(a["cash"], expected_a["cash"])
+            self.assertEqual(a["frozen_cash"], expected_a["frozen"])
+            self.assertEqual(a["available_cash"], expected_a["available"])
+            self.assertEqual(a["market_value"], expected_a["market_value"])
+            self.assertEqual(a["equity"], expected_a["equity"])
+            self.assertEqual(a["pnl"], expected_a["pnl"])
+            self.assertEqual(a["unrealized"], expected_a["unrealized"])
+            self.assertEqual(a["realized"], expected_a["realized"])
+
+            # Shared fill fee split (minimum fee 5000 mills split 200:100 -> 3333 / 1667)
+            a_shared = [f for f in a["fills"] if f["event_id"] == "fill-1"][0]
+            b_shared = [f for f in b["fills"] if f["event_id"] == "fill-1"][0]
+            self.assertTrue(a_shared["shared"])
+            self.assertEqual(a_shared["fee"] + b_shared["fee"], 5000)
+            self.assertEqual(a_shared["fee"], 3333)
+            self.assertEqual(b_shared["fee"], 1667)
+
+            # Onroad buy reflected on position and orders
+            a_159 = {p["symbol"]: p for p in a["positions"]}["159780.SZ"]
+            self.assertEqual(a_159["onroad_buy_quantity"], 100)
+            self.assertEqual(a["orders"][0]["state"], "pending")
+            self.assertEqual(a["orders"][0]["broker_order_id"], "BRK-1")
+
+            # Daily replay parity
+            self.assertTrue(a["curve_replayed"])
+            self.assertTrue(b["curve_replayed"])
+            self.assertEqual([d["day"] for d in a["daily"]], [20261221, 20261222])
+            self.assertEqual(a["daily"][-1]["equity"], a["equity"])
+            self.assertEqual(a["daily"][-1]["pnl"], a["pnl"])
+            self.assertEqual(a["daily"][-1]["cash"], a["cash"])
+            self.assertEqual(a["daily"][0]["buy_count"], 1)
+            self.assertEqual(a["daily"][1]["sell_count"], 1)
+
+    def test_replay_mismatch_falls_back_to_snapshot_point(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "ledger.sqlite"
+            alloc = Allocation(str(db_path), IDENTITY, _fee)
+            try:
+                snap = _snapshot(20261221, 500_000_000, {}, {})
+                alloc.start({"g1/a": 100000}, lambda: snap)
+                book = alloc.books()["g1/a"]
+                book.cash -= 12345  # simulate out-of-band ledger drift
+                alloc.db.execute(
+                    "UPDATE members SET book=? WHERE id=?",
+                    (encode(asdict(book)), "g1/a"),
+                )
+            finally:
+                alloc.close()
+
+            result = read_allocation_ledger(
+                db_path,
+                trading_day=20261222,
+                trading_days=[20261221, 20261222],
+                member_ids=["g1/a"],
+            )
+            a = result["members"][0]
+            self.assertFalse(a["curve_replayed"])
+            self.assertEqual(len(a["daily"]), 1)
+            self.assertEqual(a["daily"][0]["day"], 20261222)
+            self.assertEqual(a["daily"][0]["cash"], a["cash"])
+
+            # Verify read-only didn't mutate the drifted row
+            with closing(sqlite3.connect(db_path)) as check:
+                raw = json.loads(check.execute("SELECT book FROM members WHERE id='g1/a'").fetchone()[0])
+                self.assertEqual(raw["cash"], 100_000_000 - 12345)
+
+
+if __name__ == "__main__":
+    unittest.main()

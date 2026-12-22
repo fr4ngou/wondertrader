@@ -16,7 +16,7 @@ import { attributionMatcher, fetchAttribution } from './accountAttribution'
 
 const names: Record<AccountKind, string> = { position: '持仓', order: '委托', deal: '成交', account: '资金' }
 const columns: Record<Exclude<AccountKind, 'account'>, [string, string][]> = {
-  position: [['direction', '持仓方向'], ['quantity', '总量'], ['sellable', '可卖'], ['average_price', '来源均价'], ['open_price', '来源开仓价'], ['market_value', '市值'],
+  position: [['direction', '持仓方向'], ['quantity', '总量'], ['sellable', '可卖'], ['cost_price', '成本价'], ['market_value', '市值'],
     ['position_profit', '持仓盈亏'], ['float_profit', '浮动盈亏'], ['yesterday', '来源昨持数量'], ['frozen', '来源冻结数量'], ['onroad', '在途数量']],
   order: [['side', '方向'], ['quantity', '委托量'], ['filled', '已成交'], ['remaining', '未成交量'], ['price', '委托价'], ['state', '来源状态码'], ['cancel', '撤拒数量'], ['date', '来源日期'], ['time', '来源时间']],
   deal: [['side', '方向'], ['quantity', '成交量'], ['price', '成交价'], ['amount', '成交额'], ['date', '来源日期'], ['time', '来源时间']],
@@ -27,10 +27,25 @@ const orderStates: Record<string, string> = {
   cancel_pending: '撤单待确认', canceled: '已撤', rejected: '已拒绝', unknown: '待核实',
 }
 
-function fieldText(field?: AccountField, side = false, currency = false) {
+function resolveField(row: AccountRow, kind: AccountKind, key: string): AccountField | undefined {
+  if (kind === 'position' && key === 'cost_price') {
+    const avg = row.fields.average_price
+    if (avg?.availability === 'present') return avg
+    return row.fields.open_price
+  }
+  return row.fields[key]
+}
+
+function fieldText(field?: AccountField, side = false, currency = false, price = false) {
   if (!field || field.availability !== 'present') return field?.availability === 'invalid' ? '来源值无效' : '未知'
   if (side && (field.value === 48 || field.value === 49)) return field.value === 48 ? '买入' : '卖出'
   if (currency && (typeof field.value === 'number' || typeof field.value === 'string')) return <FinancialValue value={field.value} />
+  if (price && (typeof field.value === 'number' || typeof field.value === 'string')) {
+    if (typeof field.value === 'number') return Number.isFinite(field.value) ? money.format(field.value) : '未知'
+    const text = field.value.trim()
+    const numeric = Number(text)
+    return text !== '' && Number.isFinite(numeric) ? <span title={field.value}>{money.format(numeric)}</span> : field.value
+  }
   return typeof field.value === 'number' ? money.format(field.value) : field.value ?? '未知'
 }
 
@@ -249,9 +264,12 @@ export default function AccountWorkspace({ capability, view = 'account', initial
               {columns[tab].map(([key, label]) => <th scope="col" key={key}>{label}</th>)}
             </tr></thead><tbody>{records.slice(pageIndex * 50, (pageIndex + 1) * 50).map((row, index) => <tr key={`${tab}-${pageIndex}-${index}`}><RowIdentity row={row} kind={tab} />
               {directAccount && tab === 'order' ? <><td>{orderStates[String(row.fields.normalized_status?.value)] ?? '待核实'}</td>
-                <td>{fieldText(row.fields.working_quantity)}</td><td>{fieldText(row.fields.average_fill_price)}</td><td>{fieldText(row.fields.status_message)}</td></> : null}
+                <td>{fieldText(row.fields.working_quantity)}</td><td>{fieldText(row.fields.average_fill_price, false, false, true)}</td><td>{fieldText(row.fields.status_message)}</td></> : null}
               {recordsOnly && directAccount && tab !== 'position' ? <td>{runFor(row, tab) ?? '未匹配'}</td> : null}
-              {columns[tab].map(([key]) => <td key={key} title={row.fields[key]?.reason ?? undefined}>{fieldText(row.fields[key], key === 'side', ['market_value', 'position_profit', 'float_profit', 'amount'].includes(key))}</td>)}</tr>)}</tbody></table></div>}
+              {columns[tab].map(([key]) => {
+                const field = resolveField(row, tab, key)
+                return <td key={key} title={field?.reason ?? undefined}>{fieldText(field, key === 'side', ['market_value', 'position_profit', 'float_profit', 'amount'].includes(key), ['cost_price', 'price', 'average_fill_price'].includes(key))}</td>
+              })}</tr>)}</tbody></table></div>}
         {group.status === 'complete' && records.length ? <div className="account-actions" aria-label="账户明细分页"><span>{records.length} 条记录 · 第 {pageIndex + 1} / {pages} 页</span><button disabled={pageIndex === 0} onClick={() => setPage(pageIndex - 1)}>上一页</button><button disabled={pageIndex + 1 === pages} onClick={() => setPage(pageIndex + 1)}>下一页</button></div> : null}
       </article> : null}
       <details className="compact-details"><summary>交易日</summary><p>券商交易日：{fieldText(data.trade_date)}。</p></details>

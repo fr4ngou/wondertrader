@@ -169,6 +169,50 @@ class QmtMarket:
                     reason=('QMT Proxy 行情连接已建立，数据可用性以实际查询为准' if reachable else
                             'QMT Proxy 行情连接暂不可用'))
 
+    def snapshots(self, symbols, deadline) -> dict[str, dict]:
+        """批量只读获取沪深证券最新快照（保留收盘后行情，供分账估值与现价展示）。"""
+        codes = [s for s in dict.fromkeys(symbols) if isinstance(s, str) and s and not s.endswith('.BJ')]
+        if not codes:
+            return {}
+        if getattr(self, 'dynamic', False):
+            try:
+                self.runtime(deadline)
+            except (self.grpc.RpcError, ValueError, TimeoutError):
+                return {}
+        if not self.snapshot_supported:
+            return {}
+        try:
+            request = self.market_pb.GetSnapshotRequest(
+                instruments=[dict(stock_code=symbol) for symbol in codes]
+            )
+            response = self.market.GetSnapshot(request, timeout=self.remaining(deadline))
+        except (self.grpc.RpcError, TimeoutError, ValueError, OverflowError, OSError):
+            return {}
+        output: dict[str, dict] = {}
+        wanted = set(codes)
+        for tick in response.ticks:
+            code = tick.instrument.stock_code
+            if code not in wanted or not isfinite(tick.last) or tick.last <= 0:
+                continue
+            observed_at = None
+            trading_day = None
+            try:
+                if tick.time_ms > 0:
+                    stamp = instant(tick.time_ms)
+                    observed_at = stamp.isoformat()
+                if tick.trading_day > 0:
+                    date_number(tick.trading_day)
+                    trading_day = int(tick.trading_day)
+            except (ValueError, OverflowError, OSError):
+                continue
+            output[code] = dict(
+                last_price=float(tick.last),
+                trading_day=trading_day,
+                observed_at=observed_at,
+                previous_close=float(tick.previous_close) if isfinite(tick.previous_close) and tick.previous_close > 0 else None,
+            )
+        return output
+
     def quote(self, symbol, deadline):
         result = dict(schema_version='1.0', symbol=symbol, quote=None,
                       data_available=False, missing_reason='QMT 暂无此证券的行情快照')

@@ -1,6 +1,8 @@
-import { useState } from 'react'
+import { Suspense, lazy, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import WtMonitor from './WtMonitor'
+
+const StrategyAllocationPanel = lazy(() => import('./StrategyAllocationPanel'))
 import { StrategyGroups, useStrategyGroups } from './StrategyGroups'
 import { GroupControl, request, type ControlAccess } from './WtRunControls'
 import { Link, useSearchParams } from 'react-router-dom'
@@ -45,6 +47,19 @@ function NativeStrategyPage() {
   const selected = selection.selected
   const settings = currentRun?.settings ?? (!groupId && currentRun === undefined && monitor?.state === 'available' ? monitor.run_settings : undefined)
   const report = currentRun?.report
+  const activeStrategyId = currentRun?.strategy_id ?? selected?.strategy_id ?? ''
+  const controlChoice = control.data?.strategies?.find(item => item.id === activeStrategyId)
+  const paramsMap = currentRun?.settings?.parameters ?? {}
+  const isAllocation =
+    controlChoice?.position_policy === 'allocation' ||
+    controlChoice?.position_policy === 'paper_allocation' ||
+    Number(paramsMap.initial_cash ?? 0) > 0 ||
+    Number(paramsMap.allocation_cash ?? 0) > 0
+  const effectiveGroupId = groupId || control.data?.group_id || currentRun?.group_id || ''
+  const monitorView = (
+    <WtMonitor key={'monitor:' + groupId} initialGroup={groupId}
+      runId={currentRun?.run_id ?? undefined} bound={groupId || (monitor?.state === 'available' ? monitor.group_id : undefined)} />
+  )
   return <section className="workspace-page strategy-catalog-workspace">
     <header className="strategy-page-heading"><h1>策略</h1><div className="strategy-page-controls">
       <StrategyPicker selection={selection} archivePending={archive.isPending} />
@@ -84,8 +99,17 @@ function NativeStrategyPage() {
         <div key={key}><dt>{key}</dt><dd>{String(value)}</dd></div>)}</dl>
     </details> : null}
     {selected ? <p>{selected.description}</p> : null}
-    <WtMonitor key={'monitor:' + groupId} initialGroup={groupId}
-      runId={currentRun?.run_id ?? undefined} bound={groupId || (monitor?.state === 'available' ? monitor.group_id : undefined)} />
+    {isAllocation ? (
+      <>
+        <Suspense fallback={<section className="surface-card live-strategy-panel" role="status">正在加载分账账本视图…</section>}>
+          <StrategyAllocationPanel groupId={effectiveGroupId} strategyId={activeStrategyId} />
+        </Suspense>
+        <details className="surface-card run-summary">
+          <summary>WT 原生引擎监控与运行日志</summary>
+          {monitorView}
+        </details>
+      </>
+    ) : monitorView}
   </section>
 }
 

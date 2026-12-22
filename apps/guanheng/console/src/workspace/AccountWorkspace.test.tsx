@@ -123,3 +123,34 @@ it('首次读取繁忙时说明等待，并可从相同入口恢复', async () =
   await screen.findByText('600000.SH')
   expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 })
+
+it('合并成本价列并格式化小数字符串价格，悬停保留原始精度', async () => {
+  const value = fixture()
+  value.groups.position.rows[0].fields.average_price = { availability: 'unknown', value: null, reason: '来源未提供' }
+  value.groups.position.rows[0].fields.open_price = { availability: 'present', value: '2.8385000000520013', reason: null }
+  value.groups.order.rows = [{
+    identity: { m_strInstrumentID: '159780', m_strExchangeID: 'SZ', m_strOrderSysID: 'ord-1' },
+    fields: { side: { availability: 'present', value: 48, reason: null }, price: { availability: 'present', value: '0.74600000001234', reason: null } },
+  }]
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response(value)))
+  mount()
+  await screen.findByText('600000.SH')
+  expect(screen.getByRole('columnheader', { name: '成本价' })).toBeInTheDocument()
+  expect(screen.queryByRole('columnheader', { name: '来源均价' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('columnheader', { name: '来源开仓价' })).not.toBeInTheDocument()
+  const costCell = screen.getByText('2.8385')
+  expect(costCell).toHaveAttribute('title', '2.8385000000520013')
+
+  // 当 average_price 可用时优先显示来源均价
+  cleanup()
+  const withAvg = fixture()
+  withAvg.groups.position.rows[0].fields.average_price = { availability: 'present', value: '3.123456', reason: null }
+  withAvg.groups.position.rows[0].fields.open_price = { availability: 'present', value: '2.8385000000520013', reason: null }
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response(withAvg)))
+  mount()
+  await screen.findByText('600000.SH')
+  const avgCell = screen.getByText('3.1235')
+  expect(avgCell).toHaveAttribute('title', '3.123456')
+  fireEvent.click(screen.getByRole('tab', { name: '委托' }))
+  expect(screen.queryByText('0.74600000001234')).not.toBeInTheDocument()
+})

@@ -331,6 +331,35 @@ def create_app(settings=None, market_client_factory=None, static_directory=None,
             raise HTTPException(503, 'WT 监控暂不可读取') from None
         return JSONResponse(data, headers={'Cache-Control': 'no-store'})
 
+    @application.get("/v1/ui/strategy-allocation")
+    async def strategy_allocation(
+        group_id: str = Query('', max_length=128),
+        strategy_id: str = Query('', max_length=128),
+        member_id: str = Query('', max_length=192),
+    ):
+        from .strategy_allocation_view import build_strategy_allocation_view
+
+        deadline = monotonic() + max(configured.wondertrader_market_timeout_seconds, 8)
+        ctrl = getattr(application.state, 'strategy_control', None)
+        qmt = application.state.qmt_market
+        result = await _interactive_read(
+            application.state.market_reader,
+            lambda _: build_strategy_allocation_view(
+                configured,
+                ctrl,
+                qmt,
+                securities,
+                group_id=group_id,
+                strategy_id=strategy_id,
+                member_id=member_id,
+                deadline=deadline,
+            ),
+            deadline,
+        )
+        if result is None:
+            raise HTTPException(503, '分账视图读取繁忙或超时')
+        return JSONResponse(content=result, headers={'Cache-Control': 'no-store'})
+
     @application.get("/v1/ui/native-wt/strategy-trades")
     async def native_strategy_trades(strategy_id: str = Query(pattern=r"^[A-Za-z0-9_.+@-]{1,64}$")):
         if native_monitor is None:
