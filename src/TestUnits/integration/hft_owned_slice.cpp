@@ -187,16 +187,16 @@ public:
 	{
 		auto expand = [&](const char* period, WTSKlinePeriod base, double first, double last) {
 			using Slice = std::unique_ptr<WTSKlineSlice, Release>;
-			Slice small(context->stra_get_bars(Code, period, 1));
-			check(small && small->size() == 1 && small->at(0)->close == last, "incorrect initial CTA window");
+			Slice initialSlice(context->stra_get_bars(Code, period, 1));
+			check(initialSlice && initialSlice->size() == 1 && initialSlice->at(0)->close == last, "incorrect initial CTA window");
 			// Detect a borrowed pointer before expansion frees it, independent of allocator reuse.
 			Slice cache(_data.get_kline_slice(Code, base, 1, 1));
-			check(cache && cache->at(0) != small->at(0), "CTA exposed mutable bar cache");
+			check(cache && cache->at(0) != initialSlice->at(0), "CTA exposed mutable bar cache");
 			cache.reset();
 			Slice large(context->stra_get_bars(Code, period, 100));
 			check(large && large->size() == 2 && large->at(0)->close == first && large->at(1)->close == last,
 				"incorrect expanded CTA window");
-			check(small->size() == 1 && small->at(0)->close == last, "expansion invalidated the first CTA window");
+			check(initialSlice->size() == 1 && initialSlice->at(0)->close == last, "expansion invalidated the first CTA window");
 		};
 		expand("m1", KP_Minute1, 100, 101);
 		expand("d1", KP_DAY, 10, 20);
