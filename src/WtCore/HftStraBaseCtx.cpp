@@ -11,8 +11,6 @@
 #include "WtHftEngine.h"
 #include "TraderAdapter.h"
 #include "WtHelper.h"
-#include <memory>
-#include <type_traits>
 
 #include "../Includes/WTSContractInfo.hpp"
 #include "../Includes/IBaseDataMgr.h"
@@ -228,7 +226,11 @@ OrderIDs HftStraBaseCtx::stra_buy(const char* stdCode, double price, double qty,
 			return OrderIDs();
 		}
 
-		return _trader->buy(realCode.c_str(), price, qty, flag, bForceClose, ct, trackOrderTag(userTag));
+		auto ids = _trader->buy(realCode.c_str(), price, qty, flag, bForceClose, ct);
+		for (auto localid : ids)
+			setUserTag(localid, userTag);
+
+		return ids;
 	}
 	else
 	{
@@ -245,7 +247,10 @@ OrderIDs HftStraBaseCtx::stra_buy(const char* stdCode, double price, double qty,
 			return OrderIDs();
 		}
 
-		return _trader->buy(stdCode, price, qty, flag, bForceClose, ct, trackOrderTag(userTag));
+		auto ids = _trader->buy(stdCode, price, qty, flag, bForceClose, ct);
+		for (auto localid : ids)
+			setUserTag(localid, userTag);
+		return ids;
 	}
 }
 
@@ -285,7 +290,10 @@ OrderIDs HftStraBaseCtx::stra_sell(const char* stdCode, double price, double qty
 			return OrderIDs();
 		}
 
-		return _trader->sell(realCode.c_str(), price, qty, flag, bForceClose, ct, trackOrderTag(userTag));
+		auto ids = _trader->sell(realCode.c_str(), price, qty, flag, bForceClose, ct);
+		for (auto localid : ids)
+			setUserTag(localid, userTag);
+		return ids;
 	}
 	else
 	{
@@ -302,7 +310,10 @@ OrderIDs HftStraBaseCtx::stra_sell(const char* stdCode, double price, double qty
 			return OrderIDs();
 		}
 
-		return _trader->sell(stdCode, price, qty, flag, bForceClose, ct, trackOrderTag(userTag));
+		auto ids = _trader->sell(stdCode, price, qty, flag, bForceClose, ct);
+		for (auto localid : ids)
+			setUserTag(localid, userTag);
+		return ids;
 	}
 }
 
@@ -317,7 +328,7 @@ uint32_t HftStraBaseCtx::stra_enter_long(const char* stdCode, double price, doub
 		_code_map[realCode] = stdCode;
 	}
 
-	return _trader->openLong(realCode.c_str(), price, qty, flag, nullptr, trackOrderTag(userTag));
+	return _trader->openLong(realCode.c_str(), price, qty, flag);
 }
 
 uint32_t HftStraBaseCtx::stra_exit_long(const char* stdCode, double price, double qty, const char* userTag, bool isToday/* = false*/, int flag/* = 0*/)
@@ -332,7 +343,7 @@ uint32_t HftStraBaseCtx::stra_exit_long(const char* stdCode, double price, doubl
 		_code_map[realCode] = stdCode;
 	}
 
-	return _trader->closeLong(realCode.c_str(), price, qty, isToday, flag, nullptr, trackOrderTag(userTag));
+	return _trader->closeLong(realCode.c_str(), price, qty, isToday, flag);
 }
 
 uint32_t HftStraBaseCtx::stra_enter_short(const char* stdCode, double price, double qty, const char* userTag, int flag/* = 0*/)
@@ -363,7 +374,7 @@ uint32_t HftStraBaseCtx::stra_enter_short(const char* stdCode, double price, dou
 	//	_code_map[realCode] = stdCode;
 	//}
 
-	return _trader->openShort(realCode.c_str(), price, qty, flag, nullptr, trackOrderTag(userTag));
+	return _trader->openShort(realCode.c_str(), price, qty, flag);
 }
 
 uint32_t HftStraBaseCtx::stra_exit_short(const char* stdCode, double price, double qty, const char* userTag, bool isToday/* = false*/, int flag/* = 0*/)
@@ -394,7 +405,7 @@ uint32_t HftStraBaseCtx::stra_exit_short(const char* stdCode, double price, doub
 	//	_code_map[realCode] = stdCode;
 	//}
 
-	return _trader->closeShort(realCode.c_str(), price, qty, isToday, flag, nullptr, trackOrderTag(userTag));
+	return _trader->closeShort(realCode.c_str(), price, qty, isToday, flag);
 }
 
 WTSCommodityInfo* HftStraBaseCtx::stra_get_comminfo(const char* stdCode)
@@ -407,19 +418,6 @@ std::string HftStraBaseCtx::stra_get_rawcode(const char* stdCode)
 	return _engine->get_rawcode(stdCode);
 }
 
-namespace
-{
-	template<class Fetch>
-	auto getOwnedSlice(WtHftEngine& engine, Fetch fetch)
-	{
-		using Slice = std::remove_pointer_t<decltype(fetch())>;
-		auto guard = engine.lock_data();
-		auto release = [](Slice* slice) { slice->release(); };
-		std::unique_ptr<Slice, decltype(release)> raw(fetch(), release);
-		return std::unique_ptr<Slice, decltype(release)>(Slice::createOwned(raw.get()), release);
-	}
-}
-
 WTSKlineSlice* HftStraBaseCtx::stra_get_bars(const char* stdCode, const char* period, uint32_t count)
 {
 	thread_local static char basePeriod[2] = { 0 };
@@ -428,64 +426,49 @@ WTSKlineSlice* HftStraBaseCtx::stra_get_bars(const char* stdCode, const char* pe
 	if (strlen(period) > 1)
 		times = strtoul(period + 1, NULL, 10);
 
-	auto ret = getOwnedSlice(*_engine, [&] {
-		return _engine->get_kline_slice(_context_id, stdCode, basePeriod, count, times);
-	});
+	WTSKlineSlice* ret = _engine->get_kline_slice(_context_id, stdCode, basePeriod, count, times);
 
 	if (ret)
 		_engine->sub_tick(id(), stdCode);
 
-	return ret.release();
-}
-
-bool HftStraBaseCtx::reload_adjustment_factors()
-{
-	return _engine->reload_adjustment_factors();
+	return ret;
 }
 
 WTSTickSlice* HftStraBaseCtx::stra_get_ticks(const char* stdCode, uint32_t count)
 {
-	auto ticks = getOwnedSlice(*_engine, [&] {
-		return _engine->get_tick_slice(_context_id, stdCode, count);
-	});
+	WTSTickSlice* ticks = _engine->get_tick_slice(_context_id, stdCode, count);
 
 	if (ticks)
 		_engine->sub_tick(id(), stdCode);
-	return ticks.release();
+	return ticks;
 }
 
 WTSOrdDtlSlice* HftStraBaseCtx::stra_get_order_detail(const char* stdCode, uint32_t count)
 {
-	auto ret = getOwnedSlice(*_engine, [&] {
-		return _engine->get_order_detail_slice(_context_id, stdCode, count);
-	});
+	WTSOrdDtlSlice* ret = _engine->get_order_detail_slice(_context_id, stdCode, count);
 
 	if (ret)
 		_engine->sub_order_detail(id(), stdCode);
-	return ret.release();
+	return ret;
 }
 
 WTSOrdQueSlice* HftStraBaseCtx::stra_get_order_queue(const char* stdCode, uint32_t count)
 {
-	auto ret = getOwnedSlice(*_engine, [&] {
-		return _engine->get_order_queue_slice(_context_id, stdCode, count);
-	});
+	WTSOrdQueSlice* ret = _engine->get_order_queue_slice(_context_id, stdCode, count);
 
 	if (ret)
 		_engine->sub_order_queue(id(), stdCode);
-	return ret.release();
+	return ret;
 }
 
 
 WTSTransSlice* HftStraBaseCtx::stra_get_transaction(const char* stdCode, uint32_t count)
 {
-	auto ret = getOwnedSlice(*_engine, [&] {
-		return _engine->get_transaction_slice(_context_id, stdCode, count);
-	});
+	WTSTransSlice* ret = _engine->get_transaction_slice(_context_id, stdCode, count);
 
 	if (ret)
 		_engine->sub_transaction(id(), stdCode);
-	return ret.release();
+	return ret;
 }
 
 
@@ -561,7 +544,7 @@ void HftStraBaseCtx::on_trade(uint32_t localid, const char* stdCode, bool isBuy,
 
 	const PosInfo& posInfo = _pos_map[stdCode];
 	double curPos = posInfo._volume + vol * (isBuy ? 1 : -1);
-	do_set_position(stdCode, curPos, price, getOrderTag(localid).c_str());
+	do_set_position(stdCode, curPos, price, getOrderTag(localid));
 }
 
 void HftStraBaseCtx::on_order(uint32_t localid, const char* stdCode, bool isBuy, double totalQty, double leftQty, double price, bool isCanceled /* = false */)
@@ -786,10 +769,10 @@ void HftStraBaseCtx::load_userdata()
 	if (root.HasParseError())
 		return;
 
-	for (auto m = root.MemberBegin(); m != root.MemberEnd(); ++m)
+	for (auto& m : root.GetObject())
 	{
-		const char* key = m->name.GetString();
-		const char* val = m->value.GetString();
+		const char* key = m.name.GetString();
+		const char* val = m.value.GetString();
 		_user_datas[key] = val;
 	}
 }

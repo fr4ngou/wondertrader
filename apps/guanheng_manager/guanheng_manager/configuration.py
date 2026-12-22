@@ -22,6 +22,7 @@ def document(config):
     result['autostart_services'] = [s for s in config['autostart_services'] if s != 'web']
     writer = _existing(config['collection_config'])
     result['collection'] = {k: writer.get(k, default) for k, default in COLLECTION.items()}
+    result['collection']['archive_tick'] = False
     observation = _existing(config['observation_config'])
     result['observation'] = OBSERVATION | {k: v for k, v in observation.items() if k != 'data_root'}
     return result
@@ -86,6 +87,10 @@ def apply(store, values, previous, *, from_file=False):
     writer['archive_time'] = parse_archive_time(archive_time, label='QMT 正式归档时间')[0]
     if type(writer['archive_tick']) is not bool or not isinstance(writer['contracts'], str):
         raise ValueError('行情归档参数无效')
+    if writer['archive_tick']:
+        if not from_file:
+            raise ValueError('共享行情目录仅支持从 QMT 归档 K 线，暂不支持 Tick 转存')
+        writer['archive_tick'] = False
     if writer['contracts'] and not Path(writer['contracts']).is_absolute():
         raise ValueError('标的清单需要绝对路径')
     observer = OBSERVATION | observer
@@ -96,7 +101,7 @@ def apply(store, values, previous, *, from_file=False):
         raise ValueError('市场观察参数无效') from exc
     derived = {}
     native = _existing(config['collection_config'])
-    if writer != before['collection'] or LEGACY_WRITER_CLOSE_TIME in native:
+    if writer != before['collection'] or LEGACY_WRITER_CLOSE_TIME in native or native.get('archive_tick'):
         if not native.get('binaries') or not native.get('data_helper'):
             raise ValueError('请先编译并初始化观衡，生成 QuoteFactory 的程序路径，再保存采集设置')
         native.pop(LEGACY_WRITER_CLOSE_TIME, None)
@@ -111,11 +116,12 @@ def initialize_settings(store):
     if not store.settings_path.exists():
         save(store.settings_path, document(config))
     contents = read(store.settings_path)
-    if contents != document(config) or LEGACY_WRITER_CLOSE_TIME in _existing(config['collection_config']):
+    native = _existing(config['collection_config'])
+    if contents != document(config) or LEGACY_WRITER_CLOSE_TIME in native or native.get('archive_tick'):
         return apply(store, contents, version, from_file=True)
     # 已运行的服务仍使用原配置版本，新启动的服务使用独立程序目录。
     published = store.config / str(version)
     if ('runtime_dir' not in read(published / 'collection.json')
-            or 'session_file' not in read(published / 'market_data.json')):
+            or not {'session_file', 'collection_enabled'} <= read(published / 'market_data.json').keys()):
         return store.publish(config, version)
     return version

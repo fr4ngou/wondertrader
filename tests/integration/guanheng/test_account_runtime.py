@@ -11,7 +11,7 @@ from uuid import uuid4
 import grpc
 import pytest
 
-from guanheng_app.qmt_account_observation import QmtAccount, QUERIES
+from guanheng_app.qmt_account_observation import QmtAccount, QUERIES, RouteChanged
 from guanheng_app.workspace_routes import attribution_files
 from guanheng_app.manager_bridge import identity_digest
 
@@ -87,10 +87,14 @@ def source():
     account.revision = 0
     account._clear()
     calls, failures = [], set()
-    def batch(kind, *args):
+    def batch(kind, method, field, expected_route, deadline):
         calls.append(kind)
         if kind in failures:
             raise TimeoutError
+        identity = identity_digest(info.source_id, route.binding_id, route.active_trade_route,
+                                   route.route_epoch, route.paper_ledger_generation)
+        if expected_route[:3] != (identity, info.process_generation, route.account_environment):
+            raise RouteChanged
         day = str(route.trading_day)
         return dict(received_ms=time_ns()//1000000, observed_ms=time_ns()//1000000, received=monotonic(),
                     trading_day=f'{day[:4]}-{day[4:6]}-{day[6:]}', rows=[])
@@ -150,7 +154,7 @@ def test_refresh_before_freshness_boundary_only_renews_due_groups(source):
     assert calls[4:] == ['account']
 
 
-def test_slow_early_refresh_keeps_old_deadline_and_rechecks_route(source):
+def test_slow_early_refresh_keeps_old_deadline_and_rejects_new_ledger(source):
     account, route, calls, _ = source
     first = account.observe(monotonic() + 2)
     release = Event()
@@ -241,7 +245,7 @@ def test_attribution_keeps_original_run_and_separates_ledger(tmp_path):
 
 
 def test_timeout_never_purges_other_batches_or_extends_their_lifetime(source):
-    account, _, calls, _ = source
+    account, _, calls, failures = source
     first = account.observe(monotonic() + 1)
     scope = first.groups['account'].scope_id
     runtime = account.market.runtime
@@ -253,9 +257,10 @@ def test_timeout_never_purges_other_batches_or_extends_their_lifetime(source):
     def timeout(deadline):
         raise Expired
 
-    account.market.runtime = timeout
+    failures.add('deal')
     account._refresh(scope, account.route, QUERIES[3], monotonic() + 1)
     assert account.errors['deal'][0] == 'DEADLINE_EXCEEDED'
+    account.market.runtime = timeout
     assert account.context()['status'] == 'unavailable'
     assert account.scope == scope and len(account.batches) == 4
     account.market.runtime = runtime
@@ -265,6 +270,30 @@ def test_timeout_never_purges_other_batches_or_extends_their_lifetime(source):
     assert value.status == 'partial' and value.groups['deal'].status == 'unavailable'
     assert value.groups['account'].received_at <= value.groups['account'].published_at
     assert calls.count('account') == 1
+
+
+def test_split_settlement_retains_older_group_batches_without_moving_the_day_back(source):
+    account, route, _, _ = source
+    first = account.observe(monotonic() + 2)
+    original = account._batch
+
+    def split(kind, *args):
+        batch = original(kind, *args)
+        if kind != 'position':
+            batch['trading_day'] = '2026-12-11'
+        return batch
+
+    account._batch = split
+    route.trading_day = 20261214
+    partial = account.observe(monotonic() + 2)
+    position = partial.groups['position']
+    assert partial.status == 'partial' and position.trading_day == '2026-12-14'
+    assert all(partial.groups[kind].status == 'complete' and partial.groups[kind].trading_day == '2026-12-11'
+               for kind in ('account', 'order', 'deal'))
+    assert position.scope_id != first.groups['position'].scope_id
+    route.trading_day = 20261211
+    context = account.context()
+    assert context['trading_day'] == '2026-12-14' and context['scope_id'] == position.scope_id
 
 
 def test_late_recheck_cannot_clear_the_new_ledger(source):

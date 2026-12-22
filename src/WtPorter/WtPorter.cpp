@@ -10,12 +10,9 @@
 #include "WtPorter.h"
 #include "WtRtRunner.h"
 
-#include "../WtCore/WtEngine.h"
 #include "../WtCore/WtHelper.h"
-#include <memory>
 #include "../WTSTools/WTSLogger.h"
 #include "../Includes/WTSTradeDef.hpp"
-#include "../Includes/WTSDataDef.hpp"
 #include "../Includes/WTSVersion.h"
 
 #ifdef _WIN32
@@ -32,32 +29,6 @@ WtRtRunner& getRunner()
 {
 	static WtRtRunner runner;
 	return runner;
-}
-
-namespace
-{
-	struct ReleaseSlice
-	{
-		void operator()(WTSObject* slice) const { slice->release(); }
-	};
-
-	template<class Item, class Slice, class Fetch, class Callback>
-	WtUInt32 publishHftContiguousSlice(CtxHandler cHandle, const char* stdCode, WtUInt32 itemCnt, Fetch fetch, Callback cb)
-	{
-		try
-		{
-			std::unique_ptr<Slice, ReleaseSlice> slice(fetch());
-			if (!slice)
-				return 0;
-			const auto count = min(itemCnt, (WtUInt32)slice->size());
-			cb(cHandle, stdCode, count ? const_cast<Item*>(slice->at(0)) : nullptr, count, true);
-			return count;
-		}
-		catch (...)
-		{
-			return 0;
-		}
-	}
 }
 
 
@@ -106,14 +77,6 @@ bool create_ext_executer(const char* id)
 void register_ext_data_loader(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader, FuncLoadAdjFactors fctLoader, FuncLoadRawTicks tickLoader)
 {
 	getRunner().registerExtDataLoader(fnlBarLoader, rawBarLoader, fctLoader, tickLoader);
-}
-
-bool register_ext_data_loader_v2(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader,
-	FuncLoadAdjFactors fctLoader, FuncLoadRawTicks tickLoader, FuncLoadBarsByRange rangeLoader, uint32_t barSize)
-{
-	if (!rangeLoader || barSize != sizeof(WTSBarStruct))
-		return false;
-	return getRunner().registerExtDataLoader(fnlBarLoader, rawBarLoader, fctLoader, tickLoader, rangeLoader);
 }
 
 void feed_raw_bars(WTSBarStruct* bars, WtUInt32 count)
@@ -289,12 +252,6 @@ WtUInt32 cta_get_bars(CtxHandler cHandle, const char* stdCode, const char* perio
 	{
 		return 0;
 	}
-}
-
-bool cta_reload_adjustment_factors(CtxHandler cHandle)
-{
-	auto ctx = getRunner().getCtaContext(cHandle);
-	return ctx && ctx->reload_adjustment_factors();
 }
 
 WtUInt32	cta_get_ticks(CtxHandler cHandle, const char* stdCode, WtUInt32 tickCnt, FuncGetTicksCallback cb)
@@ -947,25 +904,26 @@ WtUInt32 hft_get_bars(CtxHandler cHandle, const char* stdCode, const char* perio
 
 	try
 	{
-		// The context returns one contiguous, owned block. Keep it alive through the callback.
-		std::unique_ptr<WTSKlineSlice, ReleaseSlice> slice(ctx->stra_get_bars(stdCode, period, barCnt));
-		if (!slice)
+		WTSKlineSlice* kData = ctx->stra_get_bars(stdCode, period, barCnt);
+		if (kData)
+		{
+			WtUInt32 reaCnt = (WtUInt32)kData->size();
+
+			for (uint32_t i = 0; i < kData->get_block_counts(); i++)
+				cb(cHandle, stdCode, period, kData->get_block_addr(i), kData->get_block_size(i), i == kData->get_block_counts() - 1);
+
+			kData->release();
+			return reaCnt;
+		}
+		else
+		{
 			return 0;
-		const auto count = slice->size();
-		if (count)
-			cb(cHandle, stdCode, period, slice->get_block_addr(0), count, true);
-		return count;
+		}
 	}
 	catch (...)
 	{
 		return 0;
 	}
-}
-
-bool hft_reload_adjustment_factors(CtxHandler cHandle)
-{
-	auto ctx = getRunner().getHftContext(cHandle);
-	return ctx && ctx->reload_adjustment_factors();
 }
 
 WtUInt32 hft_get_ticks(CtxHandler cHandle, const char* stdCode, WtUInt32 tickCnt, FuncGetTicksCallback cb)
@@ -975,13 +933,21 @@ WtUInt32 hft_get_ticks(CtxHandler cHandle, const char* stdCode, WtUInt32 tickCnt
 		return 0;
 	try
 	{
-		// The context returns one contiguous, owned block. Keep it alive through the callback.
-		std::unique_ptr<WTSTickSlice, ReleaseSlice> slice(ctx->stra_get_ticks(stdCode, tickCnt));
-		if (!slice)
+		WTSTickSlice* tData = ctx->stra_get_ticks(stdCode, tickCnt);
+		if (tData)
+		{
+			uint32_t thisCnt = min(tickCnt, (WtUInt32)tData->size());
+			if (thisCnt != 0)
+				cb(cHandle, stdCode, (WTSTickStruct*)tData->at(0), thisCnt, true);
+			else
+				cb(cHandle, stdCode, NULL, 0, true);
+			tData->release();
+			return thisCnt;
+		}
+		else
+		{
 			return 0;
-		const auto count = min(tickCnt, (WtUInt32)slice->size());
-		cb(cHandle, stdCode, count ? slice->get_block_addr(0) : nullptr, count, true);
-		return count;
+		}
 	}
 	catch (...)
 	{
@@ -994,8 +960,25 @@ WtUInt32 hft_get_ordque(CtxHandler cHandle, const char* stdCode, WtUInt32 itemCn
 	HftContextPtr ctx = getRunner().getHftContext(cHandle);
 	if (ctx == NULL)
 		return 0;
-	return publishHftContiguousSlice<WTSOrdQueStruct, WTSOrdQueSlice>(
-		cHandle, stdCode, itemCnt, [&]() { return ctx->stra_get_order_queue(stdCode, itemCnt); }, cb);
+	try
+	{
+		WTSOrdQueSlice* dataSlice = ctx->stra_get_order_queue(stdCode, itemCnt);
+		if (dataSlice)
+		{
+			uint32_t thisCnt = min(itemCnt, (WtUInt32)dataSlice->size());
+			cb(cHandle, stdCode, (WTSOrdQueStruct*)dataSlice->at(0), thisCnt, true);
+			dataSlice->release();
+			return thisCnt;
+		}
+		else
+		{
+			return 0;
+		}
+	}
+	catch (...)
+	{
+		return 0;
+	}
 }
 
 WtUInt32 hft_get_orddtl(CtxHandler cHandle, const char* stdCode, WtUInt32 itemCnt, FuncGetOrdDtlCallback cb)
@@ -1003,8 +986,25 @@ WtUInt32 hft_get_orddtl(CtxHandler cHandle, const char* stdCode, WtUInt32 itemCn
 	HftContextPtr ctx = getRunner().getHftContext(cHandle);
 	if (ctx == NULL)
 		return 0;
-	return publishHftContiguousSlice<WTSOrdDtlStruct, WTSOrdDtlSlice>(
-		cHandle, stdCode, itemCnt, [&]() { return ctx->stra_get_order_detail(stdCode, itemCnt); }, cb);
+	try
+	{
+		WTSOrdDtlSlice* dataSlice = ctx->stra_get_order_detail(stdCode, itemCnt);
+		if (dataSlice)
+		{
+			uint32_t thisCnt = min(itemCnt, (WtUInt32)dataSlice->size());
+			cb(cHandle, stdCode, (WTSOrdDtlStruct*)dataSlice->at(0), thisCnt, true);
+			dataSlice->release();
+			return thisCnt;
+		}
+		else
+		{
+			return 0;
+		}
+	}
+	catch (...)
+	{
+		return 0;
+	}
 }
 
 WtUInt32 hft_get_trans(CtxHandler cHandle, const char* stdCode, WtUInt32 itemCnt, FuncGetTransCallback cb)
@@ -1012,8 +1012,25 @@ WtUInt32 hft_get_trans(CtxHandler cHandle, const char* stdCode, WtUInt32 itemCnt
 	HftContextPtr ctx = getRunner().getHftContext(cHandle);
 	if (ctx == NULL)
 		return 0;
-	return publishHftContiguousSlice<WTSTransStruct, WTSTransSlice>(
-		cHandle, stdCode, itemCnt, [&]() { return ctx->stra_get_transaction(stdCode, itemCnt); }, cb);
+	try
+	{
+		WTSTransSlice* dataSlice = ctx->stra_get_transaction(stdCode, itemCnt);
+		if (dataSlice)
+		{
+			uint32_t thisCnt = min(itemCnt, (WtUInt32)dataSlice->size());
+			cb(cHandle, stdCode, (WTSTransStruct*)dataSlice->at(0), thisCnt, true);
+			dataSlice->release();
+			return thisCnt;
+		}
+		else
+		{
+			return 0;
+		}
+	}
+	catch (...)
+	{
+		return 0;
+	}
 }
 
 void hft_log_text(CtxHandler cHandle, WtUInt32 level, const char* message)

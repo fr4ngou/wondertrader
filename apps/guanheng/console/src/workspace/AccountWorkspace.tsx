@@ -197,9 +197,13 @@ export default function AccountWorkspace({ capability, view = 'account', initial
   const positionGroup = directAccount ? query.data?.complete.position : query.data?.complete.position ?? data?.groups.position
   const holdingValue = numericField(fundRow?.fields.market_value) ?? positionTotal(positionGroup, 'market_value')
   const accountProfit = numericField(fundRow?.fields.float_profit)
-  const floatingProfit = accountProfit ?? positionTotal(positionGroup, 'float_profit')
   // 账户页兜底汇总仅在持仓批次非空时计算，避免空持仓 + 资金不可用时显示 0。
   const accountPositionGroup = query.data?.complete.position ?? data?.groups.position
+  // 总览使用仍在有效期内的已核验持仓批次。
+  const overviewAccountProfit = !directAccount || funds?.trading_day === account?.trading_day ? accountProfit : null
+  const overviewPositionGroup = !directAccount || accountPositionGroup?.trading_day === account?.trading_day
+    ? accountPositionGroup : undefined
+  const floatingProfit = overviewAccountProfit ?? positionTotal(overviewPositionGroup, 'float_profit')
   const hasPositiveHoldings = Boolean(accountPositionGroup?.status === 'complete'
     && accountPositionGroup.rows.some(row => (numericField(row.fields.quantity) ?? 0) > 0))
   const accountHoldingValue = numericField(fundRow?.fields.market_value)
@@ -227,7 +231,7 @@ export default function AccountWorkspace({ capability, view = 'account', initial
     {query.isError ? <p role="alert">{query.error.message}</p> : null}
     <OverviewDashboard orders={orderAttention(query.isError ? undefined : data?.groups.order)}
       observationAvailable={observationAvailable} account={<><section className="overview-financials" aria-label="账户金额">
-      {funds && (fundsPrevious || funds.freshness === 'stale')
+      {!directAccount && funds && (fundsPrevious || funds.freshness === 'stale')
         ? <small role="status">资金延迟 · 原观测时间 {timeText(fundsAt)}</small>
         : funds?.status === 'unavailable' ? <small role="status">资金不可用 · {funds.reason}</small> : null}
       <div className="overview-amounts">
@@ -237,7 +241,7 @@ export default function AccountWorkspace({ capability, view = 'account', initial
           {fundRow ? <small>账户总资产</small> : null}</article>
         <article className="surface-card"><h2>浮动盈亏（元）</h2><strong className={floatingProfitPnl ? `${floatingProfitPnl} pnl-signed` : undefined}>
           {floatingProfit === null ? '未知' : <FinancialValue value={floatingProfit} />}</strong>
-          {floatingProfit !== null ? <small>{accountProfit === null ? '按持仓汇总' : '账户发布'}</small> : null}</article>
+          {floatingProfit !== null ? <small>{overviewAccountProfit === null ? '按持仓汇总' : '账户发布'}</small> : null}</article>
       </div>
       <dl className="overview-secondary-funds">
         <div><dt>账户可用资金（元）</dt><dd>{fieldText(fundRow?.fields.available, false, true)}</dd></div>
@@ -249,7 +253,7 @@ export default function AccountWorkspace({ capability, view = 'account', initial
       return <article className="surface-card" key={kind}><h2>{names[kind]}记录</h2>
         <strong>{records?.status === 'complete' ? records.rows.length.toLocaleString('zh-CN') : directAccount ? '待核实' : '—'}</strong>
         {records?.status === 'unavailable' ? <small role="status">{records.reason ?? '数据不可用'}</small>
-          : records?.freshness === 'stale' || data?.groups[kind].status === 'unavailable'
+          : !directAccount && (records?.freshness === 'stale' || data?.groups[kind].status === 'unavailable')
             ? <small role="status">数据延迟 · 原观测时间 {timeText(groupTime(records))}</small> : null}
       </article>
     })}</div>

@@ -110,8 +110,6 @@ class Launch:
         if values["strategy"] == "dual_thrust_etf" and any(r["parameters"].get("initial_cash") for r in rows):
             requested = [[scope + "/" + row.get("instance_name", values["strategy"]),
                           str(row["parameters"]["initial_cash"])] for row in rows]
-        elif values["strategy"] == "resonance_v1" and values["parameters"].get("use_allocation"):
-            requested = [[scope + "/resonance_v1", str(values["parameters"]["capital"])]]
         if self.allocation and (not self.inventory or any(
                 row["instruments"] != self.inventory["instruments"] for row in rows)):
             raise ValueError("持仓接管范围与实际成员不符")
@@ -240,7 +238,7 @@ def exit_host(code):
 
 
 class Heartbeat:
-    def __init__(self, launch, state_db, interval=5, *, keep_market_on_day_change=False):
+    def __init__(self, launch, state_db, interval=5):
         self.launch, self.db, self.interval = launch, state_db, interval
         self.target = launch.root/launch.run_id/'status.json'
         self.stop = Event()
@@ -249,8 +247,6 @@ class Heartbeat:
         self.channel = self.sdk = None
         self.native_started = self.drained = False
         self.channel_failed = False
-        self.keep_market_on_day_change = keep_market_on_day_change
-        self.account_day_changed = False
         self.cursor = 0
         self.lock = Lock()
         self.thread = Thread(target=self._loop, name='strategy-heartbeat', daemon=True)
@@ -282,13 +278,10 @@ class Heartbeat:
 
     def _channel_ready(self):
         day = self.channel.state()
-        if day == -3 and self.keep_market_on_day_change:
-            self.account_day_changed = True
-            return False
         if day < 0 and not self.stop.is_set():
             self.channel_failed = True
             self.stop.set()
-        return day > 0 and not self.account_day_changed
+        return day > 0
 
     def callback(self, fn, *args):
         if self.callback_lock.acquire(blocking=False):
@@ -373,8 +366,6 @@ class Heartbeat:
                                      else ('ready' if ready else 'unverified', None))
                 except Exception:
                     state, reason = 'unverified', None
-                if self.account_day_changed:
-                    state, reason = 'lost', 'trading_day_changed'
                 if self.launch.changed.is_set():
                     state, reason = 'identity_changed', None
                 self.update(trade_channel=state, trade_channel_reason=reason)
@@ -426,7 +417,7 @@ class Heartbeat:
             if self.native_started:
                 exit_host(int(failed))
 
-    def run(self, sdk, engine, library, before_run=None, *, channel=None):
+    def run(self, sdk, engine, library, before_run=None, *, channel=None, reader=None):
         self._request()
         if self.stop.is_set():
             return
@@ -445,11 +436,15 @@ class Heartbeat:
         self._request()
         if self.stop.is_set():
             return
+        if reader and reader.closing(starting=True):
+            raise ValueError("盘中缓存即将清理，取消本次启动")
         self.sdk = sdk
         engine.run(True)
         self.update(runtime_state='running')
         while not self.stop.wait(.1):
             self._request()
+            if reader and reader.closing():
+                self.stop.set()
             if self.launch.changed.is_set():
                 self.stop.set()
             self._channel_ready()

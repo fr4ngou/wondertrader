@@ -24,8 +24,7 @@
     "online": {
       "mode": "wt_local",
       "adjustment": "none",
-      "require_complete": true,
-      "warmup_days": 30
+      "require_complete": true
     },
     "backtest": {
       "mode": "wt_local",

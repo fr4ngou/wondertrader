@@ -8,7 +8,6 @@
  * \brief 
  */
 #pragma once
-#include <mutex>
 #include <queue>
 #include <functional>
 #include <stdint.h>
@@ -90,15 +89,11 @@ public:
 
 	void set_trading_date(uint32_t curTDate);
 
-	void set_trading_day_clock(uint32_t curTDate, uint32_t curDate, uint32_t curTime, uint32_t curSecs = 0, uint32_t rawTime = 0);
-
-	void get_clock_snapshot(uint32_t& curDate, uint32_t& curTime, uint32_t& curSecs, uint32_t* curTDate = nullptr, uint32_t* rawTime = nullptr) const;
-
-	uint32_t get_date() const;
-	uint32_t get_min_time() const;
-	uint32_t get_raw_time() const;
-	uint32_t get_secs() const;
-	uint32_t get_trading_date() const;
+	inline uint32_t get_date() { return _cur_date; }
+	inline uint32_t get_min_time() { return _cur_time; }
+	inline uint32_t get_raw_time() { return _cur_raw_time; }
+	inline uint32_t get_secs() { return _cur_secs; }
+	inline uint32_t get_trading_date() { return _cur_tdate; }
 
 	inline IBaseDataMgr*		get_basedata_mgr(){ return _base_data_mgr; }
 	inline IHotMgr*				get_hot_mgr() { return _hot_mgr; }
@@ -169,15 +164,6 @@ public:
 	virtual void on_init(){}
 	virtual void on_session_begin();
 	virtual void on_session_end();
-	virtual void on_schedule(uint32_t curDate, uint32_t curTime) {}
-	virtual void prepare_closing_minute() {}
-	std::unique_lock<std::recursive_mutex> lock_data();
-	void init_trading_day(uint32_t day, bool closed);
-	void prepare_trading_day(uint32_t day);
-	void finish_trading_day(uint32_t day);
-	bool has_trading_day_close_bars(uint32_t day, uint32_t closeTime);
-	void on_minute_end_rollover(uint32_t uDate, uint32_t uTime, uint32_t endTDate);
-	bool reload_adjustment_factors();
 
 
 protected:
@@ -189,7 +175,6 @@ protected:
 
 	void		append_signal(const char* stdCode, double qty, bool bStandBy);
 
-	double		get_portfolio_position(const char* stdCode);
 	void		do_set_position(const char* stdCode, double qty, double curPx = -1);
 
 	void		task_loop();
@@ -207,8 +192,6 @@ private:
 		double profit, double totalprofit = 0);
 
 protected:
-	// Leaf lock protecting engine clock fields; never acquire another lock while holding it.
-	mutable StdUniqueMutex	_mtx_clock;
 	uint32_t		_cur_date;		//当前日期
 	uint32_t		_cur_time;		//当前时间, 是1分钟线时间, 比如0900, 这个时候的1分钟线是0901, _cur_time也就是0901, 这个是为了CTA里面方便
 	uint32_t		_cur_raw_time;	//当前真实时间
@@ -227,7 +210,6 @@ protected:
 	typedef std::pair<uint32_t, uint32_t> SubOpt;
 	typedef wt_hashmap<uint32_t, SubOpt> SubList;
 	typedef wt_hashmap<std::string, SubList>	StraSubMap;
-	StdUniqueMutex	_mtx_sub;
 	StraSubMap		_tick_sub_map;	//tick数据订阅表
 	StraSubMap		_bar_sub_map;	//K线数据订阅表
 
@@ -299,6 +281,7 @@ protected:
 		double		_volume;
 		double		_closeprofit;
 		double		_dynprofit;
+		SpinMutex	_mtx;
 
 		std::vector<DetailInfo> _details;
 
@@ -311,8 +294,6 @@ protected:
 	} PosInfo;
 	typedef std::shared_ptr<PosInfo> PosInfoPtr;
 	typedef wt_hashmap<std::string, PosInfoPtr> PositionMap;
-	// Position and fund state shared by market callbacks and the background task loop.
-	StdUniqueMutex	_mtx_portfolio;
 	PositionMap		_pos_map;
 
 	//////////////////////////////////////////////////////////////////////////

@@ -23,7 +23,8 @@ else:
 
 SUPPORT = Path(__file__).resolve().parent
 ROOT = SUPPORT.parents[1]
-SOURCES = ROOT / 'src/cmake/sources.txt'
+NATIVE = ROOT / 'src/QmtAdapters/native'
+SOURCES = NATIVE / 'cmake/sources.txt'
 
 
 def archives(directory, offline):
@@ -74,11 +75,12 @@ def compile_runtime(args, stage):
             str(deps / name) for name in ('lib', 'lib64', 'lib/x86_64-linux-gnu'))
     prefix = str(deps or '')
     args_file = build / 'prefix.txt'
-    fresh = not args_file.exists() or args_file.read_text() != prefix
-    subprocess.run(['cmake', '-S', ROOT / 'src', '-B', cache, '-G', 'Ninja', *(['--fresh'] if fresh else []),
+    cache_key = f'{NATIVE}\n{prefix}'
+    fresh = not args_file.exists() or args_file.read_text() != cache_key
+    subprocess.run(['cmake', '-S', NATIVE, '-B', cache, '-G', 'Ninja', *(['--fresh'] if fresh else []),
                     '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_PREFIX_PATH=' + prefix, *options,
                     '-DWT_CORE_ONLY=' + ('ON' if args.core else 'OFF')], env=env, check=True)
-    args_file.write_text(prefix)
+    args_file.write_text(cache_key)
     subprocess.run(['cmake', '--build', cache, '--parallel', str(args.jobs)], env=env, check=True)
     subprocess.run(['cmake', '--install', cache, '--prefix', stage], env=env, check=True)
     if deps:

@@ -219,10 +219,10 @@ void SelStraBaseCtx::load_userdata()
 	if (root.HasParseError())
 		return;
 
-	for (auto m = root.MemberBegin(); m != root.MemberEnd(); ++m)
+	for (auto& m : root.GetObject())
 	{
-		const char* key = m->name.GetString();
-		const char* val = m->value.GetString();
+		const char* key = m.name.GetString();
+		const char* val = m.value.GetString();
 		_user_datas[key] = val;
 	}
 }
@@ -352,9 +352,9 @@ void SelStraBaseCtx::load_data(uint32_t flag /* = 0xFFFFFFFF */)
 		const rj::Value& jSignals = root["signals"];
 		if (!jSignals.IsNull() && jSignals.IsObject())
 		{
-			for (auto m = jSignals.MemberBegin(); m != jSignals.MemberEnd(); ++m)
+			for (auto& m : jSignals.GetObject())
 			{
-				const char* stdCode = m->name.GetString();
+				const char* stdCode = m.name.GetString();
 				const char* ruleTag = _engine->get_hot_mgr()->getRuleTag(stdCode);
 				if (strlen(ruleTag) == 0 && _engine->get_contract_info(stdCode) == NULL)
 				{
@@ -362,7 +362,7 @@ void SelStraBaseCtx::load_data(uint32_t flag /* = 0xFFFFFFFF */)
 					continue;
 				}
 
-				const rj::Value& jItem = m->value;
+				const rj::Value& jItem = m.value;
 
 				SigInfo& sInfo = _sig_map[stdCode];
 				sInfo._usertag = jItem["usertag"].GetString();

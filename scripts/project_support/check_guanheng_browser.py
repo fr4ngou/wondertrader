@@ -1,4 +1,4 @@
-"""Build Guanheng and check the login and UI against a temporary Windows mock deployment."""
+"""Build Guanheng and check login and UI against an isolated mock deployment."""
 
 from http.client import HTTPConnection
 import os
@@ -12,13 +12,19 @@ from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from windows import APP, BUILD, ROOT, npm  # noqa: E402
+from windows import APP, BUILD, ROOT, npm as windows_npm  # noqa: E402
 
 sys.path[:0] = [str(ROOT / 'apps/guanheng_manager'), str(APP)]
 from guanheng_manager.configuration import initialize_settings  # noqa: E402
 from guanheng_manager.connections import adapter_imports  # noqa: E402
 from guanheng_manager.state import Store, private_root  # noqa: E402
 from guanheng_manager.user_auth import set_account  # noqa: E402
+
+
+def npm(*args):
+    if os.name == 'nt':
+        return windows_npm(*args)
+    subprocess.run(['npm', *args], cwd=APP / 'console', check=True)
 
 
 def available_port():
@@ -49,7 +55,8 @@ def main():
     port = available_port()
     password = token_urlsafe(24)
     with TemporaryDirectory(prefix='guanheng-browser-') as directory:
-        root = Path(directory)
+        # The server resolves --root before deriving its private account directory.
+        root = Path(directory).resolve()
         store = Store(root)
         version = initialize_settings(store)
         _, config = store.current()
@@ -60,8 +67,9 @@ def main():
         }, version)
         set_account(private_root(root, True) / 'operator.json', 'browser-test', password)
         command = [sys.executable, '-I', '-B', str(ROOT / 'scripts/guanheng_manager.py'), 'server',
-                   '--root', directory, '--mock']
-        worker = subprocess.Popen(command, cwd=ROOT, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+                   '--root', str(root), '--mock']
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
+        worker = subprocess.Popen(command, cwd=ROOT, creationflags=flags)
         try:
             wait_for_login(port, worker)
             args = ['run', 'check:browser', '--',
@@ -74,7 +82,7 @@ def main():
                 os.environ.pop('GUANHENG_BROWSER_TEST_PASSWORD', None)
         finally:
             if worker.poll() is None:
-                worker.send_signal(signal.CTRL_BREAK_EVENT)
+                worker.send_signal(signal.CTRL_BREAK_EVENT if os.name == 'nt' else signal.SIGTERM)
                 try:
                     worker.wait(timeout=10)
                 except subprocess.TimeoutExpired:

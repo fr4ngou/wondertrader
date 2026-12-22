@@ -17,7 +17,6 @@ NS_WTP_BEGIN
 
 class WTSVariant;
 class WtHftRtTicker;
-class WtDaySessionTicker;
 
 typedef std::shared_ptr<IHftStraCtx> HftContextPtr;
 
@@ -43,8 +42,6 @@ public:
 
 	virtual void on_bar(const char* stdCode, const char* period, uint32_t times, WTSBarStruct* newBar) override;
 
-	void on_init() override;
-
 	virtual void on_session_begin() override;
 
 	virtual void on_session_end() override;
@@ -66,12 +63,10 @@ public:
 	void sub_transaction(uint32_t sid, const char* stdCode);
 
 private:
-	void init_contexts();
 	typedef wt_hashmap<uint32_t, HftContextPtr> ContextMap;
 	ContextMap		_ctx_map;
 
 	WtHftRtTicker*	_tm_ticker;
-	std::unique_ptr<WtDaySessionTicker> _day_ticker;
 	WTSVariant*		_cfg;
 
 

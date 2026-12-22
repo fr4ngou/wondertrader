@@ -17,7 +17,7 @@ from qmt.proxy.v1 import market_pb2 as market
 from proxy.collection_profile import STOCK_OR_ETF
 from proxy.services import check, rpc
 from proxy.polling import AdaptivePoll
-from shm.channel import SourceError, SourceQueueFull
+from shm.channel import SourceError, SourceQueueFull, quote_rows
 
 
 @dataclass
@@ -56,14 +56,18 @@ def codes(items):
     return frozenset(result)
 
 
+def _validate_ticks(ticks):
+    check(all(t.time_ms > 0 and _STOCK_CODE.fullmatch(t.instrument.stock_code) for t in ticks), 'DATA_LOSS')
+
+
 def _source_quotes(payload, message_type):
-    """发布前仅转换一次。订阅日志复用已解析的 Tick，读者无需重新解析源 JSON。"""
+    """普通订阅和快照仍按 JSON 解析。"""
     check(isinstance(payload, dict) and isinstance(payload.get('ticks'), list), 'DATA_LOSS')
     try:
         result = ParseDict(payload, message_type())
-    except (ParseError, TypeError, ValueError, OverflowError):
+    except (ParseError, TypeError, ValueError, OverflowError, AttributeError, KeyError):
         raise SourceError('DATA_LOSS') from None
-    check(all(t.time_ms > 0 and _STOCK_CODE.fullmatch(t.instrument.stock_code) for t in result.ticks), 'DATA_LOSS')
+    _validate_ticks(result.ticks)
     return result
 
 
@@ -290,12 +294,16 @@ class MarketServices:
         count = self.cfg['quote_poll_count']
         active = full = False
         for rows in self._source_batches(count, deadline):
-            check(isinstance(rows, list) and len(rows) <= count, 'DATA_LOSS')
+            check(len(rows) <= count, 'DATA_LOSS')
             full = len(rows) == count
             if not rows:
                 continue
             active = True
-            ticks = _source_quotes({'ticks': rows}, market.TickBatch).ticks
+            if self.collection_symbols is not None:
+                ticks = rows
+                _validate_ticks(ticks)
+            else:
+                ticks = _source_quotes({'ticks': rows}, market.TickBatch).ticks
             if getattr(self, 'paper_symbols', ()):
                 self.match_paper(ticks)
             with self.lock:
@@ -316,7 +324,8 @@ class MarketServices:
             if stream:
                 yield from stream(count, deadline)
             else:
-                yield self.channel.call('PollQuotes', dict(count=count), deadline)['ticks']
+                result = self.channel.call('PollQuotes', dict(count=count), deadline)
+                yield quote_rows(result, self.collection_symbols is not None)
         except (KeyError, TypeError):
             # 旧单帧连接在提取 ticks 时就可能发现错误，沿同一游标失效流程恢复。
             raise SourceError('DATA_LOSS') from None

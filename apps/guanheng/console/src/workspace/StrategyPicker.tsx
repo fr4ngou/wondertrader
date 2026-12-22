@@ -39,16 +39,10 @@ export function useStrategySelection(entries: readonly ArchiveEntry[] = [], pref
     retry: false, refetchInterval: 15_000, refetchOnWindowFocus: false, refetchOnReconnect: false })
   // 活动目录与已准入的历史报告各保留自身版本；衍生合并复用原查询缓存。
   const definitions = new Map<string, StrategyVersion>((published.data ?? []).map(item => [strategyKey(item), item]))
-  const aliases = new Map<string, string>()
-  for (const item of definitions.values()) {
-    const alias = item.archive_alias
-    if (alias) aliases.set(`${alias.id}@${alias.version}`, strategyKey(item))
-  }
   function archiveKey(entry: ArchiveEntry) {
     if (!entry.summary) return undefined
     const { id, version } = entry.summary.strategy
-    const raw = `${id}@${version}`
-    return entry.scope === WTPY_ARCHIVE_SCOPE ? aliases.get(raw) ?? raw : raw
+    return `${id}@${version}`
   }
   const names = new Map<string, string>()
   for (const item of definitions.values()) if (!names.has(item.strategy_id)) names.set(item.strategy_id, item.display_name)
@@ -87,7 +81,7 @@ export function useStrategySelection(entries: readonly ArchiveEntry[] = [], pref
   const candidate = groupDefault ? definitions.get(groupDefault) : undefined
   const registeredDefault = published.isSuccess && candidate && !candidate.historyOnly ? candidate : undefined
   const defaultFromGroup = !requested && !archivedStrategy && Boolean(registeredDefault)
-  const selected = requested ? definitions.get(requested) ?? definitions.get(aliases.get(requested) ?? '')
+  const selected = requested ? definitions.get(requested)
     : archivedStrategy ? definitions.get(archivedStrategy)
       : registeredDefault ?? (preferredStrategy ? definitions.get(preferredStrategy) : undefined) ?? (firstGroup && defaultVersion(firstGroup))
   const selectedKey = selected && strategyKey(selected)
@@ -119,7 +113,7 @@ export function StrategyPicker({ selection, archivePending = false }: {
     </select></label>
     <label>选择版本<select value={selected ? strategyKey(selected) : ''} disabled={!group} onChange={event => selectVersion(event.target.value)}>
       {!group ? <option value="">请先选择策略</option> : null}
-      {group?.versions.map(item => <option key={strategyKey(item)} value={strategyKey(item)}>{versionLabel(item.archive_alias?.version ?? item.strategy_version)}{item.catalog_status === 'registered' ? ' · 已登记' : item.historyOnly ? ' · 历史' : ''}</option>)}
+      {group?.versions.map(item => <option key={strategyKey(item)} value={strategyKey(item)}>{versionLabel(item.strategy_version)}{item.catalog_status === 'registered' ? ' · 已登记' : item.historyOnly ? ' · 历史' : ''}</option>)}
     </select></label>
     {query.isError ? <div role="alert">策略目录读取失败。<button onClick={() => void query.refetch()}>重新读取策略</button></div> : null}
     {query.isSuccess && !groups.size && !archivePending ? <p role="status">当前没有登记策略。</p>

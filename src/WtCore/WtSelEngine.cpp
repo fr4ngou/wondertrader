@@ -44,13 +44,13 @@ WtSelEngine::~WtSelEngine()
 void WtSelEngine::on_session_end()
 {
 	if (_evt_listener)
-		_evt_listener->on_session_event(get_trading_date(), false);
+		_evt_listener->on_session_event(_cur_tdate, false);
 }
 
 void WtSelEngine::on_session_begin()
 {
 	if (_evt_listener)
-		_evt_listener->on_session_event(get_trading_date(), true);
+		_evt_listener->on_session_event(_cur_tdate, true);
 
 	_ready = true;
 }
@@ -72,13 +72,7 @@ void WtSelEngine::on_bar(const char* stdCode, const char* period, uint32_t times
 	thread_local static char key[64] = { 0 };
 	fmtutil::format_to(key, "{}-{}-{}", stdCode, period, times);
 
-	SubList sids;
-	{
-		StdUniqueLock lock(_mtx_sub);
-		auto sit = _bar_sub_map.find(key);
-		if (sit != _bar_sub_map.end())
-			sids = sit->second;
-	}
+	const SubList& sids = _bar_sub_map[key];
 	for (auto it = sids.begin(); it != sids.end(); it++)
 	{
 		uint32_t sid = it->first;
@@ -131,17 +125,12 @@ void WtSelEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 	 */
 	if(_ready)
 	{
-		SubList sids;
-		{
-			StdUniqueLock lock(_mtx_sub);
-			auto sit = _tick_sub_map.find(stdCode);
-			if (sit == _tick_sub_map.end())
-				return;
-			sids = sit->second;
-		}
+		auto sit = _tick_sub_map.find(stdCode);
+		if (sit != _tick_sub_map.end())
 		{
 			uint32_t flag = get_adjusting_flag();
 
+			const SubList& sids = sit->second;
 			for (auto it = sids.begin(); it != sids.end(); it++)
 			{
 				uint32_t sid = it->first;
@@ -201,10 +190,7 @@ void WtSelEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 								newTS.pre_interest /= factor;
 							}
 
-							{
-								StdUniqueLock lock(_mtx_sub);
-								_price_map[wCode] = newTS.price;
-							}
+							_price_map[wCode] = newTS.price;
 
 							ctx->on_tick(wCode.c_str(), newTick);
 							newTick->release();
@@ -243,8 +229,7 @@ void WtSelEngine::on_minute_end(uint32_t curDate, uint32_t curTime)
 			continue;
 
 		//获取上一个交易日的日期
-		uint32_t engineDate = get_date();
-		uint32_t preTDate = TimeUtils::getNextDate(engineDate, -1);
+		uint32_t preTDate = TimeUtils::getNextDate(_cur_date, -1);
 		bool bHasHoliday = false;
 		uint32_t days = 1;
 		while (_base_data_mgr->isHoliday(tInfo->_trdtpl, preTDate, true))
@@ -275,17 +260,17 @@ void WtSelEngine::on_minute_end(uint32_t curDate, uint32_t curTime)
 		case TPT_Monthly:
 			//if (preTDate % 1000000 < _task->_day && _cur_date % 1000000 >= _task->_day)
 			//	fired = true;
-			if (engineDate % 1000000 == tInfo->_day)
+			if (_cur_date % 1000000 == tInfo->_day)
 				bIgnore = false;
 			else if (bHasHoliday)
 			{
 				//上一个交易日在上个月,且当前日期大于触发日期
 				//说明这个月的开始日期在节假日内,顺延到今天
-				if ((preTDate % 10000 / 100 < engineDate % 10000 / 100) && engineDate % 1000000 > tInfo->_day)
+				if ((preTDate % 10000 / 100 < _cur_date % 10000 / 100) && _cur_date % 1000000 > tInfo->_day)
 				{
 					bIgnore = false;
 				}
-				else if (preTDate % 1000000 < tInfo->_day && engineDate % 1000000 > tInfo->_day)
+				else if (preTDate % 1000000 < tInfo->_day && _cur_date % 1000000 > tInfo->_day)
 				{
 					//上一个交易日在同一个月,且小于触发日期,但是今天大于触发日期,说明正确触发日期到节假日内,顺延到今天
 					bIgnore = false;
@@ -315,7 +300,7 @@ void WtSelEngine::on_minute_end(uint32_t curDate, uint32_t curTime)
 			}
 			break;
 		case TPT_Yearly:
-			if (preTDate % 10000 < tInfo->_day && engineDate % 10000 >= tInfo->_day)
+			if (preTDate % 10000 < tInfo->_day && _cur_date % 10000 >= tInfo->_day)
 				bIgnore = false;
 			break;
 		}
@@ -437,7 +422,7 @@ void WtSelEngine::handle_pos_change(const char* straName, const char* stdCode, d
 	CodeHelper::CodeInfo cInfo = CodeHelper::extractStdCode(stdCode, _hot_mgr);
 	if (strlen(cInfo._ruletag) > 0)
 	{
-		std::string code = _hot_mgr->getCustomRawCode(cInfo._ruletag, cInfo.stdCommID(), get_trading_date());
+		std::string code = _hot_mgr->getCustomRawCode(cInfo._ruletag, cInfo.stdCommID(), _cur_tdate);
 		realCode = CodeHelper::rawMonthCodeToStdCode(code.c_str(), cInfo._exchg);
 	}
 	//else if (CodeHelper::isStdFutHotCode(stdCode))
@@ -453,8 +438,11 @@ void WtSelEngine::handle_pos_change(const char* straName, const char* stdCode, d
 	//	realCode = CodeHelper::rawMonthCodeToStdCode(code.c_str(), cInfo._exchg);
 	//}
 
+	PosInfoPtr& pInfo = _pos_map[realCode];
+	if (pInfo == NULL)
+		pInfo.reset(new PosInfo);
 	bool bRiskEnabled = false;
-	if (!decimal::eq(_risk_volscale, 1.0) && _risk_date == get_trading_date())
+	if (!decimal::eq(_risk_volscale, 1.0) && _risk_date == _cur_tdate)
 	{
 		WTSLogger::log_by_cat("risk", LL_INFO, "Risk scale of portfolio is {:.2f}", _risk_volscale);
 		bRiskEnabled = true;
@@ -464,7 +452,7 @@ void WtSelEngine::handle_pos_change(const char* straName, const char* stdCode, d
 		double symbol = diffQty / abs(diffQty);
 		diffQty = decimal::rnd(abs(diffQty)*_risk_volscale)*symbol;
 	}
-	double targetPos = get_portfolio_position(realCode.c_str()) + diffQty;
+	double targetPos = pInfo->_volume + diffQty;
 
 	append_signal(realCode.c_str(), targetPos, false);
 	save_datas();
@@ -492,7 +480,5 @@ WTSSessionInfo* WtSelEngine::get_sess_info(const char* stdCode)
 
 uint64_t WtSelEngine::get_real_time()
 {
-	uint32_t curDate = 0, curTime = 0, curSecs = 0, rawTime = 0;
-	get_clock_snapshot(curDate, curTime, curSecs, nullptr, &rawTime);
-	return TimeUtils::makeTime(curDate, rawTime * 100000 + curSecs);
+	return TimeUtils::makeTime(_cur_date, _cur_raw_time * 100000 + _cur_secs);
 }

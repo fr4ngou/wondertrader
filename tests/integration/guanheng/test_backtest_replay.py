@@ -8,6 +8,34 @@ from guanheng_app.wtpy_native_results import read
 from strategies.backtest_paths import ReplayTrace, backtest_run
 
 
+def test_signal_lab_report_uses_recorded_strategy_version_and_source(tmp_path):
+    output = tmp_path / 'etf_signal_lab' / '20261221-102300-abcdef012345'
+    output.mkdir(parents=True)
+    (output / 'funds.csv').write_text(
+        'date,closeprofit,positionprofit,dynbalance,fee\n20261218,100,0,100,0\n',
+        encoding='utf-8',
+    )
+    (output / 'trades.csv').write_text(
+        'code,time,direct,action,price,qty,tag,fee,barno\n', encoding='utf-8',
+    )
+    _, legacy, _ = read(tmp_path, output, 'test', lambda: None)
+    assert legacy['strategy']['version'] == legacy['source'] == '未记录'
+
+    (output / 'run-settings.json').write_text(json.dumps({
+        'strategy': 'etf_signal_lab',
+        'strategy_version': 'v1',
+        'parameters': {},
+        'replay': {'source': 'wt_local', 'start': 202612170930, 'end': 202612181500},
+    }), encoding='utf-8')
+
+    item, detail, _ = read(tmp_path, output, 'test', lambda: None, summaries=True)
+    assert item['summary']['strategy'] == detail['strategy'] == {'id': 'etf_signal_lab', 'version': 'v1'}
+    assert detail['source'] == 'WT 本地 DSB'
+    assert detail['provenance']['kind'] == 'local_archive'
+    assert detail['funds'] == legacy['funds']
+    assert detail['trades'] == legacy['trades']
+
+
 def test_replay_ownership_and_cross_page_markers(tmp_path, monkeypatch):
     task = tmp_path/'.jobs'/uuid4().hex
     task.mkdir(parents=True)
@@ -87,7 +115,7 @@ def test_demo_entries_capture_native_callbacks(tmp_path):
         fname = lib_fmt(mod)
         (wrapper_dir/fname).write_bytes(fname.encode())
         manifest_files[fname] = sha256(fname.encode()).hexdigest()
-    (wrapper_dir/'manifest.json').write_text(json.dumps(dict(files=manifest_files, schema=1, wtpy_abi_revision=7)))
+    (wrapper_dir/'manifest.json').write_text(json.dumps(dict(files=manifest_files, schema=1, wtpy_abi_revision=12)))
     (wtpy_pkg/'__init__.py').write_text("""
 from types import SimpleNamespace
 from pathlib import Path

@@ -11,7 +11,6 @@
 
 #include "WtHftEngine.h"
 #include "WtHftTicker.h"
-#include "WtDaySessionTicker.h"
 #include "WtDtMgr.h"
 #include "TraderAdapter.h"
 #include "WtHelper.h"
@@ -39,7 +38,6 @@ WtHftEngine::WtHftEngine()
 
 WtHftEngine::~WtHftEngine()
 {
-	_day_ticker.reset();
 	if (_tm_ticker)
 	{
 		_tm_ticker->stop();
@@ -59,40 +57,17 @@ void WtHftEngine::init(WTSVariant* cfg, IBaseDataMgr* bdMgr, WtDtMgr* dataMgr, I
 	_cfg->retain();
 }
 
-void WtHftEngine::init_contexts()
+void WtHftEngine::run()
 {
 	for (auto it = _ctx_map.begin(); it != _ctx_map.end(); it++)
 	{
 		HftContextPtr& ctx = (HftContextPtr&)it->second;
 		ctx->on_init();
 	}
-}
 
-void WtHftEngine::on_init()
-{
-	// The day-session ticker initializes the Reader and clock before the strategy.
-	if (_day_ticker)
-		init_contexts();
-}
-
-void WtHftEngine::run()
-{
+	_tm_ticker = new WtHftRtTicker(this);
 	WTSVariant* cfgProd = _cfg->get("product");
-	const auto session = cfgProd->getCString("session");
-	const bool rollover = cfgProd->getBoolean("rollover");
-	_data_mgr->enable_trading_day_rollover(rollover);
-	if (rollover)
-	{
-		auto ticker = std::make_unique<WtDaySessionTicker>(this);
-		ticker->init(_data_mgr->reader(), session);
-		_day_ticker = std::move(ticker);
-	}
-	else
-	{
-		init_contexts();
-		_tm_ticker = new WtHftRtTicker(this);
-		_tm_ticker->init(_data_mgr->reader(), session);
-	}
+	_tm_ticker->init(_data_mgr->reader(), cfgProd->getCString("session"));
 
 	//启动之前,先把运行中的策略落地
 	{
@@ -128,42 +103,34 @@ void WtHftEngine::run()
 		StdFile::write_file_content(filename.c_str(), sb.GetString());
 	}
 
-	if (_day_ticker)
-		_day_ticker->run();
-	else
-		_tm_ticker->run();
+	_tm_ticker->run();
 }
 
 void WtHftEngine::handle_push_quote(WTSTickData* newTick)
 {
-	if (_day_ticker)
-		_day_ticker->on_tick(newTick);
-	else if (_tm_ticker)
+	if (_tm_ticker)
 		_tm_ticker->on_tick(newTick);
 }
 
 void WtHftEngine::handle_push_order_detail(WTSOrdDtlData* curOrdDtl)
 {
 	const char* stdCode = curOrdDtl->code();
-	SubList sids;
+	auto sit = _orddtl_sub_map.find(stdCode);
+	if (sit != _orddtl_sub_map.end())
 	{
-		StdUniqueLock lock(_mtx_sub);
-		auto sit = _orddtl_sub_map.find(stdCode);
-		if (sit == _orddtl_sub_map.end())
-			return;
-		sids = sit->second;
-	}
-	for (auto it = sids.begin(); it != sids.end(); it++)
-	{
-		//By Wesley @ 2022.02.07
-		//Level2数据一般用于HFT场景，所以不做复权处理
-		//所以不读取订阅标记
-		uint32_t sid = it->first;
-		auto cit = _ctx_map.find(sid);
-		if (cit != _ctx_map.end())
+		const SubList& sids = sit->second;
+		for (auto it = sids.begin(); it != sids.end(); it++)
 		{
-			HftContextPtr& ctx = (HftContextPtr&)cit->second;
-			ctx->on_order_detail(stdCode, curOrdDtl);
+			//By Wesley @ 2022.02.07
+			//Level2数据一般用于HFT场景，所以不做复权处理
+			//所以不读取订阅标记
+			uint32_t sid = it->first;
+			auto cit = _ctx_map.find(sid);
+			if (cit != _ctx_map.end())
+			{
+				HftContextPtr& ctx = (HftContextPtr&)cit->second;
+				ctx->on_order_detail(stdCode, curOrdDtl);
+			}
 		}
 	}
 }
@@ -171,25 +138,22 @@ void WtHftEngine::handle_push_order_detail(WTSOrdDtlData* curOrdDtl)
 void WtHftEngine::handle_push_order_queue(WTSOrdQueData* curOrdQue)
 {
 	const char* stdCode = curOrdQue->code();
-	SubList sids;
+	auto sit = _ordque_sub_map.find(stdCode);
+	if (sit != _ordque_sub_map.end())
 	{
-		StdUniqueLock lock(_mtx_sub);
-		auto sit = _ordque_sub_map.find(stdCode);
-		if (sit == _ordque_sub_map.end())
-			return;
-		sids = sit->second;
-	}
-	for (auto it = sids.begin(); it != sids.end(); it++)
-	{
-		//By Wesley @ 2022.02.07
-		//Level2数据一般用于HFT场景，所以不做复权处理
-		//所以不读取订阅标记
-		uint32_t sid = it->first;
-		auto cit = _ctx_map.find(sid);
-		if (cit != _ctx_map.end())
+		const SubList& sids = sit->second;
+		for (auto it = sids.begin(); it != sids.end(); it++)
 		{
-			HftContextPtr& ctx = (HftContextPtr&)cit->second;
-			ctx->on_order_queue(stdCode, curOrdQue);
+			//By Wesley @ 2022.02.07
+			//Level2数据一般用于HFT场景，所以不做复权处理
+			//所以不读取订阅标记
+			uint32_t sid = it->first;
+			auto cit = _ctx_map.find(sid);
+			if (cit != _ctx_map.end())
+			{
+				HftContextPtr& ctx = (HftContextPtr&)cit->second;
+				ctx->on_order_queue(stdCode, curOrdQue);
+			}
 		}
 	}
 }
@@ -197,25 +161,22 @@ void WtHftEngine::handle_push_order_queue(WTSOrdQueData* curOrdQue)
 void WtHftEngine::handle_push_transaction(WTSTransData* curTrans)
 {
 	const char* stdCode = curTrans->code();
-	SubList sids;
+	auto sit = _trans_sub_map.find(stdCode);
+	if (sit != _trans_sub_map.end())
 	{
-		StdUniqueLock lock(_mtx_sub);
-		auto sit = _trans_sub_map.find(stdCode);
-		if (sit == _trans_sub_map.end())
-			return;
-		sids = sit->second;
-	}
-	for (auto it = sids.begin(); it != sids.end(); it++)
-	{
-		//By Wesley @ 2022.02.07
-		//Level2数据一般用于HFT场景，所以不做复权处理
-		//所以不读取订阅标记
-		uint32_t sid = it->first;
-		auto cit = _ctx_map.find(sid);
-		if (cit != _ctx_map.end())
+		const SubList& sids = sit->second;
+		for (auto it = sids.begin(); it != sids.end(); it++)
 		{
-			HftContextPtr& ctx = (HftContextPtr&)cit->second;
-			ctx->on_transaction(stdCode, curTrans);
+			//By Wesley @ 2022.02.07
+			//Level2数据一般用于HFT场景，所以不做复权处理
+			//所以不读取订阅标记
+			uint32_t sid = it->first;
+			auto cit = _ctx_map.find(sid);
+			if (cit != _ctx_map.end())
+			{
+				HftContextPtr& ctx = (HftContextPtr&)cit->second;
+				ctx->on_transaction(stdCode, curTrans);
+			}
 		}
 	}
 }
@@ -226,7 +187,6 @@ void WtHftEngine::sub_order_detail(uint32_t sid, const char* stdCode)
 	if (stdCode[length - 1] == SUFFIX_QFQ || stdCode[length - 1] == SUFFIX_HFQ)
 		length--;
 
-	StdUniqueLock lock(_mtx_sub);
 	SubList& sids = _orddtl_sub_map[std::string(stdCode, length)];
 	sids[sid] = std::make_pair(sid, 0);
 }
@@ -237,7 +197,6 @@ void WtHftEngine::sub_order_queue(uint32_t sid, const char* stdCode)
 	if (stdCode[length - 1] == SUFFIX_QFQ || stdCode[length - 1] == SUFFIX_HFQ)
 		length--;
 
-	StdUniqueLock lock(_mtx_sub);
 	SubList& sids = _ordque_sub_map[std::string(stdCode, length)];
 	sids[sid] = std::make_pair(sid, 0);
 }
@@ -248,7 +207,6 @@ void WtHftEngine::sub_transaction(uint32_t sid, const char* stdCode)
 	if (stdCode[length - 1] == SUFFIX_QFQ || stdCode[length - 1] == SUFFIX_HFQ)
 		length--;
 
-	StdUniqueLock lock(_mtx_sub);
 	SubList& sids = _trans_sub_map[std::string(stdCode, length)];
 	sids[sid] = std::make_pair(sid, 0);
 }
@@ -268,56 +226,50 @@ void WtHftEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 	 */
 	if(_ready)
 	{
-		SubList sids;
+		auto sit = _tick_sub_map.find(stdCode);
+		if (sit != _tick_sub_map.end())
 		{
-			StdUniqueLock lock(_mtx_sub);
-			auto sit = _tick_sub_map.find(stdCode);
-			if (sit == _tick_sub_map.end())
-				return;
-			sids = sit->second;
-		}
-		for (auto it = sids.begin(); it != sids.end(); it++)
-		{
-			uint32_t sid = it->first;
-
-			auto cit = _ctx_map.find(sid);
-			if (cit != _ctx_map.end())
+			const SubList& sids = sit->second;
+			for (auto it = sids.begin(); it != sids.end(); it++)
 			{
-				HftContextPtr& ctx = (HftContextPtr&)cit->second;
-				uint32_t opt = it->second.second;
+				uint32_t sid = it->first;
 
-				if (opt == 0)
+				auto cit = _ctx_map.find(sid);
+				if (cit != _ctx_map.end())
 				{
-					ctx->on_tick(stdCode, curTick);
-				}
-				else
-				{
-					std::string wCode = stdCode;
-					wCode = fmt::format("{}{}", stdCode, opt == 1 ? SUFFIX_QFQ : SUFFIX_HFQ);
-					if (opt == 1)
+					HftContextPtr& ctx = (HftContextPtr&)cit->second;
+					uint32_t opt = it->second.second;
+
+					if (opt == 0)
 					{
-						ctx->on_tick(wCode.c_str(), curTick);
+						ctx->on_tick(stdCode, curTick);
 					}
-					else //(opt == 2)
+					else
 					{
-						WTSTickData* newTick = WTSTickData::create(curTick->getTickStruct());
-						WTSTickStruct& newTS = newTick->getTickStruct();
-						newTick->setContractInfo(curTick->getContractInfo());
-
-						//这里做一个复权因子的处理
-						double factor = get_exright_factor(stdCode, curTick->getContractInfo()->getCommInfo());
-						newTS.open *= factor;
-						newTS.high *= factor;
-						newTS.low *= factor;
-						newTS.price *= factor;
-
+						std::string wCode = stdCode;
+						wCode = fmt::format("{}{}", stdCode, opt == 1 ? SUFFIX_QFQ : SUFFIX_HFQ);
+						if (opt == 1)
 						{
-							StdUniqueLock lock(_mtx_sub);
-							_price_map[wCode] = newTS.price;
+							ctx->on_tick(wCode.c_str(), curTick);
 						}
+						else //(opt == 2)
+						{
+							WTSTickData* newTick = WTSTickData::create(curTick->getTickStruct());
+							WTSTickStruct& newTS = newTick->getTickStruct();
+							newTick->setContractInfo(curTick->getContractInfo());
 
-						ctx->on_tick(wCode.c_str(), newTick);
-						newTick->release();
+							//这里做一个复权因子的处理
+							double factor = get_exright_factor(stdCode, curTick->getContractInfo()->getCommInfo());
+							newTS.open *= factor;
+							newTS.high *= factor;
+							newTS.low *= factor;
+							newTS.price *= factor;
+
+							_price_map[wCode] = newTS.price;
+
+							ctx->on_tick(wCode.c_str(), newTick);
+							newTick->release();
+						}
 					}
 				}
 			}
@@ -330,14 +282,7 @@ void WtHftEngine::on_bar(const char* stdCode, const char* period, uint32_t times
 	thread_local static char key[64] = { 0 };
 	fmtutil::format_to(key, "{}-{}-{}", stdCode, period, times);
 
-	SubList sids;
-	{
-		StdUniqueLock lock(_mtx_sub);
-		auto sit = _bar_sub_map.find(key);
-		if (sit == _bar_sub_map.end())
-			return;
-		sids = sit->second;
-	}
+	const SubList& sids = _bar_sub_map[key];
 	for (auto it = sids.begin(); it != sids.end(); it++)
 	{
 		uint32_t sid = it->first;
@@ -352,18 +297,17 @@ void WtHftEngine::on_bar(const char* stdCode, const char* period, uint32_t times
 
 void WtHftEngine::on_session_begin()
 {
-	uint32_t curTDate = get_trading_date();
-	WTSLogger::info("Trading day {} begun", curTDate);
+	WTSLogger::info("Trading day {} begun", _cur_tdate);
 	WtEngine::on_session_begin();
 
 	for (auto it = _ctx_map.begin(); it != _ctx_map.end(); it++)
 	{
 		HftContextPtr& ctx = (HftContextPtr&)it->second;
-		ctx->on_session_begin(curTDate);
+		ctx->on_session_begin(_cur_tdate);
 	}
 
 	if (_evt_listener)
-		_evt_listener->on_session_event(curTDate, true);
+		_evt_listener->on_session_event(_cur_tdate, true);
 
 	_ready = true;
 }
@@ -371,17 +315,16 @@ void WtHftEngine::on_session_begin()
 void WtHftEngine::on_session_end()
 {
 	WtEngine::on_session_end();
-	uint32_t curTDate = get_trading_date();
 
 	for (auto it = _ctx_map.begin(); it != _ctx_map.end(); it++)
 	{
 		HftContextPtr& ctx = (HftContextPtr&)it->second;
-		ctx->on_session_end(curTDate);
+		ctx->on_session_end(_cur_tdate);
 	}
 
-	WTSLogger::info("Trading day {} ended", curTDate);
+	WTSLogger::info("Trading day {} ended", _cur_tdate);
 	if (_evt_listener)
-		_evt_listener->on_session_event(curTDate, false);
+		_evt_listener->on_session_event(_cur_tdate, false);
 }
 
 void WtHftEngine::on_minute_end(uint32_t curDate, uint32_t curTime)

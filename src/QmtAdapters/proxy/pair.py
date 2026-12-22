@@ -15,6 +15,7 @@ from guanheng_qmt_shm_agent.builtin_shm import (
 
 from proxy.trade_mode import WRITE_OPERATIONS
 from proxy.generate import generate
+from proxy.agent_codegen import inline_market_codec
 from proxy.manifest import build_manifest
 from proxy.identity import address, credentials
 from proxy.collection_profile import collection_symbols
@@ -64,7 +65,7 @@ def render_agent(channel, sdk_path, license_bytes):
             injected.extend(('passorder', 'cancel'))
         callbacks.extend(('order_callback', 'deal_callback', 'orderError_callback'))
     body = '\n'.join((bridge/'agent'/name).read_text(encoding='utf-8') for name in (*sources, 'entry.py'))
-    script = _render_memory_entry(dict(channel, profile=profile), memory, body, injected, callbacks)
+    script = _render_memory_entry(dict(channel, profile=profile), memory, inline_market_codec(body), injected, callbacks)
     return script, info['runtime_sha256']
 
 

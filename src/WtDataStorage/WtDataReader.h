@@ -1,7 +1,5 @@
 ﻿#pragma once
 #include <string>
-#include <map>
-#include <deque>
 #include <stdint.h>
 
 #include "DataDefine.h"
@@ -215,21 +213,8 @@ public:
 	virtual double getAdjFactorByDate(const char* stdCode, uint32_t date = 0) override;
 
 	virtual uint32_t getAdjustingFlag() override { return _adjust_flag; }
-	void onTradingDayBegin(uint32_t tradingDate) override;
-	void onTradingDayEnd(uint32_t tradingDate) override;
-	bool hasTradingDayCloseBars(uint32_t tradingDate, uint32_t closeTime) override;
-	bool reloadAdjustmentFactors() override;
 
 private:
-	struct RawWindow
-	{
-		uint64_t first = 0;
-		std::map<uint64_t, WTSBarStruct> prices;
-	};
-	std::map<std::string, RawWindow> _windows;
-	WTSKlineSlice* readRange(const char* stdCode, WTSKlinePeriod period, uint32_t count, uint64_t etime);
-	bool adjustRangeBar(WTSBarStruct& bar, const std::string& raw, uint8_t adjustment);
-
 	std::string		_rt_dir;
 	std::string		_his_dir;
 	IBaseDataMgr*	_base_data_mgr;
@@ -248,29 +233,15 @@ private:
 		std::string		_raw_code;
 
 		std::vector<WTSBarStruct>	_bars;
-		std::vector<WTSBarStruct> _adjusted_realtime;
 		double			_factor;
-		bool _range = false;
-		bool _refresh_history = false;
-		uint64_t _range_through = 0;
-		// on_bar 的指针须保持到 on_all_bar_updated。
-		std::deque<WTSBarStruct> _notifications;
 
 		_BarsList() :_rt_cursor(UINT_MAX), _factor(DBL_MAX){}
 	} BarsList;
-
-	void notifyRange(BarsList& list, RTKlineBlockPair& block, uint64_t now);
-	double realtimeBackFactor(const BarsList& bars, uint32_t day);
 
 	typedef wt_hashmap<std::string, BarsList> BarsCache;
 	BarsCache	_bars_cache;
 
 	uint64_t	_last_time;
-	uint32_t _active_trading_date = 0;
-	bool _rt_closed = false;
-	bool _has_rolled = false;
-	std::string _adj_factor_file;
-	void releaseRealtime();
 
 	//除权因子
 	typedef struct _AdjFactor

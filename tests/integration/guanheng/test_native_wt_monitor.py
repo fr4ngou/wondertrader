@@ -142,10 +142,10 @@ class MonitorTest(unittest.TestCase):
                         self.assertEqual(overview['groups']['account']['rows'][0]['fields']['available']['value'], '700.00')
                         self.assertEqual(overview['groups']['position']['rows'][0]['fields']['quantity']['value'], 100)
                         catalog = client.get('/v1/ui/strategy-catalog').json()
-                        self.assertTrue({'mock_strategy', 'dual_thrust_etf', 'hft_if', 'resonance_v1'}
-                                        <= {row['strategy_id'] for row in catalog['strategies']})
-                        self.assertEqual(next(row['strategy_version'] for row in catalog['strategies']
-                                              if row['strategy_id'] == 'resonance_v1'), 'resonance-regime-v1')
+                        strategies = {row['strategy_id']: row for row in catalog['strategies']}
+                        self.assertTrue({'mock_strategy', 'dual_thrust_etf', 'hft_if'} <= strategies.keys())
+                        self.assertEqual(strategies['dual_thrust_etf']['strategy_version'], 'v1')
+                        self.assertNotIn('resonance_v1', strategies)
                         response = client.get('/v1/ui/native-wt/strategy-trades', params={'strategy_id': 'mock_strategy'})
                         self.assertEqual(response.status_code, 200)
                         self.assertEqual(response.json()['trades'][0]['volume'], 100)

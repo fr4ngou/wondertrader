@@ -131,8 +131,54 @@ class Framer(object):
         self.stream.close()
 
 
+# K 线和全推 Tick 结果带二进制尾部。头部保留会话、请求身份及响应类型，
+# 认证覆盖长度、头部和原始 Protobuf 字节。原 JSON 帧的编码保持不变。
+_BODY_MAGIC = {'single': b'QBAR1', 'batch': b'QBAR1', 'ticks': b'QTIK1'}
+
+
+def wire_bytes(packet):
+    if not isinstance(packet, dict):
+        return canonical(packet)
+    value = packet.get('value', packet)
+    reply = value.get('payload', value) if isinstance(value, dict) else None
+    result = reply.get('result') if isinstance(reply, dict) else None
+    if not isinstance(result, dict) or not isinstance(result.get('protobuf'), bytes):
+        return canonical(packet)
+    if set(result) != {'shape', 'protobuf'} or result['shape'] not in _BODY_MAGIC:
+        raise ProtocolError('invalid binary body')
+    header = dict(reply, result={'shape': result['shape']})
+    if reply is not value:
+        header = dict(value, payload=header)
+    if value is not packet:
+        header = dict(packet, value=header)
+    raw = canonical(header)
+    return _BODY_MAGIC[result['shape']] + struct.pack('>I', len(raw)) + raw + result['protobuf']
+
+
+def wire_message(data):
+    if data[:5] not in _BODY_MAGIC.values():
+        return decode(data)
+    if len(data) < 9:
+        raise ProtocolError('truncated binary header')
+    end = 9 + struct.unpack('>I', data[5:9])[0]
+    if end > len(data):
+        raise ProtocolError('truncated binary metadata')
+    packet = decode(data[9:end])
+    try:
+        value = packet.get('value', packet)
+        reply = value.get('payload', value)
+        result = reply['result']
+        if (not isinstance(result, dict) or set(result) != {'shape'}
+                or _BODY_MAGIC.get(result['shape']) != data[:5]):
+            raise ProtocolError('invalid binary result')
+    except (AttributeError, KeyError, TypeError):
+        raise ProtocolError('invalid binary header')
+    result['protobuf'] = data[end:]
+    return packet
+
+
 def _mac(secret, value):
-    return hmac.new(secret, canonical(value), hashlib.sha256).hexdigest()
+    return hmac.new(secret, wire_bytes(value), hashlib.sha256).hexdigest()
 
 
 def _signed(secret, value):

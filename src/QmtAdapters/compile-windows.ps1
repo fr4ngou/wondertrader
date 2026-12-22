@@ -74,7 +74,7 @@ $ninja = Find-BuildTool 'ninja.exe'
 $compiler = Find-BuildTool 'cl.exe'
 Write-Host "MSVC $env:VCToolsVersion ($compiler), CMake $cmake, Ninja $ninja"
 $build = [IO.Path]::GetFullPath($BuildDirectory)
-$project = if ($Native) { Split-Path -Parent $PSScriptRoot } else { $PSScriptRoot }
+$project = if ($Native) { Join-Path $PSScriptRoot 'native' } else { $PSScriptRoot }
 $probes = if ($RegressionProbes) { 'ON' } else { 'OFF' }
 # Imported package paths and the original worktree persist in CMakeCache.
 $fresh = @()

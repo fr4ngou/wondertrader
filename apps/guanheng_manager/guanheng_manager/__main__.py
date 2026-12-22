@@ -121,6 +121,12 @@ def main(argv=None):
         worker = commands.add_parser(name, help=argparse.SUPPRESS)
         worker.add_argument('arguments', nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    # 受管进程的输出重定向到日志文件。Windows 的默认编码随系统区域变化，
+    # 且 server 使用 -I 启动，不读取 PYTHONIOENCODING。
+    if os.name == 'nt' and args.action in ('server', 'unit', 'mock-unit'):
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None and not stream.isatty():
+                stream.reconfigure(encoding='utf-8', errors='backslashreplace')
     if os.name != 'nt':
         os.umask(0o077)
     try:

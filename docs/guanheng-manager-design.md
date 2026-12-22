@@ -1,6 +1,6 @@
 # 观衡启动器与 Guanheng Server
 
-> 下文“谁管什么”至“验收”为目标设计。受管 Server 已在本机接入统一登录，并把探活和活动核对迁到独立进程端口。实际部署按[操作手册](../apps/guanheng_manager/README.md)执行，远程监听的计划见[开发与验收](guanheng-mobile-delivery.md)。
+启动器负责 Guanheng Server，Server 负责行情采集、市场观察与 WT 监控。日常操作见[操作手册](../apps/guanheng_manager/README.md)，历史验证范围见[联合交付记录](guanheng-joint-delivery.md)。
 
 打开观衡后，日常工作都在同一个浏览器窗口完成。看账户和回测走业务页，改采集时间和检查服务日志走「系统管理」。服务端不能访问时，仍能用托盘里的观衡启动器查看启动日志、修正端口并重新启动。
 
@@ -51,97 +51,30 @@ Windows 启动器使用 Win32 窗口和系统控件。按部署目录加锁，�
 
 ---
 
-# 历史设计与协议依据
+## 一、部署边界与进程归属
 
-以下保留原方案的协议、交易约束和验收依据。涉及桌面管理器托管四个进程、旧端口控制台、配置入口和退出范围的描述已由上文取代。部署请按[观衡操作手册](../apps/guanheng_manager/README.md)执行，实测范围见[联合交付记录](guanheng-joint-delivery.md)。
-
-
-> [!NOTE]
-> 本文结合[合并评审](guanheng-manager-review.md)，规定方案 B 的双管理器职责、接入协议、配置发布与进程托管。观衡业务页面及 API 以[观衡 Web 客户端与服务端设计](guanheng-web-design.md)为准，两份设计按第七节同步开发、联合验收。第一版保留 WonderTrader 原生 C++ 内核。本轮实现范围和待验项目见[联合交付记录](guanheng-joint-delivery.md)。运行基线见[系统设计](system-design.md)与[部署与验证](qmt-setup.md)。
-
----
-
-## 一、背景、选型对比与双管理器职责边界
-
-### 1.1 现状痛点与方案 A / B 选型对比
-
-当前 `QMT Proxy Manager` 已具备本机离线 Web 控制台、Win32 系统托盘、Guardian 进程守护与双账本路由切换能力，但应用与策略侧仍有三处结构性短板：
-
-1. **核心服务依赖命令行前台窗口**：[start-guanheng.cmd](../scripts/start-guanheng.cmd) 与 [start-wt-monitor.cmd](../scripts/start-wt-monitor.cmd) 分别调用 [windows.py](../scripts/project_support/windows.py) 在前台终端运行 `guanheng-console` 与 `WtMonSvr`；`guanheng-observation --daemon` 也缺少统一可视化托管与异常恢复。
-2. **`QuoteFactory` 错位耦合在 QMT 前置机内**：`QuoteFactory` 上游只通过 `ParserQmtProxy` 与 `QueryBars` 调用全推 Proxy 的 mTLS gRPC 接口，不接触 QMT 共享内存（SHM）；其下游产物（盘中 `.dmb` 与盘后 `.dsb`）必须由同机 WT 在线策略（`WtDataReader`）和回测引擎（`WtBtEngine`）通过本地磁盘 / 内存映射直读。
-3. **跨机、跨年与跨路由一致性受限**：现有实现依赖直接读取前置机 `.manager/`、`proxy.json` 与 `pair/sdk`，全推配对固化代码表且日历硬编码至 `2026-12-31`，同时缺少策略运行时对路由与仿真账本重置代际的强制绑定。
-
-针对观衡与 WT 侧托管，对比了两种拆分方式，最终确定采用 **方案 B**：
-
-| 选型 | 组织方式 | 适用场景与取舍 |
-|---|---|---|
-| **方案 A（单管理器合并）** | 将观衡 Web、`WtMonSvr` 与市场观察直接并入现有 `QMT Proxy Manager` | **适合长期全套服务只在一台 Windows 上运行**：单托盘体验，但无法把「观衡 + 策略 + QuoteFactory」干净拆到独立 Linux/Windows 服务器 |
-| **方案 B（双管理器解耦 · 本文方案）** | 拆为两个独立管理器：`QMT Proxy Manager` 专注券商柜台网关；`Guanheng Manager` 专注观衡、WT 宿主与 `QuoteFactory` 落盘归档 | **兼顾单机一体化与后续异机/跨平台演进**：QMT 前置机保持极简轻量化，且 `QuoteFactory` 就近贴合策略与回测的本地数据消费端，既可同机共处也可随时分机迁移至 Linux |
-
-> [!IMPORTANT]
-> **跨平台演进原则：部署期先行 Windows，代码期原生兼容 Linux。**
-> 现阶段实际生产仍优先在 **Windows x64** 完成完整部署与实机验收，**暂不实施 Linux 生产部署**；但鉴于策略宿主与观衡后续确定迁往 Linux 运行，所有 Python 管理服务、协议逻辑与路径处理自开发第一天起即须满足 Windows + Linux（POSIX）双平台兼容，避免二次重构。
-
-### 1.2 双管理器总体拓扑与模块归属
-
-```text
-┌─────────── QMT 所在电脑（Windows · 纯柜台前置机）───────────┐
-│                                                             │
-│                    QMT Proxy Manager                        │
-│                      │           │                          │
-│                 业务 Proxy    全推 Proxy                     │
-│                   18443        18444                        │
-│                      │           │                          │
-│                 业务 Agent    全推 Agent                     │
-│                      └─────┬─────┘                          │
-│                        券商 QMT 终端                        │
-└──────────────────────┬───────────┬──────────────────────────┘
-                       │           │
-             mTLS gRPC │           │ mTLS gRPC
-    (行情/历史/直查账户/下单)        │ (只读全推 Tick/盘后补数)
-                       │           │
-┌──────────────────────┼───────────┼──────────────────────────┐
-│                      │           │                          │
-│                 Guanheng Manager                            │
-│                      │           │                          │
-│          ┌───────────┴───┐   QuoteFactory 包装/守护          │
-│          │               │       │                          │
-│       观衡 Web        WtMonSvr   ├── market-data/work/market│
-│   (含直查账户与行情)      │      │      (.dmb 盘中工作区)    │
-│                       WatchDog   └── market-data/history    │
-│                          │              (.dsb 正式归档)      │
-│                     wtpy 在线策略 ◀──────┤                  │
-│                                          │                  │
-│          ├────────── wtpy 回测引擎 ◀─────┘                  │
-│          │                                                  │
-│       市场观察采集 & 证券目录刷新                             │
-│                                                             │
-│          观衡与策略宿主机（Windows x64 / 后续支持 Linux）    │
-└─────────────────────────────────────────────────────────────┘
-```
+QMT 终端、Agent 和 Proxy 部署在 Windows 前置机。观衡、QuoteFactory 与在线策略可以同机运行，也可通过独立的业务连接和全推连接访问前置机。在线策略需要访问 QuoteFactory 写入的本地行情目录。部署关系见[系统拓扑](overview.md#二架构设计原则与全局拓扑)。
 
 | 模块 / 进程 | 所属管理器 / 责任方 | 说明 |
 |---|---|---|
 | QMT Agent 安装与配对、业务 Proxy、全推 Proxy | `QMT Proxy Manager` | 守护 SHM ↔ gRPC 网关进程 |
 | 本地仿真券商（`local_paper` ↔ `qmt_counter` 双账本切换与重置） | `QMT Proxy Manager` | Proxy 内部双账本路由与代际隔离 |
 | 客户端证书签发、轮换、吊销、读写授权（`writes_enabled`） | `QMT Proxy Manager` | CA 私钥唯一持有者 |
-| `QuoteFactory` 与盘后核对、DSB 归档调度 | `Guanheng Manager` | 通过包装进程与 OS 生命周期保护持有单 Writer 锁 |
-| 观衡 Web 服务（含行情直查与账户直查） | `Guanheng Manager` | [app.py](../apps/guanheng/guanheng_app/app.py) 共用业务只读 gRPC 连接 |
-| `WtMonSvr`（WT 监控网关） | `Guanheng Manager` | 替代 `start-wt-monitor.cmd` 命令行窗口 |
-| 在线策略进程 | `WtMonSvr / WatchDog` | **唯一启停控制者**，`Guanheng Manager` 不直接拉起策略 |
-| 回测任务子进程 | 观衡 Web 任务管理 | 页面发起并持久化任务状态 |
-| 市场观察采集（`guanheng-observation --daemon`）与目录刷新 | `Guanheng Manager` | 与观衡共享观察目录和证券目录路径 |
-| 独立账户采集常驻进程 | **已取消** | [account_monitor.py](../src/QmtAdapters/examples/account_monitor.py) 与 `readonly_observer_cmd` 仅供离线诊断 |
+| 观衡 Web 与管理接口 | 观衡启动器守护 Guanheng Server | [app.py](../apps/guanheng/guanheng_app/app.py) 提供业务页面与接口，业务只读连接负责查询行情和账户 |
+| 行情采集与归档 | Guanheng Server 守护采集服务 | 采集服务通过包装进程启动唯一的 QuoteFactory，并从全推 Proxy 查询和发布正式 K 线 |
+| 市场观察、WtMonSvr | Guanheng Server | 独立进程，可分别启停 |
+| 在线策略 | 观衡经 WatchDog 启动，或从 CLI 启动 | 两个入口使用相同宿主，按实例及账户协调运行 |
+| 回测作业 | 观衡任务管理或 CLI | 用独立进程读取本地历史或样本，回测结果与行情归档分开存放 |
 
 ---
 
-## 二、核心交易安全与上游协议契约（冻结接口前定稿）
+## 二、核心交易安全与上游协议契约
 
 ### 2.1 交易身份五元组与跨路由 / 跨账本强制隔离
 
 切换路由、重新配对或重置仿真账本都会改变策略实际操作的账户；仅有证书可写标志和策略 `enable_execution` 不足以表达操作员同意在哪个账户环境下执行交易。**强制规则：在线策略运行期间不得自动跨交易路由、跨账户绑定或跨仿真账本继续执行交易。**
 
-**统一启动确认身份五元组**（用户确认启动在线策略时固化，由启动层、C++ [LiveTrader.cpp](../src/QmtAdapters/trader/LiveTrader.cpp)、[TradeState.h](../src/QmtAdapters/trader/TradeState.h)、八 ETF [online_account.py](../strategies/strategy_v1_wtpy/online_account.py) 与 [run.py](../strategies/strategy_v1_wtpy/run.py) 及 WT `generated/` 恢复记录共同核验；策略自身算法无需感知环境分支）：
+**统一启动确认身份五元组**（用户确认启动在线策略时固化，由启动层、C++ [LiveTrader.cpp](../src/QmtAdapters/trader/LiveTrader.cpp)、[TradeState.h](../src/QmtAdapters/trader/TradeState.h)和 WT `generated/` 恢复记录共同核验；策略自身算法无需感知环境分支）：
 
 ```json
 {
@@ -213,22 +146,11 @@ rpc GetRuntimeInfo(RuntimeInfoRequest) returns (RuntimeInfo);
   - **工程运行目录**（`build/guanheng-manager/`）：存放配置库 `guanheng-manager.sqlite3`、各服务生成的运行配置 `config/`、接入连接 `connections/`、自动同步的 `cache/` 与日志 `logs/`；
   - **系统用户私有状态目录**（Windows `%LOCALAPPDATA%\Guanheng\GuanhengManager`，Linux `$XDG_STATE_HOME/guanheng-manager`）按部署区分凭据摘要、进程就绪记录、服务身份、退出意图和自启配置。受管 Server 的业务和管理请求共用登录会话，写请求验证 `Origin` 与防伪令牌。启动器从私有记录发现动态进程端口，并用独立令牌核验就绪。旧版票据代码保留在兼容测试用的独立管理器实现中。
 
-#### 管理器与 Web 的内部调用
+#### 启动预检与进程间通信
 
-首版由 Guanheng Manager 代做策略预检。Web 仅使用业务只读连接。管理器的预检代码只允许查询已登记连接的 `GetRuntimeInfo`。策略执行仍由 WatchDog 启动，管理器不提供通用命令执行、交易请求转发或代签接口。同一系统用户部署时沿用本节的权限边界说明。
+[观衡策略控制](../apps/guanheng/guanheng_app/strategy_control.py)读取部署配置，计算同一份内容的摘要，复用 [QmtProxyDriver](../strategies/host/drivers.py) 核对实时身份。确认启动时重新核对目标。策略宿主在启动时独立完成连接与账户检查，浏览器只接收预览和操作结果。业务连接、策略连接与全推连接的凭据彼此独立。
 
-| 调用方向 | 允许的内部接口 | 授权范围 |
-| --- | --- | --- |
-| Web → Guanheng Manager | `POST /internal/strategy-preflight` | 只读核验已登记组、策略、版本和配置，不能指定任意文件、证书或地址 |
-| Guanheng Manager → Web | `GET /internal/activity`、`PUT /internal/drain/{id}`、`DELETE /internal/drain/{id}` | 查询活动摘要、暂停或恢复新任务准入，不能授权发单 |
-
-内部接口只走本机环回连接，校验目标 Host、请求方法和服务身份。每个受管部署按方向生成独立的高熵随机令牌，保存在限制访问的本机私有状态文件，按方向和接口授权。请求通过 Authorization 头携带令牌，接收方使用常量时间比对。拒绝浏览器来源的内部请求，浏览器票据和会话不能替代服务身份。令牌不写入普通配置、命令行、URL、日志和导出包。管理器重启先恢复现有服务身份。轮换内部服务令牌前先按完整退出流程停妥两端，确认无残留进程后重新生成，不做在线热轮换。身份失效时保留暂停状态并提示重新建立服务连接。
-
-**预检分两次完成。** 首次由 Web 提交策略组、策略 ID、版本、配置版本和有效参数摘要。管理器自行解析受信清单、策略部署与执行开关，核验策略证书对应的来源、路由、授权和提交状态。只返回 `preflight_id`、期限、脱敏目标、执行模式和阻断原因。预检编号短期有效，管理器重启后未确认的预检失效。
-
-确认时 Web 附原编号、操作编号及本次运行编号，管理器重新核对原摘要、受管配置、策略部署与实时身份。通过后将五元组和本次运行约束原子写入策略启动端只读的受管描述，Web 只收到运行编号、描述引用、摘要和恢复目录标识 `recovery_id`。同一确认只绑定一次运行，重复确认相同操作返回原引用，禁止替换既有运行目标。策略启动端核对运行编号、参数摘要、执行开关和实际连接，向 Trader 传递预期身份。任何变化都要求重新预览。预检不替代运行时对账或 Proxy 的命令校验。
-
-Web 与策略发布端按同一版本、固定字段顺序编码第 2.1 节五元组，柜台路由的账本代固定为空。用其摘要作为内部归属引用，原始字段不传给浏览器。引用只用于关联，不能充当授权。进程代用于缓存失效，不参与长期归属。
+受管 Server 的内部回环入口提供 `/internal/server-ready`、`/internal/activity` 和 `/internal/drain/{id}` 等进程核验和任务暂停接口。用户登录会话与内部服务凭据分别验证。策略启停流程见[确认与执行](guanheng-web-design.md#确认与执行)。
 
 ### 2.5 公共协议桩解耦与一次性 Agent 升级
 
@@ -273,43 +195,37 @@ Web 通过公共协议桩与业务只读连接取得运行身份，不再依赖�
 
 ---
 
-## 四、历史数据源模式、双序列复权与动态全推归档
+## 四、策略行情与全推归档
 
-### 4.1 历史数据源显式模式与原价 / 前复权双序列规范
+### 4.1 采集配置与策略数据源
 
-- **原价归档与复权因子**。QuoteFactory 与盘后补数都归档原价。采集调度在交易日盘前同步除权事件，发布 WT 的累计因子 JSON。原生 [WtDataReader](../src/WtDataStorage/WtDataReader.cpp#L1324) 和 [HisDataReplayer](../src/WtBtCore/HisDataReplayer.cpp#L4322) 根据证券代码后缀计算复权价格。
-- **八 ETF 双序列**。策略继续通过 `stra_get_bars` 读取原价与前复权，按最近已收盘交易日的原价归一。510300 跨除权日的在线和回测结果均与 QMT 对账通过后，启用凭证才生效。在线 Reader 优先查询业务 Proxy 并按标签回退到本地原价，合并后统一复权。回测从本地 DSB 读取原价，用固定因子计算前复权。缺数时在线跳过受影响的决策，回测报错。历史补数由盘后归档任务负责。 [盘前同步与验收](qmt-market-collection.md#复权因子同步)
-- **策略数据源**。正式策略使用 `wt_local`。示例回测用显式声明的样本配置。
+「系统管理 → 行情采集」管理 `storage_root`、`collection.contracts` 和 `collection.archive_time`。采集服务固定关闭逐笔存储及原生历史转存。管理器发布 `market_data.json`，提供路径、交易时段和日历。策略清单按运行模式选择数据源。
+
+以下是使用本地原价的 CTA 清单节选。完整示例见 [ETF 均线与区间突破](../strategies/wtpy_demos/cta_signal_lab/strategy.json)。
 
 ```json
 {
   "market_data": {
-    "mode": "wt_local",
-    "storage_root": "D:/market-data",
-    "adjustment": "none",
-    "allow_sample_data": false,
-    "require_complete": true,
-    "archive_tick": false,
-    "archive_min1": true,
-    "archive_min5": true,
-    "archive_day": true
+    "online": {"mode": "wt_local", "adjustment": "none", "require_complete": true},
+    "backtest": {"mode": "wt_local", "adjustment": "none", "require_complete": true}
   }
 }
 ```
 
-| 数据源模式 | 适用场景与校验约束 |
-|---|---|
-| `wt_local` | 在线 CTA 首次取线优先查 QMT，本地 `storage_root` 补同标签缺口。正式 CTA 回测先读本地归档，配置 QMT 客户端后按缺口补数，仍需完整日历与合约资料 |
-| `sample_csv` | **仅限明确选择示例演示回测时使用**（如 [CTA 示例](../strategies/wtpy_demos/cta/configbt.yaml)、[HFT 示例](../strategies/wtpy_demos/hft/configbt.yaml)）；**正式策略与实盘环境严禁自动回退到示例 CSV** |
+| 运行方式 | 数据与检查 |
+| --- | --- |
+| 在线 CTA 和 HFT | 业务 Proxy 供实时 Tick。原生 Reader 读 `history/rt` 与 `history/his`，不自动补线 |
+| 正式 CTA 回测 | 读取原价 K 线 DSB、日历与合约资料。声明周期的文件要有序且回测区间内有数据，预热由策略判断 |
+| 正式 HFT 回测 | 另备逐日 Tick DSB，策略的 `market_data.backtest.archive_tick` 须为 `true`。该字段不改变采集设置 |
+| 显式示例回测 | `sample_csv` 仅供声明允许样本的示例使用。DualThrust 读 CSV，HFT 读 IF 逐笔 DSB。正式运行不回退到示例 |
 
-未开启 `archive_tick: true` 时，界面与配置校验**不声明**本地具备 HFT 全市场 Tick 回测能力。
+采集服务将复权因子写入 `factors/`。托管策略用原价，原生复权能力需单独配置。详见[目录与取线规则](specs/qmt-raw-bars-loader.md)。
 
 ### 4.2 动态全推规则、按日固化的归档清单与统一交易日历
 
-- **三层解耦全推订阅**：[agent/market.py](../src/QmtAdapters/agent/market.py#L302) 已具备沪深全市场订阅（`subscribe_whole_quote(['SH', 'SZ'])`），配对时只固定市场范围、沪深股票/ETF 类型规则与只读权限（**全推角色必须独立于当前订阅清单是否为空**）。`Guanheng Manager` 维护实际 `contracts.json`，全推 Proxy 合并下游订阅、校验权限并按实际订阅集合分发；继续保留全推通道历史查询接口的权限、时段与并发限制。
-- **`ListInstruments` 与盘前按日固化清单**：在 [reference.proto](../proto/qmt/proxy/v1/reference.proto) 新增 `ListInstruments`（明确分页、目录版本、产品类型与上市时间），结合证券资料校验真实产品类型而非仅靠正则。**每个交易日盘前固定并持久化当日采集证券清单（首笔行情落盘前写入工作区），当日归档回执（`qmt-archive-YYYYMMDD.json`）严格引用该日清单版本**：
-  - Proxy 支持盘中订阅增删。Writer 在首笔写入前冻结当日范围，盘中新增标的下一交易日纳入。记录已退市或尚未上市的标的，瞬时停牌标记不能证明全天停牌，未核实的缺口仍需补核；
-  - **重跑历史某日补数时，只按该历史交易日固化的清单核对**，不会因为后续新股上市导致旧日归档报错。
+- [全推 Agent](../src/QmtAdapters/agent/market.py) 订阅沪深市场。Proxy 合并订阅，按凭据和实际订阅范围分发。
+- 采集服务通过 [ListInstruments](../proto/qmt/proxy/v1/reference.proto) 分页读取目录，核对版本、产品类型及上市和退市时间，按可选白名单筛选。在 Writer 启动前保存 `work/manifests/YYYYMMDD.json`，当日重启复用该清单。
+- 每日归档和按日重试沿用目标交易日的清单。手工区间补数可以另选证券、日期及周期。使用最近清单提交区间任务时，不能据此推断历史成分股。
 - **全链路版本化交易日历**：[内置休市表](../src/QmtAdapters/proxy/readonly.example.json) 仅作初始覆盖。后续按[日历发布流程](qmt-market-collection.md)安装审核版本，重启 Proxy 后切换，SHM 握手配对保持不变。使用**单一版本化交易日历**同步覆盖：QMT Agent、QMT Proxy、本地仿真券商、`QuoteFactory`、盘后归档与 WT 策略/回测；明确维护方、来源校验、更新生效时点与回滚策略，日历覆盖未知时立即停止依赖该日期的操作并告警提示。
 
 ---
@@ -318,7 +234,7 @@ Web 通过公共协议桩与业务只读连接取得运行身份，不再依赖�
 
 ### 5.1 单 Writer 包装进程 + OS 级生命周期保护
 
-第一版**保持不修改 WT 原生 C++ 代码**，全推写入仅面向**受管启动入口及本地磁盘**生效（外部脱离管理器直跑不在保障范围内）：
+受管入口在本地磁盘上为每个采集工作区限制单个 Writer。独立运行的 QuoteFactory 需要自行保证不会向相同目录写入。
 
 - **Windows（挂起创建 + 独占 Job Object）**：
   1. 包装进程先占用工作区独占锁（`msvcrt.locking`）；
@@ -326,8 +242,8 @@ Web 通过公共协议桩与业务只读连接取得运行身份，不再依赖�
   3. 立即将其加入包装进程独占的 **Job Object**（配置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，显式关闭句柄继承防止被泄漏或意外继承导致最后一个 Job 句柄未关闭，参见 Microsoft Job Objects 生命周期规范），同时在锁内记录 `(PID, 进程创建时间, capture_generation)` 后再执行 `ResumeThread` 恢复子进程；
   4. 停止时写 `quotefactory.stop` 并发送 `CTRL_BREAK_EVENT` 等待写盘，超时关闭 Job / 强杀进程树；目录锁释放后仍须结合 PID 与创建时间核认旧 Writer 确已退出，才允许重新启动。
 - **Linux（跨 `exec` 继承锁 + 身份复核）**：由启动器打开工作区锁文件并允许跨 `exec` 继承给原生 `QuoteFactory` 进程持续持有，配合 `start_new_session` 进程组、父进程身份复核与 `prctl(PR_SET_PDEATHSIG)` 作为补充；异常强杀后标记当期捕获缺口并触发校验恢复。
-- 采集服务启动及跨日时核对本地与全推 Proxy 的交易日历。按上海时间 08:00 起冻结当日证券清单，09:00 至 15:00 期间条件满足时优先启动 Writer。上个交易日的归档和因子按已有进度分批恢复。盘中无 Tick 的计时分别从 09:30、13:00 开始。盘后已到归档时间、确认无活动 Writer 时，可按当天清单从全推 Proxy 核验 K 线。Tick 依赖原生 Writer 当天的采集记录。
-- 以前交易日的手工补数可在盘中运行。重试进行中保留原回执，失败或未满足条件的日期不能阻塞其他日期。管理器与 Web 同时查看正式回执、重试进度和以往待补项。
+- 采集服务启动及跨日时核对本地与全推 Proxy 的交易日历。按上海时间 08:00 起冻结当日证券清单，09:00 至 15:00 期间条件满足时优先启动 Writer。上个交易日的归档和因子按已有进度分批恢复。盘中无 Tick 的计时分别从 09:30、13:00 开始。15:05 起停策略，默认 15:55 仍未确认排空时，采集器提前停止 Writer。正常情况下，Writer 于 16:00 开始收盘并清理 DMB。默认 22:00 从全推 Proxy 全量归档当天 K 线，独立于 Writer 清理进度。Writer 关闭历史转存和 Tick 落盘。
+- 以前交易日的手工补数可在盘中运行。重试进行中保留原回执，失败或未满足条件的日期不能阻塞其他日期。在观衡 Web 查看正式回执、重试进度和以往待补项。
 - **全局归档锁与故障覆盖**：保留覆盖整个 `market-data/history` 根目录的全局归档锁（[collection_archive.py](../src/QmtAdapters/proxy/collection_archive.py#L161)），防止不同日期的 `publish_day` 并发改写同一只证券的跨日/日线 DSB。测试须覆盖包装进程在「创建前 / 挂起绑定前 / 登记前 / 恢复后 / 盘中写盘」五个故障点崩溃的场景。交易时段上游正常而长时间无数据时仅告警并标记缺口，排查订阅与心跳，严禁仅因无 Tick 强杀重启。
 
 ### 5.2 服务就绪判定、守护边界与完全退出策略
@@ -337,24 +253,21 @@ Web 通过公共协议桩与业务只读连接取得运行身份，不再依赖�
 | **上游业务 Proxy** | gRPC `GetRuntimeInfo` 可达且 `agent_ready == true`（若该连接带 `account` 节点则同步核对 `route_committed`） | 不可用时观衡仍可启动访问本地回测、自选与本地缓存 |
 | **上游全推 Proxy** | gRPC `GetRuntimeInfo` 可达且 `agent_ready == true` | 未就绪时告警等待，不盲目重启 `QuoteFactory` |
 | **`QuoteFactory`** | 包装进程 & 原生 Writer 存活；盘中校验心跳与捕获状态，休市标「等待开市」 | 周末、节假日或午休无 Tick 不重启 |
-| **观衡 Web** | 本地 HTTP `/health` 返回 `200`，回测任务状态落盘，重启后恢复 | 异常退出由 Guardian 持续指数退避重试，最长间隔 5 分钟 |
+| **Guanheng Server** | 启动器通过内部回环 `/internal/server-ready` 核验实例 | 启动器负责 Server 的恢复，Server 接管已在运行的独立服务 |
 | **`WtMonSvr`** | 监听端口存活且登录查询策略组成功；**恢复拉起后先核对存量策略与登记，状态未知时禁止重发启动** | `Guanheng Manager` 绝不直接拉起或守护在线策略 |
 
 Web 持久化每次启动的独立运行编号和描述摘要，WatchDog 登记引用该描述。策略运行端独立更新心跳和已确认的委托归属。管理器仅消费运行摘要，重新接管前核对 WatchDog 登记、PID 与创建时间、运行编号和心跳。执行证据不完整时显示待核实，禁止以最近一次登记推断当前运行。详见[Web 设计第四节](guanheng-web-design.md#四在线策略从预览到退出)。
 
 Guardian 持久化各受管进程的自动启动意图、连续失败次数和下次重试时间。进程持续健康后重置失败次数，手工停止后取消自动重试。
 
-**完全退出管理器规则**。关闭窗口时保留托盘。右键托盘选择「退出」后，Windows 弹出「确定 / 取消」。取消不改变任务准入或服务状态。确定后按下表核对，全部基础服务停止后退出，保留 QMT 和 QMT Proxy。控制台可单独停止基础服务。
+**停机顺序**。关闭启动器窗口后托盘仍在。完整停机先从 Web 停止三项基础服务，再从托盘退出。单独退出启动器时，服务活动核对通过后停止 Server，已启动的独立服务仍可能继续运行。启动器不会关闭 QMT 终端和 QMT Proxy。
 
-| 当前活动任务状态 | 完全退出管理器处理策略 |
-|---|---|
-| 无任何活动任务 | 按逆序优雅停止基础服务并退出 |
-| 存在运行中在线策略 | 提醒用户在观衡 Web 中停止策略，核实停止后再退出 |
-| 存在运行中回测任务 | 提示等待或明确取消。由 Web 核实 worker、引擎及后代已退出，未核实前保留服务 |
-| 正在执行盘后归档 | 提示等待归档完成后重试 |
-| 本机受管 `WtMonSvr` 未配置登录 | 只读核实运行配置与当前配置均未登记策略，且本机登记库的策略组和调度表均为空，方可按无策略处理 |
-| `WtMonSvr` 失联 / 无法确认策略状态 | **显式提示「策略运行状态未知」，禁止当作已停止静默退出** |
-| 停止基础服务超时 | 保留进程与诊断日志，明确提示未停止的清单 |
+| 当前状态 | 操作 |
+| --- | --- |
+| 在线策略运行中 | 在观衡停止并等候进程退出。策略停止不撤销已有委托 |
+| 回测或归档进行中 | 等待结束，或按对应任务的取消流程核实退出 |
+| 监控失联或身份不明 | 暂停停机，核对 WatchDog、登记和进程身份 |
+| 停止超时 | 查看未停止清单和日志，保留运行证据 |
 
 #### 退出中断时的恢复
 
@@ -363,22 +276,11 @@ Guardian 持久化各受管进程的自动启动意图、连续失败次数和�
 3. 用户放弃退出或已确认无继续退出意图时，管理器用查询到的当前编号显式解除暂停并核对结果。编号冲突、意图不明或双方失联时提示人工核实，不按超时自动解冻。Web 重启先恢复暂停状态。正常退出后，下次启动先核对上次退出完成记录，再按原编号解除残留暂停。
 4. 状态查询、停止与取消任务在暂停期间仍可用。活动清单覆盖已受理未执行的操作和待核实的任务。回测恢复与半成品处理按[Web 设计第六节](guanheng-web-design.md#六从回测到在线运行)执行。
 
-### 5.3 配置唯一真相源（SSOT）、版本化发布与跨机采集交接
+### 5.3 配置发布与采集交接
 
-- **SSOT 与权限三层隔离**：
-  - `Guanheng Manager` 数据库（`guanheng-manager.sqlite3`）仅拥有基础服务端口、托管启停、上游连接索引与公共 `market_data` 目录，并将共享路径**独立写入受管配置文件**交由策略启动入口合并（明确显式覆盖优先级和冲突报错），**绝不改写各策略自管的 `strategy.json` 与 `enable_execution` 执行开关**；
-  - 数据库更新与多份派生运行配置（`guanheng.local.json`、`collection.json`、`native_wt_monitor_config`）使用**统一配置版本号**原子发布，任一步写盘失败执行逆序回滚；
-  - 在 `guanheng.local.json` 同版本发布 `collection_enabled`、`archive_receipts_dir`、`runs_root`、`market_data_config` 和 `backtest_archive_root`。回测和在线入口共用这一版行情配置。回测归档根目录默认取工程的 `build/backtests`，允许按部署覆盖。回执目录指向 [publish_day](../src/QmtAdapters/proxy/collection_archive.py) 发布 `qmt-archive-YYYYMMDD.json` 的目录，Web 仅读取回执。未配置时允许路径为空。按实际数据源判断影响，直查 QMT 的任务不因本地 DSB 缺口告警。
-  - `runs_root` 默认位于 `build/guanheng-manager/runs`，按运行编号区分管理器写入的预期身份、策略写入的状态和委托归属文件。Web 仅读取授权范围内的公开状态和归属，管理器持久化退出意图与服务身份时使用私有状态目录，均不导出。
-  - 沿用 [native_wt_monitor.py](../apps/guanheng/guanheng_app/native_wt_monitor.py#L165) 的 `allow_group_control`，严格隔离 **查看策略状态 / 启停策略组 / 策略代理下单** 三层权限，观衡 Web 与 `QuoteFactory` 始终只使用各自独立的只读凭据。
-- **跨管理器 / 跨机采集交接五步流程**：
-  1. 在旧端（当前 `QMT Proxy Manager`）停止旧采集与自启任务（**停用登记本身不代表进程已退出**，须实核原工作区独占锁与原生 `QuoteFactory` PID 均已退出）；
-  2. 将现有 `work`、`history`、按日固化清单及历史 `qmt-archive-*.json` 回执迁移至新 `Guanheng Manager` 宿主目录；
-  3. 核对最后已归档交易日与工作区状态一致；
-  4. 前置机保留纯粹的「全推 Proxy + 动态全推 Agent + 证书授权」，**移除前置机上的 `QuoteFactory` 启停、采集守护、存储设置、补跑入口与 WT 原生二进制依赖**，安全清理或迁移旧版 `collection_configs` 数据表；
-  5. 在 `Guanheng Manager` 激活新采集服务并核验接续写盘正常。
+用户维护 `guanheng.json`。服务按版本发布 `guanheng.local.json`、`collection.json`、`market_data.json` 等运行配置。正式行情根目录为 `<storage_root>/history`，回测报告默认在工程的 `build/backtests`。运行编号与进程状态保存在独立目录。用户设置不包含交易私钥。
 
----
+采集服务接管时须核对旧进程和工作区锁。保留已有正式归档、回执、清单、日历和复权因子。详细步骤见[采集交接](qmt-market-collection.md#旧版采集交接)。
 
 ## 六、跨平台三级支持与七分组界面信息架构
 
@@ -393,55 +295,26 @@ Guardian 持久化各受管进程的自动启动意图、连续失败次数和�
 - **Python 阶段必须遵循的 4 项编码规范**（参考 [collection.py](../src/QmtAdapters/manager/collection.py#L146-L181) 与 [CMakeLists.txt](../src/QmtAdapters/CMakeLists.txt#L54-L81)）：① 二进制解析按平台区分 `.exe`/`*.dll` vs 无后缀/`lib*.so`；② 进程组停止按平台区分 `CREATE_NEW_PROCESS_GROUP` + `CTRL_BREAK_EVENT` vs `start_new_session` + `killpg(SIGTERM/SIGKILL)`；③ 文件锁统一 `msvcrt.locking` / `fcntl.flock` 且全用 `pathlib.Path`；④ 状态与桌面集成区分 Windows `%LOCALAPPDATA%` + [tray.py](../src/QmtAdapters/manager/tray.py) vs Linux `$XDG_STATE_HOME` + `--headless` / `systemd`。
 - **开启 Linux 原生部署前的 7 项必测项**：① C++ ABI 兼容；② `.so` `LD_LIBRARY_PATH` / RPATH；③ 原生 `Writer` 收到 `SIGTERM` 刷盘行为；④ `fcntl.flock`、`mmap` 与 `os.replace` 替换 DSB；⑤ `start_new_session` 进程树无孤儿泄漏；⑥ 原生与 Python 严格锁定 `Asia/Shanghai` 时区；⑦ `wtpy` 内置 `.so` 与自编插件符号兼容。
 
-### 6.2 `Guanheng Manager` 七分组界面导航与职责分工
+### 6.2 观衡 Web 系统管理
 
-具体策略参数编辑、策略组启停按钮、回测发起与账户资金持仓明细**统一留在观衡 Web 业务页面内**，`Guanheng Manager` 自身七分组如下：
+[管理工作区](../apps/guanheng/console/src/workspace/management/ManagementWorkspace.tsx)提供运行总览、上游网关连接、市场观察、行情采集、WT 策略服务、日志与诊断、系统设置。登录与安全按会话显示。策略组启停和回测提交分别在业务页完成。行情采集页管理行情根目录、自选清单和 QMT 正式归档时间。Writer 的收盘时间来自原生配置。详见[系统管理入口](guanheng-web-design.md#系统管理入口)。
 
-```text
-Guanheng Manager
-├── 运行总览       ── 受管基础服务矩阵 · 上游网关与路由状态 · 采集概要 · 一键启停基础服务
-├── 上游网关连接   ── 业务只读 / 全推只读 / 策略交易三组独立凭据 · CSR 生成与导入 · GetRuntimeInfo 探测
-├── 观衡服务       ── guanheng-console（/health 与端口）· 市场观察采集守护 · 证券基础资料更新
-├── 行情采集       ── QuoteFactory（单 Writer 守护）· 存储配置 · 盘后按日归档 · 缺失明细与补数重试
-├── WT 策略服务    ── WtMonSvr（allow_group_control 检查）· 策略部署目录 · 在线/回测解释器 · market_data
-├── 日志与诊断     ── 各基础服务日志流 · 诊断包 · 离线账户脚本仅供命令行排障提示
-└── 系统设置       ── 开机自启 · Guardian 退避配置 · 浅/暗/跟随系统皮肤 · 配置导入导出（含版本校验）
-```
-
----
-
-## 七、分阶段交付顺序与异常场景验收矩阵
-
-### 7.1 分阶段开发与准出条件
-
-每个阶段同时验收[观衡 Web 设计第七节](guanheng-web-design.md#七联合验收)的对应行。第 1 阶段共同确定运行状态、账户身份、策略预览、活动任务和退出接口。第 3 阶段管理器完全退出前，先暂停 Web 接收新策略启动与回测，核对活动清单后再按第 5.2 节处理。取消退出时恢复接收请求。 同一阶段还须覆盖 Web 设计第七节的专项回归，尤其是管理器与 Web 分别重启、重放旧成交、跨日单项超时和双层回测取消。
-
-| 阶段 | 开发内容 | 准出验收条件 |
-|---|---|---|
-| **1. 冻结契约** | 冻结交易五元组身份、SSOT 配置表、服务就绪条件、Guardian vs WatchDog 边界、`market_data` 口径、`GetRuntimeInfo` 与 `ListInstruments` Proto 定义 | 协议、配置 Schema 与权限字段定稿，无双向写盘冲突 |
-| **2A. 公共协议与接入** | 解除 `server.py` 对 `pair/sdk` 优先依赖，改用公共协议桩；实现 `GetRuntimeInfo`（含授权裁剪与非阻塞过载保护）；落地 CSR 签发、4 文件导出与 `client.id` 兼容派生 | 协议桩解耦、跨版本兼容、CSR、撤权即时生效、时钟偏差估算及过载拒绝测试通过；旧无约束写客户端无法绕过新拦截 |
-| **2B. Agent 与资料滚动** | 改造全推 Agent 为规则校验；落地 `ListInstruments` 与全链路版本化滚动交易日历（覆盖 Agent / Proxy / `paper.py` / 采集 / 策略）；完成一次性 Agent 模型升级 | 新股/新 ETF 上市、停牌识别、跨 2027 年日切与归档、历史日重跑及断流测试全部通过 |
-| **3. 应用托管与直查** | 实现 `Guanheng Manager` 底座并托管观衡 Web、`WtMonSvr` 与市场观察（`2A` 完成后即可并行启动）；实现 `3s/10s` SWR 账户直查、五元组身份核验及前端轻量路由刷新协同；取消独立账户采集进程 | 消除 CMD 黑框；账户跨代、无游标对账后迟到旧请求、账本重置、`WtMonSvr` 崩溃恢复与观衡重启回测状态恢复均有自动化用例通过 |
-| **4. 行情交接与单 Writer** | 迁入 `QuoteFactory` 与按交易日范围的 DSB 归档；落地 `CREATE_SUSPENDED` + Job Object 与跨管理器采集权交接；清理前置机多余采集入口与原生依赖 | 5 个启动故障点注入均无双写；断电/强杀续跑不覆盖已有正式数据 |
-| **5. 公共历史数据源** | 联调 CTA/HFT 与八 ETF 对 `market_data` 模式、`none` + `front_ratio` 双序列与缺数显式失败的处理 | 双序列结果核对一致，缺失场景严格报错、正式环境不回退示例 CSV |
-| **6. 全链路与异机验收** | 完成 Windows 单机与双机跨网联调、异常矩阵回归；**真实 QMT 默认以只读方式验收行情与快照，下单与撤单测试使用隔离本地仿真环境，实盘下单须另行独立授权**；Linux 原生编译与运行在后续启用时单独专项验证 | 7.2 节全部 15 项异常与边界场景通过自动化与实机验收 |
-
-### 7.2 异常与边界场景验收矩阵
+## 七、异常与边界场景验收
 
 | # | 测试 / 故障注入场景 | 预期系统行为与验收标准 |
 |---|---|---|
 | 1 | 未启动 QMT 终端 | 观衡正常打开，支持查看本地回测报告、自选股与已有观察库 |
 | 2 | 未启动业务 Proxy | 行情与账户明确不可用，观衡其他本地页面与功能正常 |
-| 3 | 未启动全推 Proxy | 在线策略运行与观衡业务行情查询均不受影响 |
+| 3 | 未启动全推 Proxy | 业务行情连接独立。采集无法更新分钟 DMB 或发布正式历史，依赖这些文件的策略可能无法预热或产生信号 |
 | 4 | QMT Agent 断开后重新握手 | SHM 通道与 `GetRuntimeInfo` 状态自动恢复就绪 |
 | 5 | `WtMonSvr` 监控服务崩溃 | Guardian 拉起 `WtMonSvr` 并先核对存量策略状态，绝不重复启动运行中的策略 |
 | 6 | `QuoteFactory` 包装进程在启动各阶段崩溃 | OS Job Object / 继承锁确保原生 `QuoteFactory` 同步终止，绝不产生第二个 Writer |
 | 7 | 盘后归档过程中意外断电 / 中断 | 全局归档锁释放后重启，按当日固化清单从上次持久化进度接续发布 |
-| 8 | A 股新股或新 ETF 上市 | 仅更新 `Guanheng Manager` `contracts.json` 即可增量采集，无需重配对或重装 Agent |
+| 8 | A 股新股或新 ETF 上市 | 按下一份日清单纳入。使用固定白名单时同步更新白名单 |
 | 9 | 历史交易日归档重新执行 | 严格引用该历史日当时固化的证券清单，不受之后新上市标的干扰 |
 | 10 | 撤销或变更客户端证书权限 | 服务端实时鉴权，`GetRuntimeInfo` 与后续 RPC 立即按新权限拦截或降级 |
 | 11 | 本地仿真切换为 QMT 柜台（或重置仿真账本） | 原在线策略立即停止交易写入、拒绝旧账本记忆；前端账户缓存立刻清零作废 |
 | 12 | QMT 柜台查询超时或慢分页拥堵 | 行情与本地页面仍可使用，非阻塞准入控制保护 `GetRuntimeInfo` 与撤单通道可探测 |
 | 13 | 跨年运行（2026-12 → 2027-01） | 版本化日历覆盖到位，本地仿真日切、行情查询、全推采集与归档均正常 |
-| 14 | 本地历史不足且 Proxy 离线 | 明确报错数据不足，正式策略与正式回测绝不自动使用示例 CSV 兜底 |
+| 14 | 本地历史不足且 Proxy 离线 | CTA 主周期预热不足时跳过计算，正式回测预检不通过时退出，均不回退到示例数据 |
 | 15 | 两个管理器分机跨网部署 | 全链路通过 CSR 凭据、4 文件配置与 gRPC 完成认证与路由识别，无需互访对方私有目录 |

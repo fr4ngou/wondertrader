@@ -30,7 +30,7 @@ def _started_at(name):
 HFT_TRADES = ('code', 'time', 'direct', 'action', 'price', 'qty', 'fee', 'usertag')
 HFT_SIGNALS = ('time', 'action', 'position', 'price')
 HFT_CLOSES = archive.DATASETS['closes'][1][:-2]
-DEMO_ENGINES = {'dual_thrust_etf': 'CTA', 'hft_if': 'HFT'}
+DEMO_ENGINES = {'dual_thrust_etf': 'CTA', 'etf_signal_lab': 'CTA', 'hft_if': 'HFT'}
 DEMO_SOURCES = {
     'sample_csv': ('local_csv', 'WT 示例 CSV'),
     'sample_tick_dsb': ('local_archive', 'WT 示例逐笔 DSB'),

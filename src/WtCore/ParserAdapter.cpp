@@ -34,7 +34,6 @@ ParserAdapter::ParserAdapter()
 	, _bd_mgr(NULL)
 	, _stub(NULL)
 	, _cfg(NULL)
-	, _check_time(false)
 {
 }
 

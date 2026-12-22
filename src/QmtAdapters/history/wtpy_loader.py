@@ -1,5 +1,5 @@
-"""在线与回测引擎共用的历史加载器，以及在线 Reader 的交易日历配置。"""
-from datetime import datetime, time, timedelta
+"""可选的固定区间历史加载和在线 Reader 的交易日历配置。"""
+from datetime import datetime, timedelta
 import json
 import logging
 from pathlib import Path
@@ -8,55 +8,25 @@ import grpc
 from wtpy import WTSBarStruct
 from wtpy.ExtModuleDefs import BaseExtDataLoader
 
-from .bars import MAX_BATCH_DAYS, PERIODS, SHANGHAI, day_number, from_day, qmt_code
+from .bars import PERIODS, SHANGHAI, close_time, day_number, qmt_code, shanghai
 
 LOG = logging.getLogger(__name__)
 
 
 class QmtHistoryLoader(BaseExtDataLoader):
-    """向实盘和回测 Reader 提供指定半开区间的 QMT 原价 K 线。"""
+    """仅供显式选择 QMT 历史源的回测使用，调用方须包含预热期。"""
 
-    def __init__(self, source, *, as_of, calendar=None):
+    def __init__(self, source, *, as_of, start, end):
         super().__init__()
+        if not all(isinstance(t, datetime) for t in (start, end, as_of)):
+            raise ValueError('固定历史区间须同时提供 start、end 和固定的 as_of')
+        self.start, self.end, self.as_of = map(shanghai, (start, end, as_of))
+        if self.start >= self.end:
+            raise ValueError('历史区间起点必须早于终点')
         self.source = source
-        self.as_of = as_of
         self.failures = {}
-        self._coverage = {}
-        self._closures = {}
-        if calendar is not None:
-            for exchange, market in (('SSE', 'SH'), ('SZSE', 'SZ')):
-                first, last = calendar['calendar_coverage'][market]
-                self._coverage[exchange] = (
-                    datetime.combine(from_day(first), time.min, SHANGHAI),
-                    datetime.combine(from_day(last) + timedelta(days=1), time.min, SHANGHAI))
-                self._closures[exchange] = set(calendar.get('calendar_weekday_closures', {}).get(market, ()))
 
-    def _suspensions(self, code, start, end, cutoff, rows, feeder):
-        feed_days = getattr(feeder, 'suspended_days', None)
-        query_days = getattr(self.source, 'query_daily_suspensions', None)
-        if feed_days is None or query_days is None:
-            return False
-        closed = self._closures.get(code.partition('.')[0], ())
-        present = {day_number(bar.time.date()) for bar in rows}
-        closed_through = cutoff.astimezone(SHANGHAI)
-        closed_through = closed_through.date() - timedelta(days=closed_through.hour < 15)
-        day = start.date()
-        last = min((end - timedelta(microseconds=1)).date(), closed_through)
-        found = []
-        while day <= last:
-            limit = min(last, day + timedelta(days=MAX_BATCH_DAYS['1d'] - 1))
-            missing = {number for offset in range((limit - day).days + 1)
-                       if (current := day + timedelta(days=offset)).weekday() < 5
-                       and (number := day_number(current)) not in present and number not in closed}
-            if missing:
-                result = query_days(code, min(missing), max(missing))
-                found.extend(number for number, suspended in result.items() if suspended and number in missing)
-            day = limit + timedelta(days=1)
-        if found:
-            feed_days(found)
-        return bool(found)
-
-    def load_bars_by_range(self, stdCode, period, start, end, feeder):
+    def load_raw_his_bars(self, stdCode, period, feeder):
         raw = stdCode[:-1] if stdCode.endswith(('-', '+')) else stdCode
         if self.source is None or period not in PERIODS:
             return False
@@ -64,40 +34,31 @@ class QmtHistoryLoader(BaseExtDataLoader):
             qmt_code(raw)
         except ValueError:
             return False
-        if self._coverage:
-            # Agent 会拒绝整段越界请求。裁剪 QMT 请求后，Reader 仍核对全部目标标签。
-            lower, upper = self._coverage[raw.partition('.')[0]]
-            start, end = max(start, lower), min(end, upper)
-            if start >= end:
-                return False
         try:
-            cutoff = self.as_of() if callable(self.as_of) else self.as_of
-            if not isinstance(cutoff, datetime):
-                raise TypeError('history cutoff must be a datetime')
+            start, end, cutoff = self.start, self.end, self.as_of
             result = self.source.query(raw, period, start, end, as_of=cutoff, adjustment='none')
             if not result.complete:
                 raise ValueError(f'History gaps: {result.gaps}')
-            try:
-                suspended = self._suspensions(raw, start, end, cutoff, result.bars, feeder)
-            except (OSError, ValueError, TypeError, grpc.RpcError):
-                # 保留已读到的 K 线。Reader 会检查其余缺口，未确认的日期按缺数处理。
-                LOG.warning('Could not verify suspensions for %s', raw, exc_info=True)
-                suspended = False
-            self.failures.pop((stdCode, period), None)
             if not result.bars:
-                return suspended
+                return True
             values = (WTSBarStruct * len(result.bars))()
+            previous = None
             for target, bar in zip(values, result.bars):
-                if (bar.time.second or bar.time.microsecond
-                        or period == 'd1' and (bar.time.hour or bar.time.minute)):
+                stamp = shanghai(bar.time)
+                if (not start <= stamp < end or close_time(stamp, period) > cutoff
+                        or previous is not None and stamp <= previous):
+                    raise ValueError('K 线标签越界或乱序')
+                if (stamp.second or stamp.microsecond or period == 'm5' and stamp.minute % 5
+                        or period == 'd1' and (stamp.hour or stamp.minute)):
                     raise ValueError('K 线标签未对齐')
-                target.date = day_number(bar.time.date())
+                previous = stamp
+                target.date = day_number(stamp.date())
                 if period != 'd1':
-                    target.time = (target.date - 19900000) * 10000 + bar.time.hour * 100 + bar.time.minute
+                    target.time = (target.date - 19900000) * 10000 + stamp.hour * 100 + stamp.minute
                 target.open, target.high, target.low, target.close = bar.open, bar.high, bar.low, bar.close
                 target.vol, target.money = bar.volume, bar.amount
             return feeder(values, len(values)) is not False
-        except (OSError, ValueError, TypeError, grpc.RpcError) as error:
+        except (OSError, ValueError, TypeError, OverflowError, KeyError, grpc.RpcError) as error:
             self.failures[stdCode, period] = str(error)
             LOG.exception('History load failed for %s %s', stdCode, period)
             return False

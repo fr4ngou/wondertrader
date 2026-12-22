@@ -390,5 +390,6 @@ class Store:
                                            'calendar_file': config['calendar_file'],
                                            'quote_factory_config': config['collection_config']})
         write(stage / 'market_data.json', {'version': version, 'storage_root': config['storage_root'],
+                                            'collection_enabled': config['collection_enabled'],
                                             'calendar_file': config['calendar_file'],
                                             'session_file': str(WT_SESSIONS)})

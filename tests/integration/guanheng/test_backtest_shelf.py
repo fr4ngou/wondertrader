@@ -69,7 +69,7 @@ def test_cleanup_restore_survives_restart_and_conflicting_tab(tmp_path, report):
 
 
 @pytest.mark.parametrize('issue', ['digest', 'unknown_owner', 'running', 'exit', 'unfinished', 'link', 'foreign'])
-def test_rejects_ambiguous_or_changed_backtest(tmp_path, report, issue):
+def test_rejects_ambiguous_or_changed_backtest(tmp_path, report, issue, monkeypatch):
     output, key, move = report
     directory = tmp_path/'.jobs'/key
     if issue == 'digest':
@@ -81,6 +81,8 @@ def test_rejects_ambiguous_or_changed_backtest(tmp_path, report, issue):
     elif issue == 'exit':
         (directory/'engine_exit.json').unlink()
     elif issue == 'unfinished':
+        # Exercise the shelf before the recovery thread republishes the valid exit receipt.
+        monkeypatch.setattr('guanheng_app.backtest_jobs.BacktestJobs.keys', lambda self: ())
         (directory/'finished.json').unlink()
     elif issue == 'link':
         other = tmp_path/'other'
@@ -118,3 +120,14 @@ def test_drain_blocks_archive_and_same_size_edit_blocks_restore(tmp_path, report
         restore = dict(move, action='restore', revision=archived['revision'])
         assert browser.post(url, headers=ORIGIN, json=restore).status_code == 409
         assert funds.exists() and not output.exists()
+
+
+def test_recovered_backtest_can_be_archived(tmp_path, report):
+    output, key, move = report
+    receipt = tmp_path/'.jobs'/key/'finished.json'
+    receipt.unlink()
+    with client(tmp_path) as browser:
+        assert browser.get('/v1/ui/backtest-jobs/'+key).json()['state'] == 'completed'
+        assert receipt.is_file()
+        assert browser.post(URL+'/'+key, headers=ORIGIN, json=move).status_code == 200
+        assert not output.exists()

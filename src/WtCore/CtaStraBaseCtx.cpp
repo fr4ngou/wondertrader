@@ -268,10 +268,10 @@ void CtaStraBaseCtx::load_userdata()
 	if (root.HasParseError())
 		return;
 
-	for (auto m = root.MemberBegin(); m != root.MemberEnd(); ++m)
+	for (auto& m : root.GetObject())
 	{
-		const char* key = m->name.GetString();
-		const char* val = m->value.GetString();
+		const char* key = m.name.GetString();
+		const char* val = m.value.GetString();
 		_user_datas[key] = val;
 	}
 }
@@ -415,9 +415,9 @@ void CtaStraBaseCtx::load_data(uint32_t flag /* = 0xFFFFFFFF */)
 		{
 			_last_cond_min = jCond["settime"].GetUint64();
 			const rj::Value& jItems = jCond["items"];
-			for (auto m = jItems.MemberBegin(); m != jItems.MemberEnd(); ++m)
+			for (auto& m : jItems.GetObject())
 			{
-				const char* stdCode = m->name.GetString();
+				const char* stdCode = m.name.GetString();
 				const char* ruleTag = _engine->get_hot_mgr()->getRuleTag(stdCode);
 				if (strlen(ruleTag) == 0 && _engine->get_contract_info(stdCode) == NULL)
 				{
@@ -425,7 +425,7 @@ void CtaStraBaseCtx::load_data(uint32_t flag /* = 0xFFFFFFFF */)
 					continue;
 				}
 
-				const rj::Value& cListItem = m->value;
+				const rj::Value& cListItem = m.value;
 
 				CondList& condList = _condtions[stdCode];
 
@@ -459,9 +459,9 @@ void CtaStraBaseCtx::load_data(uint32_t flag /* = 0xFFFFFFFF */)
 		const rj::Value& jSignals = root["signals"];
 		if (!jSignals.IsNull() && jSignals.IsObject())
 		{
-			for (auto m = jSignals.MemberBegin(); m != jSignals.MemberEnd(); ++m)
+			for (auto& m : jSignals.GetObject())
 			{
-				const char* stdCode = m->name.GetString();
+				const char* stdCode = m.name.GetString();
 				const char* ruleTag = _engine->get_hot_mgr()->getRuleTag(stdCode);
 				if (strlen(ruleTag) == 0 && _engine->get_contract_info(stdCode) == NULL)
 				{
@@ -469,7 +469,7 @@ void CtaStraBaseCtx::load_data(uint32_t flag /* = 0xFFFFFFFF */)
 					continue;
 				}
 
-				const rj::Value& jItem = m->value;
+				const rj::Value& jItem = m.value;
 
 				SigInfo& sInfo = _sig_map[stdCode];
 				sInfo._usertag = jItem["usertag"].GetString();
@@ -934,17 +934,6 @@ void CtaStraBaseCtx::on_tick(const char* stdCode, WTSTickData* newTick, bool bEm
 		save_userdata();
 		_ud_modified = false;
 	}
-}
-
-void CtaStraBaseCtx::reset_closed_bars()
-{
-	for (auto& entry : _kline_tags)
-		entry.second._closed = false;
-}
-
-bool CtaStraBaseCtx::reload_adjustment_factors()
-{
-	return _engine->reload_adjustment_factors();
 }
 
 bool CtaStraBaseCtx::on_schedule(uint32_t curDate, uint32_t curTime)

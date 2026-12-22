@@ -27,6 +27,7 @@ HISTORY_TURN_SECONDS = 25
 STATE_MONITOR_TEMPLATE = ROOT / 'dist/QuoteFactory/statemonitor.yaml'
 MINUTE_BLOCK_HEADER = Struct('<8sHHIII')  # RTDayBlockHeader，见 WtDataStorage/DataDefine.h。
 MINUTE_BAR_BYTES = Struct('<IIQ9d').size  # WTSBarStruct。
+TICK_BYTES = Struct('<16s32s13d4I43d').size  # WTSTickStruct。
 
 
 def locations(cfg):
@@ -77,6 +78,8 @@ def _native(cfg, *, writer=False):
     if not isinstance(spec, dict) or spec.keys() - COLLECTION.keys() - {'binaries', 'data_helper', LEGACY_WRITER_CLOSE_TIME}:
         raise ValueError('QuoteFactory 部署参数无效')
     spec.pop(LEGACY_WRITER_CLOSE_TIME, None)
+    # 旧版配置可能启用了 Tick 归档。共用历史目录时必须禁止原生转存。
+    spec['archive_tick'] = False
     for key in ('binaries', 'data_helper'):
         spec[key] = Path(absolute(spec[key], key))
     if spec.get('contracts'):
@@ -150,9 +153,11 @@ def _read_manifest(path, day):
     return manifest
 
 
-def _isolate_stale_minutes(work, day):
-    rt = work / 'market' / 'rt'
+def _isolate_stale_minutes(work, archive, day):
+    rt = archive / 'rt'
     isolated = work / 'stale-minute-cache' / uuid4().hex
+    required = work / f'strategy-recovery-required-{day}'
+    recovered = work / f'strategy-recovered-{day}'
     damaged = False
 
     def check_link(path):
@@ -161,7 +166,8 @@ def _isolate_stale_minutes(work, day):
 
     for path in (rt.parent, rt, isolated.parent):
         check_link(path)
-    for period, expected_type in (('min1', 1), ('min5', 2)):
+    for period, expected_type, item_bytes in (('min1', 1, MINUTE_BAR_BYTES), ('min5', 2, MINUTE_BAR_BYTES),
+                                              ('ticks', 3, TICK_BYTES)):
         minute_dir = rt / period
         check_link(minute_dir)
         for exchange in ('SSE', 'SZSE'):
@@ -180,7 +186,7 @@ def _isolate_stale_minutes(work, day):
                         and 0 < capacity and size <= capacity and 19900101 <= date <= day
                         and len(header) == MINUTE_BLOCK_HEADER.size):
                     if date == day:
-                        if version == 3 and length >= MINUTE_BLOCK_HEADER.size + capacity * MINUTE_BAR_BYTES:
+                        if version == 3 and length >= MINUTE_BLOCK_HEADER.size + capacity * item_bytes:
                             continue
                         damaged, group = True, 'invalid'
                     else:
@@ -188,9 +194,17 @@ def _isolate_stale_minutes(work, day):
                 else:
                     damaged = True
                     group = 'invalid'
+                # 异常退出后，策略可能仍映射旧文件。须等策略进程排空后才可移动。
+                if not required.is_file():
+                    recovered.unlink(missing_ok=True)
+                    required.touch()
+                if not recovered.is_file():
+                    raise RuntimeError('盘中缓存待隔离，等待策略停止确认')
                 target = isolated / group / path.relative_to(rt)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 path.rename(target)
+    recovered.unlink(missing_ok=True)
+    required.unlink(missing_ok=True)
     if isolated.exists():
         print(f'{day} 已隔离旧的或损坏的分钟缓存：{isolated}', flush=True)
     return damaged
@@ -200,7 +214,6 @@ def _prepare(cfg, native, manifest, calendar):
     from manager.collection import read_contracts
 
     work, job, archive = locations(cfg)
-    (work / 'market').mkdir(exist_ok=True)
     archive.mkdir(parents=True, exist_ok=True)
     (job / 'parsers').mkdir(exist_ok=True)
     capture = _capture_directory(work, job)
@@ -234,19 +247,16 @@ def _prepare(cfg, native, manifest, calendar):
         codes = (f'{"SSE" if code.endswith(".SH") else "SZSE"}.{code[:6]}' for code in manifest['symbols'])
         subscription = {'code': ','.join(codes)}
     path = job / 'dtcfg.json'
-    archive_tick = native.get('archive_tick') is True
     write(path, {
         'basefiles': {'contract': 'contracts.json', 'commodity': 'commodities.json',
                       'session': str(WT_SESSIONS), 'holiday': 'holidays.json', 'utf-8': True},
         'statemonitor': 'statemonitor.yaml',
-        'writer': {'path': str(work / 'market'), 'module': 'WtDataStorage', 'async': True, 'groupsize': 1000,
-                   'disablehis': not archive_tick, 'disabletick': not archive_tick, 'disablemin1': False,
+        'writer': {'path': str(archive), 'module': 'WtDataStorage', 'async': True, 'groupsize': 1000,
+                   'disablehis': True, 'disabletick': True, 'disablemin1': False,
                    'disablemin5': False, 'disableday': False},
         'parsers': [{'active': True, 'id': 'qmt-collection', 'module': 'ParserQmtProxy', **subscription,
                      'proxy': read(Path(cfg['client_config'])), 'capture_status_dir': str(capture)}],
     }, private=True)
-    if _isolate_stale_minutes(work, manifest['day']):
-        _gap(capture, manifest['day'])
     return job / binary
 
 
@@ -337,25 +347,17 @@ def _publish_manifest(cfg, native, path, day, history_only, refresh, should_stop
     receipt = archive / f'qmt-archive-{day}.json'
     old = read(receipt) if receipt.is_file() else {}
     retry = archive / f'qmt-retry-{day}.json'
-    same_scope = (old.get('manifest_version') == manifest['version']
-                  and old.get('archive_tick', False) == native.get('archive_tick', False))
+    # 旧版已完成的归档也包含全部正式 K 线，无需因关闭 Tick 而重新拉取。
+    same_scope = old.get('manifest_version') == manifest['version']
     if (old.get('state') == 'published' and same_scope and not refresh and not retry.is_file()
             and not has_legacy_suspensions(old)):
         return
     progress_file = retry if retry.is_file() else receipt
     progress = read(retry) if progress_file == retry else old
     legacy_suspensions = has_legacy_suspensions(progress)
-    # 没有新的 Writer 证据时，不循环重做仅剩 Tick 缺口的全市场归档。
-    if (history_only and not refresh and not legacy_suspensions and not progress.get('pending_attempt')
-            and progress.get('manifest_version') == manifest['version']
-            and native.get('archive_tick') and progress.get('history_only') and progress.get('failures')
-            and set(progress['failures'].values()) == {'missing_writer_archive'}
-            and (len(progress.get('finished', ())) + len(progress.get('suspended', ())) + len(progress.get('no_data', ()))
-                 == len(manifest['symbols']) * 3)):
-        return
     # 已发布回执用于展示。手工复核以单独的回执记录新一轮进度与重试次数。
     same_progress_scope = (not legacy_suspensions and progress.get('manifest_version') == manifest['version']
-                           and progress.get('archive_tick', False) == native.get('archive_tick', False)
+                           and not progress.get('archive_tick')
                            and progress.get('state') == 'pending' and progress.get('reconcile') is True)
 
     def clock_ms():
@@ -366,12 +368,15 @@ def _publish_manifest(cfg, native, path, day, history_only, refresh, should_stop
                                     mtime_ms=progress_file.stat().st_mtime_ns // 1_000_000 if same_progress_scope else 0)
     if retry_plan is None:
         return
-    # 时间标签齐全也无法证明盘中全推聚合的量价正确，正式 K 线统一走 QMT 历史。
+    # 正式 K 线始终从 QMT 核验。staging 仅用于识别断点，不读写 Writer 临时历史。
+    staging = work
+    if same_progress_scope and progress.get('staging') == str(work / 'market'):
+        staging = work / 'market'  # 兼容升级前未完成的 K 线回执
     with closing(Client(cfg['client_config'])) as sdk:
-        result = publish_day(Dsb(native['data_helper']), HistorySource(sdk), work / 'market', archive, day,
+        result = publish_day(Dsb(native['data_helper']), HistorySource(sdk), staging, archive, day,
                              manifest['symbols'], reconcile=True, refresh=refresh, history_only=history_only,
                              should_stop=should_stop, manifest_version=manifest['version'],
-                             archive_tick=native.get('archive_tick', False), retry_plan=retry_plan,
+                             marker_root=archive, retry_plan=retry_plan,
                              clock_ms=clock_ms, request_id=request_id)
     print(f'{day} 归档 {result["state"]}，停牌 {len(result.get("suspended", ()))} 项，无数据 {len(result.get("no_data", ()))} 项，待补 {len(result["failures"])} 项',
           flush=True)
@@ -389,7 +394,7 @@ def archived(cfg, native, requested=None, should_stop=None, *, writer_idle=False
         calendar = _archive_calendar(cfg, now)
 
     today = _today(now)
-    work, _job, _archive = locations(cfg)
+    work, _job, archive = locations(cfg)
     manifests = work / 'manifests'
     if _archive_window(now, native, calendar):
         paths = sorted(manifests.glob('????????.json'), reverse=True)
@@ -398,7 +403,12 @@ def archived(cfg, native, requested=None, should_stop=None, *, writer_idle=False
                  if day is not None and day < today and (path := manifests / f'{day}.json').is_file()]
         if not paths:
             return False
-    through = archived_through(work / 'market')
+    try:
+        through = archived_through(archive)
+    except (OSError, ValueError, IniError) as error:
+        # 无法核实 Writer 收盘进度时，仍可按清单独立核验 QMT 正式 K 线。
+        through = 0
+        print(f'无法核实 Writer 收盘标记（{type(error).__name__}），仅核验 QMT 历史 K 线', flush=True)
     processed = False
     # 当日优先。手工请求只影响对应日期，旧清单损坏或尚未就绪不阻塞其他日期。
     for path in paths:
@@ -526,7 +536,7 @@ def run(cfg):
     import grpc
 
     adapter_imports(cfg['client_stubs'])
-    work, job, _archive = locations(cfg)
+    work, job, archive = locations(cfg)
     work.mkdir(parents=True, exist_ok=True)
     job.mkdir(parents=True, exist_ok=True)
     capture_dir = _capture_directory(work, job)
@@ -562,6 +572,8 @@ def run(cfg):
         next_archive = 0.0
         next_attempt = 0.0
         next_calendar = 0.0
+        next_storage = 0.0
+        storage_day = None
         next_factor = 0.0
         factor_days = set()
         calendar_day = None
@@ -577,8 +589,18 @@ def run(cfg):
                 now = _clock()
                 day = _today(now)
                 if writer is not None:
-                    if (captured_day == day and now.time() >= native['writer_close_after']
-                            and _writer_close_complete(work / 'market', day)):
+                    # 原生 Writer 到 proctime 自动转存、清理，不认识观衡的排空标记。
+                    # 提前停止未排空的采集，遗留映射由下次启动的恢复流程处理。
+                    close = datetime.combine(now.date(), native['writer_close_after'], tzinfo=now.tzinfo)
+                    if (captured_day == day and now >= close - timedelta(minutes=5)
+                            and not (work / f'strategy-drained-{day}').is_file()):
+                        writer.stop()
+                        writer = None
+                        idle_status = 'degraded'
+                        _gap(capture_dir, day)
+                        print(f'{day} 未确认策略排空，已提前停止 Writer，保留盘中缓存', flush=True)
+                    elif (captured_day == day and now >= close
+                            and _writer_close_complete(archive, day)):
                         writer.stop()
                         writer = None
                         idle_status = 'closed'
@@ -589,6 +611,25 @@ def run(cfg):
                             _gap(capture_dir, captured_day)
                             if now.time() < native['writer_close_after']:
                                 raise RuntimeError('采集 Writer 异常退出')
+                # 首次启动、跨日先核对本地缓存，不依赖 QMT 上线或交易日历。
+                if storage_day != day and monotonic() >= next_storage:
+                    try:
+                        ready = work / f'strategy-data-ready-{day}'
+                        ready.unlink(missing_ok=True)
+                        if _isolate_stale_minutes(work, archive, day):
+                            _gap(capture_dir, day)
+                        for marker in work.glob('strategy-*-????????'):
+                            match = re.fullmatch(
+                                r'strategy-(data-ready|drain-request|drained|recovery-required|recovered)-(\d{8})',
+                                marker.name)
+                            if match and int(match[2]) < day:
+                                marker.unlink(missing_ok=True)
+                        ready.touch()
+                        storage_day = day
+                        next_attempt = 0.0
+                    except (OSError, ValueError, RuntimeError) as error:
+                        next_storage = monotonic() + 5
+                        print(f'{day} 盘中缓存待核对：{error}', flush=True)
                 if (calendar_day != day or not calendar_ready) and monotonic() >= next_calendar:
                     next_calendar = monotonic() + 30
                     try:
@@ -619,11 +660,11 @@ def run(cfg):
                     catalog_rpc = None
                     try:
                         manifest = _manifest(cfg, native, day, calendar)
-                        if capture:
+                        if capture and storage_day == day:
                             _collection_runtime(cfg, calendar['version'])
                             if not stop() and _today(_clock()) == day and _clock().time() < Time(15):
                                 binary = _prepare(cfg, native, manifest, calendar)
-                        idle_status = 'closed'
+                        idle_status = 'retrying' if capture and storage_day != day else 'closed'
                     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError,
                             sqlite3.Error, grpc.RpcError) as error:
                         idle_status = 'retrying'
@@ -688,7 +729,9 @@ def run(cfg):
                         return bool(factor_targets) and monotonic() >= started + HISTORY_TURN_SECONDS
 
                     try:
-                        _archive_cycle(cfg, native, yield_to_capture, writer_idle=writer is None,
+                        # 即使 Writer 尚未清理完成，QMT 正式 K 线归档仍须按时执行。
+                        allow_history_only = writer is None or now.time() >= native['writer_close_after']
+                        _archive_cycle(cfg, native, yield_to_capture, writer_idle=allow_history_only,
                                        calendar=calendar, recovery_day=previous_day, manual_only=not calendar_ready,
                                        should_yield=yield_archive)
                     except (OSError, ValueError, RuntimeError, IniError, KeyError, TypeError, AttributeError, grpc.RpcError) as error:

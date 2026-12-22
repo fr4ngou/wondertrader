@@ -71,9 +71,3 @@ typedef bool(PORTER_FLAG *FuncLoadFnlBars)(const char* stdCode, const char* peri
 typedef bool(PORTER_FLAG *FuncLoadRawBars)(const char* stdCode, const char* period);
 typedef bool(PORTER_FLAG *FuncLoadAdjFactors)(const char* stdCode);
 typedef bool(PORTER_FLAG *FuncLoadRawTicks)(const char* stdCode, uint32_t uDate);
-
-// 首尾标签均包含在内，K 线和已确认停牌日须在回调返回前同步交付。
-typedef void(*FuncFeedRangeBars)(void* obj, WTSBarStruct* bars, uint32_t count);
-typedef void(*FuncFeedSuspendedDays)(void* obj, const uint32_t* days, uint32_t count);
-typedef bool(PORTER_FLAG *FuncLoadBarsByRange)(const char* stdCode, const char* period,
-	uint64_t firstLabel, uint64_t lastLabel, void* obj, FuncFeedRangeBars feed, FuncFeedSuspendedDays feedSuspended);

@@ -45,7 +45,7 @@ def check_wheel(*modules, runtime=None):
     manifest = _manifest(folder)
     if runtime is not None and _manifest(runtime) != manifest:
         raise ValueError(f'wtpy 与 {runtime} 的原生构建版本不一致，请安装该运行包对应的 wheel')
-    if manifest.get('schema') != 1 or manifest.get('wtpy_abi_revision') != 7:
+    if manifest.get('schema') != 1 or manifest.get('wtpy_abi_revision') != 12:
         raise ValueError('WT 原生封装接口版本不一致，请重新构建 native')
     files = manifest['files']
     for module in modules:

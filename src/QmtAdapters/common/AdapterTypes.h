@@ -12,6 +12,4 @@ template<class T> struct Release
 
 template<class T> using WtRef = std::unique_ptr<T, Release<T>>;
 
-enum class ReadStatus { Empty, Data, Disconnected };
-
 }

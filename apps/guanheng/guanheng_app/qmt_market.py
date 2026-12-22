@@ -1,10 +1,10 @@
 """观衡独立的 QMT 只读行情连接，只使用快照及已闭合 K 线。"""
 from collections import deque
 from datetime import date, datetime, time, timedelta, timezone
+from hashlib import sha256
 import json
 from math import isfinite
 from pathlib import Path
-import re
 import sys
 from threading import Lock
 from time import monotonic, sleep, time as epoch_time
@@ -245,75 +245,59 @@ class QmtMarket:
         return output
 
     def daily_closes_batch(self, symbols, first_date, deadline) -> dict[str, dict[int, float]]:
-        """批量只读获取多只沪深证券的日线收盘价（单次 QueryBarsBatch，每批最多 16 只）。"""
+        """用新版历史协议批量读取分账估值所需的原价日线。"""
+        from src.QmtAdapters.history.bars import MAX_CLOSED_BATCH, bar_ranges
+
         codes = [s for s in dict.fromkeys(symbols) if isinstance(s, str) and s and not s.endswith('.BJ')]
         if not codes or first_date is None:
             return {}
-        if getattr(self, 'dynamic', False):
-            try:
-                self._ensure_profile(deadline)
-            except (self.grpc.RpcError, ValueError, TimeoutError):
-                return {}
-        if not self.history_supported:
+        try:
+            self._ensure_profile(deadline)
+        except (self.grpc.RpcError, ValueError, TimeoutError):
             return {}
         pb = self.history_pb
-        if not hasattr(self.history, 'QueryBarsBatch') or not hasattr(pb, 'QueryBarsBatchRequest'):
+        if not self.history_supported or not hasattr(self.history, 'QueryBarsBatch'):
             return {}
         now = utc_now()
         today_ms = to_ms(midnight(now.astimezone(SH).date()))
-        output: dict[str, dict[int, float]] = {}
-        # 按交易所覆盖边界计算统一时间窗口，最多 16 只一批。
-        floors = [self.coverage[c[-2:]][0] for c in codes if c[-2:] in self.coverage]
-        ceilings = [self.coverage[c[-2:]][1] for c in codes if c[-2:] in self.coverage]
-        if not floors or not ceilings:
-            return {}
-        start_day = max(min(floors), first_date)
-        end_dt = min(now, midnight(max(ceilings) + timedelta(days=1)))
-        if end_dt <= midnight(start_day):
-            return {}
-        lo, hi = to_ms(midnight(start_day)), to_ms(end_dt)
-        valid_codes = [c for c in codes if c[-2:] in self.coverage]
-        for offset in range(0, len(valid_codes), 16):
-            chunk = valid_codes[offset:offset + 16]
-            request = pb.QueryBarsBatchRequest(
-                instruments=[dict(stock_code=c) for c in chunk],
-                period=pb.BAR_PERIOD_DAY,
-                adjustment=pb.ADJUSTMENT_RAW,
-                range=dict(start_ms=lo, end_ms=hi),
-                page_size=512,
-            )
-            try:
-                try:
-                    page = self.history.QueryBarsBatch(request, timeout=self.remaining(deadline))
-                except self.grpc.RpcError as error:
-                    if (
-                        error.code() != self.grpc.StatusCode.FAILED_PRECONDITION
-                        or not lo < today_ms < request.range.end_ms
-                    ):
-                        raise
-                    request.range.end_ms = today_ms
-                    page = self.history.QueryBarsBatch(request, timeout=self.remaining(deadline))
-                seen_tokens: set[bytes] = set()
-                while True:
-                    for item in page.results:
-                        code = item.instrument.stock_code
-                        sym_map = output.setdefault(code, {})
-                        for bar in item.bars:
-                            if not isfinite(bar.close) or bar.close <= 0:
-                                continue
-                            d_num = int(datetime.fromtimestamp(bar.time, timezone.utc).astimezone(SH).strftime('%Y%m%d'))
-                            sym_map[d_num] = float(bar.close)
-                    token = page.info.next_page_token
-                    if not token:
-                        break
-                    if token in seen_tokens:
-                        break
-                    seen_tokens.add(token)
-                    request.page_token = token
-                    page = self.history.QueryBarsBatch(request, timeout=self.remaining(deadline))
-            except (self.grpc.RpcError, TimeoutError, ValueError, OverflowError, OSError):
+        windows = {}
+        for code in codes:
+            bounds = self.coverage.get(code[-2:])
+            if bounds is None:
                 continue
-        return {k: v for k, v in output.items() if v}
+            floor, ceiling = bounds
+            lo = to_ms(midnight(max(floor, first_date)))
+            hi = to_ms(min(now, midnight(ceiling + timedelta(days=1))))
+            if lo < hi:
+                windows.setdefault((lo, hi), []).append(code)
+        output: dict[str, dict[int, float]] = {}
+        for (lo, hi), covered_codes in windows.items():
+            for offset in range(0, len(covered_codes), MAX_CLOSED_BATCH):
+                chunk = covered_codes[offset:offset + MAX_CLOSED_BATCH]
+                end = hi
+                while True:
+                    try:
+                        for left, right, results, cutoff in bar_ranges(
+                                self.history, pb, chunk, pb.BAR_PERIOD_DAY, pb.ADJUSTMENT_RAW,
+                                lo, end, 0, lambda: self.remaining(deadline), batch=True,
+                                retry=lambda call: self._call_with_unavailable_retry(call, deadline)):
+                            for code, bars in results:
+                                closes = output.setdefault(code, {})
+                                for bar in bars:
+                                    stamp = datetime.fromtimestamp(bar.time, SH)
+                                    stamp_ms = bar.time * 1000
+                                    if (left <= stamp_ms < right and stamp_ms + 15 * 3600000 <= cutoff
+                                            and stamp.time() == time.min and isfinite(bar.close) and bar.close > 0):
+                                        closes[int(stamp.strftime('%Y%m%d'))] = float(bar.close)
+                    except self.grpc.RpcError as error:
+                        if (error.code() == self.grpc.StatusCode.FAILED_PRECONDITION
+                                and lo < today_ms < end):
+                            end = today_ms
+                            continue
+                    except (TimeoutError, ValueError, OverflowError, OSError):
+                        pass
+                    break
+        return {code: closes for code, closes in output.items() if closes}
 
     def quote(self, symbol, deadline):
         result = dict(schema_version='1.0', symbol=symbol, quote=None,
@@ -450,50 +434,55 @@ class QmtMarket:
         wire_period = {'1m': pb.BAR_PERIOD_MINUTE, '5m': pb.BAR_PERIOD_MINUTE_5,
                        '1d': pb.BAR_PERIOD_DAY}[source_period]
         lo, hi = to_ms(midnight(first)), to_ms(end)
-        # 原日期查询仅限制显示条数。累计只保留图表消费的尾部，仍检查全部页的身份。
+        # 原日期查询仅限制显示条数。累计只保留图表消费的尾部，逐段检查查询边界。
         tail = deque(maxlen=(2000 if years or calendar_days or calendar_months or from_date else samples))
-        request = pb.QueryBarsRequest(period=wire_period, adjustment=pb.ADJUSTMENT_RAW,
-            query=dict(instrument=dict(stock_code=symbol), range=dict(start_ms=lo, end_ms=hi), page_size=512))
-        try:
-            page, partial = self._first_history_page(request, to_ms(midnight(now.astimezone(SH).date())), deadline)
-            hi = request.query.range.end_ms
-            version, earliest, previous = None, None, lo - 1
-            seen_tokens = set()
-            while True:
-                info = page.info
-                if (not re.fullmatch(r'[a-f0-9]{64}', info.source_version)
-                        or version is not None and version != info.source_version):
-                    raise ValueError('history version changed')
-                version = info.source_version
-                for row in page.bars:
-                    stamp_ms = row.time * 1000
-                    if not previous < stamp_ms < hi:
-                        raise ValueError('unexpected history time')
-                    previous = stamp_ms
-                    stamp = datetime.fromtimestamp(row.time, timezone.utc)
-                    if daily and stamp.astimezone(SH).time() != time.min:
-                        raise ValueError('unexpected daily bar label')
-                    earliest = earliest or stamp
-                    tail.append(MarketChartCandle(occurred_at=stamp, open=row.open, high=row.high,
-                                                low=row.low, close=row.close, volume=row.volume))
-                token = info.next_page_token
-                if not token:
-                    break
-                if not page.bars or token in seen_tokens:
-                    raise ValueError('bad history page cursor')
-                seen_tokens.add(token)
-                request.query.page_token = token
-                page = self.history.QueryBars(request, timeout=self.remaining(deadline))
-        except (self.grpc.RpcError, TimeoutError, ValueError, OverflowError, OSError) as error:
-            return empty_chart(symbol, period, self.error(error))
-        native_source = MarketChartQmtProxySource(
-            dataset_version=version, content_id=version, coverage='Partial' if partial or not tail else 'Scanned',
-            source_minute_boundary='unknown' if daily else 'right',
-            chart_minute_boundary='source_date' if daily else 'source_label',
-            timestamp_semantics='source_date' if daily else 'source_label')
+        from src.QmtAdapters.history.bars import HistoryProtocolError, single_bar_chunks
+
+        today_ms = to_ms(midnight(now.astimezone(SH).date()))
+        partial = False
+        while True:
+            previous, earliest = lo - 1, None
+            try:
+                for left, right, bars, cutoff in single_bar_chunks(
+                        self.history, pb, symbol, wire_period, pb.ADJUSTMENT_RAW, lo, hi, 0,
+                        lambda: self.remaining(deadline),
+                        retry=lambda call: self._call_with_unavailable_retry(call, deadline)):
+                    for row in bars:
+                        stamp_ms = row.time * 1000
+                        if not left <= stamp_ms < right or stamp_ms <= previous:
+                            raise ValueError('unexpected history time')
+                        previous = stamp_ms
+                        stamp = datetime.fromtimestamp(row.time, timezone.utc)
+                        closed = stamp_ms + (15 * 3600000 if daily else 0)
+                        if closed > cutoff:
+                            raise ValueError('unclosed history bar')
+                        if daily and stamp.astimezone(SH).time() != time.min:
+                            raise ValueError('unexpected daily bar label')
+                        earliest = earliest or stamp
+                        tail.append(MarketChartCandle(occurred_at=stamp, open=row.open, high=row.high,
+                                                     low=row.low, close=row.close, volume=row.volume))
+                break
+            except HistoryProtocolError:
+                return empty_chart(symbol, period, 'QMT K 线协议校验失败，请检查 SDK、Proxy 和 Agent 版本')
+            except (self.grpc.RpcError, TimeoutError, ValueError, OverflowError, OSError) as error:
+                if (isinstance(error, self.grpc.RpcError) and error.code() == self.grpc.StatusCode.FAILED_PRECONDITION
+                        and lo < today_ms < hi):
+                    hi, partial = today_ms, True
+                    tail.clear()
+                    continue
+                return empty_chart(symbol, period, self.error(error))
+
+        def chart_source(displayed):
+            data = [symbol, period, [bar.model_dump(mode='json') for bar in displayed]]
+            identifier = sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            return MarketChartQmtProxySource(
+                dataset_version=identifier, content_id=identifier, coverage='Partial' if partial or not tail else 'Scanned',
+                source_minute_boundary='unknown' if daily else 'right',
+                chart_minute_boundary='source_date' if daily else 'source_label',
+                timestamp_semantics='source_date' if daily else 'source_label')
         if not tail:
             return empty_chart(symbol, period, '所选区间暂无 QMT 已缓存 K 线', minute_window=minute_window,
-                               native_source=native_source if minute_window is not None else None)
+                               native_source=chart_source([]) if minute_window is not None else None)
         candles = list(tail)
         if years is not None:
             from .native_chart import _calendar_year_cutoff
@@ -515,22 +504,4 @@ class QmtMarket:
             candles=candles, as_of=candles[-1].occurred_at, data_available=True, source_bar_count=count,
             derived=period in ('1w', '1mo'), first_source_at=first_source,
             archive_window=dict(from_at=earliest, to_at=candles[-1].occurred_at) if archive_bounds else None,
-            minute_window=minute_window, native_source=native_source)
-
-    def _first_history_page(self, request, today_ms, deadline):
-        """当日尚未进入 Agent 的日历时，仍可查询当日以前的已闭合历史。"""
-        try:
-            return self._call_with_unavailable_retry(
-                lambda: self.history.QueryBars(request, timeout=self.remaining(deadline)),
-                deadline,
-            ), False
-        except self.grpc.RpcError as error:
-            bounds = request.query.range
-            if (error.code() != self.grpc.StatusCode.FAILED_PRECONDITION
-                    or not bounds.start_ms < today_ms < bounds.end_ms):
-                raise
-        bounds.end_ms = today_ms
-        return self._call_with_unavailable_retry(
-            lambda: self.history.QueryBars(request, timeout=self.remaining(deadline)),
-            deadline,
-        ), True
+            minute_window=minute_window, native_source=chart_source(candles))

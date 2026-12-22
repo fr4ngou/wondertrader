@@ -246,24 +246,6 @@ bool WtRtRunner::loadRawHisBars(void* obj, const char* stdCode, WTSKlinePeriod p
 	}
 }
 
-bool WtRtRunner::loadBarsByRange(void* obj, const char* stdCode, WTSKlinePeriod period,
-	uint64_t firstLabel, uint64_t lastLabel, FuncReadBars cb)
-{
-	if (!_ext_range_loader || !cb || firstLabel > lastLabel)
-		return false;
-
-	// 与固定区间加载不同，直接透传 Reader 的本次请求，避免复用 _feed_obj。
-	const char* name;
-	switch (period)
-	{
-	case KP_DAY: name = "d1"; break;
-	case KP_Minute1: name = "m1"; break;
-	case KP_Minute5: name = "m5"; break;
-	default: return false;
-	}
-	return _ext_range_loader(stdCode, name, firstLabel, lastLabel, obj, cb);
-}
-
 bool WtRtRunner::loadAllAdjFactors(void* obj, FuncReadFactors cb)
 {
 	StdUniqueLock lock(_feed_mtx);

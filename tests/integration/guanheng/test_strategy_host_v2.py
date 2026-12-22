@@ -84,7 +84,7 @@ def _write_pure_v2_strategy(root: Path, strategy_id: str = 'pure_v2_cta') -> Pat
             'required_capabilities': ['quote_tick', 'history_kline'],
         },
         'market_data': {
-            'online': {'mode': 'wt_local', 'adjustment': 'none', 'warmup_days': 10},
+            'online': {'mode': 'wt_local', 'adjustment': 'none'},
             'backtest': {'mode': 'sample_csv', 'adjustment': 'none', 'start': '2019-01-02', 'end': '2019-01-08'},
         },
         'parameters': {
@@ -253,11 +253,13 @@ def test_replay_trace_zero_side_effect_and_exception_propagation(tmp_path, monke
             return 'adj_only'
 
         def on_init(self, ctx):
+            self.init_context = ctx
             ctx.stra_prepare_bars('SSE.ETF.510300-', 'd1', 2, isMain=True)
 
         def on_calculate(self, ctx):
             if self.fail:
                 raise RuntimeError('回测策略内部异常')
+            assert ctx is self.init_context
             bars = ctx.stra_get_bars('SSE.ETF.510300-', 'd1', 2, isMain=True)
             self.events.append(float(bars.closes[-1]))
             ctx.stra_set_position('SSE.ETF.510300', 100, 'buy')
@@ -332,7 +334,7 @@ def test_hft_mailbox_preserves_order_registration_before_trade_callbacks(monkeyp
                 self.orders.pop(localid)
 
         def on_trade(self, ctx, localid, stdCode, isBuy, qty, price, userTag):
-            events.append(('on_trade_saw', localid in self.orders, qty))
+            events.append(('on_trade_saw', localid in self.orders, qty, userTag))
 
     user = PureHft()
     adapter = build_managed_hft_adapter(user, mode='online', observe_only=False)
@@ -342,7 +344,7 @@ def test_hft_mailbox_preserves_order_registration_before_trade_callbacks(monkeyp
         done = []
 
         def trade_owner_push():
-            adapter.on_trade(raw_ctx, 42, stdCode, True, qty, price, userTag)
+            adapter.on_trade(raw_ctx, 42, stdCode, True, qty, price, '')
             adapter.on_order(raw_ctx, 42, stdCode, True, qty, 0.0, price, False, userTag)
             done.append(True)
 
@@ -358,7 +360,7 @@ def test_hft_mailbox_preserves_order_registration_before_trade_callbacks(monkeyp
     assert events == [
         'tick_enter',
         ('registered', {42: 'active'}),
-        ('on_trade_saw', True, 100),
+        ('on_trade_saw', True, 100, 'buy'),
         ('on_order_saw', True, 0.0),
     ]
     assert user.orders == {}
@@ -622,7 +624,7 @@ def test_online_runner_mock_e2e_stop_ready_and_attribution_from_run_json(tmp_pat
 
     # 准备行情目录、日历与客户端证书包
     storage = tmp_path / 'market-data'
-    (storage / 'work/market').mkdir(parents=True)
+    (storage / 'history/rt').mkdir(parents=True)
     (storage / 'history/his').mkdir(parents=True)
     cal_file = storage / 'calendar/calendar.json'
     cal_file.parent.mkdir(parents=True)
@@ -742,6 +744,41 @@ def test_online_runner_mock_e2e_stop_ready_and_attribution_from_run_json(tmp_pat
         exit_process=False,
     )
 
+    # 使用真实部署探测和宿主，只有 QMT 回应、WT 引擎为测试替身。
+    from fastapi import HTTPException
+    from guanheng_app.strategy_control import StrategyControl
+
+    ctl = StrategyControl(SimpleNamespace(strategy_root=strat_root), None, None, runs_root=state_root / 'runs')
+    ctl._driver = driver
+    manifest = StrategyManifest(strat_root / 'pure_v2_cta', 'pure_v2_cta', 'online')
+    target = ctl.probe_deployment_target(manifest, manifest.resolve_settings({}), None, strict=True)
+    assert target['automation_pin'] and target['execution_mode'] == 'qmt_counter'
+    deployment = strat_root / 'online.local.json'
+    original = deployment.read_bytes()
+    deployment.write_text(json.dumps(dict(json.loads(original), trade_route='local_paper')))
+    with pytest.raises(HTTPException) as mismatch:
+        ctl.probe_deployment_target(manifest, manifest.resolve_settings({}), None, strict=True)
+    assert mismatch.value.detail['code'] == 'execution_target_changed'
+    deployment.write_bytes(original)
+    resume = dict(deployment_digest=target['deployment_digest'], execution_mode='qmt_counter',
+                  automation_only=True, recovery_id=target['recovery_id'], expected=target['expected_identity'])
+
+    def auto_run(**kwargs):
+        return runner.run(strategy_id='pure_v2_cta', launch_source='scheduler', launch_target=resume,
+                          max_run_seconds=2, **kwargs)
+
+    with pytest.raises(ValueError, match='账户或路由代次'):
+        runner.run(strategy_id='pure_v2_cta', launch_source='scheduler', max_run_seconds=1,
+                   launch_target=dict(resume, expected=dict(resume['expected'], route_epoch=2)))
+    with pytest.raises(ValueError, match='恢复目录身份'):
+        runner.run(strategy_id='pure_v2_cta', launch_source='scheduler', max_run_seconds=1,
+                   launch_target=dict(resume, recovery_id='0' * 64))
+    held_positions.append(SimpleNamespace(instrument=SimpleNamespace(stock_code='510300.SH'),
+                         quantity=100, sellable_quantity=100, frozen_quantity=0, HasField=lambda _: True))
+    with pytest.raises(ValueError, match='账户实际持仓'):
+        auto_run()
+    held_positions.clear()
+
     # 1) 账户存在未结在挂委托时阻断启动并回显结构化错误到 status.json
     working_orders.append(
         SimpleNamespace(
@@ -756,6 +793,8 @@ def test_online_runner_mock_e2e_stop_ready_and_attribution_from_run_json(tmp_pat
     bad_run = uuid4().hex
     with pytest.raises(ValueError, match='零未结在挂委托'):
         runner.run(strategy_id='pure_v2_cta', run_id=bad_run)
+    with pytest.raises(ValueError, match='零未结在挂委托'):
+        auto_run()
     bad_status = read_json(state_root / 'runs' / bad_run / 'status.json')
     assert bad_status['runtime_state'] == 'failed'
     assert 'ORD-99' in bad_status['message']
@@ -780,7 +819,7 @@ def test_online_runner_mock_e2e_stop_ready_and_attribution_from_run_json(tmp_pat
 
     stopper = Thread(target=trigger_stop, daemon=True)
     stopper.start()
-    result = runner.run(strategy_id='pure_v2_cta', params={'days': 6}, run_id=good_run)
+    result = auto_run(params={'days': 6}, run_id=good_run)
     stopper.join(timeout=2.0)
 
     final_status = read_json(state_root / 'runs' / good_run / 'status.json')
@@ -948,7 +987,6 @@ def test_two_file_v2_strategy_web_backtest_and_watchdog_commands(tmp_path):
 
 def test_generic_v2_cta_custom_parameters_wt_local_backtest(tmp_path, monkeypatch):
     """复现并回归：仅声明自定义参数（如 window，无 period/barCnt/days）的 V2 CTA 策略在 wt_local 回测装配下不报 KeyError。"""
-    from contextlib import ExitStack
     from datetime import date
     from strategies import market_data as md
 
@@ -966,8 +1004,9 @@ def test_generic_v2_cta_custom_parameters_wt_local_backtest(tmp_path, monkeypatc
     md_cfg = tmp_path / 'market_data.json'
     md_cfg.write_text(json.dumps({'storage_root': str(storage), 'calendar_file': str(cal)}), encoding='utf-8')
 
-    registered = []
-    monkeypatch.setattr(md, 'register_backtest_history', lambda *a, **kw: registered.append(True))
+    # 旧部署遗留环境变量不应再让回测尝试注册外部 Loader 或连接业务 Proxy。
+    monkeypatch.setenv('GUANHENG_BACKTEST_QMT_CONFIG', str(tmp_path/'absent-config.json'))
+    monkeypatch.setenv('GUANHENG_BACKTEST_QMT_STUBS', str(tmp_path/'absent-stubs'))
 
     class FakeBtEngine:
         def __init__(self):
@@ -994,22 +1033,19 @@ def test_generic_v2_cta_custom_parameters_wt_local_backtest(tmp_path, monkeypatc
     engine = FakeBtEngine()
     out_dir = tmp_path / 'out'
     out_dir.mkdir()
-    with ExitStack() as stack:
-        md.configure_backtest(
-            engine,
-            manifest,
-            {'instruments': ['SSE.ETF.510300'], 'parameters': {'window': 15}},
-            SimpleNamespace(start=date(2024, 9, 2), end=date(2024, 9, 6), market_data_config=md_cfg),
-            out_dir,
-            stack=stack,
-            assets=ROOT / 'strategies/wtpy_demos/cta',
-        )
-    assert registered == [True]
-    assert engine.inited is not None
+    md.configure_backtest(
+        engine,
+        manifest,
+        {'instruments': ['SSE.ETF.510300'], 'parameters': {'window': 15}},
+        SimpleNamespace(start=date(2024, 9, 2), end=date(2024, 9, 6), market_data_config=md_cfg),
+        out_dir,
+        assets=ROOT / 'strategies/wtpy_demos/cta',
+    )
+    assert engine.inited[1]['replayer']['store']['path'] == str(storage/'history')
 
 
-def test_launch_target_blocks_deployment_tampering_and_scheduled_live(tmp_path, monkeypatch):
-    """复现并回归：快照固化 launch_target 后，online.local.json 篡改或定时任务切入 qmt_counter 均被宿主阻断。"""
+def test_launch_target_blocks_deployment_tampering_and_unpinned_live(tmp_path, monkeypatch):
+    """复现并回归：快照固化 launch_target 后，online.local.json 篡改或未核验身份的自动任务切入 qmt_counter 均被宿主阻断。"""
     monkeypatch.setenv('GUANHENG_ACCOUNT_LOCK_ROOT', str(tmp_path / 'locks'))
     strat_root = tmp_path / 'strategies'
     strat_dir = strat_root / 'pinned_cta'
@@ -1051,11 +1087,11 @@ def test_launch_target_blocks_deployment_tampering_and_scheduled_live(tmp_path, 
             run_id=uuid4().hex,
         )
 
-    # 2) 定时自动任务目标为 qmt_counter -> 即使摘要一致也直接阻断
+    # 2) 自动恢复只有配置摘要，未绑定账户或恢复目录时仍须拒绝
     from hashlib import sha256 as _sha256
 
     real_digest = _sha256(dep.read_bytes()).hexdigest()
-    with pytest.raises(ValueError, match='定时自动任务禁止进入券商柜台实盘路由'):
+    with pytest.raises(ValueError, match='实盘自动恢复缺少完整'):
         runner.run(
             strategy_id='pinned_cta',
             params={'launch_target': {'deployment_digest': real_digest, 'execution_mode': 'qmt_counter', 'automation_only': True}},

@@ -1,5 +1,5 @@
 // 打印当前工具链下的结构体大小与关键字段偏移，供封装安装后离线比对。
-#include "../Includes/WTSStruct.h"
+#include "../../../Includes/WTSStruct.h"
 #include <cstddef>
 #include <cstdio>
 

@@ -154,6 +154,7 @@ test('行情采集显示归档进度，缺项明细默认收起', async () => {
 test('行情采集保存独立的 QMT 归档时间', async () => {
   const fetch = mount('/management?tab=collection')
   const archive = await screen.findByLabelText('QMT 正式归档时间')
+  expect(screen.queryByRole('checkbox', { name: '归档 Tick' })).toBeNull()
   expect(screen.queryByLabelText('QuoteFactory 收盘处理时间')).not.toBeInTheDocument()
   expect(archive).toHaveValue('22:00')
   fireEvent.change(archive, { target: { value: '22:30' } })

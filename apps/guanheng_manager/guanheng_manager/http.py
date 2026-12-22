@@ -85,6 +85,14 @@ def diagnostics(app):
     return output.getvalue()
 
 
+def _decode_log_line(line):
+    try:
+        return line.decode('utf-8')
+    except UnicodeDecodeError:
+        # 升级前中文 Windows 上的服务会把 GBK 追加到同一日志。
+        return line.decode('gb18030', 'replace')
+
+
 def log_tail(app, name):
     if name not in SERVICES:
         raise ValueError('未知服务')
@@ -93,10 +101,10 @@ def log_tail(app, name):
         return ''
     with path.open('rb') as stream:
         stream.seek(max(path.stat().st_size - 32768, 0))
-        excerpt = stream.read(32768).decode('utf-8', 'replace')
+        excerpt = stream.read(32768)
     for value in (app.manager_token, app.web_token, app.wake_token):
-        excerpt = excerpt.replace(value, '[redacted]')
-    return excerpt
+        excerpt = excerpt.replace(value.encode('utf-8'), b'[redacted]')
+    return ''.join(map(_decode_log_line, excerpt.splitlines(keepends=True)))
 
 
 class ManagerServer(ThreadingHTTPServer):

@@ -807,7 +807,7 @@ def test_online_runner_shared_channel_and_mixed_markets(tmp_path, monkeypatch):
     root = ROOT / "strategies"
     codes = StrategyManifest(root / "manual").instruments
     catalogue = json.loads((root / "wtpy_demos/common/qmt_contracts.json").read_bytes())
-    for code in StrategyManifest(root / "strategy_v1_wtpy").instruments:
+    for code in codes:
         exchange, product, number = code.split(".")
         assert catalogue[exchange][number]["product"] == product
     symbols = {wt_code_to_qmt_symbol(code): 100 for code in codes}
@@ -818,7 +818,7 @@ def test_online_runner_shared_channel_and_mixed_markets(tmp_path, monkeypatch):
     counter.GetSnapshot = lambda req, **kw: NS(ticks=[NS(instrument=i, trading_day=DAY, time_ms=NOW, last=4)
                                                        for i in req.instruments], unavailable=[])
     monkeypatch.setattr(paper_allocation, "PaperChannel", lambda *a: PaperChannel(*a, clock=lambda: NOW/1000))
-    for sub in ("work/market", "history/his"):
+    for sub in ("history/rt", "history/his"):
         (tmp_path/sub).mkdir(parents=True)
     cal = dict(source="test", calendar_coverage={s: [20200101, 20301231] for s in ("SH", "SZ")},
                calendar_weekday_closures=dict(SH=[], SZ=[]))
@@ -830,7 +830,7 @@ def test_online_runner_shared_channel_and_mixed_markets(tmp_path, monkeypatch):
     session = NS(runtime_dir=tmp_path/"runtime", recovery_id="mock", expected=LIVE, sdk=counter, changed=None,
                  process_generation="one", writable=True, identity_digest="test", account_lock=Mock(),
                  storage_root=tmp_path, calendar_file=calendar, session_file=tmp_path/"sessions.json",
-                 proxy_config={}, client_id="test", paper_channel=None, trader_channel=None)
+                 proxy_config={}, client_id="test", paper_channel=None, trader_channel=None, collection_enabled=False)
     driver = QmtProxyDriver(ROOT, check_native_fn=lambda *_: None)
     driver.verify_and_lock = Mock(return_value=session)
     driver.check_runtime_alive = Mock()
@@ -838,20 +838,17 @@ def test_online_runner_shared_channel_and_mixed_markets(tmp_path, monkeypatch):
     mounted, idle = [], []
     engine.add_cta_strategy.side_effect = mounted.append
     runner = OnlineRunner(ROOT, driver=driver, engine_factory=lambda *_: engine, exit_process=False)
-    loader = NS(_gh_calendar=lambda *_: [], ensure_session=lambda *_: None)
-    runner._build_resonance_live_loader = Mock(return_value=loader)
     desk = "dual_thrust_etf/desk"
     params = dict(parameters=dict(initial_cash=1500), inventory_quantities={desk: symbols}, members=[
         dict(strategy="manual", name="desk", parameters=dict(initial_cash=2000, signal_path=str(tmp_path/"in"),
                                                               result_path=str(tmp_path/"out"))),
-        dict(strategy="resonance_v1", name="eight", parameters=dict(use_allocation=True, capital=2000)),
         dict(name="other", instruments=["SSE.ETF.510500"], parameters=dict(period="m1", initial_cash=1500)),
     ])
     def run(_):
-        auto, signal, eight, other = mounted
-        assert [a.user_strategy.name() for a in mounted] == ["dual_thrust_etf", "desk", "eight", "other"]
+        auto, signal, other = mounted
+        assert [a.user_strategy.name() for a in mounted] == ["dual_thrust_etf", "desk", "other"]
         channel = session.paper_channel
-        assert signal._allocation is None and eight._allocation is None
+        assert signal._allocation is None
         assert auto._allocation.channel is other._allocation.channel is channel
         assert auto._allocation.member_ids == [auto.member_id]
         assert other._allocation.member_ids == [other.member_id]
@@ -878,7 +875,6 @@ def test_online_runner_shared_channel_and_mixed_markets(tmp_path, monkeypatch):
         assert channel.poll()["day"] == DAY
         assert group.has_pending(members=[desk]) and not group.has_pending(members=[auto.member_id])
         assert group.books()[auto.member_id].cash == 1079000
-        assert eight.user_strategy.allocation.view(DAY, {})["available"] == 2000000
         group.apply(counter.sent[0].key.command_id, DAY, "510300.SH", 1, terminal=0)
         channel.poll()
         auto.user_strategy.on_idle = lambda: idle.append(auto.heartbeat._in_flight)
@@ -892,7 +888,6 @@ def test_online_runner_shared_channel_and_mixed_markets(tmp_path, monkeypatch):
     assert idle and all(n > 0 for n in idle)
     driver.verify_and_lock.assert_called_once()
     session.account_lock.commit_last_writer.assert_called_once()
-    assert runner._build_resonance_live_loader.call_args.args[-1].id == "resonance_v1"
     assert not result["wt_config"]["executers"]
 
 

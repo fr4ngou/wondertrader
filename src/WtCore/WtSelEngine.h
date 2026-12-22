@@ -71,7 +71,7 @@ public:
 	virtual WTSCommodityInfo* get_comm_info(const char* stdCode) override;
 	virtual WTSSessionInfo* get_sess_info(const char* stdCode) override;
 	virtual IHotMgr* get_hot_mon() { return _hot_mgr; }
-	virtual uint32_t get_trading_day() { return get_trading_date(); }
+	virtual uint32_t get_trading_day() { return _cur_tdate; }
 
 public:
 	//uint32_t	register_task(const char* name, uint32_t date, uint32_t time, TaskPeriodType period, bool bStrict = true, const char* trdtpl = "CHINA");

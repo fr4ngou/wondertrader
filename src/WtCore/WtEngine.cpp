@@ -9,7 +9,6 @@
  */
 #include "WtEngine.h"
 #include "WtDtMgr.h"
-#include "WtDaySessionTicker.h"
 #include "WtHelper.h"
 
 #include "../Share/TimeUtils.hpp"
@@ -59,7 +58,6 @@ WtEngine::WtEngine()
 
 void WtEngine::set_date_time(uint32_t curDate, uint32_t curTime, uint32_t curSecs /* = 0 */, uint32_t rawTime /* = 0 */)
 {
-	StdUniqueLock lock(_mtx_clock);
 	_cur_date = curDate;
 	_cur_time = curTime;
 	_cur_secs = curSecs;
@@ -74,65 +72,9 @@ void WtEngine::set_date_time(uint32_t curDate, uint32_t curTime, uint32_t curSec
 
 void WtEngine::set_trading_date(uint32_t curTDate)
 {
-	StdUniqueLock lock(_mtx_clock);
 	_cur_tdate = curTDate; 
 
 	WtHelper::setTDate(curTDate);
-}
-
-void WtEngine::set_trading_day_clock(uint32_t curTDate, uint32_t curDate, uint32_t curTime, uint32_t curSecs /* = 0 */, uint32_t rawTime /* = 0 */)
-{
-	StdUniqueLock lock(_mtx_clock);
-	_cur_tdate = curTDate;
-	_cur_date = curDate;
-	_cur_time = curTime;
-	_cur_secs = curSecs;
-	_cur_raw_time = rawTime == 0 ? curTime : rawTime;
-
-	WtHelper::setTDate(_cur_tdate);
-	WtHelper::setTime(_cur_date, _cur_raw_time, _cur_secs);
-}
-
-void WtEngine::get_clock_snapshot(uint32_t& curDate, uint32_t& curTime, uint32_t& curSecs, uint32_t* curTDate /* = nullptr */, uint32_t* rawTime /* = nullptr */) const
-{
-	StdUniqueLock lock(_mtx_clock);
-	curDate = _cur_date;
-	curTime = _cur_time;
-	curSecs = _cur_secs;
-	if (curTDate)
-		*curTDate = _cur_tdate;
-	if (rawTime)
-		*rawTime = _cur_raw_time;
-}
-
-uint32_t WtEngine::get_date() const
-{
-	StdUniqueLock lock(_mtx_clock);
-	return _cur_date;
-}
-
-uint32_t WtEngine::get_min_time() const
-{
-	StdUniqueLock lock(_mtx_clock);
-	return _cur_time;
-}
-
-uint32_t WtEngine::get_raw_time() const
-{
-	StdUniqueLock lock(_mtx_clock);
-	return _cur_raw_time;
-}
-
-uint32_t WtEngine::get_secs() const
-{
-	StdUniqueLock lock(_mtx_clock);
-	return _cur_secs;
-}
-
-uint32_t WtEngine::get_trading_date() const
-{
-	StdUniqueLock lock(_mtx_clock);
-	return _cur_tdate;
 }
 
 WTSCommodityInfo* WtEngine::get_commodity_info(const char* stdCode)
@@ -152,7 +94,7 @@ std::string WtEngine::get_rawcode(const char* stdCode)
 	CodeHelper::CodeInfo cInfo = CodeHelper::extractStdCode(stdCode, _hot_mgr);
 	if (cInfo.hasRule())
 	{
-		std::string code = _hot_mgr->getCustomRawCode(cInfo._ruletag, cInfo.stdCommID(), get_trading_date());
+		std::string code = _hot_mgr->getCustomRawCode(cInfo._ruletag, cInfo.stdCommID(), _cur_tdate);
 		return CodeHelper::rawMonthCodeToStdCode(code.c_str(), cInfo._exchg);
 	}
 
@@ -174,10 +116,7 @@ WTSSessionInfo* WtEngine::get_session_info(const char* sid, bool isCode /* = fal
 
 void WtEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 {
-	{
-		StdUniqueLock lock(_mtx_sub);
-		_price_map[stdCode] = curTick->price();
-	}
+	_price_map[stdCode] = curTick->price();
 
 	//先检查是否要信号要触发
 	{
@@ -187,7 +126,7 @@ void WtEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 		{
 			WTSSessionInfo* sInfo = get_session_info(stdCode, true);
 
-			if (sInfo->isInTradingTime(get_raw_time(), true))
+			if (sInfo->isInTradingTime(_cur_raw_time, true))
 			{
 				const SigInfo& sInfo = it->second;
 				double pos = sInfo._volume;
@@ -210,12 +149,12 @@ void WtEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 	std::string code = stdCode;
 	double price = curTick->price();
 	push_task([this, code, price]{
-		StdUniqueLock lock(_mtx_portfolio);
 		auto it = _pos_map.find(code);
 		if (it == _pos_map.end())
 			return;
 
-		const PosInfoPtr& pInfo = it->second;
+		PosInfoPtr& pInfo = it->second;
+		SpinLock lock(pInfo->_mtx);
 		if (pInfo->_volume == 0)
 		{
 			pInfo->_dynprofit = 0;
@@ -242,11 +181,8 @@ void WtEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 
 void WtEngine::update_fund_dynprofit()
 {
-	StdUniqueLock lock(_mtx_portfolio);
-	uint32_t curDate = 0, curTime = 0, curSecs = 0, curTDate = 0, rawTime = 0;
-	get_clock_snapshot(curDate, curTime, curSecs, &curTDate, &rawTime);
 	WTSFundStruct& fundInfo = _port_fund->fundInfo();
-	if (fundInfo._last_date == curTDate)
+	if (fundInfo._last_date == _cur_tdate)
 	{
 		//上次结算日期等于当前交易日,说明已经结算,不再更新了
 		return;
@@ -271,26 +207,26 @@ void WtEngine::update_fund_dynprofit()
 	if (fundInfo._max_dyn_bal == DBL_MAX || decimal::gt(dynbal, fundInfo._max_dyn_bal))
 	{
 		fundInfo._max_dyn_bal = dynbal;
-		fundInfo._max_time = rawTime * 100000 + curSecs;
+		fundInfo._max_time = _cur_raw_time * 100000 + _cur_secs;
 	}
 
 	if (fundInfo._min_dyn_bal == DBL_MAX || decimal::lt(dynbal, fundInfo._min_dyn_bal))
 	{
 		fundInfo._min_dyn_bal = dynbal;
-		fundInfo._min_time = rawTime * 100000 + curSecs;;
+		fundInfo._min_time = _cur_raw_time * 100000 + _cur_secs;;
 	}
 
 	double dynbalance = fundInfo._balance + profit;
 	if (fundInfo._max_md_dyn_bal._date == 0 || decimal::gt(dynbalance, fundInfo._max_md_dyn_bal._dyn_balance))
 	{
 		fundInfo._max_md_dyn_bal._dyn_balance = dynbalance;
-		fundInfo._max_md_dyn_bal._date = curTDate;
+		fundInfo._max_md_dyn_bal._date = _cur_tdate;
 	}
 
 	if (fundInfo._min_md_dyn_bal._date == 0 || decimal::lt(dynbalance, fundInfo._min_md_dyn_bal._dyn_balance))
 	{
 		fundInfo._min_md_dyn_bal._dyn_balance = dynbalance;
-		fundInfo._min_md_dyn_bal._date = curTDate;
+		fundInfo._min_md_dyn_bal._date = _cur_tdate;
 	}
 
 	fundInfo._update_time = now;
@@ -306,17 +242,17 @@ void WtEngine::writeRiskLog(const char* message)
 
 uint32_t WtEngine::getCurDate()
 {
-	return get_date();
+	return _cur_date;
 }
 
 uint32_t WtEngine::getCurTime()
 {
-	return get_min_time();
+	return _cur_time;
 }
 
 uint32_t WtEngine::getTradingDate()
 {
-	return get_trading_date();
+	return _cur_tdate;
 }
 
 bool WtEngine::isInTrading()
@@ -328,7 +264,7 @@ void WtEngine::setVolScale(double scale)
 {
 	double oldScale = _risk_volscale;
 	_risk_volscale = scale;
-	_risk_date = get_trading_date();
+	_risk_date = _cur_tdate;
 
 	WTSLogger::log_by_cat("risk", LL_INFO, "Position risk scale updated: {} - > {}", oldScale, scale);
 	save_datas();
@@ -375,52 +311,11 @@ void WtEngine::init(WTSVariant* cfg, IBaseDataMgr* bdMgr, WtDtMgr* dataMgr, IHot
 	}
 }
 
-std::unique_lock<std::recursive_mutex> WtEngine::lock_data()
-{
-	return _data_mgr ? _data_mgr->lock_data() : std::unique_lock<std::recursive_mutex>();
-}
-
-void WtEngine::init_trading_day(uint32_t day, bool closed)
-{
-	if (_data_mgr)
-		_data_mgr->init_trading_day(day, closed);
-}
-
-void WtEngine::prepare_trading_day(uint32_t day)
-{
-	_data_mgr->begin_trading_day(day);
-}
-
-void WtEngine::finish_trading_day(uint32_t day)
-{
-	on_session_end();
-	_data_mgr->end_trading_day(day);
-	_ready = false;
-}
-
-bool WtEngine::has_trading_day_close_bars(uint32_t day, uint32_t closeTime)
-{
-	return !_data_mgr || _data_mgr->has_trading_day_close_bars(day, closeTime);
-}
-
-void WtEngine::on_minute_end_rollover(uint32_t uDate, uint32_t uTime, uint32_t endTDate)
-{
-	if (_data_mgr)
-		_data_mgr->on_minute_end(uDate, uTime, endTDate);
-}
-
-bool WtEngine::reload_adjustment_factors()
-{
-	return WtDaySessionTicker::is_dispatching(this) && _data_mgr->reload_adjustment_factors();
-}
-
 void WtEngine::on_session_end()
 {
-	StdUniqueLock lock(_mtx_portfolio);
-	uint32_t curTDate = get_trading_date();
 	//资金结算
 	WTSFundStruct& fundInfo = _port_fund->fundInfo();
-	if (fundInfo._last_date < curTDate)
+	if (fundInfo._last_date < _cur_tdate)
 	{
 		std::string filename = WtHelper::getPortifolioDir();
 		filename += "funds.csv";
@@ -441,13 +336,13 @@ void WtEngine::on_session_end()
 		//可能这里还需要写一条资金记录
 		//date,predynbalance,prebalance,balance,closeprofit,dynprofit,fee,maxdynbalance,maxtime,mindynbalance,mintime,mdmaxbalance,mdmaxdate,mdminbalance,mdmindate
 		fund_log->write_file(fmt::format("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", 
-			curTDate, fundInfo._predynbal, fundInfo._prebalance, fundInfo._balance, 
+			_cur_tdate, fundInfo._predynbal, fundInfo._prebalance, fundInfo._balance, 
 			fundInfo._profit, fundInfo._dynprofit, fundInfo._fees, fundInfo._max_dyn_bal,
 			fundInfo._max_time, fundInfo._min_dyn_bal, fundInfo._min_time,
 			fundInfo._max_md_dyn_bal._dyn_balance, fundInfo._max_md_dyn_bal._date,
 			fundInfo._min_md_dyn_bal._dyn_balance, fundInfo._min_md_dyn_bal._date));
 
-		fundInfo._last_date = curTDate;
+		fundInfo._last_date = _cur_tdate;
 		fundInfo._predynbal = fundInfo._balance + fundInfo._dynprofit;
 		fundInfo._prebalance = fundInfo._balance;
 		fundInfo._profit = 0;
@@ -457,7 +352,6 @@ void WtEngine::on_session_end()
 		fundInfo._max_time = 0;
 		fundInfo._min_time = 0;
 	}
-	lock.unlock();
 	save_datas();
 }
 
@@ -468,7 +362,6 @@ void WtEngine::on_session_begin()
 
 void WtEngine::save_datas()
 {
-	StdUniqueLock lock(_mtx_portfolio);
 	rj::Document root(rj::kObjectType);
 	rj::Document::AllocatorType &allocator = root.GetAllocator();
 
@@ -489,7 +382,7 @@ void WtEngine::save_datas()
 		jFund.AddMember("min_time", fundInfo._min_time, allocator);
 
 		jFund.AddMember("last_date", fundInfo._last_date, allocator);
-		jFund.AddMember("date", get_trading_date(), allocator);
+		jFund.AddMember("date", _cur_tdate, allocator);
 
 		rj::Value jMaxMD(rj::kObjectType);
 		jMaxMD.AddMember("date", fundInfo._max_md_dyn_bal._date, allocator);
@@ -712,11 +605,8 @@ WTSKlineSlice* WtEngine::get_kline_slice(uint32_t sid, const char* stdCode, cons
 	thread_local static char key[64] = { 0 };
 	fmtutil::format_to(key, "{}-{}-{}", stdCode, period, times);
 
-	{
-		StdUniqueLock lock(_mtx_sub);
-		SubList& sids = _bar_sub_map[key];
-		sids[sid] = std::make_pair(sid, 0);
-	}
+	SubList& sids = _bar_sub_map[key];
+	sids[sid] = std::make_pair(sid, 0);
 
 	WTSKlinePeriod kp;
 	if (period[0] == 'm')
@@ -782,34 +672,33 @@ double WtEngine::get_cur_price(const char* stdCode)
 	bool bAdjusted = (lastChar == SUFFIX_QFQ || lastChar == SUFFIX_HFQ);
 	//前复权需要去掉－，后复权和未复权都直接查找
 	std::string sCode = (lastChar == SUFFIX_QFQ) ? std::string(stdCode, len - 1) : stdCode;
+	auto it = _price_map.find(sCode);
+	if(it == _price_map.end())
 	{
-		StdUniqueLock lock(_mtx_sub);
-		auto it = _price_map.find(sCode);
-		if (it != _price_map.end())
-			return it->second;
-	}
-	//找不到的时候，先读取未复权的tick数据
-	std::string fCode = bAdjusted ? std::string(stdCode, len - 1) : stdCode;
-	WTSTickData* lastTick = _data_mgr->grab_last_tick(fCode.c_str());
-	if (lastTick == NULL)
-		return 0.0;
+		//找不到的时候，先读取未复权的tick数据
+		std::string fCode = bAdjusted ? std::string(stdCode, len - 1) : stdCode;
+		WTSTickData* lastTick = _data_mgr->grab_last_tick(fCode.c_str());
+		if (lastTick == NULL)
+			return 0.0;
 
-	WTSContractInfo* cInfo = lastTick->getContractInfo();
+		WTSContractInfo* cInfo = lastTick->getContractInfo();
 
-	double ret = lastTick->price();
-	lastTick->release();
+		double ret = lastTick->price();
+		lastTick->release();
 
-	//如果是后复权，则进行复权处理
-	if (lastChar == SUFFIX_HFQ)
-	{
-		ret *= get_exright_factor(stdCode, cInfo->getCommInfo());
-	}
+		//如果是后复权，则进行复权处理
+		if (lastChar == SUFFIX_HFQ)
+		{
+			ret *= get_exright_factor(stdCode, cInfo->getCommInfo());
+		}
 
-	{
-		StdUniqueLock lock(_mtx_sub);
 		_price_map[sCode] = ret;
+		return ret;
 	}
-	return ret;
+	else
+	{
+		return it->second;
+	}
 }
 
 double WtEngine::get_day_price(const char* stdCode, int flag /* = 0 */)
@@ -901,14 +790,11 @@ void WtEngine::sub_tick(uint32_t sid, const char* stdCode)
 			flag = (stdCode[length] == SUFFIX_QFQ) ? 1 : 2;
 		}
 
-		{
-			StdUniqueLock lock(_mtx_sub);
-			SubList& sids = _tick_sub_map[std::string(stdCode, length)];
-			sids[sid] = std::make_pair(sid, flag);
-		}
+		SubList& sids = _tick_sub_map[std::string(stdCode, length)];
+		sids[sid] = std::make_pair(sid, flag);
 
 		CodeHelper::CodeInfo cInfo = CodeHelper::extractStdCode(stdCode, _hot_mgr);
-		std::string rawCode = _hot_mgr->getCustomRawCode(ruleTag, cInfo.stdCommID(), get_trading_date());
+		std::string rawCode = _hot_mgr->getCustomRawCode(ruleTag, cInfo.stdCommID(), _cur_tdate);
 		std::string stdRawCode = CodeHelper::rawMonthCodeToStdCode(rawCode.c_str(), cInfo._exchg);
 	}
 	//if (CodeHelper::isStdFutHotCode(stdCode))
@@ -942,11 +828,8 @@ void WtEngine::sub_tick(uint32_t sid, const char* stdCode)
 			flag = (stdCode[length - 1] == SUFFIX_QFQ) ? 1 : 2;
 		}
 
-		{
-			StdUniqueLock lock(_mtx_sub);
-			SubList& sids = _tick_sub_map[std::string(stdCode, length)];
-			sids[sid] = std::make_pair(sid, flag);
-		}
+		SubList& sids = _tick_sub_map[std::string(stdCode, length)];
+		sids[sid] = std::make_pair(sid, flag);
 
 		//_ticksubed_raw_codes.insert(std::string(stdCode, length));
 	}
@@ -1043,9 +926,7 @@ void WtEngine::append_signal(const char* stdCode, double qty, bool bStandBy /* =
 	{
 		SigInfo& sInfo = _sig_map[stdCode];
 		sInfo._volume = qty;
-		uint32_t curDate = 0, curTime = 0, curSecs = 0, rawTime = 0;
-		get_clock_snapshot(curDate, curTime, curSecs, nullptr, &rawTime);
-		sInfo._gentime = (uint64_t)curDate * 1000000000 + (uint64_t)rawTime * 100000 + curSecs;
+		sInfo._gentime = (uint64_t)_cur_date * 1000000000 + (uint64_t)_cur_raw_time * 100000 + _cur_secs;
 	}
 	else
 	{
@@ -1058,9 +939,7 @@ void WtEngine::append_signal(const char* stdCode, double qty, bool bStandBy /* =
 	{
 		SigInfo& sInfo = _sig_map[stdCode];
 		sInfo._volume = qty;
-		uint32_t curDate = 0, curTime = 0, curSecs = 0, rawTime = 0;
-		get_clock_snapshot(curDate, curTime, curSecs, nullptr, &rawTime);
-		sInfo._gentime = (uint64_t)curDate * 1000000000 + (uint64_t)rawTime * 100000 + curSecs;
+		sInfo._gentime = (uint64_t)_cur_date * 1000000000 + (uint64_t)_cur_raw_time * 100000 + _cur_secs;
 	}
 	else
 	{
@@ -1069,27 +948,19 @@ void WtEngine::append_signal(const char* stdCode, double qty, bool bStandBy /* =
 	*/
 }
 
-double WtEngine::get_portfolio_position(const char* stdCode)
-{
-	StdUniqueLock lock(_mtx_portfolio);
-	auto it = _pos_map.find(stdCode);
-	return it == _pos_map.end() ? 0.0 : it->second->_volume;
-}
-
 void WtEngine::do_set_position(const char* stdCode, double qty, double curPx /* = -1 */)
 {
+	PosInfoPtr& pInfo = _pos_map[stdCode];
+	if (pInfo == NULL)
+		pInfo.reset(new PosInfo);
+
+	SpinLock lock(pInfo->_mtx);
+
 	if(decimal::lt(curPx, 0))
 		curPx = get_cur_price(stdCode);
 
-	StdUniqueLock lock(_mtx_portfolio);
-	auto it = _pos_map.find(stdCode);
-	if (it == _pos_map.end())
-		it = _pos_map.emplace(stdCode, std::make_shared<PosInfo>()).first;
-	const auto& pInfo = it->second;
-
-	uint32_t curDate = 0, curTime = 0, curSecs = 0, curTDate = 0;
-	get_clock_snapshot(curDate, curTime, curSecs, &curTDate);
-	uint64_t curTm = (uint64_t)curDate * 10000 + curTime;
+	uint64_t curTm = (uint64_t)_cur_date * 10000 + _cur_time;
+	uint32_t curTDate = _cur_tdate;
 
 	if (decimal::eq(pInfo->_volume, qty))
 		return;

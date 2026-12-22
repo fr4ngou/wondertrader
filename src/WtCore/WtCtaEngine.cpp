@@ -12,7 +12,6 @@
 #include "WtCtaEngine.h"
 #include "WtDtMgr.h"
 #include "WtCtaTicker.h"
-#include "WtDaySessionTicker.h"
 #include "WtHelper.h"
 #include "TraderAdapter.h"
 #include "EventNotifier.h"
@@ -41,7 +40,6 @@ WtCtaEngine::WtCtaEngine()
 
 WtCtaEngine::~WtCtaEngine()
 {
-	_day_ticker.reset();
 	if (_tm_ticker)
 	{
 		delete _tm_ticker;
@@ -54,21 +52,9 @@ WtCtaEngine::~WtCtaEngine()
 
 void WtCtaEngine::run()
 {
+	_tm_ticker = new WtCtaRtTicker(this);
 	WTSVariant* cfgProd = _cfg->get("product");
-	const bool rollover = cfgProd->getBoolean("rollover");
-	_data_mgr->enable_trading_day_rollover(rollover);
-	const char* session = cfgProd->getCString("session");
-	if (rollover)
-	{
-		auto ticker = std::make_unique<WtDaySessionTicker>(this);
-		ticker->init(_data_mgr->reader(), session);
-		_day_ticker = std::move(ticker);
-	}
-	else
-	{
-		_tm_ticker = new WtCtaRtTicker(this);
-		_tm_ticker->init(_data_mgr->reader(), session);
-	}
+	_tm_ticker->init(_data_mgr->reader(), cfgProd->getCString("session"));
 
 	//启动之前,先把运行中的策略落地
 	{
@@ -112,10 +98,7 @@ void WtCtaEngine::run()
 		StdFile::write_file_content(filename.c_str(), sb.GetString());
 	}
 
-	if (_day_ticker)
-		_day_ticker->run();
-	else
-		_tm_ticker->run();
+	_tm_ticker->run();
 
 	if (_risk_mon)
 		_risk_mon->self()->run();
@@ -182,7 +165,7 @@ void WtCtaEngine::on_init()
 				CodeHelper::CodeInfo cInfo = CodeHelper::extractStdCode(stdCode, _hot_mgr);
 				if(strlen(cInfo._ruletag) > 0)
 				{
-					std::string code = _hot_mgr->getCustomRawCode(cInfo._ruletag, cInfo.stdCommID(), get_trading_date());
+					std::string code = _hot_mgr->getCustomRawCode(cInfo._ruletag, cInfo.stdCommID(), _cur_tdate);
 					realCode = CodeHelper::rawMonthCodeToStdCode(code.c_str(), cInfo._exchg);
 				}
 
@@ -198,7 +181,7 @@ void WtCtaEngine::on_init()
 	}
 
 	bool bRiskEnabled = false;
-	if (!decimal::eq(_risk_volscale, 1.0) && _risk_date == get_trading_date())
+	if (!decimal::eq(_risk_volscale, 1.0) && _risk_date == _cur_tdate)
 	{
 		WTSLogger::log_by_cat("risk", LL_INFO, "Risk scale of portfolio is {:.2f}", _risk_volscale);
 		bRiskEnabled = true;
@@ -225,24 +208,17 @@ void WtCtaEngine::on_init()
 		_evt_listener->on_initialize_event();
 }
 
-void WtCtaEngine::prepare_closing_minute()
-{
-	for (auto& entry : _ctx_map)
-		entry.second->reset_closed_bars();
-}
-
 void WtCtaEngine::on_session_begin()
 {
-	uint32_t curTDate = get_trading_date();
-	WTSLogger::info("Trading day {} begun", curTDate);
+	WTSLogger::info("Trading day {} begun", _cur_tdate);
 	for (auto it = _ctx_map.begin(); it != _ctx_map.end(); it++)
 	{
 		CtaContextPtr& ctx = (CtaContextPtr&)it->second;
-		ctx->on_session_begin(curTDate);
+		ctx->on_session_begin(_cur_tdate);
 	}
 
 	if (_evt_listener)
-		_evt_listener->on_session_event(curTDate, true);
+		_evt_listener->on_session_event(_cur_tdate, true);
 
 	_ready = true;
 }
@@ -250,17 +226,16 @@ void WtCtaEngine::on_session_begin()
 void WtCtaEngine::on_session_end()
 {
 	WtEngine::on_session_end();
-	uint32_t curTDate = get_trading_date();
 
 	for (auto it = _ctx_map.begin(); it != _ctx_map.end(); it++)
 	{
 		CtaContextPtr& ctx = (CtaContextPtr&)it->second;
-		ctx->on_session_end(curTDate);
+		ctx->on_session_end(_cur_tdate);
 	}
 
-	WTSLogger::info("Trading day {} ended", curTDate);
+	WTSLogger::info("Trading day {} ended", _cur_tdate);
 	if (_evt_listener)
-		_evt_listener->on_session_event(curTDate, false);
+		_evt_listener->on_session_event(_cur_tdate, false);
 }
 
 void WtCtaEngine::on_schedule(uint32_t curDate, uint32_t curTime)
@@ -313,7 +288,7 @@ void WtCtaEngine::on_schedule(uint32_t curDate, uint32_t curTime)
 					CodeHelper::CodeInfo cInfo = CodeHelper::extractStdCode(stdCode, _hot_mgr);
 					if (strlen(cInfo._ruletag) > 0)
 					{
-						std::string code = _hot_mgr->getCustomRawCode(cInfo._ruletag, cInfo.stdCommID(), get_trading_date());
+						std::string code = _hot_mgr->getCustomRawCode(cInfo._ruletag, cInfo.stdCommID(), _cur_tdate);
 						realCode = CodeHelper::rawMonthCodeToStdCode(code.c_str(), cInfo._exchg);
 					}
 
@@ -354,7 +329,7 @@ void WtCtaEngine::on_schedule(uint32_t curDate, uint32_t curTime)
 					CodeHelper::CodeInfo cInfo = CodeHelper::extractStdCode(stdCode, _hot_mgr);
 					if (strlen(cInfo._ruletag) > 0)
 					{
-						std::string code = _hot_mgr->getCustomRawCode(cInfo._ruletag, cInfo.stdCommID(), get_trading_date());
+						std::string code = _hot_mgr->getCustomRawCode(cInfo._ruletag, cInfo.stdCommID(), _cur_tdate);
 						realCode = CodeHelper::rawMonthCodeToStdCode(code.c_str(), cInfo._exchg);
 					}
 
@@ -374,7 +349,7 @@ void WtCtaEngine::on_schedule(uint32_t curDate, uint32_t curTime)
 	
 
 	bool bRiskEnabled = false;
-	if(!decimal::eq(_risk_volscale, 1.0) && _risk_date == get_trading_date())
+	if(!decimal::eq(_risk_volscale, 1.0) && _risk_date == _cur_tdate)
 	{
 		WTSLogger::log_by_cat("risk", LL_INFO, "Risk scale of strategy group is {:.2f}", _risk_volscale);
 		bRiskEnabled = true;
@@ -395,32 +370,28 @@ void WtCtaEngine::on_schedule(uint32_t curDate, uint32_t curTime)
 		append_signal(stdCode.c_str(), pos, true);
 	}
 
+	for(auto& m : _pos_map)
 	{
-		StdUniqueLock lock(_mtx_portfolio);
-		for(auto& m : _pos_map)
+		const auto& stdCode = m.first;
+		if (target_pos.find(stdCode) == target_pos.end())
 		{
-			const auto& stdCode = m.first;
-			if (target_pos.find(stdCode) == target_pos.end())
+			if(!decimal::eq(m.second->_volume, 0))
 			{
-				if(!decimal::eq(m.second->_volume, 0))
-				{
-					//这里是通知WtEngine去更新组合持仓数据
-					append_signal(stdCode.c_str(), 0, true);
+				//这里是通知WtEngine去更新组合持仓数据
+				append_signal(stdCode.c_str(), 0, true);
 
-					WTSLogger::error("Instrument {} not in target positions, setup to 0 automatically", stdCode.c_str());
-				}
+				WTSLogger::error("Instrument {} not in target positions, setup to 0 automatically", stdCode.c_str());
+			}
 
-				//因为组合持仓里会有过期的合约代码存在，所以这里在丢给执行以前要做一个检查
-				auto cInfo = get_contract_info(stdCode.c_str());
-				if (cInfo != NULL)
-				{
-					//target_pos[stdCode] = 0;
-					_exec_mgr.add_target_to_cache(stdCode.c_str(), 0);
-				}
+			//因为组合持仓里会有过期的合约代码存在，所以这里在丢给执行以前要做一个检查
+			auto cInfo = get_contract_info(stdCode.c_str());
+			if (cInfo != NULL)
+			{
+				//target_pos[stdCode] = 0;
+				_exec_mgr.add_target_to_cache(stdCode.c_str(), 0);
 			}
 		}
 	}
-
 
 	push_task([this](){
 		update_fund_dynprofit();
@@ -443,9 +414,7 @@ void WtCtaEngine::on_schedule(uint32_t curDate, uint32_t curTime)
 
 void WtCtaEngine::handle_push_quote(WTSTickData* newTick)
 {
-	if (_day_ticker)
-		_day_ticker->on_tick(newTick);
-	else if (_tm_ticker)
+	if (_tm_ticker)
 		_tm_ticker->on_tick(newTick);
 }
 
@@ -464,16 +433,19 @@ void WtCtaEngine::handle_pos_change(const char* straName, const char* stdCode, d
 	CodeHelper::CodeInfo cInfo = CodeHelper::extractStdCode(stdCode, _hot_mgr);
 	if (strlen(cInfo._ruletag) > 0)
 	{
-		std::string code = _hot_mgr->getCustomRawCode(cInfo._ruletag, cInfo.stdCommID(), get_trading_date());
+		std::string code = _hot_mgr->getCustomRawCode(cInfo._ruletag, cInfo.stdCommID(), _cur_tdate);
 		realCode = CodeHelper::rawMonthCodeToStdCode(code.c_str(), cInfo._exchg);
 	}
 
 	/*
 	 *	这里必须要算一个总的目标仓位
 	 */
+	PosInfoPtr& pInfo = _pos_map[realCode];	
+	if (pInfo == NULL)
+		pInfo.reset(new PosInfo);
 
 	bool bRiskEnabled = false;
-	if (!decimal::eq(_risk_volscale, 1.0) && _risk_date == get_trading_date())
+	if (!decimal::eq(_risk_volscale, 1.0) && _risk_date == _cur_tdate)
 	{
 		WTSLogger::log_by_cat("risk", LL_INFO, "Risk scale of portfolio is {:.2f}", _risk_volscale);
 		bRiskEnabled = true;
@@ -485,7 +457,7 @@ void WtCtaEngine::handle_pos_change(const char* straName, const char* stdCode, d
 		diffPos = decimal::rnd(abs(diffPos)*_risk_volscale)*symbol;
 	}
 
-	double targetPos = get_portfolio_position(realCode.c_str()) + diffPos;
+	double targetPos = pInfo->_volume + diffPos;
 
 	append_signal(realCode.c_str(), targetPos, false);
 	save_datas();
@@ -526,18 +498,16 @@ void WtCtaEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 	 */
 	if(_ready)
 	{
-		SubList sids;
-		{
-			StdUniqueLock lock(_mtx_sub);
-			auto sit = _tick_sub_map.find(stdCode);
-			if (sit == _tick_sub_map.end())
-				return;
-			sids = sit->second;
-		}
+		auto sit = _tick_sub_map.find(stdCode);
+		if (sit == _tick_sub_map.end())
+			return;
 
 		uint32_t flag = get_adjusting_flag();
 		WTSTickData* adjTick = nullptr;
 
+		//By Wesley
+		//这里做一个拷贝，虽然有点开销，但是可以规避掉一些问题，比如ontick的时候订阅tick
+		SubList sids = sit->second;
 		for (auto it = sids.begin(); it != sids.end(); it++)
 		{
 			uint32_t sid = it->first;
@@ -622,10 +592,7 @@ void WtCtaEngine::on_tick(const char* stdCode, WTSTickData* curTick)
 								adjTS.pre_interest /= factor;
 							}
 
-							{
-								StdUniqueLock lock(_mtx_sub);
-								_price_map[wCode] = adjTS.price;
-							}
+							_price_map[wCode] = adjTS.price;
 						}
 
 						if (_pool)
@@ -659,13 +626,7 @@ void WtCtaEngine::on_bar(const char* stdCode, const char* period, uint32_t times
 	thread_local static char key[64] = { 0 };
 	fmtutil::format_to(key, "{}-{}-{}", stdCode, period, times);
 
-	SubList sids;
-	{
-		StdUniqueLock lock(_mtx_sub);
-		auto sit = _bar_sub_map.find(key);
-		if (sit != _bar_sub_map.end())
-			sids = sit->second;
-	}
+	const SubList& sids = _bar_sub_map[key];
 	for (auto it = sids.begin(); it != sids.end(); it++)
 	{
 		uint32_t sid = it->first;
@@ -696,12 +657,12 @@ void WtCtaEngine::on_bar(const char* stdCode, const char* period, uint32_t times
 
 bool WtCtaEngine::isInTrading()
 {
-	return _day_ticker ? _day_ticker->is_in_trading() : _tm_ticker->is_in_trading();
+	return _tm_ticker->is_in_trading();
 }
 
 uint32_t WtCtaEngine::transTimeToMin(uint32_t uTime)
 {
-	return _day_ticker ? _day_ticker->time_to_mins(uTime) : _tm_ticker->time_to_mins(uTime);
+	return _tm_ticker->time_to_mins(uTime);
 }
 
 WTSCommodityInfo* WtCtaEngine::get_comm_info(const char* stdCode)
@@ -722,9 +683,7 @@ WTSSessionInfo* WtCtaEngine::get_sess_info(const char* stdCode)
 
 uint64_t WtCtaEngine::get_real_time()
 {
-	uint32_t curDate = 0, curTime = 0, curSecs = 0, rawTime = 0;
-	get_clock_snapshot(curDate, curTime, curSecs, nullptr, &rawTime);
-	return TimeUtils::makeTime(curDate, rawTime * 100000 + curSecs);
+	return TimeUtils::makeTime(_cur_date, _cur_raw_time * 100000 + _cur_secs);
 }
 
 void WtCtaEngine::notify_chart_marker(uint64_t time, const char* straId, double price, const char* icon, const char* tag)

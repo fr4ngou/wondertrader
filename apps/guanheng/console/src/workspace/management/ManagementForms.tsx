@@ -38,7 +38,7 @@ export function ConfigForms({ page, settings, act, disabled, reload, control }: 
             next.collection_enabled = data.has('enabled')
             next.storage_root = text('root')
             next.collection = { ...collection, archive_time: text('archive_time'),
-              archive_tick: data.has('tick'), contracts: text('contracts') }
+              archive_tick: false, contracts: text('contracts') }
           }
           if (id === 'wt_monitor') {
             next.wt_monitor_port = Number(text('port'))
@@ -78,7 +78,7 @@ export function ConfigForms({ page, settings, act, disabled, reload, control }: 
       <label>行情存储根目录<input name="root" defaultValue={config.storage_root} /></label>
       <div className="mgmt-fields">
         <label>QMT 正式归档时间<input required type="time" min="15:30" name="archive_time" defaultValue={collection.archive_time} /></label>
-        <label className="mgmt-check"><input type="checkbox" name="tick" defaultChecked={collection.archive_tick} />归档 Tick</label>
+        <span>仅归档 QMT 日线、1 分钟线和 5 分钟线</span>
       </div>
       <label>自选采集清单<input name="contracts" placeholder="留空使用默认范围" defaultValue={collection.contracts} /></label>
     </>)}

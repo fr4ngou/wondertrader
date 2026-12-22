@@ -1,4 +1,6 @@
 """手工历史区间任务。由持有工作区锁的采集服务执行，和每日回执分开记账。"""
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from datetime import timedelta
 from hashlib import sha256
@@ -140,9 +142,110 @@ def submit(cfg, body):
     return job
 
 
+class _YieldRead(Exception):
+    """预取仍在进行，交还调度并保留已发布的进度。"""
+
+
+class _RangeReader:
+    """最多提前一个批次，每次只派发一个缺口窗口。主线程独占覆盖判定、DSB 发布和检查点。"""
+
+    def __init__(self, source, client_factory, root, overwrite, should_stop):
+        self.source = source
+        self.client_factory = client_factory
+        self.root, self.overwrite, self.should_stop = root, overwrite, should_stop
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='qmt-range-read')
+        self.client = self.pending = self.current = self.following = None
+        self.disabled = False
+        self.windows = iter(())
+
+    def close(self):
+        if self.pending:
+            self.pending.cancel()
+        try:
+            if self.client is not None:
+                self.client.close()  # 关闭独立通道，取消尚未交付的 RPC。
+        finally:
+            self.pool.shutdown(wait=True, cancel_futures=True)
+
+    def batches(self, batches):
+        it = iter(batches)
+        current = next(it, None)
+        while current is not None:
+            self.current, self.following = current, next(it, None)
+            yield current
+            current = self.following
+
+    @staticmethod
+    def _request(plan):
+        from proxy.collection_archive import EXCHANGE, batch_bounds
+        period, days, symbols = plan
+        start, end = batch_bounds(days)
+        return [f'{EXCHANGE[s[-2:]]}.{s[:6]}' for s in symbols], period, start, end
+
+    def query(self, *args, **kwargs):
+        return self.source.query(*args, **kwargs)
+
+    def query_daily_suspensions(self, *args):
+        method = getattr(self.source, 'query_daily_suspensions', None)
+        return method(*args) if method else {}
+
+    def _prefetch(self, start_next):
+        from history.bars import HistorySource
+        from proxy.collection_archive import missing_windows
+
+        if self.disabled or self.should_stop():
+            return
+        try:
+            if start_next:
+                if not self.following:
+                    return
+                period, days, symbols = self.following
+                self.windows = (self._request((period, window, missing))
+                                for missing, window in missing_windows(
+                                    self.root, period, days, symbols, self.overwrite, {})
+                                if missing)
+            args = next(self.windows, None)
+            if args is None:
+                return
+            if self.client is None:
+                self.client = self.client_factory()
+                self.reader = HistorySource(self.client)
+            if not self.should_stop():
+                self.prefetched_key = args
+                self.pending = self.pool.submit(self.reader.query_batch, *args, as_of=args[-1])
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            # 可选优化失败不影响当前批发布，后续恢复串行。
+            self.disabled = True
+
+    def query_batch(self, codes, period, start, end, *, as_of):
+        from proxy.collection_archive import batch_bounds
+
+        if not hasattr(type(self.source), 'query_batch'):
+            return None
+        key = codes, period, start, end
+        if self.pending is not None and (as_of != end or key != self.prefetched_key):
+            # 正式读重新核验覆盖。任务内计划改变时，过期结果不得交给其他窗口。
+            self.pending.cancel()
+            self.pending = None
+            self.windows = iter(())
+        if self.pending is None:
+            result = self.source.query_batch(*key, as_of=as_of)
+        else:
+            while not self.pending.done():
+                if self.should_stop():
+                    raise _YieldRead()
+                wait([self.pending], timeout=.1)
+            pending, self.pending = self.pending, None
+            result = pending.result()
+
+        # 每次消费才派发下一段，停牌核验、单查和暂停期间不会继续排队。
+        self._prefetch(end == batch_bounds(self.current[1])[1])
+        return result
+
+
 def process(cfg, native, stop, *, calendar=None, should_yield=None):
     import grpc
-    from history.bars import HistorySource, archive_batches
+    from history.bars import HistoryDeadline, HistorySource, archive_batches
     from proxy.collection_archive import (ArchiveLockBusy, Dsb, EXCHANGE, NO_DATA, SUSPENDED, SUSPENSION_EVIDENCE_VERSION,
                                           WAITING, check_retained_bars_on_empty, has_legacy_suspensions,
                                           history_query_busy, publication_lease, sync_batch)
@@ -226,9 +329,10 @@ def process(cfg, native, stop, *, calendar=None, should_yield=None):
         job.setdefault('suspended_count', 0)
         job.setdefault('no_data_count', 0)
         try:
-            with closing(Client(cfg['client_config'])) as sdk, publication_lease(archive):
-                source = HistorySource(sdk)
-                for period, days, symbols in batches:
+            with (closing(Client(cfg['client_config'])) as sdk, publication_lease(archive),
+                  closing(_RangeReader(HistorySource(sdk), lambda: Client(cfg['client_config']),
+                                       archive, job['overwrite'], yield_batch)) as source):
+                for period, days, symbols in source.batches(batches):
                     if check_cancel(work):
                         return
                     if yield_batch():
@@ -279,13 +383,20 @@ def process(cfg, native, stop, *, calendar=None, should_yield=None):
                         raise ValueError('区间补数进度与计划不符，请重新提交')
                     job.pop('reason', None)
                     job['state'] = 'partial' if job['failed'] else 'completed'
+        except _YieldRead:
+            job['state'] = 'paused' if pause() else 'queued'
+            _checkpoint(work, job)
+            return
+        except HistoryDeadline:
+            defer('历史查询总时限已到，等待下一轮调度')
+            return
         except ArchiveLockBusy:
             defer('正式历史目录正在归档或核对，等待下一轮调度')
             return
         except grpc.RpcError as error:
             code = error.code()
             if history_query_busy(error):
-                defer('全推历史查询锁暂时占用，等待下一轮调度')
+                defer('全推历史查询通道繁忙，等待下一轮调度')
                 return
             if code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
                 defer(f'全推历史查询暂时中断（{code.name}），等待自动重试')

@@ -10,7 +10,6 @@
 #pragma once
 #include <stdlib.h>
 #include <vector>
-#include <memory>
 #include <deque>
 #include <string.h>
 #include <chrono>
@@ -243,32 +242,6 @@ public:
 		pRet->_count = count;
 
 		return pRet;
-	}
-
-	static inline WTSKlineSlice* createOwned(const WTSKlineSlice* src)
-	{
-		if (src == NULL)
-			return NULL;
-
-		// Keep the public slice layout stable for native plugins.
-		struct OwnedSlice final : WTSKlineSlice
-		{
-			std::vector<WTSBarStruct> storage;
-		};
-		auto pRet = std::make_unique<OwnedSlice>();
-		wt_strcpy(pRet->_code, src->_code);
-		pRet->_period = src->_period;
-		pRet->_times = src->_times;
-		pRet->storage.reserve(src->_count);
-		for (const auto& item : src->_blocks)
-		{
-			if (item.first != NULL && item.second != 0)
-				pRet->storage.insert(pRet->storage.end(), item.first, item.first + item.second);
-		}
-		pRet->_count = (uint32_t)pRet->storage.size();
-		if (!pRet->storage.empty())
-			pRet->_blocks.emplace_back(BarBlock(pRet->storage.data(), pRet->_count));
-		return pRet.release();
 	}
 
 	inline bool appendBlock(WTSBarStruct* bars, uint32_t count)
@@ -1254,7 +1227,7 @@ private:
 	uint32_t		_count;
 
 protected:
-	WTSTickSlice() : _count(0) { _blocks.clear(); }
+	WTSTickSlice() { _blocks.clear(); }
 	inline int32_t		translateIdx(int32_t idx) const
 	{
 		if (idx < 0)
@@ -1280,30 +1253,6 @@ public:
 		}
 
 		return slice;
-	}
-
-	static inline WTSTickSlice* createOwned(const WTSTickSlice* src)
-	{
-		if (src == NULL)
-			return NULL;
-
-		// Keep the public slice layout stable for native plugins.
-		struct OwnedSlice final : WTSTickSlice
-		{
-			std::vector<WTSTickStruct> storage;
-		};
-		auto slice = std::make_unique<OwnedSlice>();
-		wt_strcpy(slice->_code, src->_code);
-		slice->storage.reserve(src->_count);
-		for (const auto& item : src->_blocks)
-		{
-			if (item.first != NULL && item.second != 0)
-				slice->storage.insert(slice->storage.end(), item.first, item.first + item.second);
-		}
-		slice->_count = (uint32_t)slice->storage.size();
-		if (!slice->storage.empty())
-			slice->_blocks.emplace_back(TickBlock(slice->storage.data(), slice->_count));
-		return slice.release();
 	}
 
 	inline bool appendBlock(WTSTickStruct* ticks, uint32_t count)
@@ -1410,24 +1359,6 @@ public:
 		return slice;
 	}
 
-	static inline WTSOrdDtlSlice* createOwned(const WTSOrdDtlSlice* src)
-	{
-		if (src == NULL || src->m_uCount == 0 || src->m_ptrBegin == NULL)
-			return NULL;
-
-		// Keep the public slice layout stable for native plugins.
-		struct OwnedSlice final : WTSOrdDtlSlice
-		{
-			std::vector<WTSOrdDtlStruct> storage;
-		};
-		auto slice = std::make_unique<OwnedSlice>();
-		wt_strcpy(slice->m_strCode, src->m_strCode);
-		slice->storage.assign(src->m_ptrBegin, src->m_ptrBegin + src->m_uCount);
-		slice->m_ptrBegin = slice->storage.data();
-		slice->m_uCount = (uint32_t)slice->storage.size();
-		return slice.release();
-	}
-
 	inline uint32_t size() const { return m_uCount; }
 
 	inline bool empty() const { return (m_uCount == 0) || (m_ptrBegin == NULL); }
@@ -1480,24 +1411,6 @@ public:
 		return slice;
 	}
 
-	static inline WTSOrdQueSlice* createOwned(const WTSOrdQueSlice* src)
-	{
-		if (src == NULL || src->m_uCount == 0 || src->m_ptrBegin == NULL)
-			return NULL;
-
-		// Keep the public slice layout stable for native plugins.
-		struct OwnedSlice final : WTSOrdQueSlice
-		{
-			std::vector<WTSOrdQueStruct> storage;
-		};
-		auto slice = std::make_unique<OwnedSlice>();
-		wt_strcpy(slice->m_strCode, src->m_strCode);
-		slice->storage.assign(src->m_ptrBegin, src->m_ptrBegin + src->m_uCount);
-		slice->m_ptrBegin = slice->storage.data();
-		slice->m_uCount = (uint32_t)slice->storage.size();
-		return slice.release();
-	}
-
 	inline uint32_t size() const { return m_uCount; }
 
 	inline bool empty() const { return (m_uCount == 0) || (m_ptrBegin == NULL); }
@@ -1548,24 +1461,6 @@ public:
 		slice->m_uCount = count;
 
 		return slice;
-	}
-
-	static inline WTSTransSlice* createOwned(const WTSTransSlice* src)
-	{
-		if (src == NULL || src->m_uCount == 0 || src->m_ptrBegin == NULL)
-			return NULL;
-
-		// Keep the public slice layout stable for native plugins.
-		struct OwnedSlice final : WTSTransSlice
-		{
-			std::vector<WTSTransStruct> storage;
-		};
-		auto slice = std::make_unique<OwnedSlice>();
-		wt_strcpy(slice->m_strCode, src->m_strCode);
-		slice->storage.assign(src->m_ptrBegin, src->m_ptrBegin + src->m_uCount);
-		slice->m_ptrBegin = slice->storage.data();
-		slice->m_uCount = (uint32_t)slice->storage.size();
-		return slice.release();
 	}
 
 	inline uint32_t size() const { return m_uCount; }

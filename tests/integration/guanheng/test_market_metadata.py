@@ -30,7 +30,7 @@ def test_pair_can_supply_market_profile_with_separate_backtest_stubs(tmp_path):
 
 
 @pytest.mark.parametrize(("period", "minutes"), [("1m", 1), ("5m", 5)])
-def test_qmt_minute_windows_use_trading_calendar_and_keep_all_rpc_pages(monkeypatch, period, minutes):
+def test_qmt_minute_windows_use_trading_calendar_and_one_bounded_rpc(monkeypatch, period, minutes):
     import grpc
     import guanheng_app.qmt_market as market_module
 
@@ -50,10 +50,9 @@ def test_qmt_minute_windows_use_trading_calendar_and_keep_all_rpc_pages(monkeypa
         return SimpleNamespace(days=[day_number(day) for day in dates
                                      if request.first_day <= day_number(day) <= request.last_day])
 
-    def query_bars(request, timeout):
-        bounds = request.query.range
-        cursor = request.query.page_token
-        calls.append((bounds.start_ms, bounds.end_ms, cursor))
+    def query_bars(request, timeout, metadata):
+        bounds = SimpleNamespace(**request.range)
+        calls.append((bounds.start_ms, bounds.end_ms))
         assert timeout > 0
         rows = []
         for day in dates:
@@ -65,14 +64,8 @@ def test_qmt_minute_windows_use_trading_calendar_and_keep_all_rpc_pages(monkeypa
                     stamp = to_ms(session + timedelta(minutes=offset))
                     if bounds.start_ms <= stamp < bounds.end_ms:
                         rows.append(SimpleNamespace(time=stamp // 1000, open=4, close=4, high=4, low=4, volume=10))
-        offset = int(cursor or 0)
-        end = offset + request.query.page_size
-        return SimpleNamespace(bars=rows[offset:end], info=SimpleNamespace(
-            source_version="a" * 64, next_page_token=str(end) if end < len(rows) else ""))
-
-    def bars_request(*, query, **kwargs):
-        return SimpleNamespace(query=SimpleNamespace(range=SimpleNamespace(**query["range"]),
-                               page_size=query["page_size"], page_token=""), **kwargs)
+        return SimpleNamespace(bars=rows), SimpleNamespace(
+            trailing_metadata=lambda: metadata + (('x-qmt-as-of-ms', str(request.as_of_ms or to_ms(now))),))
 
     market = QmtMarket.__new__(QmtMarket)
     market.grpc = grpc
@@ -81,17 +74,17 @@ def test_qmt_minute_windows_use_trading_calendar_and_keep_all_rpc_pages(monkeypa
     market.coverage = {"SH": (floor, now.date())}
     market.reference_pb = SimpleNamespace(TradingDaysRequest=SimpleNamespace)
     market.reference = SimpleNamespace(GetTradingDays=get_days)
-    market.history_pb = SimpleNamespace(QueryBarsRequest=bars_request, BAR_PERIOD_MINUTE=1,
+    market.history_pb = SimpleNamespace(QueryBarsRequest=SimpleNamespace, BAR_PERIOD_MINUTE=1,
                                         BAR_PERIOD_MINUTE_5=5, BAR_PERIOD_DAY=3, ADJUSTMENT_RAW=0)
-    market.history = SimpleNamespace(QueryBars=query_bars)
+    market.history = SimpleNamespace(QueryBars=SimpleNamespace(with_call=query_bars))
 
     latest = market.chart("510300.SH", period, 240, None, monotonic() + 5, trading_days=20)
     assert len(latest.candles) == 20 * 240 // minutes
     assert {bar.occurred_at.astimezone(SH).date() for bar in latest.candles} == set(dates[-20:])
     assert latest.minute_window.first_day == dates[-20]
     assert latest.minute_window.last_day == dates[-1]
-    assert calls[0] == (to_ms(midnight(dates[-20])), to_ms(midnight(dates[-1] + timedelta(days=1))), "")
-    assert sum(bool(cursor) for _, _, cursor in calls) > 0
+    assert calls[0] == (to_ms(midnight(dates[-20])), to_ms(midnight(dates[-1] + timedelta(days=1))))
+    assert len(calls) == 1
 
     before = latest.minute_window.previous_before
     assert before == midnight(dates[-20]) - timedelta(milliseconds=1)
@@ -100,3 +93,88 @@ def test_qmt_minute_windows_use_trading_calendar_and_keep_all_rpc_pages(monkeypa
     assert earlier.minute_window.last_day == dates[-21]
     assert not earlier.data_available and earlier.native_source.coverage == "Partial"
     assert earlier.minute_window.previous_before is not None
+
+
+def test_binary_history_uses_visible_content_for_chart_version(monkeypatch):
+    import grpc
+    import guanheng_app.qmt_market as module
+
+    now = midnight(date(2026, 7, 2))
+    monkeypatch.setattr(module, 'utc_now', lambda: now)
+    market = QmtMarket.__new__(QmtMarket)
+    market.grpc, market.timeout, market.history_supported = grpc, 5, True
+    market.coverage = {'SH': (date(2026, 6, 1), now.date())}
+    market.history_pb = SimpleNamespace(QueryBarsRequest=SimpleNamespace, BAR_PERIOD_MINUTE=1,
+                                        BAR_PERIOD_MINUTE_5=5, BAR_PERIOD_DAY=3, ADJUSTMENT_RAW=0)
+    rows = [SimpleNamespace(time=int((now - timedelta(days=offset)).timestamp()), open=2, high=4,
+                            low=1, close=3, volume=2) for offset in (2, 1)]
+    def query(req, timeout, metadata):
+        return SimpleNamespace(bars=rows), SimpleNamespace(
+            trailing_metadata=lambda: metadata + (('x-qmt-as-of-ms', str(req.as_of_ms or to_ms(now))),))
+
+    market.history = SimpleNamespace(QueryBars=SimpleNamespace(with_call=query))
+
+    def version():
+        chart = market.chart('510300.SH', '1d', 1, None, monotonic() + 3)
+        assert chart.data_available and len(chart.candles) == 1
+        assert chart.native_source.dataset_version == chart.native_source.content_id
+        return chart.native_source.content_id
+
+    original = version()
+    rows[0].close = 2
+    assert version() == original
+    rows[-1].close = 4
+    assert version() != original
+
+
+def test_daily_closes_use_versioned_batch_and_keep_retry_for_each_request(monkeypatch):
+    import grpc
+    import guanheng_app.qmt_market as module
+    from src.QmtAdapters.history.bars import BAR_METADATA
+
+    previous = date(2026, 12, 21)
+    today = previous + timedelta(days=1)
+    now = midnight(today) + timedelta(hours=10)
+    monkeypatch.setattr(module, 'utc_now', lambda: now)
+    pauses = []
+    monkeypatch.setattr(module, 'sleep', pauses.append)
+    requests = []
+
+    class Unavailable(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.UNAVAILABLE
+
+    class TodayNotPublished(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.FAILED_PRECONDITION
+
+    def request(*, instruments, range, period, adjustment, as_of_ms):
+        return SimpleNamespace(instruments=instruments, range=range, period=period,
+                               adjustment=adjustment, as_of_ms=as_of_ms)
+
+    def with_call(req, *, timeout, metadata):
+        assert metadata == BAR_METADATA and timeout > 0
+        assert req.period == 3 and req.adjustment == 0
+        codes = [item['stock_code'] for item in req.instruments]
+        requests.append((codes, req.range['end_ms']))
+        if len(requests) == 1:
+            raise Unavailable
+        if req.range['end_ms'] > to_ms(midnight(today)):
+            raise TodayNotPublished
+        results = [SimpleNamespace(instrument=SimpleNamespace(stock_code=code),
+                                   bars=[SimpleNamespace(time=int(midnight(previous).timestamp()), close=2.5)])
+                   for code in codes]
+        return SimpleNamespace(results=results), SimpleNamespace(
+            trailing_metadata=lambda: BAR_METADATA + (('x-qmt-as-of-ms', str(to_ms(now))),))
+
+    market = QmtMarket.__new__(QmtMarket)
+    market.grpc, market.timeout, market.history_supported = grpc, 5, True
+    market.coverage = {'SH': (previous, today), 'SZ': (previous, today)}
+    market.history = SimpleNamespace(QueryBarsBatch=SimpleNamespace(with_call=with_call))
+    market.history_pb = SimpleNamespace(QueryBarsBatchRequest=request, BAR_PERIOD_MINUTE=1,
+                                        BAR_PERIOD_MINUTE_5=5, BAR_PERIOD_DAY=3, ADJUSTMENT_RAW=0)
+    symbols = ['510300.SH', '159915.SZ']
+    assert market.daily_closes_batch(symbols, previous, monotonic() + 5) == {
+        code: {20261221: 2.5} for code in symbols}
+    assert requests == [(symbols, to_ms(now)), (symbols, to_ms(now)), (symbols, to_ms(midnight(today)))]
+    assert pauses == [.5]

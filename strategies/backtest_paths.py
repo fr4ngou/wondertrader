@@ -53,6 +53,8 @@ def backtest_run(strategy):
     try:
         yield final
         native = final/strategy
+        if not (native/"funds.csv").is_file():
+            raise RuntimeError("所选时段没有生成资金记录，请核对本地可回放行情和 WT 输出")
         with (native/"funds.csv").open(encoding="utf-8-sig") as funds:
             if not next(funds, None) or not any(line.strip() for line in funds):
                 raise RuntimeError("所选时段没有已结算的资金记录，请核对历史数据覆盖范围")

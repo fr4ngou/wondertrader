@@ -23,9 +23,14 @@ class StreamAdmission(grpc.ServerInterceptor):
         handler = continuation(details)
         if handler is None or details.method.rsplit('/', 1)[-1] in ('GetRuntimeInfo', 'CancelOrder', 'GetCommand'):
             return handler
+        if details.method in ('/qmt.proxy.v1.HistoryService/QueryBars',
+                               '/qmt.proxy.v1.HistoryService/QueryBarsBatch'):
+            # 已由 Agent 按本 RPC 的输出类型编码。空 bytes 也是合法的单查空结果。
+            handler = handler._replace(response_serializer=lambda data: data)
         if handler.unary_unary:
             def unary(request, context):
                 if not self.slots.acquire(blocking=False):
+                    context.set_trailing_metadata((('x-qmt-error-code', 'WORKERS_BUSY'),))
                     context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, 'QMT workers in use')
                 try:
                     return handler.unary_unary(request, context)

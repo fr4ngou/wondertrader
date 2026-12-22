@@ -7,7 +7,7 @@ import time
 
 from .builtin_shm import (BuiltinMemoryConnector, BuiltinMemoryFramer, PendingIO,
     HEADER_BYTES, CLOSE_OFFSETS, authenticated_header)
-from .protocol import ProtocolError, canonical, decode
+from .protocol import ProtocolError, canonical, decode, wire_bytes
 
 
 class TickCredit(object):
@@ -20,7 +20,9 @@ class TickCredit(object):
             raise PendingIO()
 
     def used(self, value):
-        size = len(canonical(value))
+        self.used_size(len(canonical(value)))
+
+    def used_size(self, size):
         if not 1 <= size <= self.maximum:
             raise ProtocolError('source tick packet exceeds original frame budget')
         self.frames -= 1
@@ -130,14 +132,22 @@ class SourceConnection(object):
         self._check()
         credit.require()
         if self.pending is None:
-            self.pending = (canonical(packet), self.session.outgoing(packet))
+            envelope = self.session.outgoing(packet)
             self.send_deadline = time.monotonic() + self.budget.io_seconds
-        elif self.pending[0] != canonical(packet):
-            raise ProtocolError('pending original source frame differs')
-        if drain_previous:
-            self.session.framer.try_drain_sent(self.send_deadline)
-        self.session.framer.try_send(self.pending[1], self.send_deadline)
-        credit.used(self.pending[1])
+        else:
+            original, envelope = self.pending
+            if original != wire_bytes(packet):
+                raise ProtocolError('pending original source frame differs')
+        try:
+            if drain_previous:
+                self.session.framer.try_drain_sent(self.send_deadline)
+            size = self.session.framer.try_send(envelope, self.send_deadline)
+        except PendingIO:
+            # Only a blocked send has a later callback that must verify the same packet.
+            if self.pending is None:
+                self.pending = (wire_bytes(packet), envelope)
+            raise
+        credit.used_size(size)
         self.session._sent += 1
         self.pending = None
         self.send_deadline = None

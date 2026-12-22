@@ -34,9 +34,6 @@ def strategy_catalog(published=(), *, registered=(), running=None):
         key = (item.strategy_id, item.strategy_version)
         if key not in definitions:
             definitions[key] = dict(strategy_definition(*key), catalog_status='registered')  # 尚无同身份WT运行发布。
-        # 仅此受信入口与算法版本可相互带入。归档原件的 ID、版本保持原值。
-        if key == ('resonance_v1', 'resonance-regime-v1'):
-            definitions[key]['archive_alias'] = dict(id='resonance-regime-v1', version='1.2.2')
         if item.strategy_id != ORIGINAL_WT_ID:
             definitions[key]['display_name'] = item.display_name
     return dict(schema='guanheng.strategy-catalog.v1',read_only=True,scope='registered-definitions',

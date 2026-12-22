@@ -9,6 +9,7 @@ import sqlite3
 import sys
 from threading import Thread
 from time import monotonic, sleep
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,9 +17,21 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/guanheng_manager'))
 
 from guanheng_manager.connections import adapter_imports
-from guanheng_manager.http import ManagerServer, portable
+from guanheng_manager.http import ManagerServer, log_tail, portable
 from guanheng_manager.service import Manager
 from guanheng_manager.state import Conflict, SERVICES, Store, private_root, read, write
+
+
+def test_windows_log_tail_reads_mixed_encodings_and_redacts(tmp_path):
+    app = SimpleNamespace(store=SimpleNamespace(root=tmp_path), manager_token='secret-one',
+                          web_token='secret-two', wake_token='secret-three')
+    (tmp_path / 'logs').mkdir()
+    (tmp_path / 'logs/web.log').write_bytes(
+        b'x' * 33000 + b'\r\n' + '观衡登录成功 secret-one\r\n'.encode('gbk')
+        + '复权因子同步完成 secret-two\nsecret-three'.encode('utf-8'))
+    result = log_tail(app, 'web')
+    assert result.endswith('观衡登录成功 [redacted]\r\n复权因子同步完成 [redacted]\n[redacted]')
+    assert 'secret' not in result and result.count('x') < 32768
 
 
 def port():
@@ -477,6 +490,7 @@ def test_deployed_backtests_use_shared_market_paths_and_configurable_archive(tmp
     assert generated['backtest_archive_root'] == str(archive)
     assert generated['market_data_config'] == str(folder / 'market_data.json')
     assert read(folder / 'market_data.json') == {
+        'collection_enabled': config['collection_enabled'],
         'storage_root': config['storage_root'], 'calendar_file': config['calendar_file'],
         'session_file': str(Path(__file__).resolve().parents[3] / 'dist/common/sessions.json'), 'version': version}
 
@@ -487,6 +501,20 @@ def test_windows_default_market_data_is_outside_the_build_tree(tmp_path, monkeyp
 
     monkeypatch.setattr(state, 'os', SimpleNamespace(name='nt'))
     assert state.defaults(tmp_path / 'guanheng-manager')['storage_root'] == r'D:\market-data'
+
+
+def test_upgrade_republishes_reader_lifecycle(tmp_path):
+    from guanheng_manager.configuration import initialize_settings
+
+    store = Store(tmp_path / 'deploy')
+    version = initialize_settings(store)
+    path = store.config / str(version) / 'market_data.json'
+    previous = read(path)
+    was_enabled = previous.pop('collection_enabled')
+    write(path, previous)
+    next_version = initialize_settings(store)
+    assert next_version == version + 1 and initialize_settings(store) == next_version
+    assert read(store.config / str(next_version) / path.name)['collection_enabled'] is was_enabled
 
 
 def test_collection_upgrade_keeps_the_existing_data_directory(tmp_path):
@@ -674,6 +702,29 @@ def test_native_runtime_upgrade_keeps_the_old_published_writer(tmp_path):
     assert previous != upgraded and read(previous) == old
     assert read(upgraded) == dict(old, binaries=str(ROOT / 'build/wt-native/runtime'))
     assert provision(store, helper, None) == version
+
+
+def test_unified_history_disables_legacy_tick_archive(tmp_path):
+    from guanheng_manager.configuration import apply, document, initialize_settings
+
+    adapter_imports()
+    store = Store(tmp_path)
+    version, config = store.current()
+    legacy = tmp_path / 'writer.json'
+    write(legacy, dict(binaries=str(tmp_path), data_helper=str(tmp_path / 'helper'),
+                       archive_time='21:45', archive_tick=True))
+    store.publish(config | {'collection_config': str(legacy)}, version)
+    settings = document(store.current()[1])
+    settings['collection']['archive_tick'] = True
+    write(store.settings_path, settings)
+    version = initialize_settings(store)
+    current = read(Path(store.current()[1]['collection_config']))
+    assert current['archive_tick'] is False and current['archive_time'] == '21:45'
+    assert read(store.settings_path)['collection']['archive_tick'] is False
+    assert read(legacy)['archive_tick'] is True
+    assert initialize_settings(store) == version
+    with pytest.raises(ValueError, match='暂不支持 Tick 转存'):
+        apply(store, {'collection': {'archive_tick': True}}, version)
 
 
 def test_collection_schedule_upgrade_preserves_existing_archive_time(tmp_path):

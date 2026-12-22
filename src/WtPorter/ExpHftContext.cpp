@@ -33,7 +33,7 @@ void ExpHftContext::on_channel_ready()
 
 void ExpHftContext::on_entrust(uint32_t localid, const char* stdCode, bool bSuccess, const char* message)
 {
-	getRunner().hft_on_entrust(_context_id, localid, stdCode, bSuccess, message, getOrderTag(localid).c_str());
+	getRunner().hft_on_entrust(_context_id, localid, stdCode, bSuccess, message, getOrderTag(localid));
 
 	HftStraBaseCtx::on_entrust(localid, stdCode, bSuccess, message);
 }
@@ -64,7 +64,7 @@ void ExpHftContext::on_session_end(uint32_t uTDate)
 
 void ExpHftContext::on_order(uint32_t localid, const char* stdCode, bool isBuy, double totalQty, double leftQty, double price, bool isCanceled)
 {
-	getRunner().hft_on_order(_context_id, localid, stdCode, isBuy, totalQty, leftQty, price, isCanceled, getOrderTag(localid).c_str());
+	getRunner().hft_on_order(_context_id, localid, stdCode, isBuy, totalQty, leftQty, price, isCanceled, getOrderTag(localid));
 
 	HftStraBaseCtx::on_order(localid, stdCode, isBuy, totalQty, leftQty, price, isCanceled);
 }
@@ -104,7 +104,7 @@ void ExpHftContext::on_transaction(const char* stdCode, WTSTransData* newTrans)
 
 void ExpHftContext::on_trade(uint32_t localid, const char* stdCode, bool isBuy, double vol, double price)
 {
-	getRunner().hft_on_trade(_context_id, localid, stdCode, isBuy, vol, price, getOrderTag(localid).c_str());
+	getRunner().hft_on_trade(_context_id, localid, stdCode, isBuy, vol, price, getOrderTag(localid));
 
 	HftStraBaseCtx::on_trade(localid, stdCode, isBuy, vol, price);
 }

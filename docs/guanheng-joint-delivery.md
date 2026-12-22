@@ -43,11 +43,12 @@
 .\scripts\setup.cmd
 .\scripts\build.cmd
 .\scripts\build.cmd check
-.\scripts\check-qmt-mock.cmd
+& .\build\wtpy\Scripts\python.exe -B .\tests\integration\qmt_cpp_adapters\wtpy_local_history.py
+& .\build\wtpy\Scripts\python.exe -B .\tests\integration\qmt_cpp_adapters\wtpy_bt_range_history.py --native
 .\scripts\check-guanheng-web.cmd
 ```
 
-前两步准备依赖、编译和生成程序。后三步使用离线数据与本机回环服务。最后一步将 pytest 安装在 build/web-test-tools，启动独立的 Web 测试进程检查暂停和恢复任务准入，再通过 Web 接口发起 CTA 和 HFT 离线回放并核对归档日期。执行前检查现有服务占用和磁盘空间，不删除配对、旧归档或运行记录。只在具备实际终端条件时追加只读验证。若旧 Agent 只识别静态代码清单或旧日历，需要安排一次模型升级。旧模型不会因拉取代码自动替换。
+前两步准备依赖、编译和生成程序。后续检查使用离线数据与本机回环服务，分别核对受管配置、通用宿主、本地行情和原生回测。最后一步将 pytest 安装在 build/web-test-tools，启动独立的 Web 测试进程检查暂停和恢复任务准入，再通过 Web 接口发起 CTA 和 HFT 离线回放并核对归档日期。执行前检查现有服务占用和磁盘空间，不删除配对、旧归档或运行记录。只在具备实际终端条件时追加只读验证。若旧 Agent 只识别静态代码清单或旧日历，需要安排一次模型升级。旧模型不会因拉取代码自动替换。
 
 如需覆盖组合登记、启停、调度、监控、回放和归档，在工程根目录运行 `.\scripts\check-guanheng-web.cmd --full`。脚本会为当前进程补齐共享内存模块的导入路径。在线策略用替身验证，CTA 和 HFT 回测用随包样本跑 Windows 原生引擎。Windows 会跳过只适用于 POSIX 进程组的用例。
 

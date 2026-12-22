@@ -1,13 +1,47 @@
 """策略历史配置。WT 原价存储与演示数据严格分开，正式窗口按闭合时间核对。"""
-from contextlib import closing
 from datetime import date, datetime, time, timedelta, timezone
 import json
-import os
 from pathlib import Path
-import sys
+from uuid import uuid4
 
 SHANGHAI = timezone(timedelta(hours=8))
 PERIODS = {'m1': ('min1', 1), 'm5': ('min5', 5), 'd1': ('day', 0)}
+
+
+class ReaderSession:
+    """在打开映射前登记。只有进程真实退出后，调度器才可移除登记并清理 DMB。"""
+
+    def __init__(self, root, run_id, *, managed, cli=False):
+        if __package__:
+            from .host.process_identity import atomic_write_json, current_process_record
+        else:
+            from host.process_identity import atomic_write_json, current_process_record
+
+        self.work = Path(root) / 'work'
+        self.cli = cli
+        self.managed = managed
+        self.started = datetime.now(SHANGHAI).date()
+        # 不同状态目录可复用 run_id。按进程实例单独登记，不能相互覆盖。
+        record = dict(current_process_record(run_id), reader_id=uuid4().hex)
+        atomic_write_json(self.work / 'strategy-readers' / f"{record['reader_id']}.json", record)
+        if managed and not (self.work / f'strategy-data-ready-{self.started:%Y%m%d}').is_file():
+            raise ValueError('采集器尚未核对今天的盘中缓存，请稍后再启动')
+        if self.closing(starting=True):
+            raise ValueError('盘中缓存待清理或已收盘，暂停在线策略启动')
+
+    def closing(self, *, starting=False):
+        now = datetime.now(SHANGHAI)
+        if now.date() != self.started:
+            return True
+        day = self.started.strftime('%Y%m%d')
+        if (self.work / f'strategy-recovery-required-{day}').is_file():
+            return True
+        if (starting or self.cli) and (self.work / f'strategy-drain-request-{day}').is_file():
+            return True
+        # 托管进程优先响应观衡的 stop-request，Web 故障时在清理前自行排空。
+        cutoff = time(15, 5) if starting or self.cli else time(15, 30)
+        return (self.managed and now.time() >= cutoff
+                or (self.work / f'strategy-drained-{day}').is_file())
 
 
 def cta_session_file(shared, *, required=False):
@@ -38,10 +72,12 @@ def market_config(manifest, purpose, deployment=None, shared=None, *, shared_cal
     paths = {key: shared[key] for key in ('storage_root', 'calendar_file') if shared and key in shared}
     cfg = {**paths, **declared}
     if shared_calendar:
-        # 常驻 CTA 与采集器统一使用管理器发布的交易日历。
+        # 在线策略 与采集器统一使用管理器发布的交易日历。
         if not paths.get('calendar_file'):
             raise ValueError('在线策略需要观衡发布的交易日历')
         cfg['calendar_file'] = paths['calendar_file']
+        if purpose == 'online' and shared.get('collection_enabled'):
+            cfg['storage_root'] = paths['storage_root']
     mode = cfg.get('mode')
     demo = manifest.get('id') in ('dual_thrust_etf', 'etf_signal_lab', 'cta_signal_lab', 'hft_if')
     if mode == 'sample_csv':
@@ -50,24 +86,17 @@ def market_config(manifest, purpose, deployment=None, shared=None, *, shared_cal
         return cfg
     if (mode != 'wt_local' or cfg.get('adjustment') != 'none'
             or cfg.get('allow_sample_data', False) is not False or cfg.get('require_complete', True) is not True):
-        raise ValueError('正式行情须指定数据源、原价与完整覆盖，禁止示例数据回退')
-    if manifest['id'] == 'resonance_v1' and cfg.get('analysis_adjustment') != 'front_ratio':
-        raise ValueError('八 ETF 需要 WT 本地原价日线与等比前复权日线')
+        raise ValueError('正式行情须使用本地原价并满足策略样本要求，禁止示例数据回退')
     if manifest['engine'] == 'hft' and purpose == 'backtest' and (
             mode != 'wt_local' or cfg.get('archive_tick') is not True):
         raise ValueError('正式 HFT 回测需要已启用 Tick 归档的本地历史')
     if not cfg.get('storage_root') or not cfg.get('calendar_file'):
         raise ValueError('本地行情须提供历史根目录与交易日历')
     root = Path(cfg['storage_root']).resolve(strict=True)
-    if not (root/'history/his').is_dir() or purpose == 'online' and not (root/'work/market').is_dir():
-        raise ValueError('缺少本地 WT 实时或历史目录')
+    if not (root/'history/his').is_dir():
+        raise ValueError('缺少本地 WT 历史目录')
     cfg['storage_root'] = root
-    if manifest['id'] == 'resonance_v1':
-        from proxy.exchange_calendar import load_calendar
-
-        cfg['calendar'] = load_calendar(cfg['calendar_file'])
-    else:
-        cfg['calendar'] = json.loads(Path(cfg['calendar_file']).read_bytes())
+    cfg['calendar'] = json.loads(Path(cfg['calendar_file']).read_bytes())
     return cfg
 
 
@@ -90,21 +119,20 @@ def local_days(calendar, first, last):
     return common
 
 
-def labels(days, period, first, cutoff):
-    _, minutes = PERIODS[period]
-    for number in days:
-        day = datetime.strptime(str(number), '%Y%m%d').replace(tzinfo=SHANGHAI)
-        slots = [900] if not minutes else (i for start in (570, 780) for i in range(start+minutes, start+121, minutes))
-        for slot in slots:
-            close = day + timedelta(minutes=slot)
-            if first <= close <= cutoff:
-                yield int(close.strftime('%Y%m%d%H%M' if minutes else '%Y%m%d'))
-
-
-def _online_minute(context):
+def _online_minute(context, now):
     # Tick 回调中的 WT 时钟可能指向当前分钟的结束标签，与 Reader 一样只看已闭合分钟。
     strategy = context.stra_get_date() * 10000 + context.stra_get_time()
-    return min(strategy, int(datetime.now(SHANGHAI).strftime('%Y%m%d%H%M')))
+    if strategy >= int(now.strftime('%Y%m%d%H%M')):
+        return now.replace(second=0, microsecond=0)
+    return datetime.strptime(str(strategy), '%Y%m%d%H%M').replace(tzinfo=SHANGHAI)
+
+
+def _last_minute_close(clock, minutes):
+    # SD0930 的闭合标签，按当日零点起算的分钟数表示；午休时保持上午末根。
+    for start in (780, 570):
+        if clock >= start + minutes:
+            return start + min(clock - start, 120) // minutes * minutes
+    return None
 
 
 class MainBars:
@@ -118,81 +146,65 @@ class MainBars:
     def prepare(self, context):
         if self.ready:
             return True
-        minute = _online_minute(context)
-        if minute != self.attempt:
-            self.attempt = minute
+        attempt = _online_minute(context, datetime.now(SHANGHAI))
+        if self.attempt != attempt:
+            self.attempt = attempt
             # 预热与策略计算共用同一套日历和根数校验。窗口不足时不向 WT 请求更早的线。
             try:
                 self.history(context, self.code, self.period, self.count)
             except ValueError as error:
-                context.stra_log_text(f'{self.code} {self.period} 主周期预热未完成，下一分钟收到 Tick 后重试。{error}')
+                context.stra_log_text(f'{self.code} {self.period} 主周期预热未完成，后续收到 Tick 时重试。{error}')
             else:
                 self.ready = True
         return self.ready
 
 
-def online_bars(cfg, context, code, period, count, history_days):
-    """按交易日历核对 WT 提供的已闭合窗口。"""
-    if period not in PERIODS or count < 1 or history_days < 1:
-        raise ValueError('无效 K 线周期、数量或预热日期')
-    cutoff = datetime.strptime(str(_online_minute(context)), '%Y%m%d%H%M').replace(tzinfo=SHANGHAI)
-    first = cutoff - timedelta(days=history_days)
-    days = local_days(cfg['calendar'], first.date(), cutoff.date())
-    target = list(labels(days, period, first, cutoff))[-count:]
-    if len(target) != count:
-        raise ValueError('历史预热窗口不足')
+def online_bars(cfg, context, code, period, count):
+    """主周期要求足够的样本、严格递增的时间和当前已闭合信号，不强求历史连续。"""
+    if period not in PERIODS or count < 1:
+        raise ValueError('无效 K 线周期或数量')
+    cutoff = _online_minute(context, datetime.now(SHANGHAI))
+    today = cutoff.date()
+    trading = local_days(cfg['calendar'], today, today)
+    day = int(today.strftime('%Y%m%d'))
+    minutes = PERIODS[period][1]
+    # 只核对今天最新应到的闭合标签。开盘前及日线收盘前允许历史末日因停牌等原因提前。
+    latest = None
+    if trading:
+        clock = cutoff.hour * 60 + cutoff.minute
+        if minutes:
+            close = _last_minute_close(clock, minutes)
+            if close is not None:
+                latest = day * 10000 + close // 60 * 100 + close % 60
+        elif clock >= 900:
+            latest = day
     native = context.stra_get_bars(code, period, count, isMain=True)
     times = [int(t) for t in native.bartimes] if native is not None else []
-    if times != target or len(native.closes) != count:
-        actual = len(native.closes) if native is not None else 0
-        present = set(times)
-        missing = next((stamp for stamp in target if stamp not in present), None)
-        detail = f'，首根缺失时间 {missing}' if missing else '，请核对闭合时间顺序和重复项'
-        raise ValueError(f'{code} {period} 本地 WT K 线窗口不完整，预期 {count} 根，读到 {actual} 根{detail}')
+    actual = len(native.closes) if native is not None else 0
+    if actual != count or len(times) != count:
+        raise ValueError(f'{code} {period} 本地 WT K 线窗口不完整，预期 {count} 根，读到 {actual} 根')
+    if any(a >= b for a, b in zip(times, times[1:])):
+        raise ValueError(f'{code} {period} WT K 线时间乱序或重复')
+    if latest is not None and times[-1] != latest:
+        raise ValueError(f'{code} {period} 末根 K 线时间应为 {latest}，读到 {times[-1]}')
+    if latest is None and times[-1] >= (day * 10000 if minutes else day):
+        raise ValueError(f'{code} {period} WT K 线尚未闭合')
     return native
 
 
-class BacktestQmtSource:
-    """在第一次取缺口时建立客户端，由回测生命周期关闭。"""
-
-    def __init__(self, config, stubs, stack):
-        self.config, self.stubs, self.stack = config, stubs, stack
-        self.source = None
-
-    def _source(self):
-        if self.source is None:
-            sys.path.insert(0, str(Path(self.stubs).resolve(strict=True)))
-            from history.bars import HistorySource
-            from sdk.python_client import Client
-
-            self.source = HistorySource(self.stack.enter_context(closing(Client(self.config))))
-        return self.source
-
-    def query(self, *args, **kwargs):
-        return self._source().query(*args, **kwargs)
-
-    def query_daily_suspensions(self, *args):
-        return self._source().query_daily_suspensions(*args)
+def online_store(market, template=None):
+    """原生 Reader 在共享目录下分别读取 rt 和 his。"""
+    store = dict(template or {})
+    store.pop('his_path', None)
+    store['path'] = str(market['storage_root'] / 'history')
+    return store
 
 
-def register_backtest_history(engine, calendar, as_of, stack):
-    adapter = os.environ.get('GUANHENG_BACKTEST_ADAPTER_PATH')
-    if adapter is None:
-        adapter = Path(__file__).resolve().parents[1] / 'src' / 'QmtAdapters'
-    sys.path.insert(0, str(adapter))
-    from history.wtpy_loader import QmtHistoryLoader
-
-    config = os.environ.get('GUANHENG_BACKTEST_QMT_CONFIG')
-    stubs = os.environ.get('GUANHENG_BACKTEST_QMT_STUBS')
-    source = BacktestQmtSource(config, stubs, stack) if config and stubs else None
-    engine.set_extended_data_loader(QmtHistoryLoader(source, as_of=as_of, calendar=calendar))
-
-
-def configure_backtest(engine, manifest, values, args, output, *, stack, assets=Path('.')):
+def configure_backtest(engine, manifest, values, args, output, *, assets=Path('.')):
     shared_path = getattr(args, 'market_data_config', None)
     shared = json.loads(shared_path.read_bytes()) if shared_path else None
     cfg = market_config(manifest, 'backtest', values, shared)
-    _configure_replay(engine, manifest, values, args, output, cfg, assets, stack)
+    _configure_replay(engine, manifest, values, args, output, cfg, assets)
     # sample_csv 是 WT 的回放模式，随包的 HFT 逐笔样本实际为 DSB。
     if cfg['mode'] == 'sample_csv':
         source = 'sample_tick_dsb' if manifest['engine'] == 'hft' else 'sample_csv'
@@ -207,7 +219,23 @@ def configure_backtest(engine, manifest, values, args, output, *, stack, assets=
         (output/'run-settings.json').write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding='utf8')
 
 
-def _configure_replay(engine, manifest, values, args, output, cfg, assets, stack):
+def _check_replay_bars(helper, path, period, first, last):
+    # 原生 HisDataReplayer 不再提供工程扩展的历史错误查询接口。
+    if not path.is_file():
+        raise ValueError(f'缺少本地回测 K 线文件 {path}')
+    bars = helper.read_dsb_bars(str(path))
+    if bars is None or not len(bars.ndarray):
+        raise ValueError(f'无法读取本地回测 K 线 {path}')
+    labels = bars.ndarray['date'] if period == 'd1' else bars.ndarray['time'] + 199000000000
+    if (labels[1:] <= labels[:-1]).any():
+        raise ValueError(f'本地回测 K 线时间乱序或重复 {path}')
+    divisor = 1 if period == 'd1' else 10000
+    start = labels.searchsorted(first * divisor)
+    if start == len(labels) or int(labels[start]) // divisor > last:
+        raise ValueError(f'本地 K 线未覆盖回测区间 {path}')
+
+
+def _configure_replay(engine, manifest, values, args, output, cfg, assets):
     mode = cfg['mode']
     common = assets/'../common'
     replay_config = assets/'configbt.yaml'
@@ -268,7 +296,12 @@ def _configure_replay(engine, manifest, values, args, output, cfg, assets, stack
             raise ValueError('正式回测周期无效')
         if 'barCnt' in params and 'days' in params and params['barCnt'] < params['days']:
             raise ValueError('正式回测预热根数无效')
-        register_backtest_history(engine, calendar, cutoff, stack)
+        if period is not None:
+            from wtpy.wrapper import WtDataHelper
+            helper = WtDataHelper()
+            for _, exchange, symbol in parsed_codes:
+                path = cfg['storage_root'] / 'history/his' / PERIODS[period][0] / exchange / (symbol + '.dsb')
+                _check_replay_bars(helper, path, period, days[0], days[-1])
     storage = str(cfg['storage_root']/'history')
     replay.update(store=dict(path=storage), path=storage)
     engine.init_with_config(str(common), data)

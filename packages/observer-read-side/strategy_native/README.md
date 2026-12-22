@@ -4,7 +4,7 @@
 
 ## 事实所有者与原生接缝
 
-本包面向 WonderTrader 原生 CTA 上下文、CtaMocker、理论持仓/目标和撮合输出：原生引擎拥有 actual、pending、成交、现金及损益，本包提供策略经济代际与分阶段数量冻结纯计算能力（详见 [八 ETF 共振策略](../../../strategies/strategy_v1_wtpy/README.md)）。
+本包面向 WonderTrader 原生 CTA 上下文、CtaMocker、理论持仓/目标和撮合输出：原生引擎拥有 actual、pending、成交、现金及损益，本包提供策略经济代际与分阶段数量冻结纯计算能力。
 
 本包没有原生 binding，也不执行 HTTP、文件、线程、柜台、下载或订阅。后续宿主取得原生实际量、可卖及 pending 的独立观察后调用本包；宿主还须证明 NSQ-R4/NSK 的全向量预校验、提交、回读、partial 失败隔离和恢复准入。`verified=True` 是调用者关于来源的明确资格声明，来源证据由宿主提供；字段存在本身不证明原生接口已通过实验。
 

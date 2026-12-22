@@ -163,7 +163,6 @@
   <ItemGroup>
     <ClCompile Include="WtBtDtReader.cpp" />
     <ClCompile Include="WtDataReader.cpp" />
-    <ClCompile Include="WtRangeReader.cpp" />
     <ClCompile Include="WtDataWriter.cpp" />
     <ClCompile Include="WtRdmDtReader.cpp" />
   </ItemGroup>

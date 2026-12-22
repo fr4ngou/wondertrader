@@ -6,7 +6,7 @@
 
 **建议和管理器一起确定接口，先交付账户、策略和任务状态的一致性。** 保留 React、FastAPI、原版 wtpy 和 WatchDog。行情图表、市场观察、回测分析可以独立迭代。第一版按单人、一个受管策略组、同一时刻一个在线策略设计。
 
-[管理器设计第 2、3、5 节](guanheng-manager-design.md#L82)已经规定启动身份、账户缓存和退出检查。本文补充 Web 如何消费这些信息。第 1 阶段共同确定字段与失败语义，第 2A 阶段用模拟响应验证页面，第 3 阶段联调。管理器与业务页共用状态定义，各自保留适合操作者的界面。
+[管理器设计第 2、3、5 节](guanheng-manager-design.md)已经规定启动身份、账户缓存和退出检查。本文补充 Web 如何消费这些信息。第 1 阶段共同确定字段与失败语义，第 2A 阶段用模拟响应验证页面，第 3 阶段联调。管理器与业务页共用状态定义，各自保留适合操作者的界面。
 
 ## 一、投资者每天需要做的判断
 
@@ -24,7 +24,7 @@
 
 ### P0 · 启动前要知道这次策略会用哪个账户
 
-[顶栏](../apps/guanheng/console/src/workspace/ObserverLayout.tsx#L71)固定写着“只读”。[能力接口](../apps/guanheng/guanheng_app/app.py#L272)返回全局只读，[策略控制接口](../apps/guanheng/guanheng_app/wt_run_control.py#L210)却可以单独开放启停。两者同时为真在权限上说得通，但用户容易把观察端只读理解成策略也不能发单。[确认框](../apps/guanheng/console/src/workspace/WtRunControls.tsx#L122)只说使用当前交易通道。[八 ETF](../strategies/strategy_v1_wtpy/run.py#L96)和[示例策略](../strategies/wtpy_demos/qmt_online.py#L43)另读本机执行开关。
+[顶栏](../apps/guanheng/console/src/workspace/ObserverLayout.tsx#L71)固定写着“只读”。[能力接口](../apps/guanheng/guanheng_app/app.py#L272)返回全局只读，[策略控制接口](../apps/guanheng/guanheng_app/wt_run_control.py#L210)却可以单独开放启停。两者同时为真在权限上说得通，但用户容易把观察端只读理解成策略也不能发单。[确认框](../apps/guanheng/console/src/workspace/WtRunControls.tsx#L122)只说使用当前交易通道。八 ETF和[示例策略](../strategies/wtpy_demos/qmt_online.py#L43)另读本机执行开关。
 
 - 顶栏分别标注当前查看的账户、数据时间与可执行操作。区分本地仿真、券商模拟、券商实盘和待核验。仅有配对标签时注明“配置标记”，不能据此认定券商实际环境。
 - 点击启动或复用已有登记时，服务端预览实际策略、版本、标的、资金限制、参数差异、执行账户及通道。显示“仅观察”“允许交易”或具体阻断原因。观察证书的权限不能用来推断策略证书的权限。

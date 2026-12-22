@@ -66,29 +66,9 @@ void register_ext_data_loader(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawB
 	getRunner().registerExtDataLoader(fnlBarLoader, rawBarLoader, fctLoader, tickLoader, bAutoTrans);
 }
 
-bool register_ext_data_loader_v2(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader,
-	FuncLoadAdjFactors fctLoader, FuncLoadRawTicks tickLoader, FuncLoadBarsByRange rangeLoader, uint32_t barSize)
-{
-	if (!rangeLoader || barSize != sizeof(WTSBarStruct))
-		return false;
-	return getRunner().registerExtDataLoader(fnlBarLoader, rawBarLoader, fctLoader, tickLoader, false, rangeLoader);
-}
-
-WtString get_backtest_history_error()
-{
-	thread_local std::string error;
-	error = getRunner().rangeHistoryError();
-	return error.c_str();
-}
-
 void feed_raw_bars(WTSBarStruct* bars, WtUInt32 count)
 {
 	getRunner().feedRawBars(bars, count);
-}
-
-void feed_adj_factors(WtString stdCode, WtUInt32* dates, double* factors, WtUInt32 count)
-{
-	getRunner().feedAdjFactors(stdCode, dates, factors, count);
 }
 
 void feed_raw_ticks(WTSTickStruct* ticks, WtUInt32 count)

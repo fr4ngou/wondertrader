@@ -16,8 +16,6 @@
 #include "../Includes/RiskMonDefs.h"
 
 #include <atomic>
-#include <charconv>
-#include <string_view>
 
 #include "../WTSTools/WTSLogger.h"
 
@@ -483,7 +481,7 @@ OrderMap* TraderAdapter::getOrders(const char* stdCode)
 	return ret;
 }
 
-uint32_t TraderAdapter::doEntrust(const char* stdCode, WTSEntrust* entrust, const EntrustRegistration& registration)
+uint32_t TraderAdapter::doEntrust(WTSEntrust* entrust)
 {
 	_trader_api->makeEntrustID(entrust->getEntrustID(), 64);
 
@@ -499,24 +497,9 @@ uint32_t TraderAdapter::doEntrust(const char* stdCode, WTSEntrust* entrust, cons
 	usertag[_order_pattern.size()] =  '.';
 	fmtutil::format_to(usertag + _order_pattern.size() + 1, "{}", localid);
 	
-	if (registration)
-		registration(localid, true);
-
-	bool isBuy = entrust->isNet() ? entrust->isBuy()
-		: (entrust->getDirection() == WDT_LONG) == (entrust->getOffsetType() == WOT_OPEN);
-	double qty = entrust->getVolume() * (isBuy ? 1 : -1);
-	{
-		SpinLock lock(_mtx_undone);
-		_pending_entrusts.emplace(localid, PendingEntrust{stdCode, qty});
-		_undone_qty[stdCode] += qty;
-	}
-
 	int32_t ret = _trader_api->orderInsert(entrust);
 	if(ret < 0)
 	{
-		rollbackEntrust(localid);
-		if (registration)
-			registration(localid, false);
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR, "[{}] Order placing failed: {}", _id.c_str(), ret);
 		return UINT_MAX;
 	}
@@ -528,32 +511,14 @@ uint32_t TraderAdapter::doEntrust(const char* stdCode, WTSEntrust* entrust, cons
 	return localid;
 }
 
-void TraderAdapter::updateUndone(const char* stdCode, double qty, bool bOutput)
+void TraderAdapter::updateUndone(const char* stdCode, double qty, bool bOuput /* = false */)
 {
-	double oldQty, newQty;
-	{
-		SpinLock lock(_mtx_undone);
-		double& undone = _undone_qty[stdCode];
-		oldQty = undone;
-		undone += qty;
-		newQty = undone;
-	}
+	double& undone = _undone_qty[stdCode];
+	double oldQty = undone;
+	undone += qty;
 
-	if (bOutput)
-		WTSLogger::log_dyn("trader", _id.c_str(), LL_INFO, "[{}] {} qty of undone order updated, {} -> {}", _id.c_str(), stdCode, oldQty, newQty);
-}
-
-std::string TraderAdapter::rollbackEntrust(uint32_t localid)
-{
-	SpinLock lock(_mtx_undone);
-	auto it = _pending_entrusts.find(localid);
-	if (it == _pending_entrusts.end())
-		return {};
-
-	auto entry = std::move(it->second);
-	_undone_qty[entry.code] -= entry.quantity;
-	_pending_entrusts.erase(it);
-	return entry.code;
+	if (bOuput)
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_INFO, "[{}] {} qty of undone order updated, {} -> {}", _id.c_str(), stdCode, oldQty, undone);
 }
 
 WTSContractInfo* TraderAdapter::getContract(const char* stdCode)
@@ -687,7 +652,7 @@ bool TraderAdapter::checkOrderLimits(const char* stdCode)
 	return true;
 }
 
-OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int flag, bool bForceClose, WTSContractInfo* cInfo, const EntrustRegistration& registration)
+OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int flag, bool bForceClose, WTSContractInfo* cInfo /* = NULL */)
 {
 	OrderIDs ret;
 	if (qty == 0)
@@ -713,6 +678,8 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 
 
 	WTSLogger::log_dyn("trader", _id.c_str(), LL_INFO, "[{}] Buying {} of quantity {}", _id.c_str(), stdCode, qty);
+
+	updateUndone(stdCode, qty, true);
 
 	const PosItem& pItem = _positions[stdCode];
 	WTSTradeStateInfo* statInfo = (WTSTradeStateInfo*)_stat_map->get(stdCode);
@@ -771,7 +738,7 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 			for (;;)
 			{
 				double curQty = min(leftQty, unitQty);
-				uint32_t localid = openLong(stdCode, price, curQty, flag, cInfo, registration);
+				uint32_t localid = openLong(stdCode, price, curQty, flag, cInfo);
 				ret.emplace_back(localid);
 
 				leftQty -= curQty;
@@ -812,7 +779,7 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 				for (;;)
 				{
 					double curQty = min(leftQty, unitQty);
-					uint32_t localid = closeShort(stdCode, price, curQty, (commInfo->getCoverMode() == CM_CoverToday), flag, cInfo, registration);//如果不支持平今, 则直接下平仓标记即可
+					uint32_t localid = closeShort(stdCode, price, curQty, (commInfo->getCoverMode() == CM_CoverToday), flag, cInfo);//如果不支持平今, 则直接下平仓标记即可
 					ret.emplace_back(localid);
 
 					leftQty -= curQty;
@@ -857,7 +824,7 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 				for (;;)
 				{
 					double curQty = min(leftQty, unitQty);
-					uint32_t localid = closeShort(stdCode, price, curQty, false, flag, cInfo, registration);//如果不支持平今, 则直接下平仓标记即可
+					uint32_t localid = closeShort(stdCode, price, curQty, false, flag, cInfo);//如果不支持平今, 则直接下平仓标记即可
 					ret.emplace_back(localid);
 
 					leftQty -= curQty;
@@ -897,7 +864,7 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 					for (;;)
 					{
 						double curQty = min(leftQty, unitQty);
-						uint32_t localid = closeShort(stdCode, price, curQty, false, flag, cInfo, registration);
+						uint32_t localid = closeShort(stdCode, price, curQty, false, flag, cInfo);
 						ret.emplace_back(localid);
 
 						leftQty -= curQty;
@@ -923,7 +890,7 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 					for (;;)
 					{
 						double curQty = min(leftQty, unitQty);
-						uint32_t localid = closeShort(stdCode, price, curQty, false, flag, cInfo, registration);
+						uint32_t localid = closeShort(stdCode, price, curQty, false, flag, cInfo);
 						ret.emplace_back(localid);
 
 						leftQty -= curQty;
@@ -948,7 +915,7 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 					for (;;)
 					{
 						double curQty = min(leftQty, unitQty);
-						uint32_t localid = closeShort(stdCode, price, curQty, true, flag, cInfo, registration);
+						uint32_t localid = closeShort(stdCode, price, curQty, true, flag, cInfo);
 						ret.emplace_back(localid);
 
 						leftQty -= curQty;
@@ -978,7 +945,7 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 	return ret;
 }
 
-OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int flag, bool bForceClose, WTSContractInfo* cInfo, const EntrustRegistration& registration)
+OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int flag, bool bForceClose, WTSContractInfo* cInfo /* = NULL */)
 {
 	OrderIDs ret;
 	if (qty == 0)
@@ -1003,6 +970,8 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 	}
 
 	WTSLogger::log_dyn("trader", _id.c_str(), LL_INFO, "[{}] Selling {} of quantity {}", _id.c_str(), stdCode, qty);
+
+	updateUndone(stdCode, -qty, true);
 
 	const PosItem& pItem = _positions[stdCode];	
 	WTSTradeStateInfo* statInfo = (WTSTradeStateInfo*)_stat_map->get(stdCode);
@@ -1061,7 +1030,7 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 			for (;;)
 			{
 				double curQty = min(leftQty, unitQty);
-				uint32_t localid = openShort(stdCode, price, curQty, flag, cInfo, registration);
+				uint32_t localid = openShort(stdCode, price, curQty, flag, cInfo);
 				ret.emplace_back(localid);
 
 				leftQty -= curQty;
@@ -1100,7 +1069,7 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 				for (;;)
 				{
 					double curQty = min(leftQty, unitQty);
-					uint32_t localid = closeLong(stdCode, price, curQty, (commInfo->getCoverMode() == CM_CoverToday), flag, cInfo, registration);//如果不支持平今, 则直接下平仓标记即可
+					uint32_t localid = closeLong(stdCode, price, curQty, (commInfo->getCoverMode() == CM_CoverToday), flag, cInfo);//如果不支持平今, 则直接下平仓标记即可
 					ret.emplace_back(localid);
 
 					leftQty -= curQty;
@@ -1143,7 +1112,7 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 				for (;;)
 				{
 					double curQty = min(leftQty, unitQty);
-					uint32_t localid = closeLong(stdCode, price, curQty, false, flag, cInfo, registration);//如果不支持平今, 则直接下平仓标记即可
+					uint32_t localid = closeLong(stdCode, price, curQty, false, flag, cInfo);//如果不支持平今, 则直接下平仓标记即可
 					ret.emplace_back(localid);
 
 					leftQty -= curQty;
@@ -1179,7 +1148,7 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 					for (;;)
 					{
 						double curQty = min(leftQty, unitQty);
-						uint32_t localid = closeLong(stdCode, price, curQty, false, flag, cInfo, registration);
+						uint32_t localid = closeLong(stdCode, price, curQty, false, flag, cInfo);
 						ret.emplace_back(localid);
 
 						leftQty -= curQty;
@@ -1206,7 +1175,7 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 						for (;;)
 						{
 							double curQty = min(leftQty, unitQty);
-							uint32_t localid = closeLong(stdCode, price, curQty, false, flag, cInfo, registration);
+							uint32_t localid = closeLong(stdCode, price, curQty, false, flag, cInfo);
 							ret.emplace_back(localid);
 
 							leftQty -= curQty;
@@ -1233,7 +1202,7 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 						for (;;)
 						{
 							double curQty = min(leftQty, unitQty);
-							uint32_t localid = closeLong(stdCode, price, curQty, true, flag, cInfo, registration);
+							uint32_t localid = closeLong(stdCode, price, curQty, true, flag, cInfo);
 							ret.emplace_back(localid);
 
 							leftQty -= curQty;
@@ -1351,7 +1320,7 @@ OrderIDs TraderAdapter::cancel(const char* stdCode, bool isBuy, double qty /* = 
 	return ret;
 }
 
-uint32_t TraderAdapter::openLong(const char* stdCode, double price, double qty, int flag, WTSContractInfo* cInfo, const EntrustRegistration& registration)
+uint32_t TraderAdapter::openLong(const char* stdCode, double price, double qty, int flag, WTSContractInfo* cInfo /* = NULL */)
 {
 	WTSEntrust* entrust = WTSEntrust::create(stdCode, qty, price);
 	entrust->setContractInfo(cInfo == NULL ? getContract(stdCode) : cInfo);
@@ -1364,12 +1333,12 @@ uint32_t TraderAdapter::openLong(const char* stdCode, double price, double qty, 
 	entrust->setDirection(WDT_LONG);
 	entrust->setOffsetType(WOT_OPEN);
 
-	uint32_t ret = doEntrust(stdCode, entrust, registration);
+	uint32_t ret = doEntrust(entrust);
 	entrust->release();
 	return ret;
 }
 
-uint32_t TraderAdapter::openShort(const char* stdCode, double price, double qty, int flag, WTSContractInfo* cInfo, const EntrustRegistration& registration)
+uint32_t TraderAdapter::openShort(const char* stdCode, double price, double qty, int flag, WTSContractInfo* cInfo /* = NULL */)
 {
 	WTSEntrust* entrust = WTSEntrust::create(stdCode, qty, price);
 	entrust->setContractInfo(cInfo == NULL ? getContract(stdCode) : cInfo);
@@ -1382,12 +1351,12 @@ uint32_t TraderAdapter::openShort(const char* stdCode, double price, double qty,
 	entrust->setDirection(WDT_SHORT);
 	entrust->setOffsetType(WOT_OPEN);
 
-	uint32_t ret = doEntrust(stdCode, entrust, registration);
+	uint32_t ret = doEntrust(entrust);
 	entrust->release();
 	return ret;
 }
 
-uint32_t TraderAdapter::closeLong(const char* stdCode, double price, double qty, bool isToday, int flag, WTSContractInfo* cInfo, const EntrustRegistration& registration)
+uint32_t TraderAdapter::closeLong(const char* stdCode, double price, double qty, bool isToday, int flag, WTSContractInfo* cInfo /* = NULL */)
 {
 	WTSEntrust* entrust = WTSEntrust::create(stdCode, qty, price);
 	entrust->setContractInfo(cInfo == NULL ? getContract(stdCode) : cInfo);
@@ -1400,12 +1369,12 @@ uint32_t TraderAdapter::closeLong(const char* stdCode, double price, double qty,
 	entrust->setDirection(WDT_LONG);
 	entrust->setOffsetType(isToday ? WOT_CLOSETODAY : WOT_CLOSE);
 
-	uint32_t ret = doEntrust(stdCode, entrust, registration);
+	uint32_t ret = doEntrust(entrust);
 	entrust->release();
 	return ret;
 }
 
-uint32_t TraderAdapter::closeShort(const char* stdCode, double price, double qty, bool isToday, int flag, WTSContractInfo* cInfo, const EntrustRegistration& registration)
+uint32_t TraderAdapter::closeShort(const char* stdCode, double price, double qty, bool isToday, int flag, WTSContractInfo* cInfo /* = NULL */)
 {
 	WTSEntrust* entrust = WTSEntrust::create(stdCode, qty, price);
 	entrust->setContractInfo(cInfo == NULL ? getContract(stdCode) : cInfo);
@@ -1418,7 +1387,7 @@ uint32_t TraderAdapter::closeShort(const char* stdCode, double price, double qty
 	entrust->setDirection(WDT_SHORT);
 	entrust->setOffsetType(isToday ? WOT_CLOSETODAY : WOT_CLOSE);
 
-	uint32_t ret = doEntrust(stdCode, entrust, registration);
+	uint32_t ret = doEntrust(entrust);
 	entrust->release();
 	return ret;
 }
@@ -1470,45 +1439,68 @@ void TraderAdapter::onLogout()
 	
 }
 
-uint32_t TraderAdapter::parseLocalOrderID(const char* tag) const
-{
-	uint32_t localid = 0;
-	std::string_view userTag(tag);
-	if (userTag.size() <= _order_pattern.size() || userTag[_order_pattern.size()] != '.'
-		|| userTag.compare(0, _order_pattern.size(), _order_pattern) != 0)
-		return 0;
-
-	const auto end = userTag.data() + userTag.size();
-	const auto parsed = std::from_chars(userTag.data() + _order_pattern.size() + 1, end, localid);
-	if (parsed.ec != std::errc{} || parsed.ptr != end)
-		return 0;
-
-	return localid;
-}
-
 void TraderAdapter::onRspEntrust(WTSEntrust* entrust, WTSError *err)
 {
-	if (!err || err->getErrorCode() == WEC_NONE)
-		return;
+	if (err && err->getErrorCode() != WEC_NONE)
+	{
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR, err->getMessage());
+		WTSContractInfo* cInfo = entrust->getContractInfo();
+		WTSCommodityInfo* commInfo = cInfo->getCommInfo();
+		std::string stdCode;
+		if (commInfo->getCategoty() == CC_FutOption || commInfo->getCategoty() == CC_SpotOption)
+			stdCode = CodeHelper::rawFutOptCodeToStdCode(cInfo->getCode(), cInfo->getExchg());
+		else if (CodeHelper::isMonthlyCode(cInfo->getCode()))//如果是分月合约
+			stdCode = CodeHelper::rawMonthCodeToStdCode(cInfo->getCode(), cInfo->getExchg());
+		else
+			stdCode = CodeHelper::rawFlatCodeToStdCode(cInfo->getCode(), cInfo->getExchg(), cInfo->getProduct());
 
-	WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR, err->getMessage());
-	if (!entrust)
-		return;
+		bool isLong = (entrust->getDirection() == WDT_LONG);
+		bool isToday = (entrust->getOffsetType() == WOT_CLOSETODAY);
+		bool isOpen = (entrust->getOffsetType() == WOT_OPEN);
+		double qty = entrust->getVolume();
 
-	auto localid = parseLocalOrderID(entrust->getUserTag());
-	if (!localid)
-		return;
+		std::string action;
+		if (isOpen)
+			action = "open ";
+		else if (isToday)
+			action = "closetoday ";
+		else
+			action = "close ";
+		action += isLong ? "long" : "short";
 
-	// Roll back this child even when opposite orders make the net quantity zero.
-	const auto stdCode = rollbackEntrust(localid);
-	if (stdCode.empty())
-		return;
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR, 
+			"[{}] Order placing failed: {}, instrument: {}, action: {}, qty: {}", _id.c_str(), err->getMessage(), entrust->getCode(), action.c_str(), qty);
 
-	for (auto sink : _sinks)
-		sink->on_entrust(localid, stdCode.c_str(), false, err->getMessage());
+		//如果下单失败, 要更新未完成数量
+		//实盘中发现错误单有时候会推送两次
+		//所以这里加一个检查未完成单的逻辑
+		//如果有错单，正常情况下未完成单一定不为0
+		//如果未完成订单为0，则说明这一次是重复通知，则不再处理了
+		double oldQty = _undone_qty[stdCode];
+		if (decimal::eq(oldQty, 0))
+			return;
 
-	if (_notifier)
-		_notifier->notify(id(), fmt::format(" Order placing failed: {}", err->getMessage()).c_str());
+		bool isBuy = (isLong&&isOpen) || (!isLong && !isOpen);
+		updateUndone(stdCode.c_str(), qty * (isBuy ? -1 : 1), true);
+
+		if (strlen(entrust->getUserTag()) > 0)
+		{
+			char* userTag = (char*)entrust->getUserTag();
+			userTag += _order_pattern.size() + 1;
+			uint32_t localid = strtoul(userTag, NULL, 10);
+
+			for(auto sink : _sinks)
+				sink->on_entrust(localid, stdCode.c_str(), false, err->getMessage());
+
+			if (_notifier)
+				_notifier->notify(id(), fmt::format(" Order placing failed: {}", err->getMessage()).c_str());
+		}
+		else
+		{
+			WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN,
+				"[{}] Outter Order placing failed: {}, instrument: {}, action: {}, qty: {}", _id.c_str(), err->getMessage(), entrust->getCode(), action.c_str(), qty);
+		}
+	}
 }
 
 void TraderAdapter::onRspAccount(WTSArray* ayAccounts)
@@ -1608,8 +1600,7 @@ void TraderAdapter::onRspOrders(const WTSArray* ayOrders)
 		if (_orders == NULL)
 			_orders = OrderMap::create();
 
-		decltype(_undone_qty) observedUndone;
-		wt_hashset<uint32_t> observedIds;
+		_undone_qty.clear();
 
 		for (auto it = ayOrders->begin(); it != ayOrders->end(); it++)
 		{
@@ -1691,30 +1682,33 @@ void TraderAdapter::onRspOrders(const WTSArray* ayOrders)
 				}
 			}			
 
-			auto localid = parseLocalOrderID(orderInfo->getUserTag());
-			if (!localid)
-				continue;
-			observedIds.insert(localid);
 			if (!orderInfo->isAlive())
 				continue;
+
+			if (!StrUtil::startsWith(orderInfo->getUserTag(), _order_pattern.c_str(), true))
+				continue;;
+
+			char* userTag = (char*)orderInfo->getUserTag();
+			userTag += _order_pattern.size() + 1;
+			uint32_t localid = strtoul(userTag, NULL, 10);
 
 			{
 				SpinLock lock(_mtx_orders);
 				_orders->add(localid, orderInfo);
 			}
 
-			observedUndone[stdCode] += orderInfo->getVolLeft() * (isBuy ? 1 : -1);
+			double& curQty = _undone_qty[stdCode];
+			curQty += orderInfo->getVolLeft()*(isBuy ? 1 : -1);
 		}
 
-		for (const auto& [stdCode, qty] : observedUndone)
-			WTSLogger::log_dyn("trader", _id.c_str(), LL_INFO,
-				"[{}]{} undone quantity {}", _id.c_str(), stdCode, qty);
-		SpinLock lock(_mtx_undone);
-		for (auto localid : observedIds)
-			_pending_entrusts.erase(localid);
-		for (const auto& [localid, entry] : _pending_entrusts)
-			observedUndone[entry.code] += entry.quantity;
-		_undone_qty.swap(observedUndone);
+		for (auto it = _undone_qty.begin(); it != _undone_qty.end(); it++)
+		{
+			const char* stdCode = it->first.c_str();
+			const double& curQty = _undone_qty[stdCode];
+
+			WTSLogger::log_dyn("trader", _id.c_str(), LL_INFO, 
+				"[{}]{} undone quantity {}", _id.c_str(), stdCode, curQty);
+		}
 	}
 
 	if (_state == AS_POSITION_QRYED)
@@ -2079,14 +2073,11 @@ void TraderAdapter::onPushOrder(WTSOrderInfo* orderInfo)
 	uint32_t localid = 0;
 
 	//先看看是不是wt发出去的单子
-	localid = parseLocalOrderID(orderInfo->getUserTag());
-	if (localid)
+	if (StrUtil::startsWith(orderInfo->getUserTag(), _order_pattern.c_str(), true))
 	{
-		if (!orderInfo->isAlive())
-		{
-			SpinLock lock(_mtx_undone);
-			_pending_entrusts.erase(localid);
-		}
+		char* userTag = (char*)orderInfo->getUserTag();
+		userTag += _order_pattern.size() + 1;
+		localid = strtoul(userTag, NULL, 10);
 
 		//如果订单撤销, 并且是wt的订单, 则要先更新未完成数量
 		if (orderInfo->getOrderState() == WOS_Canceled )
@@ -2235,13 +2226,11 @@ void TraderAdapter::onPushTrade(WTSTradeInfo* tradeRecord)
 
 	//如果是自己的订单，则更新未完成单
 	uint32_t localid = 0;
-	localid = parseLocalOrderID(tradeRecord->getUserTag());
-	if (localid)
+	if (StrUtil::startsWith(tradeRecord->getUserTag(), _order_pattern.c_str(), true))
 	{
-		{
-			SpinLock lock(_mtx_undone);
-			_pending_entrusts.erase(localid);
-		}
+		char* userTag = (char*)tradeRecord->getUserTag();
+		userTag += _order_pattern.size() + 1;
+		localid = strtoul(userTag, NULL, 10);
 
 		updateUndone(stdCode.c_str(), vol*(isBuy ? -1 : 1), true);
 	}

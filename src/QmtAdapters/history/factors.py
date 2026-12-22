@@ -12,7 +12,6 @@ FIRST_DAY = date(1990, 1, 1)
 OVERLAP = timedelta(days=14)
 SNAPSHOT = 'qmt-factor-events.json'
 WT_FILE = 'adjfactors.json'
-PROOF = '510300-front-ratio-proof.json'
 
 
 def query_events(sdk, code, first, through):

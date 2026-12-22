@@ -70,9 +70,9 @@ A 提供公网 HTTPS，B 主动建立 SSH 反向隧道。登录后，公网和�
 ```json
 {
   "strategy_group": {
-    "strategy_id": "resonance_v1",
-    "strategy_version": "resonance-regime-v1",
-    "directory": "strategy_v1_wtpy"
+    "strategy_id": "dual_thrust_etf",
+    "strategy_version": "v1",
+    "directory": "wtpy_demos/cta"
   }
 }
 ```
@@ -87,15 +87,26 @@ A 提供公网 HTTPS，B 主动建立 SSH 反向隧道。登录后，公网和�
 
 采集切换时在旧宿主关闭采集和自启，核对独占锁及 Writer 已退出。随后迁移 `work`、`history`、历史按日清单和归档回执。确认最后已归档日期后，在新宿主登记全推只读凭据和存储根目录。用 “行情采集” 观察采集、归档与缺数状态。
 
-在「行情采集」选择存储目录、归档时间和是否归档 Tick。初始化会自动发现原生组件。缺少组件时运行 `scripts/build.cmd native`。每天首次启动 Writer 前，采集服务通过全推连接分页查询 `ListInstruments`。如需限缩范围，在「自选采集清单」填写 WT 合约表绝对路径。固定白名单需要自行更新，范围变更在下次生成交易日清单时生效。
+在「系统管理 → 行情采集」勾选「托管 QuoteFactory」，核对行情存储根目录、QMT 正式归档时间和自选采集清单。页面路径为 `/management?tab=collection`。页面显示「仅归档 QMT 日线、1 分钟线和 5 分钟线」，保存后 `collection.archive_tick` 固定为 `false`。初始化自动发现原生组件。缺少组件时按[构建说明](../../docs/wt-native-build.md)安装。
 
-Windows 新部署的行情根目录默认为 `D:\market-data`，可在「行情采集」调整。QuoteFactory 的程序和运行配置在工程的 `build/quote-factory`。
+Windows 新部署在「行情存储根目录」填 `D:\market-data` 即可。程序和派生配置在工程的 `build/quote-factory`。下面以沪市 510300 为例核对文件。
+
+| 想检查什么 | 相对行情存储根目录的路径 |
+| --- | --- |
+| 全推是否在采集 | `work/capture-status/YYYYMMDD.log` 中的 `data` 行 |
+| 盘中分钟线是否生成 | `history/rt/min1/SSE/510300.dmb` 和 `history/rt/min5/SSE/510300.dmb` |
+| 原生收盘是否完成 | `history/marker.ini`、`history/his/snapshot/YYYYMMDD.csv` 和实时子目录的清理结果 |
+| 正式历史是否发布 | `history/qmt-archive-YYYYMMDD.json` 和 `history/his/{day,min1,min5}/SSE/510300.dsb` |
+
+默认按全推连接的 `ListInstruments` 分页获取沪深股票和 ETF。要限缩范围，在「自选采集清单」填写 WT 合约表绝对路径。固定白名单需要自行更新，范围变更在下次生成交易日清单时生效。
+
+15:05 起观衡请求策略退出。采集服务默认从 15:55 检查排空标记，未确认退出时提前停掉 QuoteFactory。原生 Writer 按自己的时间表清理缓存。次日符合自动恢复条件的组合用新进程启动，实盘组合重新核验账户与持仓。[收盘和次日启动](../../docs/specs/qmt-raw-bars-loader.md#收盘和次日启动)
 
 遇到「清单待重试」或怀疑漏采，在工程根目录执行 `build\wtpy\Scripts\python.exe scripts\check-catalog.py <全推只读客户端的client.json路径>`。命令查询当前目录，显示沪深股票和 ETF 数量、排除日期及样例，不会改写已冻结的清单。对比当天 `work/manifests/YYYYMMDD.json` 的 `symbols` 和 `excluded` 时，注意自选范围和当天后续的证券目录变化。若报 `DATA_LOSS`，可在全推 Proxy 日志按 `ListInstruments` 查找失败批次。握手成功仅表示通道已连接，实际增量 Tick 计数见行情根目录下 `work/capture-status/YYYYMMDD.log` 的 `data` 行，计数在原生采集进程重启后重新开始。
 
 采集服务启动先核对已发布的交易日历和全推 Proxy，定位上个交易日并按落盘进度恢复归档和复权因子。交易日按上海时间 08:00 开始冻结当日证券清单，09:00 至 15:00 期间满足启动条件即优先启动 QuoteFactory，补数随后分批续跑。QuoteFactory 使用原生 `statemonitor.yaml` 的 `proctime`，默认 `16:00`。当天收盘标记和缓存清理确认后，采集服务停止 QuoteFactory 子进程。`archive_time` 默认 `22:00`，已有部署沿用已保存的值。到时采集服务通过全推 Proxy 按当天清单查询 QMT 的日线、1 分钟线和 5 分钟线，发布正式 DSB。[采集与归档流程](../../docs/qmt-market-collection.md#采集服务启动与恢复)
 
-盘中合成 K 线供策略实时读取。若 15:00 后才启动采集，服务在归档窗口核实没有活动 Writer 后查询同一批历史 K 线，Tick 依赖 Writer 当天采集的原始数据。以前交易日的手工补数盘中也可排队执行。当天仍按 `archive_time` 归档，手工和自动归档由同一个采集服务串行执行。已发布日期可手工复核，进度保存在 `history/qmt-retry-YYYYMMDD.json`。QMT 返回空且正式 DSB 仍有旧记录时，回执会标记差异并保留原记录。手工区间任务进度、失败统计和差异样例记录在 `work/archive-range.json`。
+盘中合成 K 线供策略实时读取。若 15:00 后才启动采集，服务在归档窗口核实没有活动 Writer 后查询同一批历史 K 线。在线实时 Tick 仍由业务 Proxy 推给策略。正式 HFT 逐笔回测需另备 Tick DSB。以前交易日的手工补数盘中也可排队执行。当天仍按 `archive_time` 归档，手工和自动归档由同一个采集服务串行执行。已发布日期可手工复核，进度保存在 `history/qmt-retry-YYYYMMDD.json`。QMT 返回空且正式 DSB 仍有旧记录时，回执会标记差异并保留原记录。手工区间任务进度、失败统计和差异样例记录在 `work/archive-range.json`。
 
 “统一交易日历”使用包含 `source`、`version`、`calendar_coverage` 和 `calendar_weekday_closures` 的版本文件。沪深各自列出覆盖区间 `[首日, 末日]` 与工作日休市清单，使用整数 `YYYYMMDD`。在新版本日历上线前保留现有版本，以便核验历史采集。初始化在行情数据根下创建 `calendar/calendar.json` 与 `factors` 目录。更新、发布和回滚见[全推运行说明](../../docs/qmt-market-collection.md)。
 

@@ -1,8 +1,21 @@
 # 观衡与 WonderTrader 文档
 
+本分支使用原生 WT `08b230dd` 和工程版 wtpy（ABI 12）。WT 侧 QMT 插件与构建入口位于 [src/QmtAdapters](../src/QmtAdapters/)。在线 CTA、HFT 和正式回测共用 `<storage_root>/history`。盘中分钟线由 QuoteFactory 写入，正式 K 线由观衡从 QMT 查询后发布。
+
+## 当前设计与操作
+
+| 想确认的内容 | 阅读入口 |
+| --- | --- |
+| 每个接口读哪份行情、哪些文件能清理 | [行情来源与文件布局](specs/qmt-raw-bars-loader.md) |
+| Writer 的配置、Tick 和 K 线的存储关系 | [采集与 Writer 配置](qmt-market-collection.md#行情根目录与-writer-配置) |
+| 收盘、补数和次日恢复 | [日内调度](qmt-market-collection.md#收盘归档) |
+| CTA 和 HFT 的启动入口、分账与回测 | [通用策略宿主](specs/strategy-standalone-launch-v2.md) |
+
+## 专题索引
+
 - [全局概览](overview.md) · WonderTrader 原生内核机制与全栈系统五大核心模块总览
 - [系统设计](system-design.md) · 策略、QMT、历史查询和观衡之间的数据流
-- [策略资金与持仓分账设计](strategy-allocation-design.md) · 初始资金、策略组合单、成交分配与重启对账（本地仿真首版）
+- [策略资金与持仓分账设计](strategy-allocation-design.md) · 初始资金、策略组合单、成交分配与重启对账（本地仿真和 QMT 柜台）
 - [观衡启动器与 Guanheng Server](guanheng-manager-design.md) · 启动器守护、Web 服务管理、单文件配置与进程接管（附[合并评审记录](guanheng-manager-review.md)）
 - [观衡 Web 客户端与服务端设计](guanheng-web-design.md) · 业务工作区、系统管理、策略预检与活动核对（附[前后端评审记录](guanheng-web-review.md)）
 - [观衡电脑端与移动端设计方案（评审稿）](guanheng-mobile-design.md) · 统一登录、全权限、监听配置、手机交互与共用 API
@@ -15,8 +28,8 @@
 - [WT 原生构建与升级](wt-native-build.md) · 全量与核心构建、Python 封装、运行包校验及迁移
 - [部署与验证](qmt-setup.md) · 构建插件、安装 Agent、配置观衡和运行回归
 - [全推采集与盘后归档](qmt-market-collection.md) · 配置独立采集通道、QuoteFactory 和 DSB 发布
+- [QMT 历史查询与全推性能](specs/qmt-performance-optimization.md) · Proxy 并发准入、Agent 单次回调处理多请求、K 线二进制直传与区间补数验收
 - [策略示例](../strategies/wtpy_demos/README.md) · CTA 和 HFT 的在线、回测入口
-- [八 ETF 共振回测与在线 CTA](../strategies/strategy_v1_wtpy/README.md) · 基于本地原价 DSB 与复权因子运行原生 CTA 回测、在线调仓与仿真分账
 
 `WonderTrader`的官方文档地址：<https://wondertrader.github.io/#/>
 

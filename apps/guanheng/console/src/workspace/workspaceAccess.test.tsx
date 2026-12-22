@@ -77,6 +77,77 @@ test('来源跨交易日切换后清除当前值，迟到的旧请求不能恢�
   expect(await screen.findAllByText('900')).toHaveLength(2)
 })
 
+test('总览保留同一账户尚未过期的浮动盈亏，切换账户或交易日立即清除', async () => {
+  const { MemoryRouter } = await import('react-router-dom')
+  const { default: AccountWorkspace } = await import('./AccountWorkspace')
+  const client = new QueryClient()
+  clients.push(client)
+  const emptyPositions = (scope: string, tradingDay: string, receivedAt = time) => {
+    const result = overview(scope, tradingDay, 100, 10_000, receivedAt)
+    result.groups.position.rows.length = 0
+    Object.assign(result.groups.account.rows[0].fields, {
+      float_profit: { availability: 'unknown', value: null, reason: '来源未提供该字段' },
+    })
+    return result
+  }
+  let finish!: (result: Response) => void
+  let requestStartedAt = 0
+  const fetchMock = vi.fn(async (path: string) => {
+    if (!path.endsWith('/account/overview')) return Response.json({}, { status: 503 })
+    requestStartedAt = performance.now()
+    return new Promise<Response>(resolve => { finish = resolve })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  vi.useFakeTimers()
+  try {
+    const view = (scope: string, tradingDay: string, accountGeneration: number) =>
+      <QueryClientProvider client={client}><MemoryRouter><WorkspaceAccess.Provider value={{
+        directAccount: true, permissions, accountGeneration,
+        account: { ...context(scope, tradingDay), status: 'ready', environment: 'simulation' },
+      }}><AccountWorkspace view="overview" capability={{ available: true, reason: null }} />
+      </WorkspaceAccess.Provider></MemoryRouter></QueryClientProvider>
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+    const profit = () => screen.getByRole('heading', { name: '浮动盈亏（元）' }).parentElement
+    const mounted = render(view(scopeA, day, 1))
+    await act(async () => { finish(Response.json(emptyPositions(scopeA, day))) })
+    await advance(20)
+    expect(profit()).toHaveTextContent('0按持仓汇总')
+
+    await advance(3100)
+    expect(profit()).toHaveTextContent('0按持仓汇总')
+    expect(screen.queryByText(/(数据|资金)延迟/)).toBeNull()
+    await advance(6800)
+    expect(profit()).toHaveTextContent('0按持仓汇总')
+    await advance(100)
+    expect(profit()).toHaveTextContent('未知')
+
+    await act(async () => {
+      const refreshed = emptyPositions(scopeA, day, '2026-12-01T02:00:10Z')
+      finish(Response.json({ ...refreshed, server_elapsed_ms: Math.floor(performance.now() - requestStartedAt) }))
+    })
+    await advance(20)
+    expect(profit()).toHaveTextContent('0按持仓汇总')
+    const nextDay = '2026-12-02'
+    mounted.rerender(view(scopeA, nextDay, 2))
+    expect(profit()).toHaveTextContent('未知')
+    const settling = emptyPositions(scopeA, nextDay)
+    settling.status = 'partial'
+    settling.groups.position.trading_day = day
+    await act(async () => { finish(Response.json(settling)) })
+    await advance(20)
+    expect(screen.getByTitle('100元')).toBeVisible()
+    expect(profit()).toHaveTextContent('未知')
+    await advance(2900)
+    await act(async () => { finish(Response.json(emptyPositions(scopeA, nextDay))) })
+    await advance(20)
+    expect(profit()).toHaveTextContent('0按持仓汇总')
+    mounted.rerender(view(scopeB, nextDay, 3))
+    expect(profit()).toHaveTextContent('未知')
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 test('恢复焦点先核验来源，待核验期间移除现有数据', async () => {
   let repeat = false
   let focused!: (response: Response) => void
@@ -210,7 +281,7 @@ test.each(['overview', 'account', 'trading-records'] as const)('%s 后台读取�
   expect(screen.getAllByText(/10:00:03/)).toHaveLength(1)
 })
 
-test('总览标注各项旧值，拒绝按过期持仓汇总市值或用旧委托判断风险', async () => {
+test('总览平稳展示仍有效的旧值，不用旧持仓汇总市值或旧委托判断风险', async () => {
   const { MemoryRouter } = await import('react-router-dom')
   const { default: AccountWorkspace } = await import('./AccountWorkspace')
   const current = overview(scopeA, day, 987, 6500)
@@ -229,10 +300,11 @@ test('总览标注各项旧值，拒绝按过期持仓汇总市值或用旧委�
     permissions, accountGeneration: 1, directAccount: true, account: { ...context(scopeA), status: 'ready', environment: 'simulation' },
   }}><AccountWorkspace view="overview" capability={{ available: true, reason: null }} />
   </WorkspaceAccess.Provider></MemoryRouter></QueryClientProvider>)
-  expect(await screen.findByText(/资金延迟 · 原观测时间/)).toBeVisible()
+  expect(await screen.findByTitle('987元')).toBeVisible()
+  expect(screen.queryByText(/(数据|资金)延迟/)).toBeNull()
   expect(screen.getByRole('heading', { name: '总金额（元）' }).parentElement).toHaveTextContent('987')
   expect(screen.getByRole('heading', { name: '总持仓金额（元）' }).parentElement).toHaveTextContent('未知')
-  expect(screen.getByRole('heading', { name: '委托记录' }).parentElement).toHaveTextContent('1数据延迟 · 原观测时间')
+  expect(screen.getByRole('heading', { name: '委托记录' }).parentElement).toHaveTextContent('1')
   expect(screen.getByText(/账户在挂数量待核实/)).toBeVisible()
   expect(screen.queryByText(/1 笔在挂/)).toBeNull()
   expect(await screen.findByText(/2026-11-30 起有 2 项/)).toBeVisible()

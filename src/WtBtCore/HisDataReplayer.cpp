@@ -40,18 +40,6 @@ namespace rj = rapidjson;
 
 using namespace std;
 
-namespace
-{
-	struct BeforeBarClose
-	{
-		bool& flag;
-		bool previous;
-		explicit BeforeBarClose(bool& flag) : flag(flag), previous(flag) { flag = true; }
-		~BeforeBarClose() { flag = previous; }
-	};
-}
-
-
 /*
  *	处理块数据
  */
@@ -445,9 +433,6 @@ void HisDataReplayer::register_task(uint32_t taskid, uint32_t date, uint32_t tim
 
 void HisDataReplayer::clear_cache()
 {
-	_range_prices.clear();
-	_codes_in_subbed.clear();
-	_codes_in_unsubbed.clear();
 	_ticks_cache.clear();
 	_orddtl_cache.clear();
 	_ordque_cache.clear();
@@ -471,7 +456,6 @@ void HisDataReplayer::clear_cache()
 
 void HisDataReplayer::reset()
 {
-	resetRangeHistory();
 	//重置不会清除掉缓存，而是将读取的标记还原，这样不用重复加载主句
 	for(auto& m : _ticks_cache)
 	{
@@ -682,7 +666,7 @@ bool HisDataReplayer::prepare()
 
 	_listener->handle_init();
 
-	if (!_tick_enabled && !_terminated)
+	if (!_tick_enabled)
 		checkUnbars();
 
 	return true;
@@ -690,14 +674,6 @@ bool HisDataReplayer::prepare()
 
 void HisDataReplayer::run(bool bNeedDump/* = false*/)
 {
-	if (_terminated)
-	{
-		_running = false;
-		if (_notifier)
-			_notifier->notifyEvent("BT_END");
-		_listener->handle_replay_done();
-		return;
-	}
 	if(_task == NULL)
 	{
 		//如果没有时间调度任务,则采用主K线回放的模式
@@ -794,16 +770,7 @@ void HisDataReplayer::run_by_bars(bool bNeedDump /* = false */)
 {
 	TimeUtils::Ticker ticker;
 
-	auto main = _bars_cache.find(_main_key);
-	if (main == _bars_cache.end() || !main->second || main->second->_bars.empty())
-	{
-		WTSLogger::error("No main bars initialized, replay canceled");
-		if (_notifier)
-			_notifier->notifyEvent("BT_END");
-		_listener->handle_replay_done();
-		return;
-	}
-	BarsListPtr barsList = main->second;
+	BarsListPtr barsList = _bars_cache[_main_key];
 	WTSSessionInfo* sInfo = get_session_info(barsList->_code.c_str(), true);
 	CodeHelper::CodeInfo codeInfo = CodeHelper::extractStdCode(barsList->_code.c_str(), NULL);
 	std::string commId = codeInfo.stdCommID();
@@ -812,8 +779,6 @@ void HisDataReplayer::run_by_bars(bool bNeedDump /* = false */)
 	uint32_t eIdx = locate_barindex(_main_key, _end_time, true);
 
 	uint32_t total_barcnt = eIdx - sIdx + 1;
-	if (usesRangeBars(barsList->_code.c_str(), barsList->_period, barsList->_times))
-		total_barcnt = std::max<uint32_t>(1, barsList->_count - barsList->_cursor);
 	uint32_t replayed_barcnt = 0;
 
 	notify_state(barsList->_code.c_str(), barsList->_period, barsList->_times, _begin_time, _end_time, 0);
@@ -826,8 +791,6 @@ void HisDataReplayer::run_by_bars(bool bNeedDump /* = false */)
 	for (; !_terminated;)
 	{
 		bool isDay = barsList->_period == KP_DAY;
-		if (barsList->_cursor != UINT_MAX && barsList->_cursor >= barsList->_bars.size())
-			break;
 		if (barsList->_cursor != UINT_MAX)
 		{
 			uint64_t nextBarTime = 0;
@@ -872,8 +835,6 @@ void HisDataReplayer::run_by_bars(bool bNeedDump /* = false */)
 					 */
 					uint64_t beginTimeofDay = _bd_mgr.getBoundaryTime(sInfo->id(), nextTDate, true, true);
 
-					if (usesRangeBars(barsList->_code.c_str(), barsList->_period, barsList->_times))
-						beginTimeofDay = std::max(beginTimeofDay, _begin_time);
 					_cur_date = (uint32_t)(beginTimeofDay / 10000);
 					_cur_time = beginTimeofDay % 10000;
 					_cur_secs = 0;
@@ -914,7 +875,7 @@ void HisDataReplayer::run_by_bars(bool bNeedDump /* = false */)
 			 *	不过，真的要精确回测，请使用逐tick回测
 			 *	目前这个方案已经算是比较好的了
 			 */
-			for(int i = 0; i < 4 && !_terminated; i++)
+			for(int i = 0; i < 4; i++)
 			{
 				if (_tick_simulated)
 					simTicks(nextDate, nextTime, (isDay || isEndTDate) ? nextTDate : 0, i);
@@ -922,9 +883,6 @@ void HisDataReplayer::run_by_bars(bool bNeedDump /* = false */)
 				if (!_tick_enabled)
 					simTickWithUnsubBars(curBarTime, nextBarTime, (isDay || isEndTDate) ? nextTDate : 0, i);
 			}
-
-			if (_terminated)
-				break;
 
 			onMinuteEnd(nextDate, nextTime, (isDay || isEndTDate) ? nextTDate : 0, _tick_simulated);
 
@@ -1266,14 +1224,9 @@ void HisDataReplayer::simTicks(uint32_t uDate, uint32_t uTime, uint32_t endTDate
 	//这里应该触发检查
 	uint64_t nowTime = (uint64_t)uDate * 10000 + uTime;
 
-	BarsCache snapshot;
-	if (_bt_loader && _bt_loader->supportsBarsByRange())
-		snapshot = _bars_cache;
-	auto& series = snapshot.empty() ? _bars_cache : snapshot;
-	for (auto& item : series)
+	for (auto it = _bars_cache.begin(); it != _bars_cache.end(); it++)
 	{
-		BeforeBarClose beforeClose(_range_before_close);
-		auto& barsList = item.second;
+		BarsListPtr& barsList = (BarsListPtr&)it->second;
 		if (barsList->_period != KP_DAY)
 		{
 			if (barsList->_bars.size() > barsList->_cursor)
@@ -1292,7 +1245,7 @@ void HisDataReplayer::simTicks(uint32_t uDate, uint32_t uTime, uint32_t endTDate
 					if (barTime == nowTime && bCanSim)
 					{
 						const std::string& ticker = _ticker_keys[barsList->_code];
-						if (ticker == item.first)
+						if (ticker == it->first)
 						{
 							//开高低收
 							WTSTickStruct& curTS = _day_cache[barsList->_code];
@@ -1358,7 +1311,7 @@ void HisDataReplayer::simTicks(uint32_t uDate, uint32_t uTime, uint32_t endTDate
 					if (nextBar.date == endTDate)
 					{
 						const std::string& ticker = _ticker_keys[barsList->_code];
-						if (ticker == item.first)
+						if (ticker == it->first)
 						{
 							CodeHelper::CodeInfo cInfo = CodeHelper::extractStdCode(barsList->_code.c_str(), &_hot_mgr);
 							WTSCommodityInfo* commInfo = _bd_mgr.getCommodity(cInfo._exchg, cInfo._product);
@@ -1414,7 +1367,6 @@ void HisDataReplayer::simTicks(uint32_t uDate, uint32_t uTime, uint32_t endTDate
 
 void HisDataReplayer::simTickWithUnsubBars(uint64_t stime, uint64_t nowTime, uint32_t endTDate /* = 0 */, int pxType /* = 0 */)
 {
-	BeforeBarClose beforeClose(_range_before_close);
 	//uint64_t nowTime = (uint64_t)uDate * 10000 + uTime;
 	uint32_t uDate = (uint32_t)(stime / 10000);
 
@@ -2042,14 +1994,9 @@ void HisDataReplayer::onMinuteEnd(uint32_t uDate, uint32_t uTime, uint32_t endTD
 	//这里应该触发检查
 	uint64_t nowTime = (uint64_t)uDate * 10000 + uTime;
 
-	BarsCache snapshot;
-	if (_bt_loader && _bt_loader->supportsBarsByRange())
-		snapshot = _bars_cache;
-	auto& series = snapshot.empty() ? _bars_cache : snapshot;
-	for (auto& item : series)
+	for (auto it = _bars_cache.begin(); it != _bars_cache.end(); it++)
 	{
-		BeforeBarClose beforeClose(_range_before_close);
-		auto& barsList = item.second;
+		BarsListPtr& barsList = (BarsListPtr&)it->second;
 		barsList->mark();
 		double factor = 1.0;// barsList->_factor;
 		if (barsList->_period != KP_DAY)
@@ -2058,7 +2005,7 @@ void HisDataReplayer::onMinuteEnd(uint32_t uDate, uint32_t uTime, uint32_t endTD
 			{
 				for (;;)
 				{
-					WTSBarStruct nextBar = barsList->_bars[barsList->_cursor];
+					WTSBarStruct& nextBar = barsList->_bars[barsList->_cursor];
 
 					uint64_t barTime = 199000000000 + nextBar.time;
 					if (barTime <= nowTime)
@@ -2086,7 +2033,7 @@ void HisDataReplayer::onMinuteEnd(uint32_t uDate, uint32_t uTime, uint32_t endTD
 			{
 				for (;;)
 				{
-					WTSBarStruct nextBar = barsList->_bars[barsList->_cursor];
+					WTSBarStruct& nextBar = barsList->_bars[barsList->_cursor];
 
 					if (nextBar.date <= endTDate)
 					{
@@ -2219,19 +2166,6 @@ WTSKlineSlice* HisDataReplayer::get_kline_slice(const char* stdCode, const char*
 	auto it = _bars_cache.find(key);
 	bool bHasHisData = false;
 	bool bHasCache = (it != _bars_cache.end());
-	const bool range = usesRangeBars(stdCode, kp, realTimes);
-	if (range)
-	{
-		if (!prepareRangeBars(key, stdCode, kp, realTimes, count, true))
-			return nullptr;
-		auto& entry = *_bars_cache[key];
-		_codes_in_subbed.insert(stdCode);
-		uint32_t size = std::min(count, entry._cursor);
-		// cursor 指向下一根待回放线。模拟 Tick 期间当根尚未闭合。
-		return size ? WTSKlineSlice::create(stdCode, kp, 1,
-			entry._bars.data() + entry._cursor - size, size) : nullptr;
-	}
-
 	if (!bHasCache)
 	{
 		if (realTimes != 1)
@@ -3205,14 +3139,6 @@ void HisDataReplayer::checkUnbars()
 		else
 			kp = KP_DAY;
 
-		if (usesRangeBars(stdCode.c_str(), kp, 1))
-		{
-			if (!prepareRangeBars(key, stdCode.c_str(), kp, 1, 0, false))
-				return;
-			_codes_in_unsubbed.insert(stdCode);
-			continue;
-		}
-
 		/*
 		 *	By Wesley @ 2021.12.20
 		 *	先从extloader加载最终的K线数据
@@ -3751,15 +3677,6 @@ bool HisDataReplayer::cacheFinalBarsFromLoader(const std::string& key, const cha
 
 bool HisDataReplayer::cacheRawBarsFromCSV(const std::string& key, const char* stdCode, WTSKlinePeriod period, bool bSubbed/* = true*/)
 {
-	auto bars = std::make_shared<BarsList>();
-	if (!readBarsFromCSV(stdCode, period, *bars, true))
-		return false;
-	(bSubbed ? _bars_cache : _unbars_cache)[key] = bars;
-	return true;
-}
-
-bool HisDataReplayer::readBarsFromCSV(const char* stdCode, WTSKlinePeriod period, BarsList& barsList, bool autoTrans)
-{
 	CodeHelper::CodeInfo cInfo = CodeHelper::extractStdCode(stdCode, &_hot_mgr);
 	WTSCommodityInfo* commInfo = _bd_mgr.getCommodity(cInfo._exchg, cInfo._product);
 	std::string stdPID = StrUtil::printf("%s.%s", cInfo._exchg, cInfo._product);
@@ -3780,7 +3697,7 @@ bool HisDataReplayer::readBarsFromCSV(const char* stdCode, WTSKlinePeriod period
 	ss << _base_dir << "his/" << dirname << "/" << cInfo._exchg << "/";
 
 	//这里自动创建，是因为后面转储需要
-	if (autoTrans && !StdFile::exists(ss.str().c_str()))
+	if (!StdFile::exists(ss.str().c_str()))
 		boost::filesystem::create_directories(ss.str().c_str());
 
 	const char* ruleTag = cInfo._ruletag;
@@ -3814,20 +3731,24 @@ bool HisDataReplayer::readBarsFromCSV(const char* stdCode, WTSKlinePeriod period
 
 		//By Wesley @ 2021.12.30
 		//转储的数据不做检查，直接重新生成即可
-		if (!proc_block_data(filename.c_str(), content, true, false)
-			|| content.empty() || content.size() % sizeof(WTSBarStruct))
-			return false;
+		proc_block_data(filename.c_str(), content, true, false);
 		uint32_t barcnt = content.size() / sizeof(WTSBarStruct);
 
-		barsList._bars.resize(barcnt);
-		memcpy(barsList._bars.data(), content.data(), content.size());
-		barsList._cursor = UINT_MAX;
-		barsList._code = stdCode;
-		barsList._period = period;
-		barsList._count = barcnt;
+		if (bSubbed)
+			_bars_cache[key].reset(new BarsList);
+		else
+			_unbars_cache[key].reset(new BarsList);
 
-		uint64_t stime = isDay ? barsList._bars[0].date : barsList._bars[0].time;
-		uint64_t etime = isDay ? barsList._bars[barcnt-1].date : barsList._bars[barcnt-1].time;
+		BarsListPtr& barsList = bSubbed ? _bars_cache[key] : _unbars_cache[key];
+		barsList->_bars.resize(barcnt);
+		memcpy(barsList->_bars.data(), content.data(), content.size());
+		barsList->_cursor = UINT_MAX;
+		barsList->_code = stdCode;
+		barsList->_period = period;
+		barsList->_count = barcnt;
+
+		uint64_t stime = isDay ? barsList->_bars[0].date : barsList->_bars[0].time;
+		uint64_t etime = isDay ? barsList->_bars[barcnt-1].date : barsList->_bars[barcnt-1].time;
 
 		WTSLogger::info("{} items of back {} data of {} directly loaded from dsb file, from {} to {}", barcnt, p_suffix.c_str(), stdCode, stime, etime);
 	}
@@ -3849,8 +3770,14 @@ bool HisDataReplayer::readBarsFromCSV(const char* stdCode, WTSKlinePeriod period
 
 		WTSLogger::info("Reading data from {}, with fields: {}...", csvfile, reader.fields());
 
-		barsList._code = stdCode;
-		barsList._period = period;
+		if (bSubbed)
+			_bars_cache[key].reset(new BarsList);
+		else
+			_unbars_cache[key].reset(new BarsList);
+
+		BarsListPtr& barsList = bSubbed ? _bars_cache[key] : _unbars_cache[key];
+		barsList->_code = stdCode;
+		barsList->_period = period;
 		while (reader.next_row())
 		{
 			//逐行读取
@@ -3867,24 +3794,19 @@ bool HisDataReplayer::readBarsFromCSV(const char* stdCode, WTSKlinePeriod period
 			bs.hold = reader.get_double("open_interest");
 			bs.add = reader.get_double("diff_interest");
 			bs.settle = reader.get_double("settle");
-			barsList._bars.emplace_back(bs);
+			barsList->_bars.emplace_back(bs);
 
-			if (barsList._bars.size() % 1000 == 0)
+			if (barsList->_bars.size() % 1000 == 0)
 			{
-				WTSLogger::info("{} lines of data loaded", barsList._bars.size());
+				WTSLogger::info("{} lines of data loaded", barsList->_bars.size());
 			}
 		}
-		barsList._count = barsList._bars.size();
-		if (!barsList._count)
-			return false;
+		barsList->_count = barsList->_bars.size();
 
-		uint64_t stime = isDay ? barsList._bars[0].date : barsList._bars[0].time;
-		uint64_t etime = isDay ? barsList._bars[barsList._count - 1].date : barsList._bars[barsList._count - 1].time;
+		uint64_t stime = isDay ? barsList->_bars[0].date : barsList->_bars[0].time;
+		uint64_t etime = isDay ? barsList->_bars[barsList->_count - 1].date : barsList->_bars[barsList->_count - 1].time;
 
-		WTSLogger::info("Data file {} all loaded, totally {} items, from {} to {}", csvfile.c_str(), barsList._bars.size(), stime, etime);
-
-		if (!autoTrans)
-			return true;
+		WTSLogger::info("Data file {} all loaded, totally {} items, from {} to {}", csvfile.c_str(), barsList->_bars.size(), stime, etime);
 
 		BlockType btype;
 		switch (period)
@@ -3905,7 +3827,7 @@ bool HisDataReplayer::readBarsFromCSV(const char* stdCode, WTSKlinePeriod period
 		kBlock->_type = btype;
 		kBlock->_version = BLOCK_VERSION_CMP_V2;
 
-		std::string cmpData = WTSCmpHelper::compress_data(barsList._bars.data(), sizeof(WTSBarStruct)*barsList._count);
+		std::string cmpData = WTSCmpHelper::compress_data(barsList->_bars.data(), sizeof(WTSBarStruct)*barsList->_count);
 		kBlock->_size = cmpData.size();
 		content.append(cmpData);
 
