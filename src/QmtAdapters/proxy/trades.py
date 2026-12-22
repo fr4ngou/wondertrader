@@ -335,7 +335,10 @@ class TradeServices:
                            process_generation=self.runtime_generation,
                            paper_ledger_generation=self.ledger_generation)
         if not offset:
-            self.observed_day = (business_day(now_ms()), data['trading_day'])
+            today = business_day(now_ms())
+            prev = self.observed_day
+            observed_day = max(prev[1], data['trading_day']) if (prev and prev[0] == today) else data['trading_day']
+            self.observed_day = (today, observed_day)
         obs_fields = acct.AccountObservation.DESCRIPTOR.fields_by_name
         if 'account_environment' in obs_fields:
             observation['account_environment'] = (

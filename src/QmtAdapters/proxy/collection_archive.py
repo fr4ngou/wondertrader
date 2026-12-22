@@ -394,27 +394,36 @@ def _sync_missing(codec, source, published, symbols, period, days, overwrite, sh
     if should_stop and should_stop():
         return
     if not single and hasattr(type(source), 'query_batch'):
-        try:
-            batch = source.query_batch(list(codes.values()), period, start, end, as_of=end) or {}
-        except errors as error:
-            status = getattr(error, 'code', lambda: None)()
-            if history_query_busy(error) or (interrupt_on_rpc and status in interruptions):
-                raise
-            # 目录跨日变化时隔离已移出的证券，保留其余证券的归档机会。
-            if status == grpc.StatusCode.PERMISSION_DENIED:
-                if len(symbols) > 1 and not (should_stop and should_stop()):
-                    mid = len(symbols) // 2
-                    for part in (symbols[:mid], symbols[mid:]):
-                        yield from sync_batch(codec, source, published, part, period, days,
-                                              overwrite=overwrite, should_stop=should_stop, cancelled=cancelled,
-                                              interrupt_on_rpc=interrupt_on_rpc, suspension_cache=suspension_cache)
+        code_list = list(codes.values())
+        chunk_size = 3 if period == 'm1' else 8
+        for offset in range(0, len(code_list), chunk_size):
+            if (should_stop and should_stop()) or (cancelled and cancelled()):
+                break
+            sub_codes = code_list[offset:offset + chunk_size]
+            try:
+                part_batch = source.query_batch(sub_codes, period, start, end, as_of=end) or {}
+                batch.update(part_batch)
+            except errors as error:
+                status = getattr(error, 'code', lambda: None)()
+                if history_query_busy(error) or (interrupt_on_rpc and status in interruptions):
+                    raise
+                # 目录跨日变化时隔离已移出的证券，保留其余证券的归档机会。
+                if status == grpc.StatusCode.PERMISSION_DENIED:
+                    if len(symbols) > 1 and not (should_stop and should_stop()):
+                        mid = len(symbols) // 2
+                        for part in (symbols[:mid], symbols[mid:]):
+                            yield from sync_batch(codec, source, published, part, period, days,
+                                                  overwrite=overwrite, should_stop=should_stop, cancelled=cancelled,
+                                                  interrupt_on_rpc=interrupt_on_rpc, suspension_cache=suspension_cache)
+                        return
+                    # 单查仍须由 Proxy 核验当前标的权限。
+                else:
+                    for symbol in symbols:
+                        for day in days:
+                            yield symbol, day, status.name if status else type(error).__name__, None
                     return
-                # 单查仍须由 Proxy 核验当前标的权限。
-            else:
-                for symbol in symbols:
-                    for day in days:
-                        yield symbol, day, status.name if status else type(error).__name__, None
-                return
+            # 主动让出 QMT 单线程终端回调窗口，确保业务 Proxy 账户/行情查询不被饿死。
+            sleep(0.25)
     for symbol, code in codes.items():
         if cancelled and cancelled():
             return
@@ -432,6 +441,8 @@ def _sync_missing(codec, source, published, symbols, period, days, overwrite, sh
                 if history_query_busy(error) or (interrupt_on_rpc and status in interruptions):
                     raise
                 reasons = dict.fromkeys(days, status.name if status else type(error).__name__)
+            else:
+                sleep(0.1)
         values = split_result(result, period, days)
         observed = {day_number(bar.time.date()) for bar in result.bars} if result is not None else set()
         empty = [day for day in days if day not in observed] if result is not None and result.complete else []

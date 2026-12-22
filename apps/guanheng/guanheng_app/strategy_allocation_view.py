@@ -6,12 +6,19 @@ from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 import re
 import sys
+from threading import Lock
 from time import monotonic
 
 from .contracts.market import SHANGHAI_TIME_ZONE as SH
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _HEX64 = re.compile(r'^[0-9a-f]{64}$')
+_DAILY_TTL_SECONDS = 60.0
+_SNAPSHOT_TTL_SECONDS = 5.0
+
+_CACHE_LOCK = Lock()
+_SNAPSHOT_CACHE: dict[str, tuple[float, dict]] = {}
+_DAILY_CACHE: dict[tuple[str, int], tuple[float, dict[int, int]]] = {}
 
 
 def _load_allocation_module():
@@ -38,8 +45,7 @@ def _mills_str(value: int | None) -> str | None:
     dec = (Decimal(value) / Decimal(1000)).normalize()
     if dec == 0:
         return '0'
-    text = format(dec, 'f')
-    return text
+    return format(dec, 'f')
 
 
 def _money_2dp(value: int | None) -> str | None:
@@ -303,6 +309,13 @@ def _format_member(
     )
 
 
+def clear_allocation_view_cache() -> None:
+    """清空进程内快照与日线缓存（供测试隔离使用）。"""
+    with _CACHE_LOCK:
+        _SNAPSHOT_CACHE.clear()
+        _DAILY_CACHE.clear()
+
+
 def build_strategy_allocation_view(
     settings,
     strategy_control,
@@ -355,59 +368,159 @@ def build_strategy_allocation_view(
     symbols, first_day = alloc.ledger_symbols(chosen_ledger, member_ids=matched_ids)
     sorted_symbols = sorted(symbols)
 
-    budget_end = deadline if deadline is not None else monotonic() + 8.0
-    quotes: dict[str, dict] = {}
+    now_mono = monotonic()
+    budget_end = deadline if deadline is not None else now_mono + 8.0
+    remaining_budget = budget_end - now_mono
+    snap_deadline = (
+        min(budget_end - 1.5, now_mono + 4.0)
+        if remaining_budget > 2.0
+        else budget_end
+    )
+
+    live_quotes: dict[str, dict] = {}
     daily_closes: dict[str, dict[int, int]] = {}
     trading_days: set[int] = set()
     quotes_available = False
 
     if qmt_market is not None and sorted_symbols:
-        if monotonic() < budget_end:
-            try:
-                quotes = qmt_market.snapshots(sorted_symbols, budget_end)
-                quotes_available = bool(quotes)
-            except Exception:
-                quotes = {}
-        start_date = _day_date(first_day)
-        if start_date is not None:
+        need_snap: list[str] = []
+        with _CACHE_LOCK:
             for sym in sorted_symbols:
-                if monotonic() >= budget_end:
-                    break
-                try:
-                    bundle = qmt_market.chart(
-                        sym, '1d', 250, None, budget_end, from_date=start_date
-                    )
-                except Exception:
-                    continue
-                if not getattr(bundle, 'data_available', False):
-                    continue
-                sym_map: dict[int, int] = {}
-                for bar in bundle.candles:
-                    d_num = int(bar.occurred_at.astimezone(SH).strftime('%Y%m%d'))
-                    px = _to_mills(bar.close)
-                    if px is not None:
-                        sym_map[d_num] = px
-                        trading_days.add(d_num)
-                if sym_map:
-                    daily_closes[sym] = sym_map
+                cached_snap = _SNAPSHOT_CACHE.get(sym)
+                if cached_snap is not None and now_mono < cached_snap[0]:
+                    live_quotes[sym] = dict(cached_snap[1])
+                else:
+                    need_snap.append(sym)
+        if live_quotes:
+            quotes_available = True
+        if need_snap and monotonic() < snap_deadline:
+            fetched_snaps: dict[str, dict] = {}
+            try:
+                fetched_snaps = qmt_market.snapshots(need_snap, snap_deadline) or {}
+            except Exception:
+                fetched_snaps = {}
+            if fetched_snaps:
+                snap_fresh_until = monotonic() + _SNAPSHOT_TTL_SECONDS
+                quotes_available = True
+                with _CACHE_LOCK:
+                    for sym, q in fetched_snaps.items():
+                        _SNAPSHOT_CACHE[sym] = (snap_fresh_until, dict(q))
+                        live_quotes[sym] = dict(q)
+
+        start_date = _day_date(first_day)
+        if start_date is not None and first_day is not None:
+            need_daily: list[str] = []
+            check_mono = monotonic()
+            with _CACHE_LOCK:
+                for sym in sorted_symbols:
+                    cached = _DAILY_CACHE.get((sym, first_day))
+                    if cached is not None:
+                        fresh_until, sym_map = cached
+                        if sym_map:
+                            daily_closes[sym] = dict(sym_map)
+                        if check_mono < fresh_until:
+                            continue
+                    need_daily.append(sym)
+
+            if need_daily and monotonic() < budget_end:
+                fetched_daily: dict[str, dict[int, int]] = {}
+                batch_fn = getattr(qmt_market, 'daily_closes_batch', None)
+                if callable(batch_fn):
+                    try:
+                        raw_batch = batch_fn(need_daily, start_date, budget_end) or {}
+                    except Exception:
+                        raw_batch = {}
+                    for sym, day_px_map in raw_batch.items():
+                        sym_map = {
+                            int(d): px
+                            for d, raw_px in day_px_map.items()
+                            if (px := _to_mills(raw_px)) is not None
+                        }
+                        if sym_map:
+                            fetched_daily[sym] = sym_map
+                if not fetched_daily:
+                    # 批量接口不可用时逐只回退（仅对缓存未命中标的发起查询）
+                    for sym in need_daily:
+                        if monotonic() >= budget_end:
+                            break
+                        try:
+                            bundle = qmt_market.chart(
+                                sym, '1d', 250, None, budget_end, from_date=start_date
+                            )
+                        except Exception:
+                            continue
+                        if not getattr(bundle, 'data_available', False):
+                            continue
+                        sym_map = {}
+                        for bar in bundle.candles:
+                            d_num = int(bar.occurred_at.astimezone(SH).strftime('%Y%m%d'))
+                            px = _to_mills(bar.close)
+                            if px is not None:
+                                sym_map[d_num] = px
+                        if sym_map:
+                            fetched_daily[sym] = sym_map
+
+                if fetched_daily:
+                    fresh_until = monotonic() + _DAILY_TTL_SECONDS
+                    with _CACHE_LOCK:
+                        for sym, sym_map in fetched_daily.items():
+                            _DAILY_CACHE[(sym, first_day)] = (fresh_until, dict(sym_map))
+                            daily_closes[sym] = dict(sym_map)
+
+    with _CACHE_LOCK:
+        cached_quotes = {
+            sym: dict(_SNAPSHOT_CACHE[sym][1])
+            for sym in sorted_symbols
+            if sym in _SNAPSHOT_CACHE
+        }
+        if first_day is not None:
+            for sym in sorted_symbols:
+                if sym not in daily_closes:
+                    cached = _DAILY_CACHE.get((sym, first_day))
+                    if cached is not None and cached[1]:
+                        daily_closes[sym] = dict(cached[1])
+
+    for sym_map in daily_closes.values():
+        trading_days.update(sym_map.keys())
 
     marks: dict[str, int] = {}
     price_sources: dict[str, str] = {}
+    quotes_used: dict[str, dict] = {}
     quote_day = 0
     for sym in sorted_symbols:
-        q = quotes.get(sym)
-        if q:
-            px = _to_mills(q.get('last_price'))
+        live_q = live_quotes.get(sym)
+        if live_q:
+            px = _to_mills(live_q.get('last_price'))
             if px is not None:
                 marks[sym] = px
                 price_sources[sym] = 'snapshot'
-            qday = q.get('trading_day')
+                quotes_used[sym] = live_q
+            qday = live_q.get('trading_day')
             if type(qday) is int and qday > quote_day:
                 quote_day = qday
+        if sym not in marks:
+            cached_q = cached_quotes.get(sym)
+            if cached_q:
+                px = _to_mills(cached_q.get('last_price'))
+                if px is not None:
+                    marks[sym] = px
+                    price_sources[sym] = 'cached_snapshot'
+                    quotes_used[sym] = cached_q
+                qday = cached_q.get('trading_day')
+                if type(qday) is int and qday > quote_day:
+                    quote_day = qday
         if sym not in marks and sym in daily_closes:
             latest_day = max(daily_closes[sym])
             marks[sym] = daily_closes[sym][latest_day]
             price_sources[sym] = 'daily_close'
+        if sym not in marks:
+            fallback_q = live_q or cached_quotes.get(sym)
+            if fallback_q:
+                px = _to_mills(fallback_q.get('previous_close'))
+                if px is not None:
+                    marks[sym] = px
+                    price_sources[sym] = 'daily_close'
+                    quotes_used[sym] = fallback_q
 
     cal_day = max(trading_days) if trading_days else 0
     trading_day = max(quote_day, cal_day) or None
@@ -431,7 +544,7 @@ def build_strategy_allocation_view(
     formatted_members = [
         _format_member(
             m,
-            quotes=quotes,
+            quotes=quotes_used,
             price_sources=price_sources,
             securities=securities,
         )
@@ -460,7 +573,7 @@ def build_strategy_allocation_view(
         live=raw['live'],
         trading_day=_day_iso(raw['trading_day']),
         opening_day=_day_iso(raw['opening_day']),
-        quotes_available=quotes_available,
+        quotes_available=quotes_available or bool(quotes_used),
         selected_member=default_id,
         members=formatted_members,
         security_names=all_names,

@@ -4,7 +4,7 @@ import { ReadHttpError } from '../api'
 import { accountKinds, fetchAccountOverview, type AccountGroup, type AccountKind, type AccountOverview } from './accountApi'
 import { accountReadView, type AccountReadView } from './accountPresentation'
 import type { Capabilities } from './IndependentApp'
-import { accountContextKey, useWorkspaceAccess } from './workspaceAccess'
+import { accountContextKey, isTradingDay, useWorkspaceAccess } from './workspaceAccess'
 
 const accountOverviewKey = ['independent-account-overview'] as const
 const freshForMs = 3000
@@ -75,19 +75,23 @@ export function useAccountReadView(capability?: Capabilities['features'][string]
       }
       let current: AccountOverview
       try {
-        current = await fetchAccountOverview(signal, 10)
+        current = await fetchAccountOverview(signal, capability?.timeout_seconds ?? 12)
       } catch (error) {
         if (error instanceof ReadHttpError && [401, 403].includes(error.status)) return reverify()
         throw error
       }
       const receivedAt = performance.now()
+      const splitSettlement = current.status === 'partial'
+        && accountKinds.some(k => current.groups[k].status === 'complete' && current.groups[k].trading_day === day)
+      const dayMatches = (groupDay: string | null | undefined) =>
+        groupDay === day || (splitSettlement && isTradingDay(groupDay) && groupDay <= day!)
       if (!day || accountKinds.some(kind => {
         const group = current.groups[kind]
         return group.source?.kind !== 'qmt_proxy_observation' || group.source.scope_id !== scope
           || group.source.environment !== account?.environment
           || (group.scope_id != null && group.scope_id !== scope)
-          || (group.trading_day != null && group.trading_day !== day)
-          || (group.status === 'complete' && (group.scope_id !== scope || group.trading_day !== day))
+          || (group.trading_day != null && !dayMatches(group.trading_day))
+          || (group.status === 'complete' && (group.scope_id !== scope || !dayMatches(group.trading_day)))
       })) return reverify()
       // valid_for_ms 已扣除服务端排队和查询耗时。旧接口不提供耗时，保守扣除整次往返。
       const serverElapsed = current.schema_version === '3.0' ? current.server_elapsed_ms ?? 0 : 0

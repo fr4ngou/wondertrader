@@ -213,6 +213,77 @@ class QmtMarket:
             )
         return output
 
+    def daily_closes_batch(self, symbols, first_date, deadline) -> dict[str, dict[int, float]]:
+        """批量只读获取多只沪深证券的日线收盘价（单次 QueryBarsBatch，每批最多 16 只）。"""
+        codes = [s for s in dict.fromkeys(symbols) if isinstance(s, str) and s and not s.endswith('.BJ')]
+        if not codes or first_date is None:
+            return {}
+        if getattr(self, 'dynamic', False):
+            try:
+                self.runtime(deadline)
+            except (self.grpc.RpcError, ValueError, TimeoutError):
+                return {}
+        if not self.history_supported:
+            return {}
+        pb = self.history_pb
+        if not hasattr(self.history, 'QueryBarsBatch') or not hasattr(pb, 'QueryBarsBatchRequest'):
+            return {}
+        now = utc_now()
+        today_ms = to_ms(midnight(now.astimezone(SH).date()))
+        output: dict[str, dict[int, float]] = {}
+        # 按交易所覆盖边界计算统一时间窗口，最多 16 只一批。
+        floors = [self.coverage[c[-2:]][0] for c in codes if c[-2:] in self.coverage]
+        ceilings = [self.coverage[c[-2:]][1] for c in codes if c[-2:] in self.coverage]
+        if not floors or not ceilings:
+            return {}
+        start_day = max(min(floors), first_date)
+        end_dt = min(now, midnight(max(ceilings) + timedelta(days=1)))
+        if end_dt <= midnight(start_day):
+            return {}
+        lo, hi = to_ms(midnight(start_day)), to_ms(end_dt)
+        valid_codes = [c for c in codes if c[-2:] in self.coverage]
+        for offset in range(0, len(valid_codes), 16):
+            chunk = valid_codes[offset:offset + 16]
+            request = pb.QueryBarsBatchRequest(
+                instruments=[dict(stock_code=c) for c in chunk],
+                period=pb.BAR_PERIOD_DAY,
+                adjustment=pb.ADJUSTMENT_RAW,
+                range=dict(start_ms=lo, end_ms=hi),
+                page_size=512,
+            )
+            try:
+                try:
+                    page = self.history.QueryBarsBatch(request, timeout=self.remaining(deadline))
+                except self.grpc.RpcError as error:
+                    if (
+                        error.code() != self.grpc.StatusCode.FAILED_PRECONDITION
+                        or not lo < today_ms < request.range.end_ms
+                    ):
+                        raise
+                    request.range.end_ms = today_ms
+                    page = self.history.QueryBarsBatch(request, timeout=self.remaining(deadline))
+                seen_tokens: set[bytes] = set()
+                while True:
+                    for item in page.results:
+                        code = item.instrument.stock_code
+                        sym_map = output.setdefault(code, {})
+                        for bar in item.bars:
+                            if not isfinite(bar.close) or bar.close <= 0:
+                                continue
+                            d_num = int(datetime.fromtimestamp(bar.time, timezone.utc).astimezone(SH).strftime('%Y%m%d'))
+                            sym_map[d_num] = float(bar.close)
+                    token = page.info.next_page_token
+                    if not token:
+                        break
+                    if token in seen_tokens:
+                        break
+                    seen_tokens.add(token)
+                    request.page_token = token
+                    page = self.history.QueryBarsBatch(request, timeout=self.remaining(deadline))
+            except (self.grpc.RpcError, TimeoutError, ValueError, OverflowError, OSError):
+                continue
+        return {k: v for k, v in output.items() if v}
+
     def quote(self, symbol, deadline):
         result = dict(schema_version='1.0', symbol=symbol, quote=None,
                       data_available=False, missing_reason='QMT 暂无此证券的行情快照')

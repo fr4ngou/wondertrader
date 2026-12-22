@@ -272,6 +272,122 @@ class AllocationReadViewTests(unittest.TestCase):
                 raw = json.loads(check.execute("SELECT book FROM members WHERE id='g1/a'").fetchone()[0])
                 self.assertEqual(raw["cash"], 100_000_000 - 12345)
 
+    def test_view_retains_cached_snapshot_when_market_busy(self):
+        gh_root = str((REPO_ROOT / "apps/guanheng").resolve())
+        if gh_root not in sys.path:
+            sys.path.insert(0, gh_root)
+        from guanheng_app import strategy_allocation_view as sav
+        from guanheng_app.strategy_allocation_view import (
+            build_strategy_allocation_view,
+            clear_allocation_view_cache,
+        )
+
+        clear_allocation_view_cache()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                runs_root = root / "runs"
+                runs_root.mkdir()
+                acct_dir = root / "allocation" / ("a" * 64)
+                acct_dir.mkdir(parents=True)
+                db_path = acct_dir / "ledger.sqlite"
+                alloc = Allocation(str(db_path), IDENTITY, _fee)
+                try:
+                    snap0 = _snapshot(
+                        20261221,
+                        1_000_000_000,
+                        {"510300.SH": 1000},
+                        {"510300.SH": 1000},
+                    )
+                    seeds = {"g1/a": 200000}
+                    inv = {"instruments": ["SSE.ETF.510300"]}
+                    preview = alloc.inventory(snap0, seeds, inv)
+                    inv["quantities"] = {"g1/a": {"510300.SH": 1000}}
+                    inv["baseline"] = preview["baseline"]
+                    alloc.start(
+                        seeds,
+                        lambda: snap0,
+                        inventory=inv,
+                        baseline=preview["baseline"],
+                        stamp=1766280000000,
+                        marks={"510300.SH": 4000},
+                    )
+                finally:
+                    alloc.close()
+
+                class FakeMarket:
+                    def __init__(self, busy=False):
+                        self.busy = busy
+                        self.batch_calls = 0
+                        self.snap_calls = 0
+
+                    def snapshots(self, symbols, _deadline):
+                        self.snap_calls += 1
+                        if self.busy:
+                            return {}
+                        return {
+                            "510300.SH": {
+                                "last_price": 4.12,
+                                "trading_day": 20261222,
+                                "observed_at": "2026-12-22T07:00:00+00:00",
+                                "previous_close": 4.05,
+                            }
+                        }
+
+                    def daily_closes_batch(self, symbols, _first_date, _deadline):
+                        self.batch_calls += 1
+                        if self.busy:
+                            return {}
+                        return {"510300.SH": {20261221: 4.05, 20261222: 4.12}}
+
+                settings = SimpleNamespace(runs_root=str(runs_root))
+                ctrl = SimpleNamespace(runs_root=runs_root)
+                mkt = FakeMarket(busy=False)
+                first = build_strategy_allocation_view(
+                    settings, ctrl, mkt, None, group_id="g1", strategy_id="a"
+                )
+                self.assertTrue(first["available"])
+                self.assertEqual(mkt.snap_calls, 1)
+                self.assertEqual(mkt.batch_calls, 1)
+                p1 = first["members"][0]["positions"][0]
+                self.assertEqual(p1["price_source"], "snapshot")
+                self.assertEqual(p1["last_price_cny"], "4.12")
+                self.assertIsNotNone(first["members"][0]["summary"]["equity_cny"])
+
+                # Within 5s snapshot TTL: neither snapshots nor daily batch re-called
+                fresh = build_strategy_allocation_view(
+                    settings, ctrl, mkt, None, group_id="g1", strategy_id="a"
+                )
+                self.assertTrue(fresh["available"])
+                self.assertEqual(mkt.snap_calls, 1)
+                self.assertEqual(mkt.batch_calls, 1)
+                self.assertEqual(fresh["members"][0]["positions"][0]["price_source"], "snapshot")
+
+                # Expire snapshot cache entry and simulate transient QMT timeout
+                with sav._CACHE_LOCK:
+                    _, q = sav._SNAPSHOT_CACHE["510300.SH"]
+                    sav._SNAPSHOT_CACHE["510300.SH"] = (0.0, q)
+                mkt.busy = True
+                second = build_strategy_allocation_view(
+                    settings, ctrl, mkt, None, group_id="g1", strategy_id="a"
+                )
+                self.assertTrue(second["available"])
+                self.assertEqual(mkt.snap_calls, 2)
+                # Daily cache hit avoids re-querying within TTL
+                self.assertEqual(mkt.batch_calls, 1)
+                m2 = second["members"][0]
+                p2 = m2["positions"][0]
+                self.assertEqual(p2["price_source"], "cached_snapshot")
+                self.assertEqual(p2["last_price_cny"], "4.12")
+                self.assertIsNotNone(p2["market_value_cny"])
+                self.assertIsNotNone(p2["float_profit_cny"])
+                self.assertIsNotNone(m2["summary"]["equity_cny"])
+                self.assertIsNotNone(m2["summary"]["pnl_cny"])
+                self.assertIsNotNone(m2["summary"]["market_value_cny"])
+                self.assertIsNotNone(m2["summary"]["unrealized_cny"])
+        finally:
+            clear_allocation_view_cache()
+
 
 if __name__ == "__main__":
     unittest.main()

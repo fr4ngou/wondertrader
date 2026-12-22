@@ -14,7 +14,8 @@ from .published_json import read_published
 
 # 允许采集器错过一轮和遇到完整查询截止，避免长期显示停止前的数据为本轮结果。
 MAX_AGE_SECONDS = 45
-REQUEST_SECONDS = 10
+REQUEST_SECONDS = 12
+ROUTE_RESERVE_SECONDS = 0.75
 CACHE_SECONDS = 3
 # 临近新鲜期末尾时允许一次提前读取。慢分项仍按原接收时间计龄。
 REFRESH_AHEAD_SECONDS = .5
@@ -228,13 +229,14 @@ class QmtAccount:
             with self.lock:
                 if self.scope != scope:
                     raise RouteChanged
-                if self.route != route or (self.day and self.day != day):
+                effective_day = max(self.day, day) if (self.route == route and self.day and day) else day
+                if self.route != route or (self.day and effective_day != self.day):
                     self._clear()
                     self.scope = uuid4().hex
                     self.history_scope = (info.source_id, a.binding_id, a.active_trade_route,
                                           a.account_environment, a.paper_ledger_generation)
-                self.route, self.day = route, day
-                return self.scope, route, day
+                self.route, self.day = route, effective_day
+                return self.scope, route, self.day
         except RouteChanged:
             raise
         except (ValueError, self.market.grpc.RpcError) as exc:
@@ -297,9 +299,11 @@ class QmtAccount:
         error = None
         try:
             batch = self._batch(*query, route, deadline)
-            current, _, day = self._route(deadline, scope)
-            if current != scope or batch['trading_day'] != day:
-                raise RouteChanged
+            with self.lock:
+                if self.scope != scope:
+                    return
+                if self.day and batch['trading_day'] > self.day:
+                    raise RouteChanged
         except self.market.grpc.RpcError as exc:
             error = exc.code().name
         except RouteChanged:
@@ -325,7 +329,7 @@ class QmtAccount:
         """持锁调用。冷启动核实交易日和正常查询共用同一项在途请求。"""
         kind = query[0]
         if kind not in self.pending and self.errors.get(kind, ('', 0))[1] <= monotonic():
-            self.pending[kind] = self.pool.submit(self._refresh, scope, route, query, deadline - .15)
+            self.pending[kind] = self.pool.submit(self._refresh, scope, route, query, deadline - ROUTE_RESERVE_SECONDS - 0.05)
         return self.pending.get(kind)
 
     def attribution_route(self, deadline):
@@ -338,7 +342,7 @@ class QmtAccount:
                 raise RouteChanged
             future = None if self.day else self._schedule(scope, route, QUERIES[0], deadline)
         if future:
-            wait([future], timeout=max(0, deadline - monotonic() - .12))
+            wait([future], timeout=max(0, deadline - monotonic() - ROUTE_RESERVE_SECONDS))
         return self._route(deadline, scope)
 
     def observe(self, deadline, *, started_at=None):
@@ -368,12 +372,12 @@ class QmtAccount:
                     elif age < CACHE_SECONDS and future:
                         warming.append(future)
             if warming and not required:
-                wait(warming, timeout=max(0, min(REFRESH_WAIT_SECONDS, deadline - monotonic() - .12)))
+                wait(warming, timeout=max(0, min(REFRESH_WAIT_SECONDS, deadline - monotonic() - ROUTE_RESERVE_SECONDS)))
             if required:
-                wait(required, timeout=max(0, deadline - monotonic() - .12))
+                wait(required, timeout=max(0, deadline - monotonic() - ROUTE_RESERVE_SECONDS))
             waited = bool(required or warming)
             # 慢分项返回前，其他分项可能刚跨过有效期。用本轮剩余预算等其刷新。
-            while monotonic() < deadline - .12:
+            while monotonic() < deadline - ROUTE_RESERVE_SECONDS:
                 overdue = []
                 with self.lock:
                     if self.scope != scope:
@@ -390,7 +394,7 @@ class QmtAccount:
                             overdue.append(future)
                 if not overdue:
                     break
-                wait(overdue, timeout=max(0, deadline - monotonic() - .12))
+                wait(overdue, timeout=max(0, deadline - monotonic() - ROUTE_RESERVE_SECONDS))
                 waited = True
             if waited:
                 if self._route(deadline, scope)[0] != scope:
@@ -404,7 +408,7 @@ class QmtAccount:
                 for kind in DATATYPES:
                     batch = self.batches.get(kind)
                     age = measured_at - batch['received'] if batch else float('inf')
-                    if age >= 10 or not self.day or batch['trading_day'] != self.day:
+                    if age >= 10 or not self.day or batch['trading_day'] > self.day:
                         groups[kind] = dict(error=self.errors.get(kind, ('DEADLINE_EXCEEDED',))[0])
                     else:
                         groups[kind] = dict(batch, valid_for_ms=int((10-age)*1000),

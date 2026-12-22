@@ -169,7 +169,8 @@ it('展示分账汇总、持仓成本价、委托及成交并支持仅当日筛�
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify(payload()))))
   mount()
 
-  expect(await screen.findByText(/策略分账账本 · guanheng\/manual/)).toBeVisible()
+  expect(await screen.findByRole('heading', { name: '策略分账账本' })).toBeVisible()
+  expect(screen.queryByText(/guanheng\/manual/)).not.toBeInTheDocument()
   expect(screen.getByText('0.751')).toHaveAttribute('title', '0.751010')
   expect(screen.getByText('0.76')).toBeVisible()
 

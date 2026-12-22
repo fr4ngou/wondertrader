@@ -150,6 +150,20 @@ test('未匹配的本次运行不会显示其他运行的交易记录', async ()
   expect(await screen.findByText('earlier')).toBeVisible()
 })
 
+test('盘后跨日清算时同源部分批次保留显示，不陷入重验空白循环', async () => {
+  const split = overview(scopeA, '2026-12-22', 888)
+  split.status = 'partial'
+  split.groups.position.trading_day = '2026-12-23'
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path.endsWith('/context')) return Response.json(context(scopeA, '2026-12-23'))
+    return Response.json(split)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  mount()
+  expect(await screen.findAllByText('888')).toHaveLength(2)
+  expect(fetchMock.mock.calls.filter(([p]) => String(p).endsWith('/context'))).toHaveLength(1)
+})
+
 test.each(['overview', 'account', 'trading-records'] as const)('%s 后台读取不改变按钮和账户状态，用户刷新复用在途请求', async view => {
   const { MemoryRouter } = await import('react-router-dom')
   const { default: AccountWorkspace } = await import('./AccountWorkspace')

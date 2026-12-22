@@ -159,6 +159,14 @@ function formatPrice(value: string | null, title?: string | null) {
   return <span title={title ?? value}>{PRICE_FMT.format(num)}</span>
 }
 
+function formatMoneyText(value: string | null) {
+  if (value === null || value === '') return '0.00'
+  const num = Number(value)
+  return Number.isFinite(num)
+    ? num.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    : value
+}
+
 function moneyValue(value: string | null) {
   return value === null ? '未知' : <FinancialValue value={value} />
 }
@@ -353,7 +361,7 @@ export default function StrategyAllocationPanel({ groupId, strategyId }: { group
     <section className="surface-card live-strategy-panel" aria-label="策略分账账本">
       <div className="live-strategy-heading">
         <div>
-          <h3>策略分账账本 · {member.id}</h3>
+          <h3>策略分账账本</h3>
           <span>
             {data.live ? 'QMT 实盘分账' : '本地仿真分账'}
             {tradingDay ? ` · 交易日 ${tradingDay}` : ''}
@@ -412,7 +420,7 @@ export default function StrategyAllocationPanel({ groupId, strategyId }: { group
           <small>期初基线（元）</small>
           <strong>{moneyValue(summary.baseline_equity_cny)}</strong>
           <small style={{ marginBottom: 0 }}>
-            初始现金 {summary.initial_cny ?? '0.00'} · 接管持仓 {summary.opening_value_cny ?? '0.00'} · 累计费用 {summary.fees_paid_cny ?? '0.00'}
+            初始现金 {formatMoneyText(summary.initial_cny)} · 接管持仓 {formatMoneyText(summary.opening_value_cny)} · 累计费用 {formatMoneyText(summary.fees_paid_cny)}
           </small>
         </div>
       </div>
@@ -524,7 +532,16 @@ export default function StrategyAllocationPanel({ groupId, strategyId }: { group
                         {pos.frozen_quantity.toLocaleString('zh-CN')} / {pos.onroad_buy_quantity.toLocaleString('zh-CN')}
                       </td>
                       <td>{formatPrice(pos.cost_price_cny, pos.exact_cost_price_cny)}</td>
-                      <td>{formatPrice(pos.last_price_cny, pos.price_source === 'daily_close' ? '日线收盘价' : '最新快照价')}</td>
+                      <td>
+                        {formatPrice(
+                          pos.last_price_cny,
+                          pos.price_source === 'daily_close'
+                            ? '日线收盘价'
+                            : pos.price_source === 'cached_snapshot'
+                              ? '上次快照价'
+                              : '最新快照价',
+                        )}
+                      </td>
                       <td>{moneyValue(pos.market_value_cny)}</td>
                       <td className={pnlClass(pos.float_profit_cny)}>{moneyValue(pos.float_profit_cny)}</td>
                       <td className={pnlClass(pos.float_profit_pct)}>
