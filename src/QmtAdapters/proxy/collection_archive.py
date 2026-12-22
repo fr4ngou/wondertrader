@@ -14,8 +14,8 @@ from uuid import uuid4
 
 import grpc
 
-from history.bars import (MAX_CLOSED_BATCH, SHANGHAI, HistoryResult, archive_batches, day_number,
-                          expected_recent, from_day, milliseconds)
+from history.bars import (MAX_CLOSED_BATCH, SHANGHAI, HistoryDeadline, HistoryProtocolError, HistoryResult,
+                          archive_batches, day_number, expected_recent, from_day, history_error_code, milliseconds)
 from proxy.collection_profile import HISTORY_BUSY, STOCK_OR_ETF
 from manager.runtime import _lease, _load, _save
 
@@ -228,6 +228,31 @@ def _coverage(path, evidence):
     return set()
 
 
+def batch_bounds(days):
+    start = datetime.combine(from_day(days[0]), time(), SHANGHAI)
+    end = datetime.combine(from_day(days[-1]), time(), SHANGHAI) + timedelta(days=1)
+    return start, end
+
+
+def missing_windows(root, period, days, symbols, overwrite, progress):
+    """按相邻交易日的缺失证券集合分组。空集合也返回，供发布线程登记已覆盖项。"""
+    covered = {}
+    if not overwrite:
+        for symbol in symbols:
+            relative = bar_path(symbol, period)
+            covered[symbol] = _coverage(root / relative, root / '.coverage' / relative.with_suffix('.json'))
+    pending, window = [], []
+    for day in days:
+        missing = [s for s in symbols if (s, day) not in progress and day not in covered.get(s, ())]
+        if window and pending != missing:
+            yield pending, window
+            window = []
+        pending = missing
+        window.append(day)
+    if window:
+        yield pending, window
+
+
 def _evidence_path(path):
     if len(path.parts) >= 4 and path.parts[-4] == 'his':
         return path.parents[3] / '.coverage' / Path(*path.parts[-4:]).with_suffix('.json')
@@ -275,7 +300,7 @@ def publish_window(codec, path, period, updates, replace_days, *, evidence=None,
             if key[0] in verified:
                 actual[key[0]][key] = row
         covered.difference_update(touched | verified.keys())
-        for day, (rows, _, complete) in verified.items():
+        for day, (rows, complete) in verified.items():
             if (complete and actual[day].keys() == rows.keys()
                     and all(bytes(actual[day][k]) == bytes(v) for k, v in rows.items())):
                 covered.add(day)
@@ -304,13 +329,18 @@ def split_result(result, period, days):
         complete = not gap and (result.complete or bool(result.gaps))
         rows = verified_bars(HistoryResult(tuple(grouped[day]), 'qmt', complete), period, day)
         if rows:
-            values[day] = (rows, result.source_version, complete)
+            values[day] = (rows, complete)
     return values
 
 
 def history_query_busy(error):
-    return (isinstance(error, grpc.RpcError) and getattr(error, 'code', lambda: None)() == grpc.StatusCode.RESOURCE_EXHAUSTED
-            and getattr(error, 'details', lambda: '')() == HISTORY_BUSY)
+    if not isinstance(error, grpc.RpcError) or getattr(error, 'code', lambda: None)() != grpc.StatusCode.RESOURCE_EXHAUSTED:
+        return False
+    code = history_error_code(error)
+    if code is not None:
+        return code in ('QUEUE_FULL', 'WORKERS_BUSY')
+    # 其他历史接口的旧错误格式。
+    return getattr(error, 'details', lambda: '')() in (HISTORY_BUSY, 'QMT channel queue full', 'QMT workers in use')
 
 
 def suspension_outcomes(source, code, days, cache, should_stop, cancelled):
@@ -341,16 +371,7 @@ def sync_batch(codec, source, published, symbols, period, days, *, overwrite, sh
     """返回每项的补数结果，停牌与待补分别计入回执。"""
     if suspension_cache is None:
         suspension_cache = {}
-    if not progress and overwrite:
-        yield from _sync_missing(codec, source, published, symbols, period, days, overwrite,
-                                 should_stop, cancelled, interrupt_on_rpc, suspension_cache)
-        return
     progress = progress or {}
-    covered = {}
-    if not overwrite:
-        for symbol in symbols:
-            relative = bar_path(symbol, period)
-            covered[symbol] = _coverage(published / relative, published / '.coverage' / relative.with_suffix('.json'))
     for symbol in symbols:
         empty_days = [day for day in days if progress.get((symbol, day)) == WAITING_FOR_SUSPENSION]
         if empty_days:
@@ -361,30 +382,21 @@ def sync_batch(codec, source, published, symbols, period, days, *, overwrite, sh
         if single_days:
             yield from _sync_missing(codec, source, published, [symbol], period, single_days, overwrite,
                                      should_stop, cancelled, interrupt_on_rpc, suspension_cache, single=True)
-    pending, window = [], []
-    for day in days:
-        missing = [s for s in symbols if (s, day) not in progress and day not in covered.get(s, ())]
-        if pending and pending != missing:
-            yield from _sync_missing(codec, source, published, pending, period, window, overwrite,
-                                     should_stop, cancelled, interrupt_on_rpc, suspension_cache)
-            window = []
+    for missing, window in missing_windows(published, period, days, symbols, overwrite, progress):
         if should_stop and should_stop():
             return
-        for symbol in symbols:
-            if (symbol, day) not in progress and day in covered.get(symbol, ()):
-                yield symbol, day, None, None
-        pending = missing
+        for day in window:
+            for symbol in symbols:
+                if (symbol, day) not in progress and symbol not in missing:
+                    yield symbol, day, None, None
         if missing:
-            window.append(day)
-    if pending:
-        yield from _sync_missing(codec, source, published, pending, period, window, overwrite,
-                                 should_stop, cancelled, interrupt_on_rpc, suspension_cache)
+            yield from _sync_missing(codec, source, published, missing, period, window, overwrite,
+                                     should_stop, cancelled, interrupt_on_rpc, suspension_cache)
 
 
 def _sync_missing(codec, source, published, symbols, period, days, overwrite, should_stop, cancelled,
                   interrupt_on_rpc, suspension_cache, *, single=False):
-    start = datetime.combine(from_day(days[0]), time(), SHANGHAI)
-    end = datetime.combine(from_day(days[-1]), time(), SHANGHAI) + timedelta(days=1)
+    start, end = batch_bounds(days)
     codes = {symbol: f'{EXCHANGE[symbol[-2:]]}.{symbol[:6]}' for symbol in symbols}
     batch = {}
     errors = (OSError, ValueError, grpc.RpcError)
@@ -398,7 +410,7 @@ def _sync_missing(codec, source, published, symbols, period, days, overwrite, sh
             batch = source.query_batch(list(codes.values()), period, start, end, as_of=end) or {}
         except errors as error:
             status = getattr(error, 'code', lambda: None)()
-            if history_query_busy(error) or (interrupt_on_rpc and status in interruptions):
+            if history_query_busy(error) or (interrupt_on_rpc and (status in interruptions or isinstance(error, (HistoryDeadline, HistoryProtocolError)))):
                 raise
             # 目录跨日变化时隔离已移出的证券，保留其余证券的归档机会。
             if status == grpc.StatusCode.PERMISSION_DENIED:
@@ -429,7 +441,7 @@ def _sync_missing(codec, source, published, symbols, period, days, overwrite, sh
                 result = source.query(code, period, start, end, as_of=end, adjustment='none')
             except errors as error:
                 status = getattr(error, 'code', lambda: None)()
-                if history_query_busy(error) or (interrupt_on_rpc and status in interruptions):
+                if history_query_busy(error) or (interrupt_on_rpc and (status in interruptions or isinstance(error, (HistoryDeadline, HistoryProtocolError)))):
                     raise
                 reasons = dict.fromkeys(days, status.name if status else type(error).__name__)
         values = split_result(result, period, days)
@@ -438,7 +450,7 @@ def _sync_missing(codec, source, published, symbols, period, days, overwrite, sh
         if cancelled and cancelled():
             return
         if values:
-            replace = {d for d, (_, _, ok) in values.items() if ok and overwrite}
+            replace = {d for d, (_, ok) in values.items() if ok and overwrite}
             try:
                 publish_window(codec, published / bar_path(symbol, period), period,
                                (v[0] for v in values.values()), replace,
@@ -450,9 +462,9 @@ def _sync_missing(codec, source, published, symbols, period, days, overwrite, sh
         for day in days:
             if day in empty:
                 continue
-            _, version, complete = values.get(day, (None, None, False))
+            _, complete = values.get(day, (None, False))
             outcome = None if complete else reasons.get(day, 'source_incomplete')
-            yield symbol, day, outcome, version
+            yield symbol, day, outcome, None
         for day, outcome in suspension_outcomes(source, code, empty, suspension_cache, should_stop, cancelled):
             yield symbol, day, outcome, None
 
@@ -502,7 +514,7 @@ def publish_period(codec, source, staging, published, day, symbols, period, *, r
         if should_stop and should_stop():
             return False
         progress = {(symbol, day): deferred[key] for symbol in group if (key := f'{symbol}/{period}') in deferred}
-        for symbol, _, error, version in sync_batch(codec, source, published, group, period, days,
+        for symbol, _, error, _ in sync_batch(codec, source, published, group, period, days,
                                                      overwrite=True, should_stop=should_stop, interrupt_on_rpc=interrupt_on_rpc,
                                                      suspension_cache=suspension_cache, progress=progress):
             key = f'{symbol}/{period}'
@@ -526,8 +538,6 @@ def publish_period(codec, source, staging, published, day, symbols, period, *, r
                 failures[key] = error
             else:
                 finished.add(key)
-                if version is not None:
-                    versions[key] = version
     return processed == len(pending)
 
 
@@ -549,20 +559,22 @@ def publication_lease(root):
 
 def publish_day(codec, source, staging, published, day, symbols, *,
                 reconcile=False, refresh=False, should_stop=None, manifest_version=None, archive_tick=False,
-                history_only=False, retry_plan=None, clock_ms=None, request_id=None):
+                history_only=False, retry_plan=None, clock_ms=None, request_id=None, marker_root=None):
     """只在收盘标记之后使用工作区。无 Writer 补数须按固化清单全量核验 QMT。"""
     if (staging == published or staging.is_relative_to(published) or published.is_relative_to(staging)
             or (staging.exists() and published.exists() and os.path.samefile(staging, published))):
         raise ValueError('采集工作区与正式历史目录必须分开')
+    if marker_root is not None and not reconcile:
+        raise ValueError('独立 Tick 暂存目录仅允许按 QMT 历史发布 K 线')
     if history_only:
         if not reconcile or not manifest_version:
             raise ValueError('无原生归档标记时须按日清单核验完整历史')
-    elif not archive_ready(staging, day):
+    elif not archive_ready(staging if marker_root is None else marker_root, day):
         raise ValueError('尚未读到 WT 的当日归档完成标记')
     if not symbols or any(not STOCK_OR_ETF.fullmatch(code) for code in symbols):
         raise ValueError('采集证券清单无效')
     published.mkdir(parents=True, exist_ok=True)
-    versions = {}
+    versions = {}  # 仅保留旧回执中已完成项的历史记录。
     finished = set()
     suspended, no_data = set(), set()
     retained_on_empty = set()

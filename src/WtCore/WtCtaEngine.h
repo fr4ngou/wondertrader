@@ -18,7 +18,6 @@ class WTSVariant;
 typedef std::shared_ptr<ICtaStraCtx> CtaContextPtr;
 
 class WtCtaRtTicker;
-class WtDaySessionTicker;
 
 class WtCtaEngine : public WtEngine, public IExecuterStub
 {
@@ -37,10 +36,12 @@ public:
 
 	virtual void on_init() override;
 	virtual void on_session_begin() override;
-	void prepare_closing_minute() override;
 	virtual void on_session_end() override;
 
 	virtual void run() override;
+
+	// Called by the owner after parser callbacks have drained.
+	void stop();
 
 	virtual void init(WTSVariant* cfg, IBaseDataMgr* bdMgr, WtDtMgr* dataMgr, IHotMgr* hotMgr, EventNotifier* notifier) override;
 
@@ -57,7 +58,7 @@ public:
 
 
 public:
-	void on_schedule(uint32_t curDate, uint32_t curTime) override;
+	void on_schedule(uint32_t curDate, uint32_t curTime);
 
 	void handle_pos_change(const char* straName, const char* stdCode, double diffPos);
 
@@ -86,7 +87,7 @@ private:
 	ContextMap		_ctx_map;
 
 	WtCtaRtTicker*	_tm_ticker;
-	std::unique_ptr<WtDaySessionTicker> _day_ticker;
+	std::atomic<bool> _ticker_ready{false};
 
 	WtExecuterMgr	_exec_mgr;
 

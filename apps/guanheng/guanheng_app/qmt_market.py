@@ -1,10 +1,10 @@
 """观衡独立的 QMT 只读行情连接，只使用快照及已闭合 K 线。"""
 from collections import deque
 from datetime import date, datetime, time, timedelta, timezone
+from hashlib import sha256
 import json
 from math import isfinite
 from pathlib import Path
-import re
 import sys
 from time import monotonic, time as epoch_time
 
@@ -301,50 +301,54 @@ class QmtMarket:
         wire_period = {'1m': pb.BAR_PERIOD_MINUTE, '5m': pb.BAR_PERIOD_MINUTE_5,
                        '1d': pb.BAR_PERIOD_DAY}[source_period]
         lo, hi = to_ms(midnight(first)), to_ms(end)
-        # 原日期查询仅限制显示条数。累计只保留图表消费的尾部，仍检查全部页的身份。
+        # 原日期查询仅限制显示条数。累计只保留图表消费的尾部，逐段检查查询边界。
         tail = deque(maxlen=(2000 if years or calendar_days or calendar_months or from_date else samples))
-        request = pb.QueryBarsRequest(period=wire_period, adjustment=pb.ADJUSTMENT_RAW,
-            query=dict(instrument=dict(stock_code=symbol), range=dict(start_ms=lo, end_ms=hi), page_size=512))
-        try:
-            page, partial = self._first_history_page(request, to_ms(midnight(now.astimezone(SH).date())), deadline)
-            hi = request.query.range.end_ms
-            version, earliest, previous = None, None, lo - 1
-            seen_tokens = set()
-            while True:
-                info = page.info
-                if (not re.fullmatch(r'[a-f0-9]{64}', info.source_version)
-                        or version is not None and version != info.source_version):
-                    raise ValueError('history version changed')
-                version = info.source_version
-                for row in page.bars:
-                    stamp_ms = row.time * 1000
-                    if not previous < stamp_ms < hi:
-                        raise ValueError('unexpected history time')
-                    previous = stamp_ms
-                    stamp = datetime.fromtimestamp(row.time, timezone.utc)
-                    if daily and stamp.astimezone(SH).time() != time.min:
-                        raise ValueError('unexpected daily bar label')
-                    earliest = earliest or stamp
-                    tail.append(MarketChartCandle(occurred_at=stamp, open=row.open, high=row.high,
-                                                low=row.low, close=row.close, volume=row.volume))
-                token = info.next_page_token
-                if not token:
-                    break
-                if not page.bars or token in seen_tokens:
-                    raise ValueError('bad history page cursor')
-                seen_tokens.add(token)
-                request.query.page_token = token
-                page = self.history.QueryBars(request, timeout=self.remaining(deadline))
-        except (self.grpc.RpcError, TimeoutError, ValueError, OverflowError, OSError) as error:
-            return empty_chart(symbol, period, self.error(error))
-        native_source = MarketChartQmtProxySource(
-            dataset_version=version, content_id=version, coverage='Partial' if partial or not tail else 'Scanned',
-            source_minute_boundary='unknown' if daily else 'right',
-            chart_minute_boundary='source_date' if daily else 'source_label',
-            timestamp_semantics='source_date' if daily else 'source_label')
+        from src.QmtAdapters.history.bars import HistoryProtocolError, single_bar_chunks
+
+        today_ms = to_ms(midnight(now.astimezone(SH).date()))
+        partial = False
+        while True:
+            previous, earliest = lo - 1, None
+            try:
+                for left, right, bars, cutoff in single_bar_chunks(
+                        self.history, pb, symbol, wire_period, pb.ADJUSTMENT_RAW, lo, hi, 0,
+                        lambda: self.remaining(deadline)):
+                    for row in bars:
+                        stamp_ms = row.time * 1000
+                        if not left <= stamp_ms < right or stamp_ms <= previous:
+                            raise ValueError('unexpected history time')
+                        previous = stamp_ms
+                        stamp = datetime.fromtimestamp(row.time, timezone.utc)
+                        closed = stamp_ms + (15 * 3600000 if daily else 0)
+                        if closed > cutoff:
+                            raise ValueError('unclosed history bar')
+                        if daily and stamp.astimezone(SH).time() != time.min:
+                            raise ValueError('unexpected daily bar label')
+                        earliest = earliest or stamp
+                        tail.append(MarketChartCandle(occurred_at=stamp, open=row.open, high=row.high,
+                                                     low=row.low, close=row.close, volume=row.volume))
+                break
+            except HistoryProtocolError:
+                return empty_chart(symbol, period, 'QMT K 线协议校验失败，请检查 SDK、Proxy 和 Agent 版本')
+            except (self.grpc.RpcError, TimeoutError, ValueError, OverflowError, OSError) as error:
+                if (isinstance(error, self.grpc.RpcError) and error.code() == self.grpc.StatusCode.FAILED_PRECONDITION
+                        and lo < today_ms < hi):
+                    hi, partial = today_ms, True
+                    tail.clear()
+                    continue
+                return empty_chart(symbol, period, self.error(error))
+
+        def chart_source(displayed):
+            data = [symbol, period, [bar.model_dump(mode='json') for bar in displayed]]
+            identifier = sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            return MarketChartQmtProxySource(
+                dataset_version=identifier, content_id=identifier, coverage='Partial' if partial or not tail else 'Scanned',
+                source_minute_boundary='unknown' if daily else 'right',
+                chart_minute_boundary='source_date' if daily else 'source_label',
+                timestamp_semantics='source_date' if daily else 'source_label')
         if not tail:
             return empty_chart(symbol, period, '所选区间暂无 QMT 已缓存 K 线', minute_window=minute_window,
-                               native_source=native_source if minute_window is not None else None)
+                               native_source=chart_source([]) if minute_window is not None else None)
         candles = list(tail)
         if years is not None:
             from .native_chart import _calendar_year_cutoff
@@ -366,16 +370,4 @@ class QmtMarket:
             candles=candles, as_of=candles[-1].occurred_at, data_available=True, source_bar_count=count,
             derived=period in ('1w', '1mo'), first_source_at=first_source,
             archive_window=dict(from_at=earliest, to_at=candles[-1].occurred_at) if archive_bounds else None,
-            minute_window=minute_window, native_source=native_source)
-
-    def _first_history_page(self, request, today_ms, deadline):
-        """当日尚未进入 Agent 的日历时，仍可查询当日以前的已闭合历史。"""
-        try:
-            return self.history.QueryBars(request, timeout=self.remaining(deadline)), False
-        except self.grpc.RpcError as error:
-            bounds = request.query.range
-            if (error.code() != self.grpc.StatusCode.FAILED_PRECONDITION
-                    or not bounds.start_ms < today_ms < bounds.end_ms):
-                raise
-        bounds.end_ms = today_ms
-        return self.history.QueryBars(request, timeout=self.remaining(deadline)), True
+            minute_window=minute_window, native_source=chart_source(candles))

@@ -1,6 +1,9 @@
 # 原生 wtpy 策略通用宿主与独立启动架构（V2）
 
-状态 **已落地（V2 通用多市场可扩展版）**。本文以仓库现有的 **`WtEngine`、`WtBtEngine`、区间历史 Reader（`WtRangeReader` / `RangeBars`）及已落地的 QMT 插件** 为首发基线，定义一套**与具体券商通道、交易市场解耦**、完整支持**零侵入原生 `wtpy` 策略**的通用宿主架构。相关现有设计见[系统设计](../system-design.md)、[观衡启动器与 Guanheng Server](../guanheng-manager-design.md)、[观衡 Web 客户端与服务端设计](../guanheng-web-design.md)与[策略资金与持仓分账设计](../strategy-allocation-design.md)。
+> 当前实现支持手动信号与自动 CTA 混合编组。下文首版仿真分账的限制仅适用于 `paper_allocation`。通用 `allocation` 可选仿真或实盘，按标的和周期分别合单。实盘费用、启动确认和次日恢复以[分账设计](../strategy-allocation-design.md)和[采集调度](../qmt-market-collection.md)为准。
+
+
+状态 **已落地（V2 通用多市场可扩展版）**。本文以仓库现有的 **`WtEngine`、`WtBtEngine`、在线本地 Reader 和本地历史回放器及已落地的 QMT 插件** 为首发基线，定义一套**与具体券商通道、交易市场解耦**、完整支持**零侵入原生 `wtpy` 策略**的通用宿主架构。相关现有设计见[系统设计](../system-design.md)、[观衡启动器与 Guanheng Server](../guanheng-manager-design.md)、[观衡 Web 客户端与服务端设计](../guanheng-web-design.md)与[策略资金与持仓分账设计](../strategy-allocation-design.md)。
 
 ---
 
@@ -10,8 +13,8 @@
 
 仓库底层已完成 WonderTrader C++ 内核与 QMT 通道的深度适配，**本方案不改动以下底层基线**：
 
-- **在线与回测引擎**：`WtEngine`（`ET_CTA` / `ET_HFT`，共用 [WtDaySessionTicker.h](../../src/WtCore/WtDaySessionTicker.h) 跨日 `rollover` 时钟、`.dmb` 收盘解映射与 [WtDtMgr.h](../../src/WtCore/WtDtMgr.h) 数据锁保护下的连续切片拷贝）与 `WtBtEngine`（`CtaMocker` / `HftMocker`，支持 `minfee` 最低手续费模板），由 [native_runtime.py](../../src/QmtAdapters/native_runtime.py)（`wtpy_abi_revision >= 7`）统一校验原生运行包与 `wtpy` Wheel ABI 一致性。
-- **CTA / HFT 统一的 C++ 区间历史与复权合并**：在线 [WtRangeReader.cpp](../../src/WtDataStorage/WtRangeReader.cpp) 与回测 [RangeBars.cpp](../../src/WtBtCore/RangeBars.cpp) 已能在 CTA 与 HFT 的 `stra_prepare_bars` / `stra_get_bars` 底层自动按交易日历合并本地 `work/market`（`.dmb`）、`history/his`（`.dsb`）、复权因子（含在线串行回调 `stra_reload_adjustment_factors`）与 Python [QmtHistoryLoader](../../src/QmtAdapters/history/wtpy_loader.py) 区间补数。
+- **在线与回测引擎**。在线使用原生 CTA、HFT 日内时钟和 [WtDtMgr](../../src/WtCore/WtDtMgr.h) 的切片保护。回测使用 WtBtEngine。运行包和工程版 wtpy 必须匹配 ABI 11。
+- **历史与复权**。在线 [WtDataReader](../../src/WtDataStorage/WtDataReader.cpp) 与回测 [HisDataReplayer](../../src/WtBtCore/HisDataReplayer.cpp) 共享本地原价 DSB 和复权因子。在线还读 DMB，缺行不请求 QMT。
 - **QMT 实时与交易安全插件**：`ParserQmtProxy` 提供实时 Tick；`TraderQmtProxy`（[LiveTrader.cpp](../../src/QmtAdapters/trader/LiveTrader.cpp)）在 C++ 层强制执行交易身份五元组核验、四项账户基线对账、幂等命令库 `commands.sqlite`、`run_id` 委托归属以及 `qmtChannelState` / `qmtStopTrader` 状态与排空控制。
 
 ### 1.2 现状症结
@@ -19,7 +22,7 @@
 当前策略层未能实现“标准 `wtpy` 策略即插即用”，根源在于**宿主职责反向侵入了策略业务代码，且引擎装配按策略重复实现**：
 
 1. **横切胶水侵入策略类**：[DualThrust.py](../../strategies/wtpy_demos/cta/DualThrust.py)、[HftStraDemo.py](../../strategies/wtpy_demos/hft/HftStraDemo.py) 与 [cta_signal_lab/strategy.py](../../strategies/wtpy_demos/cta_signal_lab/strategy.py) 内部混杂了 `self.heartbeat.*`、`self.observe_only`、`MainBars`、`self.replay` 与 `self.allocation` 分支。
-2. **启动器重复且绑定预检产物**：[strategy_v1_wtpy/run.py](../../strategies/strategy_v1_wtpy/run.py)、[qmt_online.py](../../strategies/wtpy_demos/qmt_online.py) 及各策略 `runBT.py` 各自拼装 `wt.json`、拷贝插件 DLL、切换目录，且在线启动强依赖观衡两阶段预检预先生成的 `expected.json`，无法从命令行直接运行。
+2. **启动器重复且绑定预检产物**：[qmt_online.py](../../strategies/wtpy_demos/qmt_online.py) 及各策略 `runBT.py` 各自拼装 `wt.json`、拷贝插件 DLL、切换目录，且在线启动强依赖观衡两阶段预检预先生成的 `expected.json`，无法从命令行直接运行。
 
 ### 1.3 V2 核心目标
 
@@ -51,13 +54,15 @@ flowchart TD
 
     subgraph L3["L3 · 统一运行时宿主（strategies.host）"]
         OnlineRunner["OnlineRunner（统一装配 WtEngine）<br/>参数校验 · 多品种 Basefiles · 实例排他锁<br/>驱动准入核验 · 启动持仓对账 · 恢复目录隔离 · 排空停机"]
-        BacktestRunner["BacktestRunner（统一装配 WtBtEngine）<br/>K 线 / Tick / L2 逐笔回放 · 复权因子 · 扩展历史补缺<br/>品种手续费模板 · 原生结果归档发布"]
+        BacktestRunner["BacktestRunner（统一装配 WtBtEngine）<br/>K 线 / Tick / L2 逐笔回放 · 复权因子 · 本地历史预热<br/>品种手续费模板 · 原生结果归档发布"]
         DriverSPI["ChannelDriver 可插拔通道驱动接口"]
     end
 
     subgraph Drivers["底层通道驱动与 C++ 引擎插件（按柜台横向扩展）"]
-        WT["WtEngine / WtBtEngine · WtDataStorage (WtRangeReader / RangeBars)"]
-        QmtDrv["QmtProxyDriver（当前已实现：沪深现货）<br/>ParserQmtProxy · TraderQmtProxy · QmtHistoryLoader"]
+        WT["WtEngine · WtDataReader"]
+        BT["WtBtEngine · HisDataReplayer"]
+        DSB["本地历史 DSB 与复权因子"]
+        QmtDrv["QmtProxyDriver（当前已实现：沪深现货）<br/>ParserQmtProxy · TraderQmtProxy"]
         ExtDrv["Future / L2 Drivers（后续扩展：期货 / 期权 / L2 现货）<br/>ParserCTP/TraderCTP · ParserXTP/TraderXTP · L2 HistorySource"]
     end
 
@@ -68,7 +73,9 @@ flowchart TD
     OnlineRunner & BacktestRunner --> Adapter
     OnlineRunner --> DriverSPI
     DriverSPI --> QmtDrv & ExtDrv
-    OnlineRunner & BacktestRunner --> WT
+    OnlineRunner --> WT
+    BacktestRunner --> BT
+    DSB --> WT & BT
     WT --> QmtDrv & ExtDrv
 ```
 
@@ -136,7 +143,7 @@ class StraDualThrust(BaseCtaStrategy):
     "required_capabilities": ["quote_tick", "history_kline"]
   },
   "market_data": {
-    "online": { "mode": "wt_local", "adjustment": "none", "warmup_days": 30 },
+    "online": { "mode": "wt_local", "adjustment": "none" },
     "backtest": { "mode": "wt_local", "adjustment": "none", "start": "2024-09-09", "end": "2024-09-13" }
   },
   "parameters": {
@@ -174,33 +181,19 @@ class StraDualThrust(BaseCtaStrategy):
 
 | 拦截维度 | 拦截点 | 在线模式（`WtEngine`）行为 | 回测模式（`WtBtEngine`）行为 |
 | --- | --- | --- | --- |
-| **回调调度、无死锁并发顺序与心跳** | 全部策略回调（含 HFT 回报与 L2 逐笔） | **不让行情线程与交易属主线程争抢同一把阻塞锁**（避免 `on_tick -> stra_buy -> TradeOwner::call` 与 `TradeOwner -> on_trade` 跨线程互锁）：<br/>• **CTA**：顶层回调经停机门控（`stopping` 标志 + 在途计数栅栏）串行执行并刷新心跳；在线未捕获异常触发 `fail_fast` 落盘 `runtime_state="failed"` 并快败停机；<br/>• **HFT**：采用**统一回合门（`in_turn` + 局部属主权 `owns_turn`）+ 非阻塞 FIFO 信箱（`pending_events`）**——无论行情线程还是 `TradeOwner` 线程，在 `in_turn` 期间到达的事件一律深拷贝瞬态字典后入队返回、绝不阻塞也不丢弃，待当前回合退出前按严格 FIFO 排空消费，且 `finally` 仅释放本回合持有的 `owns_turn`（杜绝换手并发清理新回合队列），全程与 `enter_callback / leave_callback / stop` 停机栅栏闭环 | 直接透传，并在 `ctypes` 回调边界捕获首个未处理 Python 异常，在 `run_backtest()` 结束后显式抛出（修复原版 `wtpy` 回调吞异常导致假成功的问题，参见 [cta_port.py](../../strategies/strategy_v1_wtpy/cta_port.py)） |
+| **回调调度、无死锁并发顺序与心跳** | 全部策略回调（含 HFT 回报与 L2 逐笔） | **不让行情线程与交易属主线程争抢同一把阻塞锁**（避免 `on_tick -> stra_buy -> TradeOwner::call` 与 `TradeOwner -> on_trade` 跨线程互锁）：<br/>• **CTA**：顶层回调经停机门控（`stopping` 标志 + 在途计数栅栏）串行执行并刷新心跳；在线未捕获异常触发 `fail_fast` 落盘 `runtime_state="failed"` 并快败停机；<br/>• **HFT**：采用**统一回合门（`in_turn` + 局部属主权 `owns_turn`）+ 非阻塞 FIFO 信箱（`pending_events`）**——无论行情线程还是 `TradeOwner` 线程，在 `in_turn` 期间到达的事件一律深拷贝瞬态字典后入队返回、绝不阻塞也不丢弃，待当前回合退出前按严格 FIFO 排空消费，且 `finally` 仅释放本回合持有的 `owns_turn`（杜绝换手并发清理新回合队列），全程与 `enter_callback / leave_callback / stop` 停机栅栏闭环 | 直接透传，并在 `ctypes` 回调边界捕获首个未处理 Python 异常，在 `run_backtest()` 结束后显式抛出（修复原版 `wtpy` 回调吞异常导致假成功的问题） |
 | **仅观察拦截** | CTA: `stra_set_position` / `stra_enter_*` / `stra_exit_*`<br/>HFT: `stra_buy` / `stra_sell` / `stra_cancel*` | 当部署 `enable_execution == false` 时，仅输出理论交易信号日志，**不调用底层 WT 写接口**（同时宿主置 `executers=[]` 且交易插件 `writes_enabled=false`） | 不启用拦截，正常交由 `CtaMocker` / `HftMocker` 模拟撮合 |
 | **双层实盘写门控（Python 前置 + 现有 C++/Proxy 兜底）** | Python 仓位/订单写接口 + 现有 `LiveTrader::writable()` / `trades.py` | **零 C++/Proxy 改动，两层协同**：<br/>1) **Python 前置门控**：调用 `driver.allow_write(session)` 提前拦截失步或停机后的新信号，防止污染 `generated/` 目标仓位；<br/>2) **复用现有 C++ 插件与 Proxy 最终门控**：针对 CTA 已登记原生条件单（`CtaStraBaseCtx::on_tick`）或执行器定时器由 C++ 直接触发发单的路径，直接复用 [LiveTrader.cpp](../../src/QmtAdapters/trader/LiveTrader.cpp) 现有的 `writable()`（每次发单实时 `verifyRuntime()` 核对 `process_generation` / 五元组 / `writes_enabled`、自然日切核验、`reconcile()` 未决命令核销及 `!stopping_` 检查）与 [trades.py](../../src/QmtAdapters/proxy/trades.py) 现有的 `CommandKey.expected` 五元组 + `phase IN (2, 5)` 栅栏；宿主收到停机请求后排空在途回调并调用现有 `qmtStopTrader(run_id)` 即可置 `stopping_ = true` 封锁后续发单 | 不适用 |
-| **盘中闭合窗口守卫与主周期自愈** | CTA: `stra_prepare_bars(..., isMain=True)`、`stra_get_bars` | 针对 WT 内核“首次取线为空则不注册主周期调度”的特性，将 [MainBars](../../strategies/market_data.py) 下沉至 `ManagedCtaAdapter`：首次预热未齐时由代理层内部补订该标的 Tick 并在 `on_tick` 中按分钟限频重试主周期取线与闭合标签校验；**若用户策略未主动调用 `stra_sub_ticks`，内部预热重试 Tick 绝不转发给策略 `on_tick`**，数据恢复后无需重启自动建立主周期调度 | 由 `RangeBars.cpp` 严格校验完整历史覆盖，缺数直接报错 |
+| **主周期预热与闭合校验** | CTA 主周期 | [MainBars](../../strategies/market_data.py) 检查根数、顺序和最新闭合标签。预热不足时随 Tick 每分钟最多重读本地数据一次，未就绪不发出决策。 | 回测使用本地预热数据。 |
 | **品种元数据驱动的规则保护** | 买卖与目标仓位接口 | **不硬编码市场限制、也不魔改上游 `wtpy/ProductMgr.py`**（上游 `ProductInfo` 未加载 `trademode`/`covermode`），而是由宿主统一解析 `commodities.json` 注入所有在线与回测 CTA/HFT 适配器，按各品种的 `trademode`（仅多头 `TM_Long`/`TM_LongT1` vs 多空双向 `TM_Both` vs `TM_None`）、`covermode` 与 `minlots` 执行校验：沪深现货自动拦截做空与非整手（HFT 买入/开仓严卡 `minlots` 整数倍，卖出/平仓校验有限正整数以允许 A 股零股清仓，由柜台/撮合做最终合法性校验）；期货/期权品种自动放行多空双向与 1 手粒度 | 读取同一套 `commodities.json` 注入 CTA 与 HFT 回测适配器执行相同规则，确保回测与各市场实盘行为一致 |
 | **本地仿真分账桥接（严格读写子集与全员就绪合单）** | CTA: `on_calculate` 退出边界、`stra_get_position`、`stra_get_detail_*` 与仓位写接口 | 鉴于在线 [CtaStraBaseCtx.cpp](../../src/WtCore/CtaStraBaseCtx.cpp) 的 `on_schedule()` 调用 `on_calculate` 后直接结束本轮调度、**不会触发 `on_calculate_done`**，且主周期未注册的成员根本不会进入 `on_calculate`，首版复用现有 [DualBatch](../../strategies/paper_allocation.py) 的**同标的、同主周期**合单模型并严格区分“明确不调仓”与“未收到回调”：<br/>• **全员就绪与整批点名**：仅当**组内全部成员均完成主周期预热（`MainBars.ready`）**后才开放合单；同一根闭合 K 线 `(trading_day, bar_label)` 上，必须在**全部成员均实际进入 `on_calculate` 并明确返回当轮结果**（目标仓位或明确不调仓）后才合并调 `PaperChannel.submit()` 提交一次；**缺少任何成员（未触发回调或窗口校验跳过）则整批跳过**，下一根线重新收集。停机走 `PaperChannel.drain()`。<br/>• **写接口子集**：仅支持 `limitprice == 0` 且 `stopprice == 0` 的多头目标仓位/增减仓（`stra_set_position`、`stra_enter_long`、`stra_exit_long`）；非零限价/触发价或做空接口直接报错；<br/>• **读接口子集**：首版 `stra_get_position(code, bOnlyValid=False, userTag="")` **仅支持查询成员总持仓**；传入 `bOnlyValid=True`、非空 `userTag` 或调用 `stra_get_detail_*` 直接报错 | 普通单策略回测走原生 `CtaMocker`（保留全量条件单与标签明细语义） |
 | **回测零副作用轨迹采样与示例隔离缓存** | `on_calculate`、`on_bar`、`on_tick`、`on_backtest_end` | 不采样 | **运行期严禁旁路调用 `CtaMocker::stra_get_bars`**（避免污染 `_kline_tags` 闭合状态与隐式触发 `_replayer->sub_tick`），仅从策略已有回调被动记录时间点、净值与成交；图表所需的**原价 OHLC 序列在 `run_backtest()` 结束后由 `BacktestRunner` 独立从历史源读取拼装**，确保开关轨迹采样时策略回调顺序与成交结果 100% 一致；`sample_csv` 示例回测在每次运行独立的 `out_dir/.sample-work/` 下装配只读输入与独立可写 `storage/his/`（结束后自动清理），避免并发回测竞争或误读共享样例 `.dsb` 缓存 |
-
-#### 复杂策略可选扩展协议（兼容八 ETF 共振）
-
-绝大多数原生 `wtpy` 策略仅使用标准 `CtaContext` / `HftContext`。针对八 ETF 共振（[strategy_v1_wtpy](../../strategies/strategy_v1_wtpy)）这类需要读取账户实时可用现金、精确 T+1 可卖份额及双序列（原价 + 等比前复权）校验的策略，L2 提供**可选的宿主服务注入钩子**：
-
-```python
-class HostAwareStrategy(Protocol):
-    def bind_host(self, host: HostAccountPort) -> None: ...
-```
-
-- 仅当策略实例定义了 `bind_host` 方法时，宿主才注入统一的只读 `HostAccountPort`（在线由 `AccountQueryService` 或 `PaperChannel` 分账视图实现，回测由 `CtaMocker` 资金持仓快照实现）；
-- **过渡特例说明**：八 ETF（`resonance_v1`）因存量历史逻辑仍经兼容适配对象访问 `journal` / `clock` / `factor_check` 等内部服务，在 V2 首版标注为**过渡兼容特例**；所有新接入的原生 `wtpy` 策略仅允许依赖窄 `HostAccountPort` 或纯标准 `CtaContext / HftContext`，不反向扩大通用协议。
-
----
 
 ### 3.3 L3 · 统一运行时宿主与可插拔通道驱动（`strategies.host`）
 
 #### （1）可插拔通道驱动抽象（`ChannelDriver`）
 
-为保证宿主层不与单一柜台绑定，`OnlineRunner` 将柜台准入、WT `parsers / traders` 片段生成、历史补数加载器注册、运行期通道探活与停机排空抽象为统一的 `ChannelDriver` 接口：
+为保证宿主层不与单一柜台绑定，`OnlineRunner` 将柜台准入、WT `parsers / traders` 片段生成、本地行情配置、运行期通道探活与停机排空抽象为统一的 `ChannelDriver` 接口：
 
 ```python
 class ChannelDriver(Protocol):
@@ -228,7 +221,7 @@ class ChannelDriver(Protocol):
 
 | 通道驱动 | 当前状态 | 支持市场与数据粒度 | 底层绑定组件 |
 | --- | --- | --- | --- |
-| **`qmt_proxy`（默认首发）** | **现有基线已齐备** | 沪深 A 股与 ETF 现货（五档 Tick、1m/5m/1d K 线与复权因子、本地仿真与实盘双账本） | `ParserQmtProxy`、`TraderQmtProxy`、`QmtHistoryLoader`、`GetRuntimeInfo` 五元组核验 |
+| **`qmt_proxy`（默认首发）** | **现有基线已齐备** | 沪深 A 股与 ETF 现货（五档 Tick、1m/5m/1d K 线与复权因子、本地仿真与实盘双账本） | `ParserQmtProxy`、`TraderQmtProxy`、`GetRuntimeInfo` 五元组核验 |
 | **`ctp` / 期货驱动（规划扩展）** | 预留扩展点 | 国内商品与金融期货 / 期权（日夜盘、多空双向、平今/平昨） | WT 原生 `ParserCTP` / `TraderCTP`（或飞马/易盛等）+ 期货历史 DSB / 补数源 |
 | **`xtp` / `oes` / L2 驱动（规划扩展）** | 预留扩展点 | 沪深股票 / ETF / 期权 + **Level-2 逐笔委托 / 逐笔成交 / 委托队列** | WT 原生 `ParserXTP` / `TraderXTP`（或自定义 L2 Parser）+ Tick/L2 `.dsb` 存储 |
 
@@ -236,13 +229,11 @@ class ChannelDriver(Protocol):
 
 #### （2）多市场公共基础资料与 CTA / HFT 统一行情装配
 
-宿主在启动期首先调用 [native_runtime.py](../../src/QmtAdapters/native_runtime.py) 的 `check_strategy()` / `check_wheel()` 核验原生运行包与 `wtpy` Wheel ABI（`wtpy_abi_revision >= 7`），随后对 `ET_CTA` 与 `ET_HFT` 执行**完全统一的底座与行情装配**（不再为 HFT 拆分私有临时 `realtime` 目录或独立日历分支）：
+宿主在启动期调用 [native_runtime.py](../../src/QmtAdapters/native_runtime.py) 的 `check_strategy()` / `check_wheel()` 核验原生运行包与 `wtpy` Wheel ABI（`wtpy_abi_revision = 11`）。在线 `ET_CTA` 与 `ET_HFT` 共享行情目录与交易日历。
 
 - **交易时段与品种**：统一维护包含沪深现货时段（`SD0930`）及期货日夜盘标准时段的 `sessions.json`、覆盖 `STK` / `ETF` / 主流期货品种的 `commodities.json`（定义各品种自身的 `trademode`、`covermode`、`minlots`、`pricetick`）以及动态同步的 `contracts.json`。
-- **CTA / HFT 统一共享存储、区间补数与复权**：在线与回测统一从 `storage_root` 读取版本化 `calendar/calendar.json`（自动派生 WT `holidays.json`）；`data.store` 统一挂载 `work/market` 实时 `.dmb` 库与 `history/his` 归档 `.dsb` 库（含 K 线、五档 Tick 及 L2 `ordque / orddtl / trans` 目录）；在线 `ET_CTA` 与 `ET_HFT` 统一注册 `prepare_live_history` 与驱动提供的 `BaseExtDataLoader`（如 `QmtHistoryLoader`，按策略声明对 CTA 和需要复权 K 线的 HFT 一视同仁挂载复权因子加载回调）。
-- **行情跨日（`rollover`）与交易通道跨日（`keep_market_on_day_change`）解耦**：
-  - **行情层统一跨日**：在线 `ET_CTA` 与 `ET_HFT` 统一启用 `env.product.rollover = true`（共用 `WtDaySessionTicker` 与 `WtWrapper` 跨日切片 `forceCopy` 保护），收盘后自动释放 `.dmb` 文件映射，次日开盘按需打开新盘中文件并刷新归档历史缓存。
-  - **交易通道层按引擎状态模型分策**：CTA（目标仓位驱动）以及只读观察模式下的 HFT（`enable_execution == false`）开启 `keep_market_on_day_change = true`，跨交易日保持进程持续接收行情，仅由 `driver.allow_write()` 锁死交易写入直至次日账户基线完成重对账；**可写 HFT（`enable_execution == true`）**因 `HftStraBaseCtx` 在内存中维护笔级未结订单簿与持仓明细、且不写入 CTA `portfolio/datas.json`，**首版约定可写 HFT 须日内平仓、空仓过夜**：检测到柜台交易日切换（如 `qmtChannelState == -3`）时触发受控排空停机，次日重启由 `verify_strict_baseline` 核验账户零挂单且零持仓（检测到持仓时给出 HFT 空仓过夜专属提示）。
+- **共享存储和日历**。托管在线策略与 QuoteFactory 共用 `<storage_root>/history` 和交易时段、交易日历。正式回测只读历史。
+- **每日启停**。15:05 请求排空，确认进程退出后才允许 Writer 清理 DMB。下一交易日按原身份重新启动可恢复的只读、本地仿真和实盘组合，重新核对账户和持仓。[收盘流程](../qmt-market-collection.md#收盘归档)
 - **执行器与风控策略**：统一内置标准 `actpolicy.yaml`、日志模板及按品种 `minlots` 与 `covermode` 自动装配的 `WtMinImpactExeUnit` / `WtDiffMinImpactExeUnit`。
 
 #### （3）可写组账户排他锁（做法 A，零 Proxy 改动）、启动前核账与停机跨运行衔接
@@ -295,7 +286,7 @@ class ChannelDriver(Protocol):
 }
 ```
 
-- **3 级配置查找与零复制新增策略**：在线部署配置按 **命令行 `--deployment <path>` > 策略私有 `strategies/<strategy_id>/online.local.json` > 工作区公共 `strategies/online.local.json`** 顺序解析；新增一个纯 `wtpy` 策略只需放入 `strategy.json + strategy.py`，无需重复复制私有连接配置即可直接运行。CLI 回测遇到本地 `.dsb` 缺口时，同样自动从部署配置或观衡只读行情连接惰性建立补数客户端，无需手工设置 `GUANHENG_BACKTEST_QMT_CONFIG` 环境变量（兼容保留环境变量覆盖）。
+- **3 级配置查找与零复制新增策略**：在线部署配置按 **命令行 `--deployment <path>` > 策略私有 `strategies/<strategy_id>/online.local.json` > 工作区公共 `strategies/online.local.json`** 顺序解析；新增一个纯 `wtpy` 策略只需放入 `strategy.json + strategy.py`，无需重复复制私有连接配置即可直接运行。CLI 回测优先用 `--market-data-config`。未指定时，`--deployment` 仅用于定位本地行情与日历，不会建立 QMT 连接。
 - **`driver` 分派与 `qmt_proxy` 强制路由防呆**：`driver` 默认为 `"qmt_proxy"`。在 `qmt_proxy` 驱动下，`trade_route` 必填 `"local_paper"` 或 `"qmt_counter"`，启动时调用 `GetRuntimeInfo` 强制要求 `active_trade_route == cfg["trade_route"]`、`route_committed == true`、`agent_ready == true`、时钟偏差 `±2s` 且可写模式下 `writes_enabled == true`，杜绝 Proxy 切换路由后误发实盘单；后续接入 `"driver": "ctp"` 或 `"xtp"` 时，仅需在部署文件中提供对应驱动的柜台连接块，宿主与策略本身无需改动。
 - **单进程多实例策略组（Portfolio）**：`OnlineRunner` 原生支持单策略运行与策略组运行——组模式下在同一 `WtEngine` 进程内实例化多个不同 `instance_name`、标的或参数的 `ManagedAdapter`，共享同一行情 Parser、交易 Trader、`WtDataStorage` 与同一把账户排他锁。
 
@@ -310,7 +301,7 @@ class ChannelDriver(Protocol):
 .\build\wtpy\Scripts\python.exe -B -m strategies.host run dual_thrust_etf
 
 # 在线：覆盖部分参数（兼容保留各策略目录下 python run.py --params ...）
-.\build\wtpy\Scripts\python.exe -B -m strategies.host run resonance_v1 --params .\eight-etf.params.json
+.\build\wtpy\Scripts\python.exe -B -m strategies.host run cta_signal_lab --params .\cta-signal.params.json
 
 # 在线：直接启动已登记在 <state_root>/groups.json 中的多实例策略组（与观衡共享同一 group_uid 恢复目录与分账库）
 .\build\wtpy\Scripts\python.exe -B -m strategies.host run --group etf_combo_a
@@ -360,7 +351,6 @@ class ChannelDriver(Protocol):
 | **ETF Dual Thrust** (`dual_thrust_etf`) | `DualThrust.py` 混有 `heartbeat`、`MainBars`、`observe_only`、`replay`、`allocation`；独立 `runBT.py` + `qmt_online.py` | 剥离全部宿主分支还原为纯 `BaseCtaStrategy`；在线、分账、只读观察与回测均由 `ManagedCtaAdapter` + `strategies.host` 透明驱动 |
 | **CTA Signal Lab** (`cta_signal_lab`) | `SignalObserver` 内手写 `heartbeat`、`MainBars`、`replay` 与只读分支 | 还原为纯 40 行 `BaseCtaStrategy`；通过部署 `enable_execution: false` 自动以仅观察模式运行 |
 | **盘口高频策略** (`hft_if`) | `HftStraDemo.py` 混有 `heartbeat`、`observe_only`、`replay` | 还原为纯 `BaseHftStrategy`；`ManagedHftAdapter` 自动桥接 `on_channel_ready/lost`、写门控与回测逐笔采样 |
-| **八 ETF 共振** (`resonance_v1`) | 单独维护 169 行 `run.py` + 124 行 `runBT.py` 及两套引擎装配 | 统一接入 `strategies.host` 的 `OnlineRunner` / `BacktestRunner`，仅通过可选 `bind_host(HostAccountPort)` 获取实时资金与可卖份额 |
 
 ---
 
@@ -377,11 +367,11 @@ class ChannelDriver(Protocol):
      - 验证主周期启动首次取线为空时，内部补订 Tick 不向未订阅 Tick 的策略泄漏 `on_tick` 回调，且数据恢复后无需重启自动触发 `on_calculate`；
      - 验证回测开启与关闭 `ReplayTrace` 时，策略收到的回调序列与成交结果 100% 一致。
 2. **阶段 2：迁移现有三个 CTA 策略至纯净形态**
-   - 将 `dual_thrust_etf`（含 `local_paper` 同标的同周期多成员全员就绪合单分账）、`cta_signal_lab` 清洗为纯 `BaseCtaStrategy`，将 `resonance_v1` 接入通用宿主与 `HostAccountPort`，保留各策略目录下的薄包装 `run.py` / `runBT.py` 转发至 `strategies.host`；验证分账模式下传入非零 `limitprice / stopprice`、`bOnlyValid=True` 或非空 `userTag` 时明确报错拒绝。
-   - **验收**：三个 CTA 策略在回测（含本地 DSB + QMT 区间补缺 + 复权因子）及模拟 QMT 在线交易、跨组未决命令核销、仿真分账合单与 `PaperChannel.drain()` 停机下的产出结果与迁移前一致；**专项覆盖“两成员分账组中一个成员首次取线为空时整组不发单，待数据恢复两成员均预热完成后在同一根闭合 K 线上只合单提交一次”**。
+   - 将 `dual_thrust_etf`（含 `local_paper` 同标的同周期多成员全员就绪合单分账）、`cta_signal_lab` 清洗为纯 `BaseCtaStrategy`，保留各策略目录下的薄包装 `run.py` / `runBT.py` 转发至 `strategies.host`；验证分账模式下传入非零 `limitprice / stopprice`、`bOnlyValid=True` 或非空 `userTag` 时明确报错拒绝。
+   - **验收**：三个 CTA 策略在回测（本地 DSB、稀疏预热和复权因子，全程无 QMT 请求）及模拟 QMT 在线交易、跨组未决命令核销、仿真分账合单与 `PaperChannel.drain()` 停机下的产出结果与迁移前一致；**专项覆盖“两成员分账组中一个成员首次取线为空时整组不发单，待数据恢复两成员均预热完成后在同一根闭合 K 线上只合单提交一次”**。
 3. **阶段 3：切换观衡 Web 控制面并清理旧两阶段预检链路**
    - 观衡前端按 `strategy.json` 动态渲染参数表单并静态展示部署路由目标；观衡后端改用公共清单模块，直接以 `--params` / `--group <group_id>` + `--run-id` 调用同一宿主入口（无需先到观衡预检或确认），接入 `current-run.json` 状态发现、启动错误回显与“先等 `stop_ready` + 复核进程身份、再调 `stopgrp`”停止链路。
-   - 迁移多实例策略组（[strategy_groups.py](../../apps/guanheng/guanheng_app/strategy_groups.py)）与定时自动任务后，下线 `preview` 接口、管理器 `POST /internal/strategy-preflight`、`confirmed_runs` 表与 `expected.json`；**严格保留定时自动启停/守护（`arm / guard`）的安全红线——仅允许在只读观察（`enable_execution: false`）或本地仿真（`trade_route: "local_paper"`）下启用自动任务，`qmt_counter` 实盘可写模式禁止无人值守自动拉起**。
+   - 迁移多实例策略组（[strategy_groups.py](../../apps/guanheng/guanheng_app/strategy_groups.py)）与定时自动任务后，下线 `preview` 接口、管理器 `POST /internal/strategy-preflight`、`confirmed_runs` 表与 `expected.json`；实盘可写组合须首次手动启动，在托管采集下正常收盘后可按原身份次交易日恢复。异常重启仅对只读和本地仿真开放。
    - **验收**：同一策略/策略组分别从 CLI 与观衡启动时，**除 `run_id`、启动时间戳、`launch_source` 及含 `run_id` 的运行路径外，归一化后的生效参数与 `wt.json` 引擎配置完全一致**；覆盖**“CLI 用 `--group <group_id>` 启动观衡已配置的策略组 -> 观衡页面识别运行态并安全排空停止 -> 随后 CLI 与观衡均可从同一 `group_uid` 恢复目录与分账账本无缝恢复”**闭环。
 4. **阶段 4（独立专项验收）：HFT 代理并发闭环与多市场 / 共享账户扩展**
    - 落地 `ManagedHftAdapter` + `GuardedHftContext`（`in_turn` + `pending_events` 非阻塞回报信箱）并迁移 `hft_if`，专项压测“行情回调 `on_tick` 下单/撤单并发收到 `on_entrust / on_order / on_trade` 回报”场景，验证无死锁且 `localid` 本地登记严格先于回报消费；

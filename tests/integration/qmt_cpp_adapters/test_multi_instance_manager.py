@@ -231,7 +231,7 @@ def test_refresh_pair_reuses_credentials_and_installs_into_existing_model(tmp_pa
     embedded = next(node.value for node in ast.parse(new_strategy).body if isinstance(node, ast.Assign)
                     and getattr(node.targets[0], 'id', None) == '_settings')
     assert ast.literal_eval(embedded) == dict(channel, profile=market_profile(channel['profile']))
-    assert b'_BAR_REPLY_COLUMNS' in new_strategy
+    assert b'def encode_bar_response(' in new_strategy and b'== HISTORY_WIRE' in new_strategy
     assert model.read_bytes() == old_strategy
     # A previous build could complete the pair refresh with the old digest still registered.
     with closing(sqlite3.connect(ctrl.instances.file)) as db, db:
@@ -3069,12 +3069,16 @@ def test_guanheng_account_direct_query_keeps_routes_separate(tmp_path, monkeypat
         if key.startswith('GUANHENG_'):
             monkeypatch.delenv(key)
     class Terminal(DualMockTerminal):
+        history_wire = True
+
         def call(self, op, args, deadline):
             if op == 'GetTradingDays':
                 return {'days': [DAY]}
             if op == 'QueryBars':
-                return dict(history_version=2, columns=['time_ms', 'open', 'high', 'low', 'close', 'volume', 'amount'],
-                            bars={args['code']: [[STAMP, 10, 12, 9, 11, 100, 1100]]})
+                from agent.market import encode_bar_response
+                rows = {code: [(STAMP, 10, 12, 9, 11, 100, 1100)] for code in args['codes']}
+                return dict(shape=args['bar_shape'], protobuf=encode_bar_response(
+                    args['codes'], rows, args['period'], args['bar_shape']))
             return super().call(op, args, deadline)
 
     manager = tmp_path / 'manager'
@@ -3129,7 +3133,9 @@ def test_guanheng_account_direct_query_keeps_routes_separate(tmp_path, monkeypat
                     with patch('guanheng_app.qmt_market.epoch_time', return_value=STAMP / 1000):
                         assert market.quote('510300.SH', time.monotonic() + 3)['data_available']
                     now = datetime.fromtimestamp(STAMP / 1000 + 600, timezone.utc)
-                    with patch('guanheng_app.qmt_market.utc_now', return_value=now):
+                    with (patch('guanheng_app.qmt_market.utc_now', return_value=now),
+                          patch('proxy.services.datetime', wraps=datetime) as proxy_clock):
+                        proxy_clock.now.return_value = now
                         for period in ('1m', '5m'):
                             chart = market.chart('510300.SH', period, 10, None, time.monotonic() + 3)
                             assert [bar.close for bar in chart.candles] == [11], chart

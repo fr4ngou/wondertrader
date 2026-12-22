@@ -4,7 +4,7 @@
 
 ## 一笔数据怎样到达策略
 
-以沪深 ETF 为例，在线策略收到的 Tick 来自 WT 的 Parser，成交回报来自 Trader。两个插件共用 C++ SDK，与 QMT Proxy 通信。Proxy 和 Agent 运行在同一台 Windows 机器上，Agent 在 QMT 的 Python 模型里调用终端接口。策略所在的机器只需能访问 Proxy 的 gRPC 地址。
+以沪深 ETF 为例，在线策略收到的 Tick 来自 WT 的 Parser，成交回报来自 Trader。两个插件共用 C++ SDK，与 QMT Proxy 通信。Proxy 和 Agent 运行在同一台 Windows 机器上，Agent 在 QMT 的 Python 模型里调用终端接口。在线策略还须能访问与 QuoteFactory 共用的行情根目录。
 
 ```mermaid
 flowchart LR
@@ -13,81 +13,69 @@ flowchart LR
         W <--> P["ParserQmtProxy<br/>实时行情"]
         W <--> T["TraderQmtProxy<br/>委托、成交、账户"]
         P <--> SDK["C++ SDK"]
-        T <--> SDK
-        W --> L["Python 历史加载器"]
-        L --> PY["Python SDK"]
+        T --> SDK
+        L["本地 history/his 与 history/rt"] --> W
     end
     subgraph terminal["QMT 所在的 Windows 机器"]
         X["QMT Proxy"] <-->|共享内存| A["QMT 中运行的 Agent"]
         A <--> Q["QMT 行情与柜台接口"]
     end
     SDK <-->|gRPC / mTLS| X
-    PY -->|QueryBars| X
 ```
 
-Python 使用[工程版 wtpy](wt-native-build.md)，封装来自固定版本，WT 内核与 QMT 组件由同一份源码构建。在线入口用 `WtEngine` 和 `WtPorter`，回测入口用 `WtBtEngine` 和 `WtBtPorter`。对接 QMT 需要构建的三个动态库是 `ParserQmtProxy`、`TraderQmtProxy` 和 `QmtProxySdk`。历史加载器是一个 Python 对象，在启动引擎时注册。Windows 使用 DLL，Linux 使用 SO，两端使用相同的 Proxy 协议。[插件构建定义](../src/QmtAdapters/CMakeLists.txt) · [协议](../proto/qmt/proxy/v1/)
+Python 使用[工程版 wtpy](wt-native-build.md)，封装来自固定版本，WT 内核与 QMT 组件由同一份源码构建。在线入口用 `WtEngine` 和 `WtPorter`，回测入口用 `WtBtEngine` 和 `WtBtPorter`。对接 QMT 需要构建的三个动态库是 `ParserQmtProxy`、`TraderQmtProxy` 和 `QmtProxySdk`。在线策略只读本地 K 线。Windows 使用 DLL，Linux 使用 SO，两端使用相同的 Proxy 协议。[插件构建定义](../src/QmtAdapters/CMakeLists.txt) · [协议](../proto/qmt/proxy/v1/)
 
 | | 在线运行（实盘或仿真） | 历史回测 |
 |---|---|---|
-| 行情从哪里来 | Parser 把 QMT 推送的 Tick 交给 WT；CTA 首次取线和扩窗优先用 QMT 返回的已闭合原价线，缺项回退本地 `.dmb` / `.dsb` | 回放器按历史时间推进，读取本地发布的 DSB 或示例配置的样本数据 |
+| 行情从哪里来 | Parser 把 QMT 推送的 Tick 交给 WT；CTA 先查内存和本地 `.dsb` / `.dmb`，缺行时按实际记录向前取 | 回放器按历史时间推进，读取本地发布的 DSB 或示例配置的样本数据 |
 | 策略如何交易 | 原生模式由 CTA 执行器或 HFT 经 Trader 交易；本地仿真分账模式由 Python 分账协调器经 SDK 合单交易 | 同一策略使用相应的 CTA 或 HFT 回测引擎，资金、持仓和成交由 WT 模拟 |
-| 需要哪些 QMT 组件 | 按模式配置 Parser、Trader / Python SDK 与本地行情目录；仿真或实盘取决于业务 Proxy 当前生效的交易路由 | 读取本地 DSB 或随包样本离线运行；自定义研究策略按需注册 Python 加载器直查 Proxy |
+| 需要哪些 QMT 组件 | 按模式配置 Parser、Trader / Python SDK 与本地行情目录；仿真或实盘取决于业务 Proxy 当前生效的交易路由 | 读取本地 DSB 或随包样本离线运行，无需 QMT |
 
-[策略示例](../strategies/wtpy_demos/README.md)里的 CTA 和 HFT 分别共用一份在线与回测策略代码。在线实时行情、交易经过业务 QMT Proxy，CTA 在线首次取线优先查询业务 Proxy，正式 CTA 回测优先读本地归档，配置 QMT 客户端后可按缺口补数。HFT 在线按股票或 ETF 的交易单位和可卖数量运行，离线回测使用 IF 股指期货逐笔样本。
+[策略示例](../strategies/wtpy_demos/README.md)里的 CTA 和 HFT 分别共用一份在线与回测策略代码。在线实时行情、交易经过业务 QMT Proxy，在线取线只读本地数据，正式 CTA 回测只读本地归档。HFT 在线按股票或 ETF 的交易单位和可卖数量运行，离线回测使用 IF 股指期货逐笔样本。
 
 ## 历史 K 线从哪里读
 
 ### 在线 CTA 首次取线
 
-受管 CTA 示例和八 ETF 通过 `WtEngine.set_extended_data_loader(loader)` 注册 [QmtHistoryLoader](../src/QmtAdapters/history/wtpy_loader.py)。[工程版 wtpy](../scripts/project_support/wtpy_range.py) 把回调交给 [WtPorter](../src/WtPorter/WtPorter.h)，由 WtRtRunner 实现 [IHisDataLoader](../src/Includes/IDataReader.h)。WtDtMgr 在初始化 [Reader](../src/WtDataStorage/WtDataReader.cpp) 时传入这个对象。当 Loader 实现了 `load_bars_by_range`，Reader 自动对沪深 m1、m5、d1 使用[区间读取](../src/WtDataStorage/WtRangeReader.cpp)。只有传统回调或没有注册 Loader 时沿用 WT 原有读取流程。
-
-沿用 `wt_local` 的本地盘中、归档和日历配置。启动时核对交易日历版本、覆盖和沪深休市日，并通过 `basefiles.holiday` 加载 CHINA 假日表。Reader 通过品种的交易时段和 WT 原生 `isHoliday` 判断可用标签，跳过周末及登记的休市日。WT 假日表只记录休市日，无法说明日历覆盖到了哪一天。受管 CTA 示例会在启动时校验预热日期区间，主周期预热和策略计算都核对所需根数与时间标签。主机须使用北京时间。
+通用 CTA、HFT 经 [WtDtMgr](../src/WtCore/WtDtMgr.cpp) 取线。缓存不足时，[WtDataReader](../src/WtDataStorage/WtDataReader.cpp) 读取已归档的 DSB 和盘中 DMB。默认不注册 Python Loader，缺少的分钟保留缺口。首次预热不足可随 Tick 重读本地数据。[取线规则与例子](specs/qmt-raw-bars-loader.md)
 
 ```mermaid
-flowchart TD
-    A["策略 stra_get_bars 或 stra_prepare_bars"] --> B["WtPorter → WtDtMgr"]
-    B -->|首次建立或缓存根数不够| C["WtDataReader 计算交易标签"]
-    C --> L["IHisDataLoader.loadBarsByRange → WtRtRunner"]
-    L --> D["wtpy → QmtHistoryLoader.load_bars_by_range"]
-    D --> E["HistorySource.query → 业务 Proxy QueryBars"]
-    E -->|原价、完整分页| F["Reader 按闭合标签合并"]
-    H["当天分钟线 .dmb"] -->|仅补同标签| F
-    I["以前交易日 .dsb"] -->|仅补同标签| F
-    F -->|齐全| G["按后缀复权一次，交给 WT 缓存"]
-    F -->|仍缺线| J["记录首个缺口，跳过本轮"]
-    B -->|已缓存| K["返回缓存窗口，盘中按 .dmb 增量更新"]
+flowchart LR
+    Q["全推 Proxy"] --> F["QuoteFactory"] --> R["history/rt · DMB"]
+    Q --> A["22:00 采集服务"] --> H["history/his · DSB"]
+    R --> D["WtDataReader"]
+    H --> D
+    D --> M["WtDtMgr"] --> S["CTA / HFT"]
+    H --> B["HisDataReplayer"]
 ```
 
-1. Reader 取策略截止时间与主机当前时间的较早者，按 WT 交易日历和交易时段倒推最近 N 个闭合标签。盘中 Tick 回调里的策略时钟可能指向下一分钟，受管 CTA 示例按相同规则核对已闭合的线。沪深 `m1` 从 09:31 开始，`m5` 从 09:35 开始，跳过午休和休市日。`d1` 在 15:00 后可见，标签为交易日零点。
-2. 按交易周期前后各扩一根，右侧只预取已经闭合的线。例如 10:40 取 100 根 `m1`，目标为上一交易日 14:31 至 15:00 及今天 09:31 至 10:40。查询从上一交易日 14:30 开始。如果实际已到 10:41，可以一并预取 10:41，本次最多返回到 10:40。
-3. WtPorter 回调传入首尾两个包含在内的北京时间标签。wtpy 将末标签加 1 毫秒，调用 `load_bars_by_range(stdCode, period, start, end, feeder)`。若预取越过行情日历边界，QmtHistoryLoader 按交易所裁剪发往 QMT 的请求，Reader 仍核对全部 N 个目标标签。例如日历从周一开始且第一根所需日线是周一，额外预取的上周五会被裁掉。Loader 查询范围内的原价，固定 `adjustment='none'`，读完同一版本的所有分页后回传实际行。`feeder` 只在本次回调线程内同步使用，Reader 收到后复制数据。无需再次查询交易日历。
-4. 同一标签优先用有效 QMT 行。QMT 返回稀疏结果、空结果或请求失败时，今天的分钟线从 `work/market/rt` 补，以前交易日从 `history/his` 补。多查的旧线不能代替缺失标签。合并只在进程内进行，不修改文件和盘后归档。仍有缺口时不把短窗口交给强制缓存的 WtDtMgr。受管分钟示例在后续收到 Tick 时按分钟重试主周期预热。
-5. 同一证券和基础周期共用原价。普通代码返回原价，`-` 按 Reader 当前加载的累计因子做等比前复权，`+` 做等比后复权，只调整开高低收。缺因子时拒绝复权请求。具体部署和验收见[历史加载器](qmt-setup.md#注册-cta-历史加载器)。
+### 全推 Tick 转换
 
-首次成功后，WT 内核的 WtDtMgr 缓存结果，Reader 按闭合时间追加后续分钟线，跳过已经交付的标签。窗口向前扩展且超出缓存时可再次查整段。策略仍检查时间标签和完整性。本次只处理首次取线和扩窗，首读之后新发生的断流不会自动逐根回查。通用 CTA 可以通过交易日切换刷新历史缓存。仍沿用旧生命周期的策略按交易日重启。
+[全推 Proxy](../src/QmtAdapters/proxy/market.py) 将 Agent 返回的增量行情字典直接构造成 `TickBatch`。固定证券和动态市场全推均启用这条路径。普通订阅和快照仍使用 `ParseDict`。共享内存、gRPC 和 QuoteFactory 合成协议保持不变。
 
-### 通用 CTA 跨交易日运行
+直接构造依赖 [Agent](../src/QmtAdapters/agent/market.py) 输出的字段名和类型。时间和数量使用整数，价格和金额使用数值。未提供的盘口侧省略该字段，已知无挂单则保留空档位列表。Proxy 校验证券代码、时间戳和盘口结构，拒绝整数位置上的布尔值。转换失败时按 `DATA_LOSS` 处理，不发布半批行情。参见[全推回放结果](specs/qmt-performance-optimization.md#全推-tick-转换与回放)。
 
-观衡托管的通用沪深白盘 CTA、HFT Demo、八 ETF 和 QuoteFactory 使用同一份 `dist/common/sessions.json` 及已发布的交易日历。WT 按 `SD0930` 判断实盘时段。策略在启动时加载日历快照，重新发布或修订交易日历后需要重启策略以加载新版本。启用 `env.product.rollover` 的 CTA 和 HFT 使用同一个白盘时钟及 Reader 生命周期。HFT 的账户通道跨日规则由其交易插件另行处理。
+### 日内策略的停止与恢复
 
-- 白盘时钟和 Tick 推进分钟，收盘时给 Writer 短暂的时间写出最后一根线。到期仍缺线则记录警告。已写出的最后一根线先分发，再通知策略收盘，并解除盘中 `.dmb` 映射。盘后仍可查询历史，Reader 保持实时文件关闭。若直接收到次日 Tick 才发现上日未收盘，则补做上日关闭和文件释放，跳过已经过时的策略调度。
-- 下个交易日开盘时，仍在运行的引擎重置分钟位置和当天的读取状态，保留策略实例、订阅及持仓。Reader 按当天日期检查新 `.dmb`，避免误读旧文件。WtDtMgr 和 Reader 清除既有历史窗口与派生周期缓存，重新取线时优先使用盘后发布的正式 DSB，再按需从 QMT 补齐。
-- QuoteFactory 每天仍在盘前加载新证券清单。它按原生 `proctime` 处理缓存，观衡检查收盘标记、快照及清理结果后让其退出。正式归档按 `archive_time` 另行调度。
+通用 CTA、HFT 与 QuoteFactory 共用管理器发布的行情目录、交易时段和日历。15:05 起观衡请求受管策略停止，逐个核实进程退出。QuoteFactory 默认 16:00 收盘，等排空确认后清 DMB。采集服务默认 22:00 从 QMT 拉正式归档。下一交易日符合自动恢复条件的组合启动新进程，重读历史和因子。[运行顺序](qmt-market-collection.md#收盘归档)
 
-八 ETF 通过 wtpy 的 `load_adj_factors` 回调向在线 Reader 提供经核验的因子，开盘时丢弃上一个交易日的 Tick 快照和日线分析结果。模型求值前核对当日已发布的因子。启用白盘 `rollover` 的在线 CTA 和 HFT 都可以在串行行情回调中调用 `stra_reload_adjustment_factors()`。Reader 从 Loader 重新读取因子，成功后使复权缓存失效，策略再次取线即可使用新因子。通用 HFT Demo 使用原价盘口，使用复权线的策略需自行提供 `load_adj_factors`。实盘柜台的账户基线保护继续生效，CTA 的行情和策略进程可继续运行，恢复写入仍须使用重新核对资金、持仓、委托和成交的新会话。
+### 与原生 WT 的差异
+
+原生 `data.store.path` 同时定位 `his` 与 `rt`。不再扩展当天补线和进程内换日接口。保留 QMT Parser 和 Trader、沪深复权、切片寿命与闭合时钟修复。只给托管 Writer 增加清理前等待和 Tick 独立暂存。
+
+[HisDataReplayer](../src/WtBtCore/HisDataReplayer.cpp) 统一处理回测取线。策略首次调用 `stra_get_bars` 时，`get_kline_slice` 复用原生缓存和加载顺序。正式回测从 `cacheRawBarsFromBin` 读取原价 DSB，复权请求走 `readAdjustedStkBarsFromBin`，合成周期复用 `WTSDataFactory`。沪深本地回测按回测结束日确定前复权基准，不混入基准未知的预复权文件。后复权按每条记录当日生效的因子计算。实盘和回测共用[历史回调、DSB 校验和复权规则](specs/qmt-raw-bars-loader.md#实盘和回测共用的历史规则)。传统 Loader 和逐笔回测保留完整历史缓存，不按首次回测的结束时刻截断。
+
+主序列与辅助模拟 Tick 序列按同一闭合边界定位。游标指向下一条待回放记录，零表示尚无可见记录，等于序列长度时仍可向前取预热线。主序列跳过某个时间点时，查询能读到该时点已经闭合的辅助线，仍保留其待分发的事件。模拟 Tick 期间同一时刻的 K 线尚不可见，`onMinuteEnd` 在调度策略计算前推进游标。多日线用组内最后一条日线的交易日标记，未满一组的尾部不参与回放。仅订 Tick 后又取 K 线时，同一证券同一次模拟价格回调只发送一次。
 
 ### 回测与独立查询
 
-正式沪深 CTA 回测通过 `WtBtEngine.set_extended_data_loader(loader)` 注册区间 Loader。八 ETF 也使用这条路径。工程版 wtpy 根据 `load_bars_by_range` 的实现选择注册方式。实盘与回测共用 QmtHistoryLoader、交易时段和基础周期的标签规则。
+正式沪深 CTA 回测只使用本地 DSB、交易日历和复权因子，不注册 QMT 补数 Loader，不使用当天 DMB，也不注入业务 Proxy 客户端。按回放时钟只交付已经闭合的实际记录，预热可向前跨过停牌日及数据空白。历史不足时策略自行判断是否满足计算条件。回放区间只有预热数据时不产生交易日结算。某天只有 15:00 的一根分钟线时仍按当天开盘和结算。
 
-1. HisDataReplayer 根据策略请求的根数和回放时钟倒推预热起点，将此后的行情准备到回测结束。八 ETF 按策略需要请求其原有的预热交易日数。Loader 的构造函数无需传入固定回测窗口。
-2. 先读本地原价 DSB。使用原生 `mode: csv` 时先尝试同路径的 DSB 缓存，再读 CSV。自行准备的 CSV 需要与补数源使用相同的原价口径和闭合标签。
-3. 按交易日历和时段核对时间标签。仅向 Loader 请求缺口及相邻标签。同一标签保留有效的本地归档，QMT 返回的原价补充缺失行。整日无行情只有收到 QMT 明确停牌结果才可跳过，预热因此不够时继续向前找。其他未解决的缺口使本次回测失败。
-4. 合并结果只存在于当前回测进程。WT 应用已配置的复权因子和分钟周期合成，回放游标限制策略只能看到已闭合数据。扩窗保留下一根待回放线的位置。
+回测端移除工程新增的区间补缺、停牌回调和对应的注册入口，保留原生自定义 Loader、CSV、`bAutoTrans` 和 HFT 逐笔回测。观衡行情页和归档服务的历史查询不受此限制。
 
-区间补数面向沪深 m1、m5、d1 和用 m1、m5 合成的分钟周期。其他市场、多个交易日合成的周期及 HFT 逐笔数据继续沿用 WT 原生流程。传统 Loader 的 `bAutoTrans`、未注册 Loader 的读取顺序，以及原生 CSV 回测的转储行为继续有效。带区间 Loader 的读取路径不写 DSB，且与 `bAutoTrans` 的取值无关。
+独立回测脚本可为 `QmtHistoryLoader` 指定含预热期的固定 `[start, end)` 和固定 `as_of`，通过原生 `load_raw_his_bars` 请求整个区间。已有转存文件可能优先命中，见[注册示例](qmt-setup.md#正式-cta-本地回测)。
 
-研究脚本仍可用 [HistorySource.get_bars](../src/QmtAdapters/history/bars.py) 先查 WT，标签不完整时自行查 QMT。它不修改 WT 缓存。观衡行情页及在线 Loader 都通过 `QueryBars` 读取历史，Agent 在同一命令内同步下载并读取。全推服务盘后仍独立走 `QueryBarsBatch` 发布正式归档。
+研究脚本仍可用 [HistorySource.get_bars](../src/QmtAdapters/history/bars.py) 先查 WT，标签不完整时自行查 QMT。它不修改 WT 缓存。观衡行情页 都通过 `QueryBars` 读取历史，Agent 在同一命令内同步下载并读取。全推服务盘后独立走 `QueryBarsBatch` 发布正式归档。K 线协议需整套更新，SDK 校验版本后合并分段结果，详见[性能优化方案](specs/qmt-performance-optimization.md)。
 
 ## 账户、交易权限和重连
 

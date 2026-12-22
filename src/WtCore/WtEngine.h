@@ -8,6 +8,9 @@
  * \brief 
  */
 #pragma once
+#include <atomic>
+#include <memory>
+#include <type_traits>
 #include <mutex>
 #include <queue>
 #include <functional>
@@ -90,7 +93,6 @@ public:
 
 	void set_trading_date(uint32_t curTDate);
 
-	void set_trading_day_clock(uint32_t curTDate, uint32_t curDate, uint32_t curTime, uint32_t curSecs = 0, uint32_t rawTime = 0);
 
 	void get_clock_snapshot(uint32_t& curDate, uint32_t& curTime, uint32_t& curSecs, uint32_t* curTDate = nullptr, uint32_t* rawTime = nullptr) const;
 
@@ -169,18 +171,13 @@ public:
 	virtual void on_init(){}
 	virtual void on_session_begin();
 	virtual void on_session_end();
-	virtual void on_schedule(uint32_t curDate, uint32_t curTime) {}
-	virtual void prepare_closing_minute() {}
 	std::unique_lock<std::recursive_mutex> lock_data();
-	void init_trading_day(uint32_t day, bool closed);
-	void prepare_trading_day(uint32_t day);
-	void finish_trading_day(uint32_t day);
-	bool has_trading_day_close_bars(uint32_t day, uint32_t closeTime);
-	void on_minute_end_rollover(uint32_t uDate, uint32_t uTime, uint32_t endTDate);
-	bool reload_adjustment_factors();
+	void update_minute_bars(uint32_t uDate, uint32_t uTime, uint32_t endTDate);
 
 
 protected:
+	WTSTickData* make_adjusted_tick(const char* stdCode, WTSTickData* tick);
+
 	void		load_fees(const char* filename);
 
 	void		load_datas();
@@ -195,6 +192,7 @@ protected:
 	void		task_loop();
 
 	void		push_task(TaskItem task);
+	void		stop_tasks();
 
 	void		update_fund_dynprofit();
 
@@ -351,4 +349,15 @@ protected:
 	//用于标记是否可以推送tickle
 	bool			_ready;
 };
+
+// HFT 和并行 CTA 回调可能在读取切片前遭遇另一个线程替换缓存。
+template<class Fetch>
+auto getOwnedSlice(WtEngine& engine, Fetch fetch)
+{
+	using Slice = std::remove_pointer_t<decltype(fetch())>;
+	auto guard = engine.lock_data();
+	auto release = [](Slice* slice) { slice->release(); };
+	std::unique_ptr<Slice, decltype(release)> raw(fetch(), release);
+	return std::unique_ptr<Slice, decltype(release)>(Slice::createOwned(raw.get()), release);
+}
 NS_WTP_END

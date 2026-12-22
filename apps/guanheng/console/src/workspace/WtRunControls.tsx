@@ -643,7 +643,7 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
     {message ? <p role="alert">{message}</p> : null}
     {draft && !watching ? <section className="run-confirmation" aria-label="策略启动预览">
       <h3>确认启动参数</h3>
-      {mode === 'qmt_counter' && <p role="alert">当前部署路由为券商柜台执行，策略启动对账通过后可能发送真实委托。</p>}
+      {mode === 'qmt_counter' && <p role="alert">当前部署路由为券商柜台执行，策略启动对账通过后可能发送真实委托。启用托管采集时，正常收盘后策略将在下一交易日重新核验并自动启动。手动停止可取消自动恢复。</p>}
       <ParameterList values={{
         策略: draft.strategy,
         版本: draft.version,

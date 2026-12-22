@@ -1,6 +1,9 @@
 #pragma once
 
-#include "Trader.h"
+#include "../common/AdapterTypes.h"
+#include "../../Includes/ITraderApi.h"
+#include "../../Includes/WTSTradeDef.hpp"
+#include "../../Includes/WTSCollection.hpp"
 #include "../common/GrpcValues.h"
 #include "../common/RetainedValue.h"
 #include "../../Includes/IBaseDataMgr.h"

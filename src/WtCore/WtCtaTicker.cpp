@@ -8,11 +8,11 @@
  * \brief 
  */
 #include "WtCtaTicker.h"
-#include "WtEngine.h"
-#include "../Includes/IDataReader.h"
+#include "WtCtaEngine.h"
 
 #include "../Share/CodeHelper.hpp"
 #include "../Share/TimeUtils.hpp"
+#include "../Share/RetainedValue.hpp"
 #include "../Includes/WTSSessionInfo.hpp"
 #include "../Includes/WTSDataDef.hpp"
 #include "../Includes/IBaseDataMgr.h"
@@ -23,16 +23,17 @@
 
 USING_NS_WTP;
 
-void WtCtaRtTicker::init(IDataReader* store, const char* sessionID)
+void WtCtaRtTicker::init(const char* sessionID)
 {
-	_store = store;
 	_s_info = _engine->get_session_info(sessionID);
 	if(_s_info == NULL)
 		WTSLogger::fatal("Session {} is invalid, CtaTicker cannot run correctly", sessionID);
 	else
 		WTSLogger::info("CtaTicker will drive engine with session {}", sessionID);
 
-	TimeUtils::getDateTime(_date, _time);
+	uint32_t time;
+	TimeUtils::getDateTime(_date, time);
+	_time = time;
 }
 
 void WtCtaRtTicker::trigger_price(WTSTickData* curTick)
@@ -45,7 +46,7 @@ void WtCtaRtTicker::trigger_price(WTSTickData* curTick)
 
 		if (!cInfo->isFlat())
 		{
-			WTSTickData* hotTick = WTSTickData::create(curTick->getTickStruct());
+			WTSTickData* hotTick = retainedTick(curTick->getTickStruct());
 			const char* hotCode = cInfo->getHotCode();
 			hotTick->setCode(hotCode);
 			_engine->on_tick(hotCode, hotTick);
@@ -56,11 +57,10 @@ void WtCtaRtTicker::trigger_price(WTSTickData* curTick)
 
 void WtCtaRtTicker::on_tick(WTSTickData* curTick)
 {
-	if (_thrd == NULL)
-	{
-		trigger_price(curTick);
+	// 行情和定时器共用分钟游标，同一时刻只能有一方闭合并派发。
+	StdUniqueLock lock(_mtx);
+	if (_stopped)
 		return;
-	}
 
 	uint32_t uDate = curTick->actiondate();
 	uint32_t uTime = curTick->actiontime();
@@ -77,35 +77,26 @@ void WtCtaRtTicker::on_tick(WTSTickData* curTick)
 
 	uint32_t curMin = _time / 100000;
 	uint32_t curSec = _time % 100000;
-
-
-	static uint32_t prevMin = UINT_MAX;
-	static uint32_t minutes = UINT_MAX;
-	static bool isSecEnd = false;
-	static uint32_t wrapMin = UINT_MAX;
-
-	//By Wesley @ 2023.11.01
-	//如果新的分钟和上一次处理的分钟数不同，才进行处理
-	//否则就不用处理，减少一些开销
-	if(prevMin != curMin)
+	uint32_t minutes = _s_info->timeToMinutes(curMin);
+	// 集合竞价也返回 0。传递 Tick，但不能在开盘时就闭合第一根连续交易分钟线。
+	if (minutes == INVALID_UINT32 || (minutes == 0 && _s_info->isInAuctionTime(curMin)))
 	{
-		minutes = _s_info->timeToMinutes(curMin);
-		isSecEnd = _s_info->isLastOfSection(curMin);
-		prevMin = curMin;
-
-		if (isSecEnd)
-		{
-			minutes--;
-		}
-		minutes++;
-
-		wrapMin = _s_info->minuteToTime(minutes);
+		_engine->set_date_time(_date, curMin, curSec);
+		_engine->set_trading_date(curTick->tradingdate());
+		trigger_price(curTick);
+		return;
 	}
+	const bool isSecEnd = _s_info->isLastOfSection(curMin);
+	if (!isSecEnd)
+		++minutes;
+	const uint32_t wrapMin = _s_info->minuteToTime(minutes);
 
 	if (_cur_pos == 0)
 	{
-		//如果当前时间是0, 则直接赋值即可
 		_cur_pos = minutes;
+		_engine->set_date_time(_date, wrapMin, curSec, curMin);
+		_engine->set_trading_date(curTick->tradingdate());
+		trigger_price(curTick);
 	}
 	else if (_cur_pos < minutes)
 	{
@@ -113,9 +104,6 @@ void WtCtaRtTicker::on_tick(WTSTickData* curTick)
 		//这个时候要先触发闭合, 再修改平台时间和价格
 		if (_last_emit_pos < _cur_pos)
 		{
-			//触发数据回放模块
-			StdUniqueLock lock(_mtx);
-
 			//优先修改时间标记
 			_last_emit_pos = _cur_pos;
 
@@ -127,8 +115,7 @@ void WtCtaRtTicker::on_tick(WTSTickData* curTick)
 				bEndingTDate = true;
 
 			WTSLogger::info("Minute Bar {}.{:04d} Closed by data", _date, thisMin);
-			if (_store)
-				_store->onMinuteEnd(_date, thisMin, bEndingTDate ? _engine->getTradingDate() : 0);
+			_engine->update_minute_bars(_date, thisMin, bEndingTDate ? _engine->getTradingDate() : 0);
 
 			//任务调度
 			_engine->on_schedule(_date, thisMin);
@@ -142,7 +129,7 @@ void WtCtaRtTicker::on_tick(WTSTickData* curTick)
 		//无论分钟线是否切换，先修改时间都是对的
 		if (_engine)
 		{
-			_engine->set_date_time(_date, wrapMin, curSec, prevMin);
+			_engine->set_date_time(_date, wrapMin, curSec, curMin);
 			_engine->set_trading_date(curTick->tradingdate());
 		}
 		trigger_price(curTick);
@@ -154,12 +141,12 @@ void WtCtaRtTicker::on_tick(WTSTickData* curTick)
 		//如果分钟数还是一致的, 则直接触发行情和时间即可
 		trigger_price(curTick);
 		if (_engine)
-			_engine->set_date_time(_date, wrapMin, curSec, prevMin);
+			_engine->set_date_time(_date, wrapMin, curSec, curMin);
 	}
 
 	uint32_t sec = curSec / 1000;
 	uint32_t msec = curSec % 1000;
-	uint32_t left_ticks = (60 - sec) * 1000 - msec;
+	uint32_t left_ticks = isSecEnd ? 0 : (60 - sec) * 1000 - msec;
 	_next_check_time = TimeUtils::getLocalTimeNow() + left_ticks;
 }
 
@@ -184,18 +171,18 @@ void WtCtaRtTicker::run()
 	_thrd.reset(new StdThread([this](){
 		while(!_stopped)
 		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			StdUniqueLock lock(_mtx);
+			if (_stopped)
+				break;
 			uint32_t offTime = _s_info->offsetTime(_engine->get_min_time(), true);
 
-			if (_time != UINT_MAX && _s_info->isInTradingTime(_time / 100000, true))
+			if (_time != UINT_MAX && (_s_info->isInTradingTime(_time / 100000, true) || _last_emit_pos < _cur_pos))
 			{
-				std::this_thread::sleep_for(std::chrono::milliseconds(10));
 				uint64_t now = TimeUtils::getLocalTimeNow();
 
 				if (now >= _next_check_time && _last_emit_pos < _cur_pos)
 				{
-					//触发数据回放模块
-					StdUniqueLock lock(_mtx);
-
 					//优先修改时间标记
 					_last_emit_pos = _cur_pos;
 
@@ -219,8 +206,7 @@ void WtCtaRtTicker::run()
 						bEndingTDate = true;
 
 					WTSLogger::info("Minute bar {}.{:04d} closed automatically", _date, thisMin);
-					if (_store)
-						_store->onMinuteEnd(_date, thisMin, bEndingTDate ? _engine->getTradingDate() : 0);
+					_engine->update_minute_bars(_date, thisMin, bEndingTDate ? _engine->getTradingDate() : 0);
 
 					//任务调度
 					_engine->on_schedule(_date, thisMin);
@@ -239,10 +225,7 @@ void WtCtaRtTicker::run()
 				uint32_t total_mins = _s_info->getTradingMins();
 				if(_time != UINT_MAX && _last_emit_pos != 0 && _last_emit_pos < total_mins && offTime >= _s_info->getCloseTime(true))
 				{
-					WTSLogger::warn("Tradingday {} will be ended forcely, last_emit_pos: {}, time: {}", _engine->getTradingDate(), _last_emit_pos.fetch_add(0), _time);
-
-					//触发数据回放模块
-					StdUniqueLock lock(_mtx);
+					WTSLogger::warn("Tradingday {} will be ended forcely, last_emit_pos: {}, time: {}", _engine->getTradingDate(), _last_emit_pos.fetch_add(0), _time.load());
 
 					//优先修改时间标记
 					_last_emit_pos = total_mins;
@@ -252,8 +235,7 @@ void WtCtaRtTicker::run()
 					uint32_t offMin = _s_info->getCloseTime(true);
 
 					WTSLogger::info("Minute bar {}.{:04d} closed automatically", _date, thisMin);
-					if (_store)
-						_store->onMinuteEnd(_date, thisMin, _engine->getTradingDate());
+					_engine->update_minute_bars(_date, thisMin, _engine->getTradingDate());
 
 					//任务调度
 					_engine->on_schedule(_date, thisMin);
@@ -263,7 +245,8 @@ void WtCtaRtTicker::run()
 				}
 				else
 				{
-					std::this_thread::sleep_for(std::chrono::seconds(10));
+					lock.unlock();
+					std::this_thread::sleep_for(std::chrono::milliseconds(100));
 				}
 			}
 		}

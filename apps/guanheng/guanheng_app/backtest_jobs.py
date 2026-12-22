@@ -32,13 +32,17 @@ def demo_manifest(strategy_root, strategy, mode):
 
 
 def strategy_version(manifest):
-    fallback = 'resonance-regime-v1' if manifest.data['id'] == 'resonance_v1' else 'v1'
-    return str(manifest.data.get('version', fallback))
+    return str(manifest.data.get('version', 'v1'))
 
 
 def local_registrations(settings):
     from .settings import StrategyRegistration
-    items = {(r.strategy_id, r.strategy_version): r for r in settings.strategy_registrations}
+    # 旧部署登记可能仍含已撤下的八 ETF，归档由独立的读取路径展示。
+    items = {
+        (r.strategy_id, r.strategy_version): r
+        for r in settings.strategy_registrations
+        if r.strategy_id != 'resonance_v1'
+    }
     for key in discover(settings.strategy_root):
         for mode in ('backtest', 'online'):
             try:
@@ -191,12 +195,7 @@ class BacktestJobs:
         py_path = os.pathsep.join([p for p in (prev_py, repo_root) if p])
         environment = dict(os.environ, PYTHONPATH=py_path,
                            GUANHENG_BACKTEST_ARCHIVE_ROOT=str(self.root),
-                           GUANHENG_BACKTEST_JOB_RECEIPT=str(directory/'archive.txt'), PYTHONIOENCODING='utf-8',
-                           GUANHENG_BACKTEST_ADAPTER_PATH=str(Path(__file__).resolve().parents[3]/'src/QmtAdapters'))
-        if self.settings.qmt_market_client_config and self.settings.qmt_client_stubs:
-            environment.update(
-                GUANHENG_BACKTEST_QMT_CONFIG=str(Path(self.settings.qmt_market_client_config).resolve()),
-                GUANHENG_BACKTEST_QMT_STUBS=str(Path(self.settings.qmt_client_stubs).resolve()))
+                           GUANHENG_BACKTEST_JOB_RECEIPT=str(directory/'archive.txt'), PYTHONIOENCODING='utf-8')
         try:
             self._run_worker(directory, manifest, body, environment)
         finally:

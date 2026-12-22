@@ -62,7 +62,6 @@ private:
 	FundPublishMessage	_publisher;
 	FuncRegCallbacks	_register;
 
-	bool			_stopped;
 	boost::asio::io_service		_asyncio;
 	StdThreadPtr				_worker;
 };

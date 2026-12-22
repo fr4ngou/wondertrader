@@ -6,7 +6,7 @@ env:
 data:
   store:
     module: WtDataStorage
-    path: ./realtime/
+    path: ./history/
 parsers:
   - {active: true, id: qmt, module: ParserQmtProxy}
 traders:

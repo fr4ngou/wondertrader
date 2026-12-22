@@ -24,8 +24,7 @@
       "mode": "wt_local",
       "adjustment": "none",
       "allow_sample_data": false,
-      "require_complete": true,
-      "warmup_days": 30
+      "require_complete": true
     },
     "backtest": {
       "mode": "sample_csv",

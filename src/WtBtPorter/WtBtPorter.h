@@ -29,9 +29,6 @@ extern "C"
 
 	EXPORT_FLAG void		register_ext_data_loader(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader, FuncLoadAdjFactors fctLoader, FuncLoadRawTicks tickLoader, bool bAutoTrans);
 
-	EXPORT_FLAG bool		register_ext_data_loader_v2(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader,
-		FuncLoadAdjFactors fctLoader, FuncLoadRawTicks tickLoader, FuncLoadBarsByRange rangeLoader, uint32_t barSize);
-
 	EXPORT_FLAG void		feed_raw_bars(WTSBarStruct* bars, WtUInt32 count);
 
 	EXPORT_FLAG void		feed_raw_ticks(WTSTickStruct* ticks, WtUInt32 count);

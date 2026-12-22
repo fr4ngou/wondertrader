@@ -17,7 +17,10 @@
 #include "../Share/SpinMutex.hpp"
 
 #include <boost/noncopyable.hpp>
+#include <atomic>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 
 NS_WTP_BEGIN
 class WTSVariant;
@@ -122,12 +125,13 @@ public:
 		_sinks.insert(sink);
 	}
 
-	inline bool isReady() const { return _state == AS_ALLREADY; }
+	inline bool isReady() const { return !_stopping && _state == AS_ALLREADY; }
 
 	void queryFund();
 
 private:
 	uint32_t doEntrust(const char* stdCode, WTSEntrust* entrust, const EntrustRegistration& registration);
+	auto	grabOrder(uint32_t localid);
 	bool	doCancel(WTSOrderInfo* ordInfo);
 
 	inline void	printPosition(const char* stdCode, const PosItem& pItem);
@@ -226,9 +230,17 @@ private:
 
 	uint32_t			_trading_day;
 
+	friend class TraderAdapterMgr;
+	class ApiCall;
+	std::mutex _api_mutex;
+	std::condition_variable _drained;
+	std::once_flag _release;
+	std::atomic<bool> _stopping{false};
+	unsigned _active = 0;
+
 	ITraderApi*			_trader_api;
 	FuncDeleteTrader	_remover;
-	AdapterState		_state;
+	std::atomic<AdapterState> _state;
 
 	EventNotifier*		_notifier;
 
@@ -293,6 +305,7 @@ class TraderAdapterMgr : private boost::noncopyable
 {
 public:
 	void	release();
+	void	stop();
 
 	void	run();
 

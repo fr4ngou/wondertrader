@@ -84,10 +84,12 @@ def run_mock(library, sdk_library, parser_library):
             return reference_pb2.TradingDays(days=[day] if request.first_day <= day <= request.last_day else [])
 
         def QueryBars(self, request, context):
-            assert request.query.instrument == INSTRUMENT
+            assert request.instrument == INSTRUMENT
             assert request.period == history_pb2.BAR_PERIOD_DAY
-            page = history_pb2.BarPage()
-            page.info.source_version = 'cta-history'
+            page = history_pb2.QueryBarsResponse()
+            if context is not None:
+                context.set_trailing_metadata((('x-qmt-bars-wire', 'bars-protobuf-v2'),
+                                               ('x-qmt-as-of-ms', str(request.as_of_ms))))
             page.bars.add(time=midnight_ms(date(2024, 4, 10)) // 1000,
                           open=4.25, high=4.25, low=4.25, close=4.25, volume=100, amount=425)
             return page

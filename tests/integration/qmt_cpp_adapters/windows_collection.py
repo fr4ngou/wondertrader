@@ -10,7 +10,6 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -34,7 +33,7 @@ def main():
     args = cli.parse_args()
     if not 1 <= args.port <= 65535:
         cli.error('--port 必须介于 1 和 65535 之间')
-    if os.name != 'nt':
+    if os.name != 'nt' and args.action != 'storage':
         cli.error('Windows only')
     if args.action in ('history', 'benchmark') and not args.day:
         cli.error(f'{args.action} 需要 --day')
@@ -157,7 +156,7 @@ def main():
             staging = scratch/'input'
             staging.mkdir(parents=True, exist_ok=True)
             (staging/'marker.ini').write_text(f'[markers]\nSD0930={day}\n', encoding='ascii')
-            result = publish_day(Dsb(args.helper.resolve(strict=True)), history, staging, scratch/'native-dsb', day, SAMPLE_SYMBOLS)
+            result = publish_day(Dsb(args.helper.resolve(strict=True)), history, staging, scratch/'native-dsb', day, SAMPLE_SYMBOLS, reconcile=True)
             print('Windows DSB round trip:', result['state'], 'pending', len(result['failures']))
             return int(result['state'] != 'published')
 
@@ -225,23 +224,26 @@ def verify_native_storage(data_helper, symbols):
 
     day = 20261209
 
-    def mock_history(_code, period, start, end, *, as_of):
-        stamps = expected_recent([day], period, start, min(end, as_of))
-        return HistoryResult(tuple(Bar(stamp, 2, 2, 2, 2, 100, 200) for stamp in stamps),
-                             'mock', True, 'mock-v1')
+    class MockHistory:
+        def query_batch(self, codes, period, start, end, *, as_of):
+            stamps = expected_recent([day], period, start, min(end, as_of))
+            rows = tuple(Bar(stamp, 2, 2, 2, 2, 100, 200) for stamp in stamps)
+            return {code: HistoryResult(rows, 'mock', True) for code in codes}
 
     parent = BUILD/'collection-validation'
     parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix='storage-mock-', dir=parent) as workspace:
         staging = Path(workspace)/'input'
         staging.mkdir()
-        (staging/'marker.ini').write_text(f'[markers]\nSD0930={day}\n', encoding='ascii')
-        result = publish_day(Dsb(data_helper), SimpleNamespace(query=mock_history), staging,
-                             Path(workspace)/'native-dsb', day, symbols)
+        published = Path(workspace) / 'history'
+        published.mkdir()
+        (published / 'marker.ini').write_text(f'[markers]\nSD0930={day}\n', encoding='ascii')
+        result = publish_day(Dsb(data_helper), MockHistory(), staging, published, day, symbols,
+                             reconcile=True, marker_root=published)
         expected = len(PERIODS) * len(symbols)
         if result['state'] != 'published' or len(result['finished']) != expected:
             raise RuntimeError(f'原生 DSB mock 验收失败：{result["failures"]}')
-        print('Windows mock DSB round trip passed:', expected, 'symbol/period combinations')
+        print('Native mock DSB round trip passed:', expected, 'symbol/period combinations')
 
 
 if __name__ == '__main__':

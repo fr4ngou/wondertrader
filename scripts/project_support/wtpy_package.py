@@ -19,7 +19,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 UPSTREAM = '0.9.9.3'
-ABI_REVISION = 7
+ABI_REVISION = 11
 FILENAME = f'wtpy-{UPSTREAM}-py3-none-any.whl'
 URL = ('https://files.pythonhosted.org/packages/b9/2b/'
        '0c9a51019662197ab6eef07e8bea757ea70df56c25c45cd8525ed68589f8/' + FILENAME)
@@ -38,44 +38,13 @@ EXTRA_PROGRAMS = ('WtRunner', 'WtBtRunner', 'WtLatencyHFT', 'LoaderRunner', 'WtU
                   'tests/TestTrader', 'tests/TestParser', 'tests/TestUnits', 'tests/QmtParserSmoke',
                   'tests/QmtPluginProbe')
 WRAPPER = 'wtpy/wrapper/'
-RANGE_MODULE = WRAPPER + '_range_loader.py'
-RANGE_SOURCE = Path(__file__).with_name('wtpy_range.py')
 
 # 仅对已锁定的 0.9.9.3 逐行适配，不改变策略调用方式。升级封装时逐条复查。
 _SEL_ARGS = 'id, bytes(stdCode, encoding = "utf8"), bytes(period, encoding = "utf8"), count, '
 _SEL_CALLBACK = 'CB_STRATEGY_GET_BAR(self.on_stra_get_bar)'
 _SERVO_ARGS = 'bytes(cfgfile, encoding = "utf8"), isFile, bytes(logcfg, encoding = "utf8")'
 ABI_FIXES = {
-    'wtpy/ExtModuleDefs.py': [
-        ('class BaseExtDataLoader:', '''class BaseExtDataLoader:
-
-    def load_bars_by_range(self, stdCode, period, start, end, feeder) -> bool:
-        """原价 K 线，北京时间 [start, end)，同步调用 feeder(bars, count)。"""
-        return False''')],
-    'wtpy/WtEngine.py': [
-        ('''        self.__ext_data_loader__ = loader
-        self.__wrapper__.register_extended_data_loader()''',
-         '        self.__wrapper__.register_extended_data_loader(loader)'),
-        ('''        self.__wrapper__.config(cfgfile, False)
-        self.__cfg_commited__ = True''',
-         '''        from wtpy.wrapper._range_loader import configuration_guard
-        with configuration_guard():
-            if self.__cfg_commited__:
-                return
-            self.__wrapper__.config(cfgfile, False)
-            self.__cfg_commited__ = True''')],
     'wtpy/WtBtEngine.py': [
-        ('''        self.__ext_data_loader__ = loader
-        self.__wrapper__.register_extended_data_loader(bAutoTrans)''',
-         '        self.__wrapper__.register_extended_data_loader(bAutoTrans, loader)'),
-        ('''        self.__wrapper__.config_backtest(cfgfile, False)
-        self.__cfg_commited__ = True''',
-         '''        from wtpy.wrapper._range_loader import configuration_guard
-        with configuration_guard():
-            if self.__cfg_commited__:
-                return
-            self.__wrapper__.config_backtest(cfgfile, False)
-            self.__cfg_commited__ = True'''),
         ('''        self.__wrapper__.run_backtest(bNeedDump = bNeedDump, bAsync = bAsync)''',
          '''        self.__wrapper__.run_backtest(bNeedDump = bNeedDump, bAsync = bAsync)
         if not bAsync:
@@ -84,15 +53,8 @@ ABI_FIXES = {
                 raise RuntimeError(error)
 
     def get_backtest_history_error(self) -> str:
-        """获取原生区间回测的历史数据错误。异步运行可在回放结束后检查。"""
+        """获取原生回测的历史数据错误。异步运行可在回放结束后检查。"""
         return self.__wrapper__.get_backtest_history_error()''')],
-    'wtpy/CtaContext.py': [
-        ('    def stra_sub_ticks(self, stdCode:str):',
-         '''    def stra_reload_adjustment_factors(self) -> bool:
-        """在在线 CTA 的串行行情回调中更新复权因子及缓存。"""
-        return self.__wrapper__.cta_reload_adjustment_factors(self.__id__)
-
-    def stra_sub_ticks(self, stdCode:str):''')],
     'wtpy/WtDataDefs.py': [
         ("NpTypeTrans = np.dtype([('exchg','S16'),('code','S32'),('trading_date','u4'),('action_date','u4'),('action_time','u4'),\\\n"
          "                ('index','i8'),('ttype','i4'),('side','i4'),('price','d'),('volume','u4'),('askorder', np.int64),('bidorder', np.int64)])",
@@ -108,13 +70,6 @@ ABI_FIXES = {
          "                ('index','i8'),('price','d'),('volume','u4'),('side','u4'),('otype','u4')], align=True)"),
     ],
     'wtpy/HftContext.py': [
-        ('    def stra_sub_ticks(self, stdCode:str):',
-         '''    def stra_reload_adjustment_factors(self) -> bool:
-        """在在线 HFT 的串行行情回调中更新复权因子及缓存。"""
-        reload = getattr(self.__wrapper__, 'hft_reload_adjustment_factors', None)
-        return reload(self.__id__) if reload is not None else False
-
-    def stra_sub_ticks(self, stdCode:str):'''),
         ('''        cnt =  self.__wrapper__.hft_get_bars(self.__id__, stdCode, period, count)
         if cnt == 0:
             return None
@@ -215,42 +170,14 @@ ABI_FIXES = {
         ('        self.__wrapper__.sel_sub_ticks(stdCode)',
          '        self.__wrapper__.sel_sub_ticks(self.__id__, stdCode)')],
     'wtpy/wrapper/WtWrapper.py': [
-        ('    def register_extended_data_loader(self):',
-         '''    def cta_reload_adjustment_factors(self, id:int) -> bool:
-        reload = self.api.cta_reload_adjustment_factors
-        reload.argtypes = [c_ulong]
-        reload.restype = c_bool
-        return reload(id)
-
-    def hft_reload_adjustment_factors(self, id:int) -> bool:
-        reload = self.api.hft_reload_adjustment_factors
-        reload.argtypes = [c_ulong]
-        reload.restype = c_bool
-        return reload(id)
-
-    def register_extended_data_loader(self, loader=...):'''),
-        ('''        self.cb_load_fnlbars = FUNC_LOAD_HISBARS(self.on_load_fnl_his_bars)
-        self.cb_load_rawbars = FUNC_LOAD_HISBARS(self.on_load_raw_his_bars)
-        self.cb_load_histicks = FUNC_LOAD_HISTICKS(self.on_load_his_ticks)
-        self.cb_load_adjfacts = FUNC_LOAD_ADJFACTS(self.on_load_adj_factors)
-        self.api.register_ext_data_loader(self.cb_load_fnlbars, self.cb_load_rawbars, self.cb_load_adjfacts, self.cb_load_histicks)''',
-         '''        from ._range_loader import register
-        if loader is ...:
-            loader = self._engine.get_extended_data_loader()
-        register(self, loader, self.api.register_ext_data_loader, self.api.register_ext_data_loader_v2)'''),
         *[(f'        loader.{method}(bytes.decode(stdCode), bytes.decode(period), self.api.feed_raw_bars)',
            f'        return loader.{method}(bytes.decode(stdCode), bytes.decode(period), self.api.feed_raw_bars)')
           for method in ('load_final_his_bars', 'load_raw_his_bars')],
-        *[('        npBars = WtNpKline(isDay, forceCopy=False)' if cls == 'WtNpKline' else
-           f'        {var} = {cls}(forceCopy=False)',
-           f'''        config = getattr(self._engine, "__config__", None) or {{}}
-        product = (config.get("env") or {{}}).get("product") or {{}}
-        rollover = product.get("rollover", False)
-        {var} = {cls}({"isDay, " if cls == "WtNpKline" else ""}forceCopy=rollover)''')
-          for var, cls in (
-              ('npBars', 'WtNpKline'),
-              ('npTicks', 'WtNpTicks'),
-          )],
+        # 在线 CTA 和 SEL 共用回调。Porter 在回调结束后释放切片，NumPy 必须在回调内复制。
+        ('        npBars = WtNpKline(isDay, forceCopy=False)',
+         '        npBars = WtNpKline(isDay, forceCopy=True)'),
+        ('        npTicks = WtNpTicks(forceCopy=False)',
+         '        npTicks = WtNpTicks(forceCopy=True)'),
         ('    def on_hftstra_get_transaction(self, d:int, stdCode:str, newTrans:POINTER(WTSTransStruct), count:int, isLast:bool):',
          '    def on_hftstra_get_transaction(self, id:int, stdCode:str, newTrans:POINTER(WTSTransStruct), count:int, isLast:bool):'),
         *[('        npHftData = ' + cls + '(forceCopy=False)',
@@ -399,26 +326,13 @@ ABI_FIXES = {
          f'        return self.api.sel_get_bars({_SEL_ARGS}{_SEL_CALLBACK})')],
     'wtpy/wrapper/WtBtWrapper.py': [
         ('    def register_extended_data_loader(self, bAutoTrans:bool = True):',
-         '    def register_extended_data_loader(self, bAutoTrans:bool = True, loader=...):'),
-        ('''        self.cb_load_fnlbars = FUNC_LOAD_HISBARS(self.on_load_fnl_his_bars)
-        self.cb_load_rawbars = FUNC_LOAD_HISBARS(self.on_load_raw_his_bars)
-        self.cb_load_histicks = FUNC_LOAD_HISTICKS(self.on_load_his_ticks)
-        self.cb_load_adjfacts = FUNC_LOAD_ADJFACTS(self.on_load_adj_factors)
-        self.api.register_ext_data_loader(self.cb_load_fnlbars, self.cb_load_rawbars, self.cb_load_adjfacts, self.cb_load_histicks, bAutoTrans)''',
-         '''        from ._range_loader import register
-        if loader is ...:
-            loader = self._engine.get_extended_data_loader()
-        register(self, loader, self.api.register_ext_data_loader, self.api.register_ext_data_loader_v2,
-                 auto_trans=bool(bAutoTrans))
-
-    def get_backtest_history_error(self) -> str:
+         '''    def get_backtest_history_error(self) -> str:
         getter = self.api.get_backtest_history_error
         getter.argtypes = []
         getter.restype = c_char_p
-        return (getter() or b"").decode("utf-8", errors="replace")'''),
-        ('        npBars = WtNpKline(isDay)',
-         '''        # 区间回测扩窗可能释放原生缓存，已经返回给策略的 K 线须持有副本。
-        npBars = WtNpKline(isDay, forceCopy=getattr(self, "_range_history_enabled", False))''')],
+        return (getter() or b"").decode("utf-8", errors="replace")
+
+    def register_extended_data_loader(self, bAutoTrans:bool = True):''')],
     # WtDtServo.h 的两个事件回调在同步查询模式下均为空。
     'wtpy/wrapper/WtDtServoApi.py': [
         (f'        self.api.initialize({_SERVO_ARGS})',
@@ -523,7 +437,7 @@ def build_wheel(runtime: Path, output: Path, *, source: Path | None = None, offl
     native = f'{WRAPPER}{folder}/'
     output.mkdir(parents=True, exist_ok=True)
     with _upstream(output, source, offline) as original, TemporaryDirectory(dir=output) as temp:
-        if not ABI_FIXES.keys() <= set(original.namelist()) or RANGE_MODULE in original.namelist():
+        if not ABI_FIXES.keys() <= set(original.namelist()):
             raise ValueError('wtpy 缺少待核对的封装文件')
         pending = Path(temp) / destination.name
         with ZipFile(pending, 'w') as wheel:
@@ -545,7 +459,6 @@ def build_wheel(runtime: Path, output: Path, *, source: Path | None = None, offl
                         continue
                 raw = original.read(path)
                 add(path, _adapt(path, raw) if path in ABI_FIXES else raw)
-            add(RANGE_MODULE, RANGE_SOURCE.read_bytes())
             for name, expected in sorted(libraries.items()):
                 data = (runtime / name).read_bytes()
                 if sha256(data).hexdigest() != expected:
@@ -579,8 +492,6 @@ def verify_install(runtime: Path) -> str:
         raise ValueError('wtpy 版本与本次原生构建不一致')
     for path in ABI_FIXES:
         _adapt(path, Path(dist.locate_file(path)).read_bytes(), verify=True)
-    if Path(dist.locate_file(RANGE_MODULE)).read_bytes() != RANGE_SOURCE.read_bytes():
-        raise ValueError('wtpy 在线区间回调桥与工程版本不一致')
     libraries = _libraries(manifest, folder)
     for root, files in [(runtime, json.loads(manifest)['files']), (native, libraries)]:
         for name, digest in files.items():

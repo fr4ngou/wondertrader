@@ -559,14 +559,32 @@ bool TraderYD::init(WTSVariant* config)
 
 void TraderYD::release()
 {
+	if (!m_thrdWorker && !m_pUserAPI)
+		return;
+
 	m_bStopped = true;
+	if (m_thrdWorker)
+	{
+		if (m_thrdWorker->get_id() == std::this_thread::get_id())
+			return;
+		m_thrdWorker->join();
+		m_thrdWorker.reset();
+	}
 
 	if (m_pUserAPI)
 	{
+		// YD retains the listener until the asynchronous destroy callback.
 		m_pUserAPI->startDestroy();
+		StdUniqueLock lock(m_mtxQuery);
+		m_destroyed.wait(lock, [this]() { return !m_apiStarted; });
 		m_pUserAPI = NULL;
 	}
 
+	m_queQuery = QueryQue();
+	m_wrapperState = WS_NOTLOGIN;
+
+	if (m_ayFunds)
+		m_ayFunds->clear();
 	if (m_mapOrders)
 		m_mapOrders->clear();
 
@@ -577,13 +595,23 @@ void TraderYD::release()
 		m_mapTrades->clear();
 }
 
+void TraderYD::notifyAfterApiDestroy()
+{
+	StdUniqueLock lock(m_mtxQuery);
+	m_apiStarted = false;
+	m_destroyed.notify_all();
+}
+
 void TraderYD::connect()
 {
+	m_bStopped = false;
+	m_bApiInited = false;
+	m_bCatchup = false;
 	m_pUserAPI = m_funcCreator(m_strCfgFile.c_str());
 
 	if (m_pUserAPI)
 	{
-		m_pUserAPI->start(this);
+		m_apiStarted = m_pUserAPI->start(this);
 	}
 
 	if (m_thrdWorker == NULL)
@@ -591,19 +619,18 @@ void TraderYD::connect()
 		m_thrdWorker.reset(new StdThread([this]() {
 			while (!m_bStopped)
 			{
+				StdUniqueLock lock(m_mtxQuery);
 				if (m_queQuery.empty())
 				{
+					lock.unlock();
 					std::this_thread::sleep_for(std::chrono::milliseconds(1));
 					continue;
 				}
 
-				CommonExecuter& handler = m_queQuery.front();
+				CommonExecuter handler = std::move(m_queQuery.front());
+				m_queQuery.pop();
+				lock.unlock();
 				handler();
-
-				{
-					StdUniqueLock lock(m_mtxQuery);
-					m_queQuery.pop();
-				}
 			}
 		}));
 	}
@@ -638,6 +665,10 @@ bool TraderYD::makeEntrustID(char* buffer, int length)
 
 void TraderYD::registerSpi(ITraderSpi *listener)
 {
+	// Keep the listener valid until the worker and SDK callbacks have stopped.
+	if (!listener)
+		release();
+
 	m_sink = listener;
 	if (m_sink)
 	{

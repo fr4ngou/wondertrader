@@ -4,9 +4,9 @@ package qmt.proxy.v1;
 import "qmt/proxy/v1/common.proto";
 
 service HistoryService {
-  // 首次查询由 Agent 下载并读取 K 线，再固定来源版本分页。
-  rpc QueryBars(QueryBarsRequest) returns (BarPage);
-  // 对多个证券下载并读取同一窗口，按整批来源版本分页。
+  // K 线 RPC 要求 x-qmt-bars-wire=bars-protobuf-v2，每个有界请求一次返回。
+  // 最多 16 只，1m/5m/1d 各限 90/366/731 个上海自然日，按交易日估算至多一万根。
+  rpc QueryBars(QueryBarsRequest) returns (QueryBarsResponse);
   rpc QueryBarsBatch(QueryBarsBatchRequest) returns (QueryBarsBatchResponse);
   // 查询一只证券的日线停牌标记，返回终端实际提供的日期。
   rpc QueryDailySuspensions(QueryDailySuspensionsRequest) returns (QueryDailySuspensionsResponse);
@@ -40,29 +40,32 @@ message HistoryQuery {
 }
 
 message QueryBarsRequest {
-  HistoryQuery query = 1; // 证券、窗口与分页参数。
-  BarPeriod period = 2; // 要求的 K 线周期，必须显式选择。
-  Adjustment adjustment = 3; // 价格复权口径，必须显式选择；复权依据固定在来源版本中。
+  Instrument instrument = 1;
+  TimeRange range = 2;
+  BarPeriod period = 3;
+  Adjustment adjustment = 4;
+  int64 as_of_ms = 5; // 零取 Proxy 观察时刻。分段沿用首次响应的 x-qmt-as-of-ms。
+}
+
+message QueryBarsResponse {
+  repeated Bar bars = 1;
 }
 
 message QueryBarsBatchRequest {
-  repeated Instrument instruments = 1; // 1 至 16 个互异且获授权的证券。
-  TimeRange range = 2; // 按 QMT 时间标签筛选，UTC Unix 毫秒半开区间。1m、5m、1d 分别最多跨 90、366、731 个上海自然日，按交易日估算每批最多一万根。
+  repeated Instrument instruments = 1;
+  TimeRange range = 2;
   BarPeriod period = 3;
-  Adjustment adjustment = 4; // 全推网关仅允许原价。
-  int64 as_of_ms = 5; // 已闭合 K 线的截止时刻，零采用观察时间。
-  uint32 page_size = 6; // 整页最大 K 线根数，零采用服务配置。
-  bytes page_token = 7; // 首次为空，续页沿用原查询。
+  Adjustment adjustment = 4;
+  int64 as_of_ms = 5; // 零取 Proxy 观察时刻。分段沿用首次响应的 x-qmt-as-of-ms。
+}
+
+message QueryBarsBatchResponse {
+  repeated InstrumentBars results = 1; // 每只证券恰好一项，保持请求顺序，允许空 bars。
 }
 
 message InstrumentBars {
   Instrument instrument = 1;
-  repeated Bar bars = 2; // 本页属于该证券的 K 线，无数据的证券返回一次空列表。
-}
-
-message QueryBarsBatchResponse {
-  BarPageInfo info = 1; // 整批共用固定版本和续页令牌。
-  repeated InstrumentBars results = 2; // 按请求证券顺序，同一证券可以跨页。
+  repeated Bar bars = 2;
 }
 
 message QueryDailySuspensionsRequest {
@@ -100,16 +103,6 @@ message Bar {
   double close = 5; // 周期收盘价，同开盘价单位。
   uint64 volume = 6; // 周期实际成交数量，股或份。
   double amount = 7; // 周期实际成交额，元。
-}
-
-message BarPageInfo {
-  string source_version = 1; // 同次查询各页的固定来源版本。
-  bytes next_page_token = 2; // 空表示查询结束。
-}
-
-message BarPage {
-  BarPageInfo info = 1;
-  repeated Bar bars = 2; // 来源返回的已闭合 K 线，可为空。
 }
 
 message TickPage {

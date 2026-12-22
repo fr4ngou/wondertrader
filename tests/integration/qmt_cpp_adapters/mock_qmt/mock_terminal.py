@@ -4,7 +4,7 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
-from guanheng_qmt_shm_agent.protocol import canonical, decode
+from guanheng_qmt_shm_agent.protocol import canonical, decode, wire_bytes, wire_message
 from shm.channel import SourceError
 
 CODE = '510300.SH'
@@ -149,7 +149,7 @@ class Envelope:
         return self.request
 
     def send(self, reply, credit):
-        self.reply = decode(canonical(reply))
+        self.reply = wire_message(wire_bytes(reply))
 
     def close(self):
         pass
@@ -157,6 +157,7 @@ class Envelope:
 
 class AgentChannel:
     generation = 1
+    history_wire = True
 
     def __init__(self, profile, adapter):
         self.worker = ThreadPoolExecutor(max_workers=1)
@@ -171,6 +172,8 @@ class AgentChannel:
     def start(self):
         self.worker.submit(self.namespace['init'], self.terminal).result()
         self.namespace['_link'] = self.link
+        from guanheng_qmt_shm_agent.builtin_shm import HISTORY_WIRE
+        assert self.call('Ping', {'history_wire': HISTORY_WIRE}, time.monotonic()+2) == {'history_wire': HISTORY_WIRE}
 
     def call(self, operation, args, deadline):
         timeout = max(0, deadline-time.monotonic())

@@ -22,7 +22,17 @@
 | `.\scripts\build.cmd guanheng` | 已安装匹配的原生包后单独更新观衡 |
 | `.\scripts\build.cmd check` | 复查安装、服务配置、示例回测和模拟 QMT 通道 |
 
-只更新策略 Python 文件时重启对应进程即可。切换构建类型会替换整个运行目录，未选组件不会残留。全量版还可执行以下离线验证，不连接券商。
+只更新策略 Python 文件时重启对应进程即可。切换构建类型会替换整个运行目录，未选组件不会残留。
+
+核心版和全量版均可离线验证。前两个脚本使用 CTA 和 HFT 核对本地 DSB、稀疏 DMB、复权、未闭合分钟和收盘通知。第三个验证原生回测和传统 Loader。
+
+```powershell
+& .\build\wtpy\Scripts\python.exe -IB .\tests\integration\qmt_cpp_adapters\wtpy_local_history.py
+& .\build\wtpy\Scripts\python.exe -IB .\tests\integration\qmt_cpp_adapters\wtpy_live_sessions.py
+& .\build\wtpy\Scripts\python.exe -I -B .\tests\integration\qmt_cpp_adapters\wtpy_bt_range_history.py
+```
+
+全量版还可执行以下离线验证，不连接券商。
 
 ```powershell
 & .\build\wtpy\Scripts\python.exe -I -B .\tests\integration\qmt_cpp_adapters\windows_mock.py
@@ -48,10 +58,19 @@ export TZ=Asia/Shanghai
 export LD_LIBRARY_PATH="$PWD/build/wt-native/runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 PY="$PWD/build/wtpy/bin/python"
 "$PY" -IB scripts/project_support/wt_native_verify.py --runtime build/wt-native/runtime
-"$PY" -B tests/integration/qmt_cpp_adapters/wtpy_range_history.py
+"$PY" -B tests/integration/qmt_cpp_adapters/wtpy_local_history.py
+"$PY" -B tests/integration/qmt_cpp_adapters/wtpy_live_sessions.py
+"$PY" -B tests/integration/qmt_cpp_adapters/wtpy_bt_range_history.py
+"$PY" -IB tests/integration/qmt_cpp_adapters/windows_collection.py storage --helper build/wt-native/runtime/libWtDtHelper.so
 ```
 
 全量版原生单测通过 `build/wt-native/runtime/tests/TestUnits` 运行。测试会在当前目录创建数据库和共享文件，请在空临时目录执行并将标准输入指向空设备。在 Windows 手工启动 tests 下的 EXE 前，将 runtime 放到当前进程 PATH 首位。其他独立 Test、Runner 可能读取运行配置，勿在交易工作目录批量启动。
+
+### 原生生命周期回归
+
+在 CMake 构建目录启用 `WT_BUILD_TESTS=ON`，构建 `TestHftOwnedSlice`、`TestWriterClose`、`TestTraderAdapterReject`、`TestUnits`，用 `ctest --test-dir build/wt-native/cmake --output-on-failure` 运行。开启 `WT_BUILD_BROKERS=ON` 时另测 UDP、XeleSkt、Shm 和 XTP 行情线程退出。Writer 测试覆盖默认清理、独立 Tick 暂存和等待期间停机。行情退出用例使用本机回环地址、临时文件和未加载券商 SDK 的 XTP 工作线程，不验证外部柜台。
+
+SEL 在启动时先初始化策略上下文并恢复状态。定时任务随行情或时钟回调执行，与 Tick 串行，避免读取尚未完成的调仓信号。回调内请求退出只设置停止状态并关闭新行情入口，以免等待自身。宿主应在回调返回后从控制线程调用 `release_porter()` 完成排空、停钟及释放行情插件。CTA、HFT 请在执行 `run` 的线程上、策略回调外调用 `release_porter()` 完成停机。其他线程发出停止请求后，由运行线程完成排空。停止行情分发和时钟后，宿主等待在途交易调用返回，再关闭交易通道。行情插件在宿主析构时统一回收。XeleSkt 首次 TCP 快照等待上限为 10 秒。
 
 ## 构建入口和产物
 
@@ -83,20 +102,23 @@ PY="$PWD/build/wtpy/bin/python"
 
 [打包器](../scripts/project_support/wtpy_package.py) 保留官方 Python 层和许可证，移除上游所有平台的二进制，按相同目录结构装入本次动态库。Runner 和测试程序仅放运行目录。Python 3.12 使用 pandas 2.2.3。封装与本仓库原生声明间有以下差异，打包时对锁定版本做精确适配，任何预期片段变动都中止构建。
 
-- 在线 WtEngine 统一注册可选区间 Loader，封装中的固定窗口加载回调向 Porter 返回实际成功状态。
+- 在线仅使用原生历史注册入口，历史回调向 Porter 返回实际成功状态。
 - SEL 订阅传上下文 ID，在线取线将回调作为第五个参数传给 Porter。
+- CTA、SEL 和 HFT 在在线取线、取 Tick 的回调内复制数据。Python 持有的 NumPy 数组不依赖 C++ 切片或 DMB 映射的寿命。HFT 的逐笔和盘口切片也保留独立副本。
 - 同步 WtDtServo 查询初始化时传两个空回调。
 - 消息队列创建服务端时显式传入 confirm 参数。
 - 回测 Porter 补齐原头文件已声明的 `feed_adj_factors` 导出。
 
 `manifest.json` 保存 Git 信息（可取得时）、构建类型、平台、工具链、依赖来源和各文件 SHA256。Wheel 携带同一份清单。[验收脚本](../scripts/project_support/wt_native_verify.py) 核对安装路径、库文件、C 导出与五种结构体的大小和关键字段偏移。发布失败时恢复被替换的旧运行包和 Python 包。验收通过后才清理临时备份。升级前仍建议保留上一版配套 Wheel、运行包和验收凭证，以便部署后整套回退。
 
-运行包清单要求 `wtpy_abi_revision=7`。升级时须重建原生运行包和工程版 wtpy Wheel。工程版 wtpy 将 [wtpy_range.py](../scripts/project_support/wtpy_range.py) 打入 Wheel。实现区间方法的 Loader 通过对应 Porter 的 `register_ext_data_loader_v2` 注册，并检查 K 线结构大小。回测版还支持通过 `feeder.suspended_days(days)` 交付已确认停牌的日期。传统 Loader 沿用 `register_ext_data_loader`，回测仍接受 `bAutoTrans`。C++ 扩展若实现或使用 `IDataReader`、`ICtaStraCtx`、`IHftStraCtx`、`IHisDataLoader` 或 `IBtDataLoader`，请随新版头文件一起重编。升级步骤见 [CTA 历史加载器](qmt-setup.md#注册-cta-历史加载器)。
+运行包要求 `wtpy_abi_revision=11`。移除实盘当天补线回调及跨日接口后，运行库、插件和工程版 wtpy 必须成套重建，不能混用 ABI 10 的运行包。
 
-直接使用 C 接口时，在 `config_porter` 前串行注册，所有注册的回调都要保留到引擎退出。配置生效后，v2 的再次注册会返回 false，旧的 void 入口也无法覆盖已启用的区间 Loader。C++ 传入的 `obj` 和 `feed` 仅供本次回调同步使用。
+`WtBtPorter` 已移除工程扩展的区间回调和停牌日期回传。正式回测直接读取本地 DSB。原生历史接口、CSV 回放与 `bAutoTrans` 保持兼容。C++ 扩展若实现或使用 `IDataReader`、`ICtaStraCtx`、`IHftStraCtx`、`IHisDataLoader` 或 `IBtDataLoader`，请随新版头文件一起重编。跨线程持有的池对象会让分配池存活到最后一个对象释放。该实现位于头文件中，使用旧头文件编译的行情和交易插件也需要重编才能获得修复。升级步骤见 [在线取线与原生库升级](qmt-setup.md#在线取线与原生库升级)。
+
+独立使用 WtPorter 的原生历史回调时，在 `config_porter` 前串行注册并保持回调对象存活。默认策略不注册历史回调。
+
+QMT 插件保留 WT 的标准工厂和释放入口、通道状态及受控停机接口。已删除未接入正式运行链路的模拟后端及 `bindQmtParserBackend`、`pumpQmtParser`、`bindQmtTraderBackend`、`pumpQmtTrader`。仓库外仍调用这些接口的测试工具需改用标准工厂和模拟 RPC 服务，参见[插件联调测试](../tests/integration/qmt_cpp_adapters/plugin_rpc.py)。
 
 原来的默认 `build/qmt-adapters/runtime` 路径会在受管策略和服务配置升级时迁移。自定义目录需部署完整运行包，保留 manifest.json，并核对策略的三个库路径、采集 binaries 和 data_helper。
 
-首次切换或更新 Porter、Reader 后，在启用八 ETF 之前按 [复权因子同步](qmt-market-collection.md#复权因子同步) 重新进行 510300 对账。已有账户、QMT Agent 配对和 DSB 历史数据不随构建改写。
-
-通用 CTA 跨日需要带交易日切换接口的 WtPorter 和 WtDataStorage。可运行 `tests/integration/qmt_cpp_adapters/wtpy_cta_rollover.py`，通过同一进程的两个模拟交易日核对 `.dmb` 释放、首尾分钟线和归档刷新。
+已有账户、QMT Agent 配对和 DSB 历史数据不随构建改写。

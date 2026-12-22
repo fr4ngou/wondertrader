@@ -3,9 +3,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, closing
 import csv
-from datetime import date, datetime, time as dt_time, timedelta
-from decimal import Decimal
-from hashlib import sha256
+from datetime import date
 import json
 import os
 from pathlib import Path
@@ -36,6 +34,7 @@ from .drivers import (
     QmtProxyDriver,
     load_deployment_config,
     load_deployment_config_with_digest,
+    require_live_automation_target,
     resolve_deployment_path,
 )
 from .manifest import (
@@ -103,7 +102,7 @@ def load_commodity_rules(commodities_path: Path) -> tuple[dict[str, dict], set[i
 
 
 class _SessionLaunchShim:
-    """为 PaperChannel 与 resonance_v1 Account 提供与 online_runtime.Launch 兼容的实时身份校验接口。"""
+    """为 PaperChannel 提供与 online_runtime.Launch 兼容的实时身份校验接口。"""
 
     def __init__(
         self,
@@ -149,7 +148,6 @@ class HostHeartbeat:
         identity_digest: str,
         execution_mode: str,
         launch_source: str,
-        keep_market_on_day_change: bool = True,
         interval: float = 5.0,
     ):
         self.run_id = run_id
@@ -159,15 +157,14 @@ class HostHeartbeat:
         self.state_db = Path(state_db)
         self.identity_digest = identity_digest
         self.interval = interval
-        self.keep_market_on_day_change = keep_market_on_day_change
 
         self.stop = Event()
         self.stop_operation_id: str | None = None
-        self.account_day_changed = False
         self.channel_failed = False
         self.fatal_error: BaseException | None = None
         self.native_started = False
         self.drained = False
+        self.daily_stop = False
 
         self._gate_cond = Condition(Lock())
         self._in_flight = 0
@@ -269,14 +266,11 @@ class HostHeartbeat:
         if channel is None:
             return False
         day = channel.state()
-        if day == -3 and self.keep_market_on_day_change:
-            self.account_day_changed = True
-            return False
         if day < 0 and not self.stop.is_set():
             self.channel_failed = True
             self.stop.set()
             return False
-        return day > 0 and not self.account_day_changed
+        return day > 0
 
     def allow_write(self) -> bool:
         self.check_stop_request()
@@ -287,7 +281,6 @@ class HostHeartbeat:
         ok = self._driver.allow_write(
             self._session,
             stop_requested=self.stop.is_set(),
-            account_day_changed=self.account_day_changed,
         )
         if not ok:
             self.update(trade_channel='unverified', trade_channel_reason=None)
@@ -339,7 +332,6 @@ class HostHeartbeat:
                     self.poll_channel_health()
                     state, reason = self._driver.channel_state(
                         self._session,
-                        account_day_changed=self.account_day_changed,
                     )
                 except Exception:
                     if self._session.changed is not None and self._session.changed.is_set():
@@ -452,7 +444,8 @@ class HostHeartbeat:
                 if self.native_started and exit_process:
                     sleep(2.0)
             elif not failed:
-                self.update(runtime_state='stopping')
+                # Publish the fallback receipt only after the channel and account locks are closed.
+                self.update(runtime_state='stopping', daily_stop=self.daily_stop and self.drained)
                 self.write_status(fsync=True)
         finally:
             if self.native_started and exit_process:
@@ -516,13 +509,11 @@ def extract_allocation_seeds(
     scope_prefix: str,
 ) -> list[list[str]] | None:
     members = [resolved_settings, *resolved_settings.get('members', [])]
-    # 通用规则：支持 strategy.json position_policy=="paper_allocation" 或参数中包含 allocation_cash / initial_cash / use_allocation
+    # 分账策略必须提供本金，普通策略也可以用正数 initial_cash 或 allocation_cash 启用分账。
     policies = manifest.member_manifests
 
     def _member_amount(row: dict) -> float | int | None:
         p = row.get('parameters') or {}
-        if p.get('use_allocation') is True:
-            return p.get('capital')
         for key in ('allocation_cash', 'initial_cash'):
             val = p.get(key)
             if val is not None and float(val) > 0:
@@ -744,9 +735,8 @@ class OnlineRunner:
                 raise ValueError('首版暂不开放 position_policy="diff" 的共享账户可写执行')
             if spec.position_policy == 'paper_allocation' and dep_cfg.get('trade_route') != 'local_paper':
                 raise ValueError('仿真专用策略不能使用实盘，分账策略须显式选择 allocation')
-        if launch_target is not None and launch_target.get('automation_only'):
-            if writable and dep_cfg.get('trade_route') == 'qmt_counter':
-                raise ValueError('定时自动任务禁止进入券商柜台实盘路由 qmt_counter')
+        if launch_target is not None and writable:
+            require_live_automation_target(launch_target, dep_cfg.get('trade_route'))
 
         group_uid = resolved_settings.get('portfolio_uid')
         effective_group_id = group_id or resolved_settings.get('portfolio_id') or resolved_settings.get('group_id')
@@ -844,8 +834,7 @@ class OnlineRunner:
                 pinned_mode = launch_target.get('execution_mode')
                 if pinned_mode and pinned_mode != 'unverified' and exec_mode != pinned_mode:
                     raise ValueError(f'实际执行方式 {exec_mode} 与启动确认目标 {pinned_mode} 不符，已阻断启动')
-                if launch_target.get('automation_only') and exec_mode not in ('read_only', 'local_paper'):
-                    raise ValueError('定时自动任务禁止进入实盘柜台执行，已阻断启动')
+                require_live_automation_target(launch_target, exec_mode)
                 pinned_expected = launch_target.get('expected')
                 if isinstance(pinned_expected, dict) and session.expected != pinned_expected:
                     raise ValueError('实际交易账户或路由代次与启动确认目标不符，已阻断启动')
@@ -853,7 +842,6 @@ class OnlineRunner:
                 if isinstance(pinned_expected, dict) and pinned_rec and session.recovery_id != pinned_rec:
                     raise ValueError('实际恢复目录身份与启动确认目标不符，已阻断启动')
             cta = manifest.engine == 'cta'
-            keep_market_cross_day = cta or not writable
 
             heartbeat = HostHeartbeat(
                 run_id=run_id,
@@ -862,7 +850,6 @@ class OnlineRunner:
                 identity_digest=session.identity_digest,
                 execution_mode=exec_mode,
                 launch_source=launch_source,
-                keep_market_on_day_change=keep_market_cross_day,
             )
             heartbeat.bind_driver_session(self.driver, session)
             hb_box[0] = heartbeat
@@ -909,10 +896,11 @@ class OnlineRunner:
             # 加载市场与品种资料
             shared_stub = dict(
                 storage_root=str(session.storage_root),
+                collection_enabled=session.collection_enabled,
                 calendar_file=str(session.calendar_file),
                 **({'session_file': str(session.session_file)} if session.session_file else {}),
             )
-            from market_data import market_config, online_bars
+            from market_data import ReaderSession, market_config, online_bars
 
             # 各策略独立校验行情需求，单进程共用原价历史，按需附加复权因子。
             markets = {
@@ -920,12 +908,14 @@ class OnlineRunner:
                                    'online', dep_cfg, shared_stub, shared_calendar=True)
                 for key, spec in manifests.items()
             }
-            loader_spec = manifests.get('resonance_v1', manifest)
-            base_spec = next((m for m in manifests.values() if m.id != 'resonance_v1'), manifest)
-            commodities_path, contracts_path = self._resolve_basefiles(base_spec, dep_path, dep_cfg)
+            market = markets[manifest.id]
+            reader_session = ReaderSession(
+                market['storage_root'], run_id, managed=session.collection_enabled, cli=launch_source == 'cli',
+            )
+            commodities_path, contracts_path = self._resolve_basefiles(dep_path, dep_cfg)
             comm_rules, spot_lots = load_commodity_rules(commodities_path)
             lot = next(iter(spot_lots)) if len(spot_lots) == 1 else 100
-            if self.driver.name == 'qmt_proxy' and base_spec.id != 'resonance_v1' and contracts_path.is_file():
+            if self.driver.name == 'qmt_proxy' and contracts_path.is_file():
                 catalogue = read_json(contracts_path) or {}
                 for member_item in members:
                     for code in member_item['instruments']:
@@ -973,21 +963,18 @@ class OnlineRunner:
                         expected=session.expected,
                     )
                 else:
-                    if manifest.id == 'resonance_v1':
-                        self._verify_resonance_baseline(session, private_dir)
-                    else:
-                        baseline = self.driver.query_positions(session)
-                        self.driver.verify_strict_baseline(
-                            baseline=baseline,
-                            generated_dir=generated_dir,
-                            member_names=member_names,
-                            engine=manifest.engine,
-                        )
+                    baseline = self.driver.query_positions(session)
+                    self.driver.verify_strict_baseline(
+                        baseline=baseline,
+                        generated_dir=generated_dir,
+                        member_names=member_names,
+                        engine=manifest.engine,
+                    )
 
-            wt_config, engine, custom_loader = self._assemble_wt_engine(
-                manifest=loader_spec,
+            wt_config, engine = self._assemble_wt_engine(
+                manifest=manifest,
                 session=session,
-                market=markets[loader_spec.id],
+                market=market,
                 commodities_path=commodities_path,
                 contracts_path=contracts_path,
                 private_dir=private_dir,
@@ -995,7 +982,6 @@ class OnlineRunner:
                 lot=lot,
                 writable=writable,
                 use_paper_channel=paper_channel is not None,
-                keep_market_cross_day=keep_market_cross_day,
             )
 
             adapters = self._mount_strategies(
@@ -1003,22 +989,17 @@ class OnlineRunner:
                 manifests=manifests,
                 members=members,
                 session=session,
-                private_dir=private_dir,
                 markets=markets,
-                history_days=dep_cfg.get("history_days"),
                 comm_rules=comm_rules,
                 lot=lot,
                 writable=writable,
                 heartbeat=heartbeat,
-                paper_channel=paper_channel,
                 allocation_seeds=allocation_seeds,
-                custom_loader=custom_loader,
+                paper_channel=paper_channel,
                 online_bars_fn=online_bars,
-                stack=stack,
             )
 
-            # 必须在 _mount_strategies（含 resonance_v1 state.sqlite）之后入栈，
-            # 确保停机退栈时先完成回调排空与通道关闭，再关闭策略私有 SQLite 与账户排他锁。
+            # 停机先排空回调和通道，再释放分账库及账户排他锁。
             heartbeat.start_background()
             stack.push(lambda exc_t, exc_v, _tb: (heartbeat.shutdown_and_drain(exc_t, exc_v), False)[1])
 
@@ -1028,6 +1009,8 @@ class OnlineRunner:
                 self.driver.check_runtime_alive(session)
                 if paper_channel is None:
                     session.trader_channel = self._open_trader_channel(dep_path, dep_cfg, private_dir, run_id)
+                if reader_session.closing(starting=True):
+                    raise ValueError("盘中缓存即将清理，取消本次启动")
                 heartbeat.native_started = True
                 engine.commitConfig()
                 if manifest.engine == 'hft':
@@ -1038,16 +1021,13 @@ class OnlineRunner:
 
                 if writable and paper_channel is None:
                     # 六步交接步骤 ③ 复核 + ④ & ⑤：插件已打开 commands.sqlite，再次确认零挂单与基线后提交 last-writer.json
-                    if manifest.id == 'resonance_v1':
-                        self._verify_resonance_baseline(session, private_dir)
-                    else:
-                        baseline = self.driver.query_positions(session)
-                        self.driver.verify_strict_baseline(
-                            baseline=baseline,
-                            generated_dir=generated_dir,
-                            member_names=member_names,
-                            engine=manifest.engine,
-                        )
+                    baseline = self.driver.query_positions(session)
+                    self.driver.verify_strict_baseline(
+                        baseline=baseline,
+                        generated_dir=generated_dir,
+                        member_names=member_names,
+                        engine=manifest.engine,
+                    )
                     session.account_lock.commit_last_writer(
                         writer_mode='strict',
                         db_path=private_dir / 'commands.sqlite',
@@ -1067,6 +1047,8 @@ class OnlineRunner:
                         stack.callback(signal.signal, signal.SIGTERM, prev_sigterm)
 
                     # 六步交接步骤 ⑥：开放运行与交易写入
+                    if reader_session.closing(starting=True):
+                        raise ValueError("盘中缓存即将清理，取消本次启动")
                     engine.run(True)
                     heartbeat.update(runtime_state='running')
                     heartbeat.write_status()
@@ -1077,7 +1059,10 @@ class OnlineRunner:
                             if session.changed is not None and session.changed.is_set():
                                 heartbeat.stop.set()
                             heartbeat.poll_channel_health()
-                            if cta:
+                            if not heartbeat.stop.is_set() and reader_session.closing():
+                                heartbeat.daily_stop = True
+                                heartbeat.stop.set()
+                            if cta and not heartbeat.stop.is_set():
                                 for adapter in adapters:
                                     adapter.on_idle()
                             if deadline is not None and monotonic() >= deadline:
@@ -1093,16 +1078,12 @@ class OnlineRunner:
                 run_descriptor=run_descriptor,
             )
 
-    def _resolve_basefiles(self, manifest: StrategyManifest, dep_path: Path, dep_cfg: dict) -> tuple[Path, Path]:
-        if manifest.id == 'resonance_v1':
-            default_comm = manifest.folder / 'basefiles/commodities.json'
-            default_cont = manifest.folder / 'basefiles/contracts.json'
-        else:
-            common_dir = self.strategy_root / 'wtpy_demos/common'
-            if not common_dir.is_dir():
-                common_dir = self.repo_root / 'strategies/wtpy_demos/common'
-            default_comm = common_dir / 'qmt_commodities.json'
-            default_cont = common_dir / 'qmt_contracts.json'
+    def _resolve_basefiles(self, dep_path: Path, dep_cfg: dict) -> tuple[Path, Path]:
+        common_dir = self.strategy_root / 'wtpy_demos/common'
+        if not common_dir.is_dir():
+            common_dir = self.repo_root / 'strategies/wtpy_demos/common'
+        default_comm = common_dir / 'qmt_commodities.json'
+        default_cont = common_dir / 'qmt_contracts.json'
         comm = (
             self.driver.locate(dep_path, dep_cfg, 'commodities')
             if dep_cfg.get('commodities')
@@ -1137,7 +1118,6 @@ class OnlineRunner:
         lot: int,
         writable: bool,
         use_paper_channel: bool,
-        keep_market_cross_day: bool,
     ):
         from online_runtime import cta_filters
 
@@ -1154,11 +1134,9 @@ class OnlineRunner:
             demos_dir = self.repo_root / 'strategies/wtpy_demos'
         assets_dir = demos_dir / ('cta' if cta else 'hft')
         common_dir = demos_dir / 'common'
-        log_tpl = (
-            self.repo_root / 'dist/WtRunnerCta/logcfg.yaml'
-            if manifest.id == 'resonance_v1' and (self.repo_root / 'dist/WtRunnerCta/logcfg.yaml').is_file()
-            else (assets_dir / 'logcfg.yaml' if (assets_dir / 'logcfg.yaml').is_file() else common_dir / 'logcfg.yaml')
-        )
+        log_tpl = assets_dir / 'logcfg.yaml'
+        if not log_tpl.is_file():
+            log_tpl = common_dir / 'logcfg.yaml'
         if log_tpl.is_file():
             shutil.copy2(log_tpl, private_dir / 'logcfg.yaml')
 
@@ -1174,18 +1152,13 @@ class OnlineRunner:
             session=str(session.session_file),
         )
         wt_config['bspolicy'] = str((demos_dir / 'cta/actpolicy.yaml') if cta else (assets_dir / 'actpolicy.yaml'))
-        wt_config['data']['store'].update(
-            path=str(market['storage_root'] / 'work/market'),
-            his_path=str(market['storage_root'] / 'history/his'),
-        )
-        wt_config['env']['product']['rollover'] = True
+        wt_config['data']['store']['path'] = str(market['storage_root'] / 'history')
         if cta:
             wt_config['env']['filters'] = cta_filters(private_dir)
             executors = yaml.safe_load((demos_dir / 'cta/executers.yaml').read_text(encoding='utf-8'))['executers']
             executors[0]['policy']['default']['lots'] = lot
             wt_config['executers'] = executors if (writable and not use_paper_channel) else []
 
-        custom_loader = None
         if self._engine_factory is not None:
             engine = self._engine_factory(manifest.engine, private_dir, generated_dir)
         else:
@@ -1196,163 +1169,33 @@ class OnlineRunner:
                 logCfg='logcfg.yaml',
                 genDir=str(generated_dir),
             )
-        if manifest.id == 'resonance_v1':
-            custom_loader = self._build_resonance_live_loader(engine, session, market, manifest)
         self.driver.configure_engine(
             engine, wt_config, session, writable,
-            keep_market_on_day_change=keep_market_cross_day,
             use_paper_channel=use_paper_channel,
             calendar=market['calendar'] if self._engine_factory is None else None,
-            custom_loader=custom_loader,
         )
 
         native_json_path = private_dir / 'wt.json'
         native_json_path.write_text(json.dumps(wt_config), encoding='ascii')
-        init_base = str(manifest.folder / 'basefiles') if manifest.id == 'resonance_v1' else str(common_dir)
-        engine.init(init_base, str(native_json_path))
-        return wt_config, engine, custom_loader
+        engine.init(str(common_dir), str(native_json_path))
+        return wt_config, engine
 
-    def _build_resonance_live_loader(self, engine, session: DriverSession, market: dict, manifest: StrategyManifest):
-        res_dir = str(manifest.folder)
-        if res_dir not in sys.path:
-            sys.path.insert(0, res_dir)
-        from history.bars import HistorySource, day_number
-        from native_history import EtfLiveHistoryLoader, FactorInput, factor_archive, saved_calendar
-
-        clock = lambda: datetime.now(SHANGHAI)
-        archive = factor_archive(market['storage_root'])
-        days_fn, first_day = saved_calendar(market['calendar'])
-
-        def calendar(first, last):
-            return days_fn(max(first_day, first), last)
-
-        def factor_day():
-            today = clock().date()
-            sessions = calendar(today - timedelta(days=30), today)
-            if not sessions:
-                raise ValueError('本地交易日历缺少近期交易日')
-            return sessions[-1]
-
-        factors = FactorInput(archive, manifest.instruments, day_number(factor_day()))
-        loader = EtfLiveHistoryLoader(
-            HistorySource(session.sdk),
-            as_of=clock,
-            calendar=market['calendar'],
-            factors=factors,
-            factor_day=factor_day,
-        )
-        loader._gh_factors = factors
-        loader._gh_calendar = calendar
-        return loader
-
-    def _verify_resonance_baseline(self, session: DriverSession, private_dir: Path) -> None:
-        res_dir = str(self.strategy_root / 'strategy_v1_wtpy')
-        if res_dir not in sys.path:
-            sys.path.insert(0, res_dir)
-        from online_account import Account
-        from online_guard import check_recovery
-
-        db_path = private_dir / 'state.sqlite'
-        plan_state = {}
-        if db_path.is_file():
-            with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as db:
-                row = db.execute("SELECT payload FROM state WHERE id='plan'").fetchone()
-                if row:
-                    plan_state = json.loads(row[0])
-        launch_shim = _SessionLaunchShim(self.driver, session, enabled=session.writable)
-        acc = Account(session.sdk, launch_shim, 30)
-        today_int = int(datetime.now(SHANGHAI).strftime('%Y%m%d'))
-        check_recovery(private_dir, plan_state, acc.snapshot(today_int))
-
-    def _resonance_strategy(self, manifest, member, session, private_dir, market, lot, writable,
-                            heartbeat, allocation_seeds, custom_loader, stack):
-        res_dir = str(manifest.folder)
-        if res_dir not in sys.path:
-            sys.path.insert(0, res_dir)
-        from online_account import Account
-        from online_guard import ExecutionGuard
-        from runtime_paths import ledger_identity
-
-        state_conn = stack.enter_context(
-            closing(sqlite3.connect(private_dir / 'state.sqlite', check_same_thread=False))
-        )
-        state_conn.execute('CREATE TABLE IF NOT EXISTS state (id TEXT PRIMARY KEY, payload TEXT NOT NULL)')
-
-        class _Journal:
-            def __init__(self, conn):
-                self.db = conn
-
-            def read(self, key='plan'):
-                row = self.db.execute('SELECT payload FROM state WHERE id=?', (key,)).fetchone()
-                return json.loads(row[0]) if row else {}
-
-            def save(self, value, key='plan'):
-                with self.db:
-                    self.db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', (key, json.dumps(value)))
-
-        journal = _Journal(state_conn)
-        ident_record = dict(
-            **(ledger_identity(session.expected) if allocation_seeds else session.expected),
-            recovery_id=session.recovery_id,
-        )
-        saved_ident = journal.read('identity')
-        if saved_ident != ident_record and (
-            saved_ident or journal.read() or (private_dir / 'commands.sqlite').exists()
-        ):
-            raise ValueError('已有 WT 状态属于其他配对、路由或账本，请使用独立运行目录')
-        journal.save(ident_record, 'identity')
-
-        # 分账时守卫只提供日历和时效，账户观测与委托统一经成员端口。
-        if allocation_seeds and writable:
-            account = SimpleNamespace(freshness=30)
-        else:
-            account = Account(session.sdk, _SessionLaunchShim(self.driver, session, enabled=writable), 30)
-        clock = lambda: datetime.now(SHANGHAI)
-        if custom_loader is not None:
-            cal_fn = custom_loader._gh_calendar
-            factor_check = custom_loader.ensure_session
-        else:
-            from native_history import saved_calendar
-
-            days_fn, first_day = saved_calendar(market['calendar'])
-            cal_fn = lambda first, last: days_fn(max(first_day, first), last)
-            factor_check = None
-
-        today = clock().date()
-        warmup_cnt = len(cal_fn(today - timedelta(days=365), today - timedelta(days=1)))
-        user = instantiate_user_strategy(
-            manifest, member, lot=lot,
-            extra_kwargs=dict(params=member['parameters'], guard=ExecutionGuard(account, calendar=cal_fn),
-                              journal=journal, clock=clock),
-        )
-        user.warmup_count = warmup_cnt
-        user.factor_check = factor_check
-        user.heartbeat = heartbeat
-        user.execution_enabled = writable
-        return user
-
-    def _mount_strategies(self, *, engine, manifests, members, session, private_dir, markets, history_days,
+    def _mount_strategies(self, *, engine, manifests, members, session, markets,
                           comm_rules, lot, writable, heartbeat, paper_channel, allocation_seeds,
-                          custom_loader, online_bars_fn, stack):
+                          online_bars_fn):
         prepared = []
         batches = {}
         for idx, member in enumerate(members):
             spec = manifests[member['strategy']]
-            market = markets[spec.id]
             member_id = allocation_seeds[idx][0] if allocation_seeds else member.get('instance_name') or spec.id
-            if spec.id == 'resonance_v1':
-                user = self._resonance_strategy(spec, member, session, private_dir, market, lot, writable,
-                                                heartbeat, allocation_seeds, custom_loader, stack)
-            else:
-                extra = dict(observe_only=not writable) if spec.engine == 'hft' else None
-                user = instantiate_user_strategy(spec, member, lot=lot, extra_kwargs=extra)
+            extra = dict(observe_only=not writable) if spec.engine == 'hft' else None
+            user = instantiate_user_strategy(spec, member, lot=lot, extra_kwargs=extra)
             port = batch = None
             if paper_channel is not None:
                 if isinstance(user, HostAwareStrategy):
                     port = MemberOrderPort(
                         paper_channel, member_id, member['instruments'], lot, heartbeat.allow_write,
                         lambda: (not heartbeat.check_stop_request() and not heartbeat.stop.is_set()
-                                 and not heartbeat.account_day_changed
                                  and (session.changed is None or not session.changed.is_set())),
                     )
                 elif callable(getattr(user, 'on_calculate', None)):
@@ -1374,18 +1217,13 @@ class OnlineRunner:
         adapters = []
         for spec, user, member_id, port, batch in prepared:
             if spec.engine == 'cta':
-                days = int(history_days if history_days is not None else spec.market_data.get('warmup_days', 30))
-                if not 1 <= days <= 3660:
-                    raise ValueError('须指定有效的预热天数 warmup_days')
+                def bars(ctx, code, period, count, cfg=markets[spec.id]):
+                    return online_bars_fn(cfg, ctx, code, period, count)
 
-                def bars(ctx, code, period, count, cfg=markets[spec.id], warmup=days):
-                    return online_bars_fn(cfg, ctx, code, period, count, warmup)
-
-                specialized = spec.id == 'resonance_v1'
                 adapter = build_managed_cta_adapter(
                     user, mode='online', observe_only=not writable, heartbeat=heartbeat,
-                    allow_write_fn=heartbeat.allow_write, online_bars_fn=None if specialized else bars,
-                    commodity_rules=comm_rules, default_lot=lot, custom_managed_strategy=specialized,
+                    allow_write_fn=heartbeat.allow_write, online_bars_fn=bars,
+                    commodity_rules=comm_rules, default_lot=lot,
                     allocation=coordinators.get(batch), member_id=member_id, order_port=port,
                 )
                 engine.add_cta_strategy(adapter)
@@ -1412,53 +1250,6 @@ class BacktestRunner:
         _ensure_strategies_on_path(self.repo_root)
         self.strategy_root = Path(strategy_root or (self.repo_root / 'strategies')).resolve()
         self._check_backtest_fn = check_backtest_fn
-
-    def _wire_lazy_qmt_env(
-        self,
-        manifest: StrategyManifest,
-        explicit_deployment: str | Path | None,
-        market_data_config: str | Path | None,
-        stack: ExitStack,
-    ) -> None:
-        if os.environ.get('GUANHENG_BACKTEST_QMT_CONFIG') and os.environ.get('GUANHENG_BACKTEST_QMT_STUBS'):
-            return
-        if explicit_deployment is None and market_data_config is not None:
-            return
-        try:
-            dep_path = resolve_deployment_path(
-                strategy_folder=manifest.folder,
-                strategy_root=self.strategy_root,
-                explicit_deployment=explicit_deployment,
-            )
-            dep_cfg = load_deployment_config(dep_path)
-            driver = QmtProxyDriver(self.repo_root)
-            client_path = driver.locate(dep_path, dep_cfg, 'client')
-            stubs_path = driver.locate(dep_path, dep_cfg, 'stubs')
-            proxy_cfg, _ = driver._load_proxy_bundle(client_path)
-        except Exception:
-            return
-
-        from tempfile import TemporaryDirectory
-
-        tmp_dir = Path(stack.enter_context(TemporaryDirectory()))
-        resolved_client = tmp_dir / 'bt-client.json'
-        resolved_client.write_text(json.dumps(proxy_cfg), encoding='utf-8')
-        prev_cfg = os.environ.get('GUANHENG_BACKTEST_QMT_CONFIG')
-        prev_stubs = os.environ.get('GUANHENG_BACKTEST_QMT_STUBS')
-        os.environ['GUANHENG_BACKTEST_QMT_CONFIG'] = str(resolved_client)
-        os.environ['GUANHENG_BACKTEST_QMT_STUBS'] = str(stubs_path)
-
-        def _restore():
-            if prev_cfg is None:
-                os.environ.pop('GUANHENG_BACKTEST_QMT_CONFIG', None)
-            else:
-                os.environ['GUANHENG_BACKTEST_QMT_CONFIG'] = prev_cfg
-            if prev_stubs is None:
-                os.environ.pop('GUANHENG_BACKTEST_QMT_STUBS', None)
-            else:
-                os.environ['GUANHENG_BACKTEST_QMT_STUBS'] = prev_stubs
-
-        stack.callback(_restore)
 
     @staticmethod
     def _populate_post_backtest_raw_bars(
@@ -1602,20 +1393,6 @@ class BacktestRunner:
         if bool(start_dt) != bool(end_dt) or (start_dt and end_dt and start_dt > end_dt):
             raise ValueError('请同时提供有效的回测起止日期，且开始日期不得晚于结束日期')
 
-        if manifest.id == 'resonance_v1':
-            if start_dt is None or end_dt is None:
-                raise ValueError('八 ETF 回测须提供有效的起止日期')
-            return self._run_resonance_backtest(
-                manifest=manifest,
-                resolved=resolved,
-                raw_overrides=parsed_overrides,
-                start_dt=start_dt,
-                end_dt=end_dt,
-                explicit_deployment=deployment_path,
-                market_data_config=market_data_config,
-                record_trace=record_trace,
-            )
-
         from backtest_paths import ReplayTrace, backtest_run, check_backtest
         from market_data import configure_backtest
 
@@ -1661,11 +1438,11 @@ class BacktestRunner:
                 sample_work = out_dir / '.sample-work'
                 stack.callback(lambda p=sample_work: shutil.rmtree(p, ignore_errors=True))
             stack.callback(lambda: os.chdir(previous_cwd))
-            self._wire_lazy_qmt_env(manifest, deployment_path, market_data_config, stack)
             if log_cfg_src.is_file():
                 shutil.copy2(log_cfg_src, out_dir / 'logcfgbt.yaml')
 
-            run_cwd = manifest.folder
+            # WT 的 BtLogs 使用相对路径。每次正式回测在独立输出目录运行，策略目录可只读。
+            run_cwd = out_dir
             effective_assets = assets_dir
             if is_sample:
                 # 隔离每次示例回测的自动生成 DSB 缓存目录，避免并发竞争或误读共享目录旧缓存
@@ -1692,6 +1469,9 @@ class BacktestRunner:
                 run_cwd = sample_strat_dir
                 effective_assets = sample_strat_dir
 
+            md_cfg_path = Path(market_data_config).resolve(strict=True) if market_data_config else None
+            if deployment_path is not None:
+                deployment_path = Path(deployment_path).expanduser().resolve()
             os.chdir(run_cwd)
             engine = WtBtEngine(
                 EngineType.ET_CTA if manifest.engine == 'cta' else EngineType.ET_HFT,
@@ -1700,7 +1480,6 @@ class BacktestRunner:
             )
             stack.callback(engine.release_backtest)
 
-            md_cfg_path = Path(market_data_config).resolve(strict=True) if market_data_config else None
             if md_cfg_path is None and manifest.market_data.get('mode') == 'wt_local':
                 try:
                     dep_p = resolve_deployment_path(
@@ -1709,7 +1488,7 @@ class BacktestRunner:
                         explicit_deployment=deployment_path,
                     )
                     dep_c = load_deployment_config(dep_p)
-                    _, st_root, cal_f, sess_f = QmtProxyDriver._resolve_market_and_state_paths(
+                    _, st_root, cal_f, sess_f, _ = QmtProxyDriver._resolve_market_and_state_paths(
                         dep_p, dep_c, None, self.repo_root
                     )
                     synth_md = out_dir / '.market-data-bt.json'
@@ -1745,7 +1524,6 @@ class BacktestRunner:
                 values_for_cfg,
                 args_ns,
                 out_dir,
-                stack=stack,
                 assets=effective_assets,
             )
 
@@ -1793,216 +1571,3 @@ class BacktestRunner:
                 trace.finish()
 
             return dict(output_dir=str(out_dir), replay=bt_info, settings=resolved)
-
-    def _run_resonance_backtest(
-        self,
-        *,
-        manifest: StrategyManifest,
-        resolved: dict,
-        raw_overrides,
-        start_dt: date,
-        end_dt: date,
-        explicit_deployment: str | Path | None,
-        market_data_config: str | Path | None,
-        record_trace: bool,
-    ) -> dict:
-        res_dir = str(manifest.folder)
-        if res_dir not in sys.path:
-            sys.path.insert(0, res_dir)
-        from backtest_paths import ReplayTrace, backtest_run, check_backtest
-        from market_data import cta_session_file, market_config, register_backtest_history
-
-        if self._check_backtest_fn is not None:
-            self._check_backtest_fn()
-        else:
-            check_backtest()
-
-        from wtpy import EngineType, WtBtEngine
-        from history.bars import day_number
-        from native_history import FactorInput, factor_archive, porter_digest, saved_calendar
-
-        shared = read_json(Path(market_data_config).resolve(strict=True)) if market_data_config else None
-        if shared is None:
-            try:
-                dep_p = resolve_deployment_path(
-                    strategy_folder=manifest.folder,
-                    strategy_root=self.strategy_root,
-                    explicit_deployment=explicit_deployment,
-                )
-                dep_c = load_deployment_config(dep_p)
-                _, st_root, cal_f, sess_f = QmtProxyDriver._resolve_market_and_state_paths(
-                    dep_p, dep_c, None, self.repo_root
-                )
-                shared = dict(
-                    storage_root=str(st_root),
-                    calendar_file=str(cal_f),
-                    **({'session_file': str(sess_f)} if sess_f else {}),
-                )
-            except Exception:
-                pass
-
-        compat_manifest = dict(
-            manifest.data,
-            backtest=dict(
-                start=start_dt.isoformat(),
-                end=end_dt.isoformat(),
-                market_data=manifest.market_data,
-            ),
-        )
-        market = market_config(
-            compat_manifest,
-            'backtest',
-            resolved,
-            shared,
-            shared_calendar=bool((shared or {}).get('paths', {}).get('calendar_file') or (shared or {}).get('calendar_file')),
-        )
-
-        params = resolved['parameters']
-        capital = str(params['capital'])
-        reserve = str(params['fee_reserve'])
-        budget = float(params['budget_fraction'])
-        if start_dt > end_dt or not (
-            Decimal(capital).is_finite()
-            and Decimal(reserve).is_finite()
-            and Decimal(capital) > Decimal(reserve) >= 0
-            and 0 < budget <= 0.95
-        ):
-            raise ValueError('日期范围、本金、预留费用或预算比例无效')
-        if datetime.combine(end_dt, dt_time(15), SHANGHAI) > datetime.now(SHANGHAI):
-            raise ValueError('正式回测时段尚未收盘')
-
-        storage = market['storage_root'] / 'history'
-        archive = factor_archive(market['storage_root'])
-        history_days, first_day = saved_calendar(market['calendar'])
-        if start_dt < first_day:
-            raise ValueError('本地交易日历未覆盖回测起始日')
-        warmup = max(first_day, start_dt - timedelta(days=365))
-        days = history_days(warmup, end_dt)
-        if not days or days != sorted(set(days)) or not warmup <= days[0] <= days[-1] <= end_dt:
-            raise ValueError('交易日历为空、乱序或超出查询范围')
-        expected_days = [day_number(d) for d in days if start_dt <= d]
-        if not expected_days:
-            raise ValueError('回测区间没有交易日')
-        factors = FactorInput(archive, manifest.instruments, day_number(days[-1]))
-
-        previous_cwd = Path.cwd()
-        with backtest_run('resonance_v1') as output, ExitStack() as stack:
-            stack.callback(lambda: os.chdir(previous_cwd))
-            self._wire_lazy_qmt_env(manifest, explicit_deployment, market_data_config, stack)
-            holidays = list(map(str, market['calendar']['calendar_weekday_closures']['SH']))
-            (output / 'holidays.json').write_text(json.dumps({'CHINA': holidays}), encoding='utf-8')
-            base = manifest.folder / 'basefiles'
-            files = dict(
-                session=str(cta_session_file(shared)),
-                commodity=str(base / 'commodities.json'),
-                contract=str(base / 'contracts.json'),
-                holiday=str(output / 'holidays.json'),
-            )
-            fees_path = base / 'fees.json'
-            config = dict(
-                env=dict(mocker='cta'),
-                replayer=dict(
-                    stime=day_number(start_dt) * 10000 + 930,
-                    etime=day_number(end_dt) * 10000 + 1500,
-                    tick=False,
-                    mode='wtp',
-                    basefiles=files,
-                    fees=str(fees_path),
-                    store=dict(path=str(storage)),
-                    path=str(storage),
-                    adjfactor=factors.write(output / 'adjfactors.json'),
-                ),
-            )
-            user_stra = instantiate_user_strategy(
-                manifest,
-                resolved,
-                extra_kwargs=dict(
-                    start=day_number(start_dt),
-                    end=day_number(end_dt),
-                    initial_capital_cny=capital,
-                    fee_reserve_cny=reserve,
-                    budget_fraction=budget,
-                    sessions=[day_number(d) for d in days],
-                    fees=json.loads(fees_path.read_bytes()),
-                ),
-            )
-            trace = ReplayTrace(output, 'd1', capital=capital) if record_trace else None
-            adapter = build_managed_cta_adapter(
-                user_stra,
-                mode='backtest',
-                replay_trace=trace,
-                custom_managed_strategy=True,
-            )
-
-            os.chdir(output)
-            engine = WtBtEngine(
-                EngineType.ET_CTA,
-                logCfg=str(self.repo_root / 'dist/WtBtRunner/logcfgbt.yaml'),
-                outDir=str(output),
-            )
-            try:
-                porter_hash = porter_digest(engine)
-                factors.check_porter(engine, 'backtest')
-                engine.init_with_config(str(base), config)
-                register_backtest_history(
-                    engine,
-                    market['calendar'],
-                    datetime.combine(end_dt, dt_time(15), SHANGHAI),
-                    stack,
-                )
-                engine.commitBTConfig()
-                slp = resolved.get('slippage') or dict(value=0, unit='ticks')
-                engine.set_cta_strategy(
-                    adapter,
-                    slippage=slp.get('value', 0),
-                    isRatioSlp=slp.get('unit') == 'bps',
-                )
-                engine.run_backtest(bAsync=False)
-                adapter.raise_if_failed()
-                if trace is not None:
-                    trace.finish()
-            finally:
-                engine.release_backtest()
-
-            if hasattr(user_stra, 'check_end'):
-                user_stra.check_end()
-            if isinstance(raw_overrides, dict) and 'parameters' in raw_overrides:
-                settings_to_save = raw_overrides
-            elif raw_overrides:
-                settings_to_save = dict(
-                    resolved,
-                    start=start_dt.isoformat(),
-                    end=end_dt.isoformat(),
-                    strategy_version=manifest.version,
-                )
-            else:
-                settings_to_save = None
-            if settings_to_save is not None:
-                (output / 'run-settings.json').write_text(
-                    json.dumps(settings_to_save, ensure_ascii=False),
-                    encoding='utf-8',
-                )
-            if getattr(user_stra, 'days', None) != expected_days:
-                raise RuntimeError('交易日回调或历史加载不完整')
-            summary = user_stra.summary()
-            (output / 'decisions.json').write_text(
-                json.dumps(user_stra.records, ensure_ascii=False, allow_nan=False),
-                encoding='utf-8',
-            )
-            summary.update(
-                start=config['replayer']['stime'],
-                end=config['replayer']['etime'],
-                source='wt_local',
-                porter_sha256=porter_hash,
-                raw_adjustment='none',
-                adjustment='front_ratio',
-                history_start=day_number(days[0]),
-                history_end=day_number(days[-1]),
-                fees_sha256=sha256(fees_path.read_bytes()).hexdigest(),
-                parameters=dict(budget_fraction=budget, fee_reserve_cny=reserve),
-            )
-            (output / 'result.json').write_text(
-                json.dumps(summary, ensure_ascii=False, indent=2),
-                encoding='utf-8',
-            )
-        return summary

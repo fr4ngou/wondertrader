@@ -14,6 +14,7 @@
 #include "../Includes/IBaseDataMgr.h"
 #include "../Includes/WTSContractInfo.hpp"
 #include "../Share/decimal.h"
+#include "../Share/RetainedValue.hpp"
 
 #include <boost/bind.hpp>
 
@@ -116,7 +117,16 @@ bool ParserXeleSkt::init( WTSVariant* config )
 
 void ParserXeleSkt::release()
 {
-	
+	_io_service.stop();
+	if (_thrd_parser && _thrd_parser->joinable())
+		_thrd_parser->join();
+	delete _udp_socket;
+	_udp_socket = nullptr;
+	if (_tick_cache)
+	{
+		_tick_cache->release();
+		_tick_cache = nullptr;
+	}
 }
 
 bool ParserXeleSkt::reconnect()
@@ -153,38 +163,30 @@ bool ParserXeleSkt::reconnect()
 
 bool ParserXeleSkt::prepare()
 {
+	if (!_tick_cache)
+		_tick_cache = TickCache::create();
+
+	// connect() 在行情适配器的在途调用内，快照服务不关闭连接时也必须能退出。
+	std::string content;
+	boost::system::error_code ec;
 	boost::asio::io_context io_context;
 	ip::tcp::socket s(io_context);
-	boost::system::error_code ec;
-	s.connect(_tcp_ep, ec);
-	if(ec)
+	s.async_connect(_tcp_ep, [&](boost::system::error_code error) {
+		ec = error;
+		if (!ec)
+			boost::asio::async_read(s, boost::asio::dynamic_buffer(content), boost::asio::transfer_all(),
+				[&](boost::system::error_code result, std::size_t) { ec = result; });
+	});
+	io_context.run_for(std::chrono::seconds(10));
+	if (ec != boost::asio::error::eof)
 	{
-		write_log(_sink, LL_ERROR, "[ParserXeleSkt] Preparing snapshots failed, connecting tcp tunnel {}:{} error: {}", _tcp_host, _tcp_port, ec.message());
+		write_log(_sink, LL_ERROR, "[ParserXeleSkt] Snapshot {}:{} failed: {}", _tcp_host, _tcp_port,
+			ec ? ec.message() : "timed out");
 		return false;
 	}
 
-	if (_tick_cache == NULL)
-		_tick_cache = TickCache::create();
-	
-	write_log(_sink, LL_INFO, "[ParserXeleSkt] Preparing snapshots via tcp tunnel {}:{}...", _tcp_host, _tcp_port);
-
-	boost::array<char, 4096> buffer;
-	std::string content;
-	auto snap_size = sizeof(CXeleShfeSnapShot) + sizeof(CXeleShfeMarketHead);
-	for (;;)
-	{
-		std::size_t reply_length = boost::asio::read(s, boost::asio::buffer(buffer), ec);
-		if (ec)
-		{
-			//接收错误
-			break;
-		}
-
-		if (reply_length > 0)
-			content.append(buffer.data(), reply_length);
-	}
-
-	while (content.size() > snap_size)
+	const auto snap_size = sizeof(CXeleShfeSnapShot) + sizeof(CXeleShfeMarketHead);
+	while (content.size() >= snap_size)
 	{
 		CXeleShfeMarketHead *mh = (CXeleShfeMarketHead *)(content.data());
 		int8_t version = mh->Version;
@@ -206,7 +208,8 @@ bool ParserXeleSkt::prepare()
 
 				_price_scales[instrumentNo] = p->PriceTick;
 
-				WTSTickData* tick = WTSTickData::create(p->InstrumentID);
+				auto tick = new RetainedValue<WTSTickData>();
+				tick->setCode(p->InstrumentID);
 				tick->setContractInfo(ct);
 
 				WTSTickStruct& quote = tick->getTickStruct();
@@ -339,7 +342,8 @@ void ParserXeleSkt::handle_udp_read(const boost::system::error_code& e, std::siz
 		if (!_stopped)
 		{
 			std::this_thread::sleep_for(std::chrono::seconds(2));
-			reconnect();
+			if (!_io_service.stopped())
+				reconnect();
 			return;
 		}
 	}
@@ -365,7 +369,7 @@ void ParserXeleSkt::extract_buffer(uint32_t length)
 {
 	std::size_t len = 0;
 	char * data = _udp_buffer.data();
-	while (length > len)
+	while (length - len >= sizeof(CXeleShfeMarketHead))
 	{
 		char * data = _udp_buffer.data() + len;
 		CXeleShfeMarketHead *mh = reinterpret_cast<CXeleShfeMarketHead *>(data);
@@ -378,6 +382,8 @@ void ParserXeleSkt::extract_buffer(uint32_t length)
 		{
 			CXeleShfeMarketData *p = reinterpret_cast<CXeleShfeMarketData *>(data + sizeof(CXeleShfeMarketHead));
 			static std::size_t packLen = sizeof(CXeleShfeMarketHead) + sizeof(CXeleShfeMarketData);
+			if (packLen > length - len)
+				return;
 			len += packLen;
 
 			//write_log(_sink, LL_DEBUG, "[ParserXeleSkt] Receiving market data, length: {}", packLen);
@@ -438,6 +444,8 @@ void ParserXeleSkt::extract_buffer(uint32_t length)
 		{
 			CXeleShfeDepthMarketData *p = (CXeleShfeDepthMarketData *)(data + sizeof(CXeleShfeMarketHead));
 			static std::size_t packLen = sizeof(CXeleShfeMarketHead) + sizeof(CXeleShfeDepthMarketData);
+			if (packLen > length - len)
+				return;
 			len += packLen;
 
 			//write_log(_sink, LL_DEBUG, "[ParserXeleSkt] Receiving depth market data of {}, length: {}", p->InstrumentNo, packLen);
@@ -515,9 +523,13 @@ void ParserXeleSkt::extract_buffer(uint32_t length)
 		else if (type == MESSAGE_TYPE_HEART_BEAT) {
 			CXeleShfeHeartBeat *p = reinterpret_cast<CXeleShfeHeartBeat *>(data + sizeof(CXeleShfeMarketHead));
 			static std::size_t packLen = sizeof(CXeleShfeMarketHead) + sizeof(CXeleShfeHeartBeat);
+			if (packLen > length - len)
+				return;
 			len += packLen;
 			write_log(_sink, LL_DEBUG, "[ParserXeleSkt] Receiving heartbeat packet, length: %d\n", packLen);
 		}
+		else
+			return;
 	}
 }
 

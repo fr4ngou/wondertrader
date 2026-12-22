@@ -243,14 +243,13 @@ def run_worker(args):
 
 def verify_missing_bars(loader_type, result_type):
     cutoff = datetime.combine(BACKTEST_DAY, time(15), SH)
-    bounds = (cutoff - timedelta(days=2), cutoff)
     # 替身明确给出少量可读数据及覆盖缺口。feeder 若被调用，部分数据会进入原版 WT 缓存。
     source = SimpleNamespace(query=lambda *args, **kwargs: result_type(
-        (object(),), 'qmt', False, 'mock', ((123, 456),)))
-    loader = loader_type(source, as_of=cutoff)
+        (object(),), 'qmt', False, gaps=((123, 456),)))
+    loader = loader_type(source, start=cutoff.replace(hour=0), end=cutoff, as_of=cutoff)
     def fail_if_cached(*_args):
         raise AssertionError('partial history must never be passed to WT')
-    assert not loader.load_bars_by_range(WT_CODE, 'd1', *bounds, fail_if_cached)
+    assert not loader.load_raw_his_bars(WT_CODE, 'd1', fail_if_cached)
     assert (WT_CODE, 'd1') in loader.failures
 
 
@@ -279,13 +278,15 @@ def run_suite(args):
                 days=[day_label(day) for day in DAYS if request.first_day <= day_label(day) <= request.last_day])
 
         def QueryBars(self, request, context):
-            query = request.query
+            query = request
             if (query.instrument.stock_code not in (SYMBOL, "510050.SH") or request.period != pb.BAR_PERIOD_DAY
                     or request.adjustment != pb.ADJUSTMENT_RAW):
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, "mock expects unadjusted ETF daily bars")
             low, high = query.range.start_ms, query.range.end_ms
-            result = pb.BarPage()
-            result.info.source_version = "synthetic-etf-d1"
+            result = pb.QueryBarsResponse()
+            if context is not None:
+                context.set_trailing_metadata((('x-qmt-bars-wire', 'bars-protobuf-v2'),
+                                               ('x-qmt-as-of-ms', str(request.as_of_ms))))
             for day in DAYS:
                 timestamp = midnight_ms(day)
                 if low <= timestamp < high:

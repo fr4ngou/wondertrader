@@ -13,6 +13,7 @@
 #include "../Includes/WTSStruct.h"
 #include "../Share/BoostMappingFile.hpp"
 
+#include <atomic>
 #include <boost/asio.hpp>
 #include <boost/asio/io_service.hpp>
 
@@ -81,7 +82,7 @@ private:
 	uint32_t		_check_span;
 
 	IParserSpi*		_sink;
-	bool			_stopped;
+	std::atomic<bool> _stopped;
 
 	CodeSet			_set_subs;
 

@@ -150,8 +150,7 @@ class StrategyManifest:
         self.name = spec.get('name')
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError('策略清单缺少名称')
-        fallback_ver = 'resonance-regime-v1' if self.id == 'resonance_v1' else 'v1'
-        self.version = str(spec.get('version', fallback_ver))
+        self.version = str(spec.get('version', 'v1'))
         self.fixed_instruments = bool(spec.get('fixed_instruments', False))
         self.benchmarks = list(spec.get('benchmarks', []))
 
@@ -258,7 +257,7 @@ class StrategyManifest:
             self.entrypoint = spec['entrypoint']
         elif (self.folder / 'strategy.py').is_file():
             self.entrypoint_module = 'strategy'
-            self.entrypoint_attr = 'DateReplayStrategy' if (self.id == 'resonance_v1' and self.mode == 'backtest') else 'create_strategy'
+            self.entrypoint_attr = 'create_strategy'
             self.entrypoint = f'{self.entrypoint_module}:{self.entrypoint_attr}'
         else:
             self.entrypoint_module = self.entrypoint_attr = self.entrypoint = None
@@ -280,8 +279,6 @@ class StrategyManifest:
         merged_params = dict(spec.get('parameters', {}))
         if self.mode == 'online' and self.id == 'dual_thrust_etf' and 'initial_cash' in section:
             merged_params['initial_cash'] = dict(section['initial_cash'], modes=['online'])
-        if self.mode == 'online' and self.id == 'resonance_v1' and 'use_allocation' in section:
-            merged_params['use_allocation'] = dict(section['use_allocation'], modes=['online'])
         self._parse_fields(merged_params)
 
         constraints = list(spec.get('constraints', ()))
@@ -290,27 +287,6 @@ class StrategyManifest:
                 constraints.append(
                     dict(rule='gte', left='barCnt', right='days', message='每次读取 K 线数须覆盖突破计算窗口')
                 )
-            elif self.id == 'resonance_v1':
-                constraints.extend([
-                    dict(
-                        rule='gt',
-                        left='capital',
-                        right='fee_reserve',
-                        message='策略资金须大于预留费用，预算比例须大于零且不超过 0.95',
-                    ),
-                    dict(
-                        rule='gt_const',
-                        left='budget_fraction',
-                        value=0,
-                        message='策略资金须大于预留费用，预算比例须大于零且不超过 0.95',
-                    ),
-                    dict(
-                        rule='lte_const',
-                        left='budget_fraction',
-                        value=0.95,
-                        message='策略资金须大于预留费用，预算比例须大于零且不超过 0.95',
-                    ),
-                ])
         self.constraints = constraints
 
     def _parse_fields(self, raw_params: dict) -> None:
@@ -747,7 +723,7 @@ def load_entrypoint_object(manifest: StrategyManifest):
             sys.path.pop(0)
 
 
-HOST_ONLY_PARAMS = frozenset({'initial_cash', 'allocation_cash', 'use_allocation'})
+HOST_ONLY_PARAMS = frozenset({'initial_cash', 'allocation_cash'})
 
 
 def instantiate_user_strategy(

@@ -9,9 +9,9 @@
 */
 #include "WtSelTicker.h"
 #include "WtSelEngine.h"
-#include "../Includes/IDataReader.h"
 
 #include "../Share/TimeUtils.hpp"
+#include "../Share/RetainedValue.hpp"
 #include "../Includes/WTSSessionInfo.hpp"
 #include "../Includes/WTSContractInfo.hpp"
 #include "../Includes/IBaseDataMgr.h"
@@ -21,6 +21,16 @@
 #include "../WTSTools/WTSLogger.h"
 
 USING_NS_WTP;
+
+namespace
+{
+	thread_local bool selClockThread = false;
+}
+
+bool WtSelRtTicker::is_clock_thread()
+{
+	return selClockThread;
+}
 
 
 WtSelRtTicker::WtSelRtTicker(WtSelEngine* engine)
@@ -39,9 +49,8 @@ WtSelRtTicker::~WtSelRtTicker()
 {
 }
 
-void WtSelRtTicker::init(IDataReader* store, const char* sessionID)
+void WtSelRtTicker::init(const char* sessionID)
 {
-	_store = store;
 	_s_info = _engine->get_session_info(sessionID);
 
 	TimeUtils::getDateTime(_date, _time);
@@ -57,7 +66,7 @@ void WtSelRtTicker::trigger_price(WTSTickData* curTick, uint32_t hotFlag /* = 0 
 		WTSContractInfo* cInfo = curTick->getContractInfo();
 		if (!cInfo->isFlat())
 		{
-			WTSTickData* hotTick = WTSTickData::create(curTick->getTickStruct());
+			WTSTickData* hotTick = retainedTick(curTick->getTickStruct());
 			const char* hotCode = cInfo->getHotCode();
 			hotTick->setCode(hotCode);
 			_engine->on_tick(hotCode, hotTick);
@@ -68,6 +77,10 @@ void WtSelRtTicker::trigger_price(WTSTickData* curTick, uint32_t hotFlag /* = 0 
 
 void WtSelRtTicker::on_tick(WTSTickData* curTick, uint32_t hotFlag /* = 0 */)
 {
+	// 分钟调度和 Tick 回调共用策略信号与持仓，不能交叉执行。
+	StdUniqueLock lock(_mtx);
+	if (_stopped || _engine->stop_requested())
+		return;
 	if (_thrd == NULL)
 	{
 		trigger_price(curTick, hotFlag);
@@ -110,17 +123,13 @@ void WtSelRtTicker::on_tick(WTSTickData* curTick, uint32_t hotFlag /* = 0 */)
 		//这个时候要先触发闭合, 再修改平台时间和价格
 		if (_last_emit_pos < _cur_pos)
 		{
-			//触发数据回放模块
-			StdUniqueLock lock(_mtx);
-
 			//优先修改时间标记
 			_last_emit_pos = _cur_pos;
 
 			uint32_t thisMin = _s_info->minuteToTime(_cur_pos);
 
 			WTSLogger::info("Minute Bar {}.{:04d} Closed by data", _date, thisMin);
-			if (_store)
-				_store->onMinuteEnd(_date, thisMin);
+			_engine->update_minute_bars(_date, thisMin, 0);
 
 			_engine->on_minute_end(_date, thisMin);
 
@@ -170,23 +179,24 @@ void WtSelRtTicker::run()
 	//uint32_t offTime = _s_info->offsetTime(_engine->get_min_time());
 
 	_thrd.reset(new StdThread([this](){
-		while (!_stopped)
+		selClockThread = true;
+		while (!_stopped && !_engine->stop_requested())
 		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			StdUniqueLock lock(_mtx);
+			if (_stopped || _engine->stop_requested())
+				break;
 			if (_time != UINT_MAX && _s_info->isInTradingTime(_time / 100000, true))
 			{
-				std::this_thread::sleep_for(std::chrono::milliseconds(10));
 				uint64_t now = TimeUtils::getLocalTimeNow();
 
 				if (now >= _next_check_time && _last_emit_pos < _cur_pos)
 				{
-					//触发数据回放模块
-					StdUniqueLock lock(_mtx);
-
 					//优先修改时间标记
 					_last_emit_pos = _cur_pos;
 
 					uint32_t thisMin = _s_info->minuteToTime(_cur_pos);
-					_time = thisMin;
+					_time = thisMin * 100000;
 
 					//如果thisMin是0, 说明换日了
 					//这里是本地计时导致的换日, 说明日期其实还是老日期, 要自动+1
@@ -200,8 +210,7 @@ void WtSelRtTicker::run()
 					}
 
 					WTSLogger::info("Minute bar {}.{:04d} closed automatically", _date, thisMin);
-					if (_store)
-						_store->onMinuteEnd(_date, thisMin);
+					_engine->update_minute_bars(_date, thisMin, 0);
 
 					_engine->on_minute_end(_date, thisMin);
 
@@ -218,14 +227,13 @@ void WtSelRtTicker::run()
 			}
 			else
 			{//如果不在交易时间,则每隔10毫秒检查一次,如果分钟发生变化则触发
-				std::this_thread::sleep_for(std::chrono::milliseconds(10));
-				uint32_t curTime = TimeUtils::getCurMin();
-				if (_time != UINT_MAX && curTime != _time)
+				const uint32_t curTime = TimeUtils::getCurMin() / 100; // HHMMSS -> HHMM
+				if (_time != UINT_MAX && curTime != _time / 100000)
 				{
-					_engine->on_minute_end(_date, _time);
-					if (curTime < _time)
+					_engine->on_minute_end(_date, _time / 100000);
+					if (curTime < _time / 100000)
 						_date = TimeUtils::getNextDate(_date);
-					_time = curTime;
+					_time = curTime * 100000;
 				}
 			}
 		}
@@ -235,6 +243,6 @@ void WtSelRtTicker::run()
 void WtSelRtTicker::stop()
 {
 	_stopped = true;
-	if (_thrd)
+	if (_thrd && _thrd->joinable())
 		_thrd->join();
 }

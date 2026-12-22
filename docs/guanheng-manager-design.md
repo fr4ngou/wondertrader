@@ -68,7 +68,7 @@ Windows 启动器使用 Win32 窗口和系统控件。按部署目录加锁，�
 当前 `QMT Proxy Manager` 已具备本机离线 Web 控制台、Win32 系统托盘、Guardian 进程守护与双账本路由切换能力，但应用与策略侧仍有三处结构性短板：
 
 1. **核心服务依赖命令行前台窗口**：[start-guanheng.cmd](../scripts/start-guanheng.cmd) 与 [start-wt-monitor.cmd](../scripts/start-wt-monitor.cmd) 分别调用 [windows.py](../scripts/project_support/windows.py) 在前台终端运行 `guanheng-console` 与 `WtMonSvr`；`guanheng-observation --daemon` 也缺少统一可视化托管与异常恢复。
-2. **`QuoteFactory` 错位耦合在 QMT 前置机内**：`QuoteFactory` 上游只通过 `ParserQmtProxy` 与 `QueryBars` 调用全推 Proxy 的 mTLS gRPC 接口，不接触 QMT 共享内存（SHM）；其下游产物（盘中 `.dmb` 与盘后 `.dsb`）必须由同机 WT 在线策略（`WtDataReader`）和回测引擎（`WtBtEngine`）通过本地磁盘 / 内存映射直读。
+2. **行情文件由策略所在主机管理**。`QuoteFactory` 通过 `ParserQmtProxy` 订阅全推 Proxy 并生成盘中 `.dmb`。观衡采集进程通过全推 Proxy 拉取正式 K 线并发布 `.dsb`。在线 `WtDataReader` 同时读取这两类文件，回测 `WtBtEngine` 只需要正式归档。
 3. **跨机、跨年与跨路由一致性受限**：现有实现依赖直接读取前置机 `.manager/`、`proxy.json` 与 `pair/sdk`，全推配对固化代码表且日历硬编码至 `2026-12-31`，同时缺少策略运行时对路由与仿真账本重置代际的强制绑定。
 
 针对观衡与 WT 侧托管，对比了两种拆分方式，最终确定采用 **方案 B**：
@@ -104,9 +104,9 @@ Windows 启动器使用 Win32 窗口和系统控件。按部署目录加锁，�
 │                      │           │                          │
 │                 Guanheng Manager                            │
 │                      │           │                          │
-│          ┌───────────┴───┐   QuoteFactory 包装/守护          │
+│          ┌───────────┴───┐   行情采集服务与归档调度          │
 │          │               │       │                          │
-│       观衡 Web        WtMonSvr   ├── market-data/work/market│
+│       观衡 Web        WtMonSvr   ├── market-data/history/rt│
 │   (含直查账户与行情)      │      │      (.dmb 盘中工作区)    │
 │                       WatchDog   └── market-data/history    │
 │                          │              (.dsb 正式归档)      │
@@ -141,7 +141,7 @@ Windows 启动器使用 Win32 窗口和系统控件。按部署目录加锁，�
 
 切换路由、重新配对或重置仿真账本都会改变策略实际操作的账户；仅有证书可写标志和策略 `enable_execution` 不足以表达操作员同意在哪个账户环境下执行交易。**强制规则：在线策略运行期间不得自动跨交易路由、跨账户绑定或跨仿真账本继续执行交易。**
 
-**统一启动确认身份五元组**（用户确认启动在线策略时固化，由启动层、C++ [LiveTrader.cpp](../src/QmtAdapters/trader/LiveTrader.cpp)、[TradeState.h](../src/QmtAdapters/trader/TradeState.h)、八 ETF [online_account.py](../strategies/strategy_v1_wtpy/online_account.py) 与 [run.py](../strategies/strategy_v1_wtpy/run.py) 及 WT `generated/` 恢复记录共同核验；策略自身算法无需感知环境分支）：
+**统一启动确认身份五元组**（用户确认启动在线策略时固化，由启动层、C++ [LiveTrader.cpp](../src/QmtAdapters/trader/LiveTrader.cpp)、[TradeState.h](../src/QmtAdapters/trader/TradeState.h)和 WT `generated/` 恢复记录共同核验；策略自身算法无需感知环境分支）：
 
 ```json
 {
@@ -277,8 +277,7 @@ Web 通过公共协议桩与业务只读连接取得运行身份，不再依赖�
 
 ### 4.1 历史数据源显式模式与原价 / 前复权双序列规范
 
-- **原价归档与复权因子**。QuoteFactory 与盘后补数都归档原价。采集调度在交易日盘前同步除权事件，发布 WT 的累计因子 JSON。原生 [WtDataReader](../src/WtDataStorage/WtDataReader.cpp#L1324) 和 [HisDataReplayer](../src/WtBtCore/HisDataReplayer.cpp#L4322) 根据证券代码后缀计算复权价格。
-- **八 ETF 双序列**。策略继续通过 `stra_get_bars` 读取原价与前复权，按最近已收盘交易日的原价归一。510300 跨除权日的在线和回测结果均与 QMT 对账通过后，启用凭证才生效。在线 Reader 优先查询业务 Proxy 并按标签回退到本地原价，合并后统一复权。回测从本地 DSB 读取原价，用固定因子计算前复权。缺数时在线跳过受影响的决策，回测报错。历史补数由盘后归档任务负责。 [盘前同步与验收](qmt-market-collection.md#复权因子同步)
+- **原价归档与复权因子**。盘中 `.dmb` 和正式归档 `.dsb` 均保存原价。采集调度在交易日盘前同步除权事件，发布 WT 的累计因子 JSON。原生 [WtDataReader](../src/WtDataStorage/WtDataReader.cpp#L1324) 和 [HisDataReplayer](../src/WtBtCore/HisDataReplayer.cpp#L4322) 根据证券代码后缀计算复权价格。
 - **策略数据源**。正式策略使用 `wt_local`。示例回测用显式声明的样本配置。
 
 ```json
@@ -299,7 +298,7 @@ Web 通过公共协议桩与业务只读连接取得运行身份，不再依赖�
 
 | 数据源模式 | 适用场景与校验约束 |
 |---|---|
-| `wt_local` | 在线 CTA 首次取线优先查 QMT，本地 `storage_root` 补同标签缺口。正式 CTA 回测先读本地归档，配置 QMT 客户端后按缺口补数，仍需完整日历与合约资料 |
+| `wt_local` | 历史按本地 `.dsb` 实际记录取数。在线优先复用缓存和当天 `.dmb`，缺行不调用 QMT。正式 CTA 回测全程使用本地归档、日历和合约资料，不注册 QMT Loader |
 | `sample_csv` | **仅限明确选择示例演示回测时使用**（如 [CTA 示例](../strategies/wtpy_demos/cta/configbt.yaml)、[HFT 示例](../strategies/wtpy_demos/hft/configbt.yaml)）；**正式策略与实盘环境严禁自动回退到示例 CSV** |
 
 未开启 `archive_tick: true` 时，界面与配置校验**不声明**本地具备 HFT 全市场 Tick 回测能力。
@@ -326,7 +325,7 @@ Web 通过公共协议桩与业务只读连接取得运行身份，不再依赖�
   3. 立即将其加入包装进程独占的 **Job Object**（配置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，显式关闭句柄继承防止被泄漏或意外继承导致最后一个 Job 句柄未关闭，参见 Microsoft Job Objects 生命周期规范），同时在锁内记录 `(PID, 进程创建时间, capture_generation)` 后再执行 `ResumeThread` 恢复子进程；
   4. 停止时写 `quotefactory.stop` 并发送 `CTRL_BREAK_EVENT` 等待写盘，超时关闭 Job / 强杀进程树；目录锁释放后仍须结合 PID 与创建时间核认旧 Writer 确已退出，才允许重新启动。
 - **Linux（跨 `exec` 继承锁 + 身份复核）**：由启动器打开工作区锁文件并允许跨 `exec` 继承给原生 `QuoteFactory` 进程持续持有，配合 `start_new_session` 进程组、父进程身份复核与 `prctl(PR_SET_PDEATHSIG)` 作为补充；异常强杀后标记当期捕获缺口并触发校验恢复。
-- 采集服务启动及跨日时核对本地与全推 Proxy 的交易日历。按上海时间 08:00 起冻结当日证券清单，09:00 至 15:00 期间条件满足时优先启动 Writer。上个交易日的归档和因子按已有进度分批恢复。盘中无 Tick 的计时分别从 09:30、13:00 开始。盘后已到归档时间、确认无活动 Writer 时，可按当天清单从全推 Proxy 核验 K 线。Tick 依赖原生 Writer 当天的采集记录。
+- 采集服务启动及跨日时核对本地与全推 Proxy 的交易日历。按上海时间 08:00 起冻结当日证券清单，09:00 至 15:00 期间条件满足时优先启动 Writer。上个交易日的归档和因子按已有进度分批恢复。盘中无 Tick 的计时分别从 09:30、13:00 开始。15:05 起停策略，Writer 等待排空后清理 DMB。默认 22:00 从全推 Proxy 全量归档当天 K 线，独立于 Writer 清理进度。Tick 依赖原生 Writer 当天的采集记录。
 - 以前交易日的手工补数可在盘中运行。重试进行中保留原回执，失败或未满足条件的日期不能阻塞其他日期。管理器与 Web 同时查看正式回执、重试进度和以往待补项。
 - **全局归档锁与故障覆盖**：保留覆盖整个 `market-data/history` 根目录的全局归档锁（[collection_archive.py](../src/QmtAdapters/proxy/collection_archive.py#L161)），防止不同日期的 `publish_day` 并发改写同一只证券的跨日/日线 DSB。测试须覆盖包装进程在「创建前 / 挂起绑定前 / 登记前 / 恢复后 / 盘中写盘」五个故障点崩溃的场景。交易时段上游正常而长时间无数据时仅告警并标记缺口，排查订阅与心跳，严禁仅因无 Tick 强杀重启。
 
@@ -423,7 +422,7 @@ Guanheng Manager
 | **2B. Agent 与资料滚动** | 改造全推 Agent 为规则校验；落地 `ListInstruments` 与全链路版本化滚动交易日历（覆盖 Agent / Proxy / `paper.py` / 采集 / 策略）；完成一次性 Agent 模型升级 | 新股/新 ETF 上市、停牌识别、跨 2027 年日切与归档、历史日重跑及断流测试全部通过 |
 | **3. 应用托管与直查** | 实现 `Guanheng Manager` 底座并托管观衡 Web、`WtMonSvr` 与市场观察（`2A` 完成后即可并行启动）；实现 `3s/10s` SWR 账户直查、五元组身份核验及前端轻量路由刷新协同；取消独立账户采集进程 | 消除 CMD 黑框；账户跨代、无游标对账后迟到旧请求、账本重置、`WtMonSvr` 崩溃恢复与观衡重启回测状态恢复均有自动化用例通过 |
 | **4. 行情交接与单 Writer** | 迁入 `QuoteFactory` 与按交易日范围的 DSB 归档；落地 `CREATE_SUSPENDED` + Job Object 与跨管理器采集权交接；清理前置机多余采集入口与原生依赖 | 5 个启动故障点注入均无双写；断电/强杀续跑不覆盖已有正式数据 |
-| **5. 公共历史数据源** | 联调 CTA/HFT 与八 ETF 对 `market_data` 模式、`none` + `front_ratio` 双序列与缺数显式失败的处理 | 双序列结果核对一致，缺失场景严格报错、正式环境不回退示例 CSV |
+| **5. 公共历史数据源** | 联调 CTA/HFT 的 `market_data` 模式与缺数处理 | 正式环境不回退示例 CSV |
 | **6. 全链路与异机验收** | 完成 Windows 单机与双机跨网联调、异常矩阵回归；**真实 QMT 默认以只读方式验收行情与快照，下单与撤单测试使用隔离本地仿真环境，实盘下单须另行独立授权**；Linux 原生编译与运行在后续启用时单独专项验证 | 7.2 节全部 15 项异常与边界场景通过自动化与实机验收 |
 
 ### 7.2 异常与边界场景验收矩阵

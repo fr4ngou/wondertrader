@@ -70,9 +70,9 @@ A 提供公网 HTTPS，B 主动建立 SSH 反向隧道。登录后，公网和�
 ```json
 {
   "strategy_group": {
-    "strategy_id": "resonance_v1",
-    "strategy_version": "resonance-regime-v1",
-    "directory": "strategy_v1_wtpy"
+    "strategy_id": "dual_thrust_etf",
+    "strategy_version": "v1",
+    "directory": "wtpy_demos/cta"
   }
 }
 ```
@@ -90,6 +90,8 @@ A 提供公网 HTTPS，B 主动建立 SSH 反向隧道。登录后，公网和�
 在「行情采集」选择存储目录、归档时间和是否归档 Tick。初始化会自动发现原生组件。缺少组件时运行 `scripts/build.cmd native`。每天首次启动 Writer 前，采集服务通过全推连接分页查询 `ListInstruments`。如需限缩范围，在「自选采集清单」填写 WT 合约表绝对路径。固定白名单需要自行更新，范围变更在下次生成交易日清单时生效。
 
 Windows 新部署的行情根目录默认为 `D:\market-data`，可在「行情采集」调整。QuoteFactory 的程序和运行配置在工程的 `build/quote-factory`。
+
+在线策略和 QuoteFactory 共用行情根目录下的 `history`。策略从 `his` 读历史，从 `rt` 读 QuoteFactory 写入的当日行情。15:05 起观衡请求策略排空退出，16:00 Writer 须确认排空标记才能清理 DMB。次日符合自动恢复条件的组合用新进程启动，实盘组合首次手动启动，正常收盘后次交易日重新核验账户与持仓，通过后自动启动。详见[收盘和次日启动](../../docs/specs/qmt-raw-bars-loader.md#收盘和次日启动)。
 
 遇到「清单待重试」或怀疑漏采，在工程根目录执行 `build\wtpy\Scripts\python.exe scripts\check-catalog.py <全推只读客户端的client.json路径>`。命令查询当前目录，显示沪深股票和 ETF 数量、排除日期及样例，不会改写已冻结的清单。对比当天 `work/manifests/YYYYMMDD.json` 的 `symbols` 和 `excluded` 时，注意自选范围和当天后续的证券目录变化。若报 `DATA_LOSS`，可在全推 Proxy 日志按 `ListInstruments` 查找失败批次。握手成功仅表示通道已连接，实际增量 Tick 计数见行情根目录下 `work/capture-status/YYYYMMDD.log` 的 `data` 行，计数在原生采集进程重启后重新开始。
 

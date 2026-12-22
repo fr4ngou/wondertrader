@@ -6,14 +6,19 @@
 #include "../../Includes/WTSTradeDef.hpp"
 #include "../../Includes/WTSVariant.hpp"
 #include "../../QmtAdapters/trader/TradeOwner.h"
+#include "../../QmtAdapters/common/RetainedValue.h"
 #include "../../WTSTools/WTSBaseDataMgr.h"
 #include "../../WTSTools/WTSHotMgr.h"
 #include "../../WtCore/ActionPolicyMgr.h"
 #include "../../WtCore/HftStraContext.h"
 #include "../../WtCore/TraderAdapter.h"
+#include "../../WtCore/WtCtaEngine.h"
 #include "../../WtCore/WtDtMgr.h"
 #include "../../WtCore/WtHelper.h"
 #include "../../WtCore/WtHftEngine.h"
+#include "../../WtCore/WtSelEngine.h"
+#include "../../WtCore/ParserAdapter.h"
+#include "../../WtCore/SelStraContext.h"
 
 #include <boost/filesystem.hpp>
 #include <chrono>
@@ -65,6 +70,228 @@ struct Workspace
 		fs::remove_all(path, error);
 	}
 };
+
+void checkParserWorkers(char** modules)
+{
+	Workspace work;
+	std::unique_ptr<WTSVariant, Release> config(WTSVariant::createObject());
+	config->append("path", (work.path / "missing.shm").string().c_str());
+	config->append("host", "127.0.0.1");
+	config->append("tcp_host", "127.0.0.1");
+	config->append("mcast_host", "239.0.0.1");
+	config->append("local_host", "127.0.0.1");
+	for (int index = 0; index < 4; ++index)
+	{
+		auto module = DLLHelper::load_library(modules[index]);
+		check(module != nullptr, "parser module could not be loaded");
+		auto create = reinterpret_cast<FuncCreateParser>(DLLHelper::get_symbol(module, "createParser"));
+		auto destroy = reinterpret_cast<FuncDeleteParser>(DLLHelper::get_symbol(module, "deleteParser"));
+		check(create && destroy, "missing parser factory");
+		auto api = create();
+		check(api != nullptr, "parser construction failed");
+		// Without an SDK instance XTP still starts its own Asio worker.
+		if (index != 3)
+			check(api->init(config.get()), "parser init failed");
+		check(api->connect(), "parser worker did not start");
+		api->release();
+		destroy(api);
+		DLLHelper::free_library(module);
+	}
+}
+
+template<class Engine>
+void checkTickerPublication(WTSBaseDataMgr& base)
+{
+	struct Probe final : Engine
+	{
+		unsigned received = 0;
+		void on_tick(const char*, WTSTickData*) override { ++received; }
+		void on_session_begin() override {}
+		void on_init() override
+		{
+			// The parser is already running when the engine initializes strategies.
+			std::async(std::launch::async, [this] { send(); }).get();
+			check(received == 0, "quote reached a strategy during ticker startup");
+		}
+		void send()
+		{
+			std::unique_ptr<WTSTickData, Release> tick(WTSTickData::create("510300"));
+			tick->setContractInfo(this->get_basedata_mgr()->getContract("510300", "SSE"));
+			auto& raw = tick->getTickStruct();
+			raw.action_date = raw.trading_date = 20000103;
+			raw.action_time = 93000000;
+			this->handle_push_quote(tick.get());
+		}
+	};
+	WTSHotMgr hot;
+	WtDtMgr data;
+	TraderAdapterMgr traders;
+	Probe engine;
+	std::unique_ptr<WTSVariant, Release> config(WTSVariant::createObject());
+	auto product = WTSVariant::createObject();
+	product->append("session", "SD0930");
+	config->append("product", product, false);
+	engine.init(config.get(), &base, &data, &hot, nullptr);
+	engine.set_adapter_mgr(&traders);
+	engine.run();
+	engine.send();
+	check(engine.received == 1, "ready ticker did not dispatch the quote");
+	engine.stop();
+	engine.stop();
+	engine.send();
+	check(engine.received == 1, "stopped ticker dispatched a quote");
+}
+
+void checkSelShutdown(WTSBaseDataMgr& base, bool stopFromCallback)
+{
+	using namespace std::chrono_literals;
+	auto owner = std::make_unique<ParserAdapterMgr>();
+	auto& parsers = *owner;
+	TraderAdapterMgr traders;
+	WtDtMgr data;
+	WTSHotMgr hot;
+	struct ProbeEngine final : WtSelEngine
+	{
+		unsigned received = 0;
+		bool warming = true;
+		std::thread::id caller;
+
+		bool workerRunning() const { return bool(_thrd_task); }
+
+		void on_tick(const char* code, WTSTickData* tick) override
+		{
+			if (warming)
+			{
+				WtSelEngine::on_tick(code, tick);
+				return;
+			}
+			WtEngine::on_tick(code, tick);
+			check(workerRunning(), "nonzero SEL tick did not start the portfolio worker");
+			++received;
+			check(std::strcmp(code, Code) == 0, "unexpected SEL contract");
+			caller = std::this_thread::get_id();
+			on_minute_end(TradingDay, 1011);
+			on_minute_end(TradingDay, 1011);
+		}
+	};
+	struct ScheduleProbe final : SelStraContext
+	{
+		ProbeEngine& engine;
+		ParserAdapterMgr& parsers;
+		std::promise<bool> entered;
+		std::promise<void> resume;
+		unsigned initialized = 0;
+		unsigned scheduled = 0;
+		void on_init() override { ++initialized; }
+		bool reentrant = false;
+
+		ScheduleProbe(ProbeEngine& owner, ParserAdapterMgr& manager)
+			: SelStraContext(&owner, "sel-probe", 0), engine(owner), parsers(manager) {}
+
+		bool on_schedule(uint32_t date, uint32_t minute, uint32_t fire) override
+		{
+			if (++scheduled != 1)
+				return false;
+			if (reentrant)
+				engine.stop_request();
+			entered.set_value(initialized == 1 && date == TradingDay && minute == 1011 && fire == 1012 &&
+				engine.caller == std::this_thread::get_id() && (!reentrant || !parsers.stop()));
+			check(resume.get_future().wait_for(5s) == std::future_status::ready, "SEL task never resumed");
+			return true;
+		}
+	};
+	struct ExternalParser final : IParserApi
+	{
+		unsigned& releases;
+		explicit ExternalParser(unsigned& count) : releases(count) {}
+		bool init(WTSVariant*) override { return true; }
+		void release() override { ++releases; }
+	};
+
+	auto engine = std::make_unique<ProbeEngine>();
+	auto task = std::make_shared<ScheduleProbe>(*engine, parsers);
+	task->reentrant = stopFromCallback;
+	std::unique_ptr<WTSVariant, Release> config(WTSVariant::createObject());
+	auto product = WTSVariant::createObject();
+	product->append("session", "SD0930");
+	config->append("product", product, false);
+	engine->init(config.get(), &base, &data, &hot, nullptr);
+	engine->set_adapter_mgr(&traders);
+	engine->addContext(task, 0, 1012, TPT_Daily, true, "CHINA", "SD0930");
+	engine->run();
+
+	unsigned releases = 0;
+	auto adapter = std::make_shared<ParserAdapter>();
+	check(adapter->initExt("sel", new ExternalParser(releases), engine.get(), &base), "SEL parser init failed");
+	check(parsers.addAdapter("sel", adapter), "SEL parser registration failed");
+	auto oldHandle = parsers.getAdapter("sel");
+	auto send = [&] {
+		std::unique_ptr<WTSTickData, Release> tick(WTSTickData::create("510300"));
+		auto& raw = tick->getTickStruct();
+		std::strcpy(raw.exchg, "SSE");
+		// An older quote takes the price-only path regardless of the wall clock.
+		raw.action_date = raw.trading_date = 20000103;
+		raw.action_time = 93000000;
+		raw.volume = 100;
+		raw.price = 4.25;
+		oldHandle->handleQuote(tick.get(), 0);
+	};
+	// Both cache entries must survive a short-lived parser thread and its object pool.
+	auto contract = base.getContract("510300", "SSE");
+	const char* hotCode = "SSE.ETF.HOT";
+	contract->setHotFlag(1, hotCode);
+	std::async(std::launch::async, send).get();
+	contract->setHotFlag(0);
+	for (const char* code : {Code, hotCode})
+	{
+		std::unique_ptr<WTSTickData, Release> last(data.grab_last_tick(code));
+		check(last && last->price() == 4.25 && std::strcmp(last->code(), code) == 0,
+			"SEL tick cache did not outlive the producer");
+	}
+	engine->warming = false;
+	auto entered = task->entered.get_future();
+	auto quote = std::async(std::launch::async, send);
+	check(entered.wait_for(5s) == std::future_status::ready && entered.get(),
+		"SEL tick did not enter or callback attempted synchronous teardown");
+	if (stopFromCallback)
+		check(!parsers.getAdapter("sel"), "a new adapter lookup succeeded during shutdown");
+
+	std::future<void> second;
+	if (!stopFromCallback)
+	{
+		// Tick arriving during a scheduled decision must not consume partial signals.
+		second = std::async(std::launch::async, send);
+		check(second.wait_for(50ms) == std::future_status::timeout, "SEL Tick ran during a scheduled decision");
+	}
+	auto shutdown = std::async(std::launch::async, [&] {
+		engine->stop_request();
+		return parsers.stop();
+	});
+	const auto deadline = std::chrono::steady_clock::now() + 5s;
+	while (parsers.getAdapter("sel") && std::chrono::steady_clock::now() < deadline)
+		std::this_thread::yield();
+	check(!parsers.getAdapter("sel"), "host did not close the parser registry");
+	const bool blocked = shutdown.wait_for(50ms) == std::future_status::timeout;
+	task->resume.set_value();
+	quote.get();
+	if (second.valid())
+		second.get();
+	check(shutdown.get() && blocked && releases == 0, "parser shutdown returned with an active SEL quote");
+	send();
+	engine->on_minute_end(20251202, 1011);
+	check(engine->received == 1 && task->scheduled == 1, "stale SEL quote or duplicate scheduled task");
+	task.reset();
+	engine->stop();
+	check(!engine->workerRunning(), "SEL portfolio worker survived shutdown");
+	engine.reset();
+	send();
+	if (stopFromCallback)
+		parsers.release();
+	owner.reset();
+	check(releases == 1, "parser owner failed to release its plugin");
+	adapter->release();
+	check(releases == 1 && !adapter->run(), "repeated shutdown released or restarted the parser");
+}
 
 class RejectProbeStrategy final : public HftStrategy
 {
@@ -141,8 +368,15 @@ public:
 		ImmediateNotCalled,
 		UnknownThenNotCalled,
 		SynchronousFailure,
+		BlockedInsert,
 		SplitOverlap,
 	};
+
+	std::promise<void> inserting;
+	std::promise<void> complete;
+	std::promise<void> cancelling;
+	std::promise<void> finishCancel;
+	std::atomic<unsigned> releases{0};
 
 	void setMode(Mode mode)
 	{
@@ -151,18 +385,21 @@ public:
 
 	bool init(WTSVariant*) override { return true; }
 
+	explicit AsyncRejectTraderApi(WTSContractInfo* contract) : _contract(contract) {}
+
 	void release() override
 	{
+		++releases;
 		_owner.stop();
+		check(!_spi, "trade owner stopped with a live strategy sink");
 	}
 
 	void registerSpi(ITraderSpi* listener) override { _owner.call([&] { _spi = listener; }); }
 
-	void connect() override {}
-
-	void startSession()
+	// 连接返回前完成登录和初始查询，拒单回报仍由交易线程异步派发。
+	void connect() override
 	{
-		_owner.post([this] {
+		_owner.call([this] {
 			if (_spi)
 				_spi->handleEvent(WTE_Connect, 0);
 		});
@@ -173,7 +410,7 @@ public:
 
 	int login(const char*, const char*, const char*) override
 	{
-		_owner.post([this] {
+		_owner.call([this] {
 			if (_spi)
 				_spi->onLoginResult(true, "", TradingDay);
 		});
@@ -203,10 +440,17 @@ public:
 		if (!entrust)
 			return -1;
 		const auto mode = _mode;
+		if (mode == Mode::BlockedInsert)
+		{
+			inserting.set_value();
+			check(complete.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+				"orderInsert not resumed");
+			return -1;
+		}
 		if (mode == Mode::SynchronousFailure)
 			return -1;
 		auto row = _owner.call([&] {
-			auto copy = std::shared_ptr<WTSEntrust>(cloneEntrust(entrust), Release{});
+			auto copy = std::shared_ptr<WTSEntrust>(guanheng::qmt::copyEntrust(*entrust));
 			if (mode == Mode::UnknownThenNotCalled)
 			{
 				_pendingUnknown.push_back(std::move(copy));
@@ -248,11 +492,46 @@ public:
 		});
 	}
 
-	int orderAction(WTSEntrustAction*) override { return 0; }
+	void reportOrder(unsigned id, bool terminal = false)
+	{
+		_owner.call([&] {
+			std::unique_ptr<WTSOrderInfo, Release> row(WTSOrderInfo::create());
+			row->setContractInfo(_contract);
+			row->setCode(_contract->getCode());
+			row->setExchange(_contract->getExchg());
+			row->setUserTag(("otp.reject-test." + std::to_string(id)).c_str());
+			row->setOrderID(std::to_string(id).c_str());
+			row->setDirection(WDT_LONG);
+			row->setOffsetType(WOT_OPEN);
+			row->setOrderFlag(WOF_NOR);
+			row->setPrice(4.25);
+			row->setVolume(100);
+			row->setVolLeft(terminal ? 0 : 100);
+			row->setVolTraded(terminal ? 100 : 0);
+			row->setOrderState(terminal ? WOS_AllTraded : WOS_NotTraded_Queuing);
+			_spi->onPushOrder(row.get());
+		});
+	}
+
+	int orderAction(WTSEntrustAction* action) override
+	{
+		const auto id = std::stoul(action->getOrderID());
+		if (id == 3)
+		{
+			cancelling.set_value();
+			check(finishCancel.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+				"orderAction not resumed");
+		}
+		// Synchronous reports can invalidate the current and next order.
+		reportOrder(id, true);
+		if (id == 1)
+			reportOrder(2, true);
+		return 0;
+	}
 
 	int queryAccount() override
 	{
-		_owner.post([this] {
+		_owner.call([this] {
 			if (!_spi)
 				return;
 			std::unique_ptr<WTSArray, Release> rows(WTSArray::create());
@@ -263,10 +542,19 @@ public:
 
 	int queryPositions() override
 	{
-		_owner.post([this] {
+		_owner.call([this] {
 			if (!_spi)
 				return;
 			std::unique_ptr<WTSArray, Release> rows(WTSArray::create());
+			// 现货 ETF 不可裸卖。给相反方向挂单用例提供 100 股昨仓。
+			auto* position = WTSPositionItem::create(_contract->getCode(), "CNY", _contract->getExchg());
+			position->setContractInfo(_contract);
+			position->setDirection(WDT_LONG);
+			position->setPrePosition(100);
+			position->setAvailPrePos(100);
+			position->setNewPosition(0);
+			position->setAvailNewPos(0);
+			rows->append(position, false);
 			_spi->onRspPosition(rows.get());
 		});
 		return 0;
@@ -274,7 +562,7 @@ public:
 
 	int queryOrders() override
 	{
-		_owner.post([this] {
+		_owner.call([this] {
 			if (!_spi)
 				return;
 			std::unique_ptr<WTSArray, Release> rows(WTSArray::create());
@@ -285,7 +573,7 @@ public:
 
 	int queryTrades() override
 	{
-		_owner.post([this] {
+		_owner.call([this] {
 			if (!_spi)
 				return;
 			std::unique_ptr<WTSArray, Release> rows(WTSArray::create());
@@ -295,19 +583,6 @@ public:
 	}
 
 private:
-	static WTSEntrust* cloneEntrust(WTSEntrust* src)
-	{
-		WTSEntrust* row = WTSEntrust::create(src->getCode(), src->getVolume(), src->getPrice(), src->getExchg(), src->getBusinessType());
-		row->setContractInfo(src->getContractInfo());
-		row->setEntrustID(src->getEntrustID());
-		row->setUserTag(src->getUserTag());
-		row->setDirection(src->getDirection());
-		row->setOffsetType(src->getOffsetType());
-		row->setPriceType(src->getPriceType());
-		row->setOrderFlag(src->getOrderFlag());
-		return row;
-	}
-
 	void emitReject(WTSEntrust* row, const std::string& reason)
 	{
 		if (!_spi)
@@ -316,6 +591,7 @@ private:
 		_spi->onRspEntrust(row, err.get());
 	}
 
+	WTSContractInfo* _contract;
 	ITraderSpi* _spi = nullptr;
 	uint32_t _seq = 0;
 	Mode _mode = Mode::PreDispatchFailure;
@@ -331,6 +607,11 @@ int main(int argc, char** argv)
 {
 	try
 	{
+		if (argc == 6 && std::strcmp(argv[1], "--parser-workers") == 0)
+		{
+			checkParserWorkers(argv + 2);
+			return 0;
+		}
 		check(argc == 2, "expected fixture directory");
 		const fs::path fixtures = argv[1];
 		Workspace work;
@@ -343,6 +624,10 @@ int main(int argc, char** argv)
 		auto contract = base.getContract("510300", "SSE");
 		check(contract != nullptr, "missing ETF contract");
 		contract->setVolumeLimits(0, 100);
+		checkTickerPublication<WtCtaEngine>(base);
+		checkTickerPublication<WtHftEngine>(base);
+		checkSelShutdown(base, false);
+		checkSelShutdown(base, true);
 
 		const fs::path policyFile = work.path / "actpolicy.json";
 		{
@@ -360,8 +645,12 @@ int main(int argc, char** argv)
 		engine.init(config.get(), &base, &data, &hot, nullptr);
 		engine.set_date_time(TradingDay, 931);
 
-		AsyncRejectTraderApi api;
-		TraderAdapter adapter;
+		AsyncRejectTraderApi api(contract);
+		TraderAdapterMgr traders;
+		auto channel = std::make_shared<TraderAdapter>();
+		check(traders.addAdapter("reject-test", channel), "channel registration failed");
+		auto& adapter = *channel;
+		channel.reset();
 		RejectProbeStrategy strategy;
 		auto context = std::make_shared<HftStraContext>(&engine, strategy.id(), false, 0);
 		context->set_strategy(&strategy);
@@ -369,7 +658,6 @@ int main(int argc, char** argv)
 		check(adapter.initExt("reject-test", &api, &base, &policy), "TraderAdapter::initExt failed");
 		adapter.addSink(context.get());
 		check(adapter.run(), "TraderAdapter::run failed");
-		api.startSession();
 		strategy.waitReady();
 		check(adapter.isReady(), "TraderAdapter should be ready");
 
@@ -428,7 +716,7 @@ int main(int argc, char** argv)
 
 		api.setMode(AsyncRejectTraderApi::Mode::UnknownThenNotCalled);
 		auto buyIds = context->stra_buy(Code, 4.25, 100, "net-buy", 0, false);
-		auto sellIds = context->stra_sell(Code, 4.25, 100, "net-sell", 0, false);
+		auto sellIds = context->stra_sell(Code, 4.25, 100, "net-sell", 0, true);
 		check(buyIds.size() == 1 && sellIds.size() == 1 && context->stra_get_undone(Code) == 0,
 			"opposite pending orders did not net to zero");
 		api.resolvePendingNotCalled();
@@ -451,7 +739,51 @@ int main(int argc, char** argv)
 			"synchronous refusal left outstanding quantity");
 		check(strategy.count() == expectedEvents, "synchronous refusal emitted an unexpected callback");
 
-		adapter.release();
+		api.reportOrder(1);
+		api.reportOrder(2);
+		check(adapter.cancel(Code, true) == OrderIDs{1}, "batch cancel used a stale order after callback");
+		api.reportOrder(3);
+		api.reportOrder(4); // Remains open when the broker thread exits.
+		std::unique_ptr<OrderMap, Release> rows(adapter.getOrders(""));
+		check(rows && rows->size() == 2 && rows->get(3) && rows->get(4), "wrong active orders after batch cancel");
+
+		// Simulate executors still inside the broker while the runner is stopping.
+		using namespace std::chrono_literals;
+		auto cancel = std::async(std::launch::async, [&] { return adapter.cancel(3); });
+		check(api.cancelling.get_future().wait_for(5s) == std::future_status::ready,
+			"executor did not enter orderAction");
+		api.setMode(AsyncRejectTraderApi::Mode::BlockedInsert);
+		auto insert = std::async(std::launch::async, [&] {
+			return adapter.openLong(Code, 4.25, 100, 0, contract);
+		});
+		check(api.inserting.get_future().wait_for(5s) == std::future_status::ready,
+			"executor did not enter orderInsert");
+		auto stopping = std::async(std::launch::async, [&] { traders.stop(); });
+		const auto deadline = std::chrono::steady_clock::now() + 2s;
+		while (adapter.isReady() && std::chrono::steady_clock::now() < deadline)
+			std::this_thread::yield();
+		check(!adapter.isReady() && !adapter.run() && !adapter.getOrders("") &&
+			!adapter.cancel(3) && adapter.cancel(Code, true).empty() &&
+			adapter.openLong(Code, 4.25, 100, 0, contract) == UINT_MAX,
+			"stopping channel accepted another API call");
+		check(stopping.wait_for(50ms) == std::future_status::timeout && api.releases == 0,
+			"broker released during orderInsert");
+		api.complete.set_value();
+		check(insert.get() == UINT_MAX, "synchronous failure lost during shutdown");
+		check(stopping.wait_for(50ms) == std::future_status::timeout && api.releases == 0,
+			"broker released during orderAction");
+		api.finishCancel.set_value();
+		check(cancel.get(), "cancel lost during shutdown");
+		stopping.get();
+		check(rows->get(4)->retainCount() == 1, "adapter retained an active order after shutdown");
+		check(static_cast<WTSOrderInfo*>(rows->get(3))->getPrice() == 4.25,
+			"order snapshot did not survive broker shutdown");
+		rows.reset();
+		traders.stop();
+		check(api.releases == 1 && adapter.getUndoneQty(Code) == 0,
+			"trader release repeated or pending volume leaked");
+		check(traders.getAdapter("reject-test").get() == &adapter,
+			"adapter destroyed while still referenced by the HFT context");
 		std::cout << "PASS: HFT split and async rejections through TradeOwner kept tags and rolled back each child once\n";
 		return 0;
 	}

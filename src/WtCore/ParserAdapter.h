@@ -8,7 +8,9 @@
  * \brief 
  */
 #pragma once
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <boost/core/noncopyable.hpp>
 
 #include "../Includes/FasterDefs.h"
@@ -81,9 +83,18 @@ public:
 
 
 private:
+	friend class ParserAdapterMgr;
+	class Call;
+	void stop();
+	void drain();
+
 	IParserApi*			_parser_api;
 	FuncDeleteParser	_remover;
 
+	std::mutex			_mtx;
+	std::condition_variable _drained;
+	std::once_flag		_release;
+	unsigned			_active = 0;
 	bool				_stopped;
 
 	/*
@@ -111,6 +122,10 @@ typedef wt_hashmap<std::string, ParserAdapterPtr>	ParserAdapterMap;
 class ParserAdapterMgr : private boost::noncopyable
 {
 public:
+	~ParserAdapterMgr();
+
+	// Stop dispatch first. Release the worker threads only after their tick caches.
+	bool	stop(bool wait = true);
 	void	release();
 
 	void	run();
@@ -120,7 +135,9 @@ public:
 	bool	addAdapter(const char* id, ParserAdapterPtr& adapter);
 
 
-public:
+private:
+	std::mutex _mtx;
+	bool _stopping = false;
 	ParserAdapterMap _adapters;
 };
 

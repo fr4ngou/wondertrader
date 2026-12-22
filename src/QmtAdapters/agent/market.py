@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """QMT 内置 Python 3.6 的行情与资料边界。生成器将此正文放在策略私有命名空间。"""
 import math
+import struct
 import re
 import threading
 import time
@@ -11,7 +12,6 @@ _PRODUCT_CODES = {'STOCK': re.compile(r'6[08][0-9]{4}\.SH|[03]0[0-9]{4}\.SZ'),
                   'ETF': re.compile(r'5[123568][0-9]{4}\.SH|15[0-9]{4}\.SZ')}
 _SH = timezone(timedelta(hours=8))
 _BAR = ('time', 'open', 'high', 'low', 'close', 'volume', 'amount')
-_BAR_REPLY_COLUMNS = ('time_ms',) + _BAR[1:]
 _SUSPENSION_FIELDS = ('time', 'suspendFlag')
 _PERIOD = {'1d': 86400000, '1m': 60000, '5m': 300000}
 _BATCH_DAYS = {'1d': 731, '1m': 90, '5m': 366}
@@ -96,6 +96,53 @@ def calendar_rows(values, first, last):
     days = frozenset(calendar_date(d) for d in values)
     require(all(first <= d <= last for d in days), 'DATA_LOSS')
     return days
+
+
+# 内置 Python 3.6 无需安装 protobuf。字段号与 history.proto 的 Bar、
+# InstrumentBars 和 common.proto 的 Instrument 对齐，测试使用生成桩交叉解码。
+_PRICES = struct.Struct('<BdBdBdBdB')
+_AMOUNT = struct.Struct('<Bd')
+
+
+def _varint(value):
+    require(0 <= value < 2**64, 'DATA_LOSS')
+    result = bytearray()
+    while value >= 128:
+        result.append((value & 127) | 128)
+        value >>= 7
+    result.append(value)
+    return bytes(result)
+
+
+def _field(tag, data):
+    return tag + _varint(len(data)) + data
+
+
+def _encode_bars(code, rows, period, tag):
+    skip_open = period in ('1m', '5m') and any(p.fullmatch(code) for p in _PRODUCT_CODES.values())
+    parts = []
+    for stamp, opening, high, low, close, volume, amount_value in rows:
+        # 上海 09:30 等于 UTC 01:30，开盘占位行可以为零价格。
+        if skip_open and stamp % 86400000 == 5400000:
+            continue
+        require(0 < low <= min(opening, close) <= max(opening, close) <= high, 'DATA_LOSS')
+        bar = (b'\x08' + _varint(stamp // 1000)
+               + _PRICES.pack(17, opening, 25, high, 33, low, 41, close, 48)
+               + _varint(volume) + _AMOUNT.pack(57, amount_value))
+        parts.append(_field(tag, bar))
+    return b''.join(parts)
+
+
+def encode_bar_response(codes, groups, period, shape):
+    if shape == 'single':
+        require(len(codes) == 1)
+        return _encode_bars(codes[0], groups[codes[0]], period, b'\x0a')
+    require(shape == 'batch')
+    parts = []
+    for code in codes:
+        instrument = _field(b'\x0a', _field(b'\x1a', code.encode('ascii')))
+        parts.append(_field(b'\x0a', instrument + _encode_bars(code, groups[code], period, b'\x12')))
+    return b''.join(parts)
 
 
 class Source:
@@ -360,33 +407,27 @@ class Source:
         return sorted(rows.items())
 
     def bars(self, args):
-        code, period, adj = symbol(args['code']), args['period'], args['adjustment']
+        period, adj = args['period'], args['adjustment']
         start, end = args['start_ms'], args['end_ms']
         require(0 < start < end and period in _PERIOD and adj in ('none', 'front', 'back', 'front_ratio', 'back_ratio'))
         now = int(time.time() * 1000)
-        batch = 'codes' in args
-        codes = args['codes'] if batch else [code]
-        cutoff = args.get('as_of_ms', now)
-        require(isinstance(codes, list) and 1 <= len(codes) <= 16 and type(cutoff) is int and cutoff >= 0)
+        codes, cutoff, shape = args['codes'], args['as_of_ms'], args['bar_shape']
+        require(isinstance(codes, list) and 1 <= len(codes) <= 16 and type(cutoff) is int and cutoff > 0)
+        require(cutoff <= now, 'FAILED_PRECONDITION')
+        require(shape == 'batch' or (shape == 'single' and len(codes) == 1))
         wanted = {symbol(item) for item in codes}
-        require(codes[0] == code and len(wanted) == len(codes))
+        require(len(wanted) == len(codes))
         if self.collection is not None:
             require(adj == 'none')
             self._authorize_collection(wanted)
         earliest, latest = local_time(start), local_time(end - 1)
         first_day, last_day = day_number(earliest), day_number(latest)
         calendars = args.get('calendars', {})
-        if batch:
-            require((latest.date() - earliest.date()).days < _BATCH_DAYS[period])
-            dates = {market: self.calendar(dict(exchange=market, first_day=first_day, last_day=last_day,
-                                                calendar=calendars.get(market)))['days']
-                     for market in {item[-2:] for item in codes}}
-            require(sum(len(dates[item[-2:]]) for item in codes) * _BATCH_ROWS[period] <= 10000)
-        else:
-            calendar = calendars.get(code[-2:])
-            bounds = calendar['bounds'] if calendar else self.cfg['calendar_coverage'][code[-2:]]
-            require(bounds[0] <= first_day <= last_day <= bounds[1], 'FAILED_PRECONDITION')
-        cutoff = min(cutoff, now)
+        require((latest.date() - earliest.date()).days < _BATCH_DAYS[period])
+        dates = {market: self.calendar(dict(exchange=market, first_day=first_day, last_day=last_day,
+                                            calendar=calendars.get(market)))['days']
+                 for market in {item[-2:] for item in codes}}
+        require(sum(len(dates[item[-2:]]) for item in codes) * _BATCH_ROWS[period] <= 10000, 'BAR_LIMIT')
         query_start = int(day_start(earliest).timestamp() * 1000) if period == '1d' else start
         download_end = min(end, cutoff + 1)
         if period == '1d':
@@ -404,28 +445,33 @@ class Source:
         result = {}
         for item in codes:
             frame = frames.get(item)
-            rows = self.frame_rows(frame, _BAR) if frame is not None else ()
-            result[item] = self.bar_rows(rows, period, start, end, cutoff)
-        return dict(history_version=2, columns=_BAR_REPLY_COLUMNS, bars=result)
+            result[item] = self.bar_rows(frame, period, start, end, cutoff) if frame is not None else []
+        return dict(shape=shape, protobuf=encode_bar_response(codes, result, period, shape))
 
     @staticmethod
     def check_history_deadline(args):
         expires = args.get('expires_ms')
         require(expires is None or int(time.time() * 1000) < expires, 'DEADLINE_EXCEEDED')
 
-    def bar_rows(self, source, period, start, end, now):
-        rows = []
-        for row in source:
-            stamp = int(row['time'])
+    def bar_rows(self, frame, period, start, end, now):
+        columns = list(frame.columns)
+        require(len(set(columns)) == len(columns), 'DATA_LOSS')
+        if not len(frame):
+            return
+        require(set(_BAR).issubset(columns), 'DATA_LOSS')
+        i_time, i_open, i_high, i_low, i_close, i_volume, i_amount = (columns.index(field) for field in _BAR)
+        scale = self.cfg['bar_volume_scale']
+        previous = 0
+        for row in frame.itertuples(index=False, name=None):
+            stamp = int(row[i_time])
             require(stamp > 0 and stamp % 1000 == 0, 'DATA_LOSS')
             closed_at = int(day_start(local_time(stamp)).timestamp()*1000) + 15 * 3600000 if period == '1d' else stamp
             if not start <= stamp < end or closed_at > now:
                 continue
-            opening, high, low, close = (num(row[key]) for key in ('open', 'high', 'low', 'close'))
-            require(not rows or stamp > rows[-1][0], 'DATA_LOSS')
-            volume = qty(row['volume'], self.cfg['bar_volume_scale'])
-            rows.append((stamp, opening, high, low, close, volume, num(row['amount'])))
-        return rows
+            opening, high, low, close = num(row[i_open]), num(row[i_high]), num(row[i_low]), num(row[i_close])
+            require(stamp > previous, 'DATA_LOSS')
+            previous = stamp
+            yield stamp, opening, high, low, close, qty(row[i_volume], scale), num(row[i_amount])
 
     def factors(self, args):
         src = self.context.get_divid_factors(symbol(args['code']))

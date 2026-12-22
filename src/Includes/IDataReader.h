@@ -138,12 +138,6 @@ public:
 	 *	加指定合约除权因子
 	 */
 	virtual bool loadAdjFactors(void* obj, const char* stdCode, FuncReadFactors cb) = 0;
-
-	// 可选的原价区间接口。首尾标签均包含，格式 YYYYMMDDhhmm，日线按零点标记。
-	// 加载器同步调用 cb(obj, bars, count)，仅在本次调用期间持有 obj 和 cb。
-	virtual bool supportsBarsByRange() const { return false; }
-	virtual bool loadBarsByRange(void* obj, const char* stdCode, WTSKlinePeriod period,
-		uint64_t firstLabel, uint64_t lastLabel, FuncReadBars cb) { return false; }
 };
 
 /*
@@ -238,13 +232,6 @@ public:
 	 *	采用位运算1|2|4的形式，1表示成交量复权，2表示成交额复权，4表示总持复权，其他待定
 	 */
 	virtual uint32_t	getAdjustingFlag() { return 0; }
-
-	// 可选的日盘生命周期。调用方须与 Reader 查询、分钟通知及后续回调串行化。
-	// 结束后不得再持有此前切片里的借用指针。
-	virtual void onTradingDayBegin(uint32_t tradingDate) {}
-	virtual void onTradingDayEnd(uint32_t tradingDate) {}
-	virtual bool hasTradingDayCloseBars(uint32_t tradingDate, uint32_t closeTime) { return true; }
-	virtual bool reloadAdjustmentFactors() { return false; }
 
 protected:
 	IDataReaderSink*	_sink;

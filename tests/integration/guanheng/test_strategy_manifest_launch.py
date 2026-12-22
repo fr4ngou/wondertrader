@@ -88,7 +88,7 @@ def deployment(tmp_path, monkeypatch, engine, key):
     write(connection / 'client.json', pc)
 
     storage = tmp_path / 'market-data'
-    for sub in ('history/his', 'work/market'):
+    for sub in ('history/his', 'history/rt'):
         (storage / sub).mkdir(parents=True)
     calendar = storage / 'calendar.json'
     write_calendar(calendar)
@@ -214,7 +214,7 @@ class Client:
         fname = lib_fmt(mod)
         (wrapper_dir / fname).write_bytes(fname.encode())
         manifest_files[fname] = sha256(fname.encode()).hexdigest()
-    (wrapper_dir / 'manifest.json').write_text(json.dumps(dict(files=manifest_files, schema=1, wtpy_abi_revision=7)))
+    (wrapper_dir / 'manifest.json').write_text(json.dumps(dict(files=manifest_files, schema=1, wtpy_abi_revision=11)))
     (wtpy_pkg / '__init__.py').write_text(
         r"""
 import json, os
@@ -498,22 +498,22 @@ def test_defaults_custom_entry_and_effective_parameters(deployment, tmp_path, mo
     del groups['mock-sim']['pid']
     assert trader['module'] == 'TraderQmtProxy' and trader['writes_enabled'] is False
     assert trader['binding_id'] == 'mock'
-    assert seen['loader'] is True
+    assert seen['loader'] is False
     assert seen['config']['basefiles']['holiday'] == 'wt-range-holidays.json'
     shared_sessions = Path(__file__).resolve().parents[3] / 'dist/common/sessions.json'
     assert Path(seen['config']['basefiles']['session']) == shared_sessions
     data_store = seen['config']['data']['store']
     assert data_store['module'] == 'WtDataStorage'
-    assert Path(data_store['path']) == tmp_path / 'market-data/work/market'
-    assert Path(data_store['his_path']) == tmp_path / 'market-data/history/his'
+    assert Path(data_store['path']) == tmp_path / 'market-data/history'
+    assert 'his_path' not in data_store and 'bar_gap_grace_seconds' not in data_store
     assert not {'range_loader', 'calendar_first', 'calendar_last'}.intersection(data_store)
-    assert seen['config']['env']['product']['rollover'] is True
+    assert 'rollover' not in seen['config']['env']['product']
     if engine == 'hft':
         assert seen['options']['trader'] == trader['id']
         assert not trader['writes_enabled'] and seen['attributes']['__stock_lot__'] == 100
     else:
         assert seen['config']['executers'] == []
-        assert trader['keep_market_on_day_change'] is True
+        assert 'keep_market_on_day_change' not in trader
 
     watch = watches['mock-sim']
     assert Path(groups['mock-sim']['path']) == Path(trader['state_db']).parent
@@ -565,7 +565,7 @@ def test_defaults_custom_entry_and_effective_parameters(deployment, tmp_path, mo
     dep_doc = dict(json.loads(private.read_bytes()), enable_execution=True)
     if engine == 'cta':
         alt_storage = tmp_path / 'storage'
-        for sub in ('history/his', 'work/market'):
+        for sub in ('history/his', 'history/rt'):
             (alt_storage / sub).mkdir(parents=True)
         alt_cal = alt_storage / 'old-calendar.json'
         write_calendar(alt_cal)
@@ -581,10 +581,10 @@ def test_defaults_custom_entry_and_effective_parameters(deployment, tmp_path, mo
     if engine == 'cta':
         executor, = seen['config']['executers']
         assert executor['trader'] == 'qmt' and executor['policy']['default']['lots'] == 100
-        assert seen['loader']
+        assert not seen['loader']
         assert seen['config']['basefiles']['holiday'] == 'wt-range-holidays.json'
         assert not {'range_loader', 'calendar_first', 'calendar_last'}.intersection(seen['config']['data']['store'])
-        assert Path(seen['config']['data']['store']['his_path']) == alt_storage / 'history/his'
+        assert Path(seen['config']['data']['store']['path']) == alt_storage / 'history'
     else:
         assert seen['attributes']['__stock_lot__'] == 100
 
@@ -697,60 +697,6 @@ def test_cli_saved_group_launch_web_stop_and_wt_json_equivalence(deployment, tmp
         return cloned
 
     assert normalize_wt(cli_wt_json) == normalize_wt(web_wt_json)
-
-
-def test_eight_etf_settings_and_private_deployment(tmp_path, monkeypatch):
-    from guanheng_app.strategy_manifest import RunOptions
-
-    source = Path(ConsoleSettings().strategy_root) / 'strategy_v1_wtpy'
-    target = tmp_path / 'strategy_v1_wtpy'
-    target.mkdir()
-    for filename in ('strategy.json', 'run.py', 'runBT.py', 'online.py', 'strategy.py'):
-        shutil.copyfile(source / filename, target / filename)
-    groups = []
-    monkeypatch.setattr(
-        NativeWtMonitor,
-        'start_selected',
-        lambda self, deadline, group, manifest, values, exe: groups.append(values) or {'group_id': group},
-    )
-    (tmp_path / 'monitor.json').write_text(json.dumps(dict(group_id='mock', allow_group_control=True)))
-    monkeypatch.setattr(
-        NativeWtMonitor,
-        'registration',
-        lambda self, deadline: dict(
-            group_id='mock',
-            registered=bool(groups),
-            running=bool(groups),
-            snapshot=dict(settings=groups[-1], run_id=groups[-1]['run_id']) if groups else None,
-        ),
-    )
-    config = ConsoleSettings(
-        strategy_root=str(tmp_path),
-        runs_root=str(tmp_path / 'runs'),
-        native_wt_monitor_config=str(tmp_path / 'monitor.json'),
-    )
-    with TestClient(
-        create_app(config),
-        base_url='http://localhost',
-        client=('127.0.0.1', 3000),
-        headers={'origin': 'http://localhost'},
-    ) as client:
-        client.get(CONTROL)
-        for mode in ('online', 'backtest'):
-            manifest = control.demo_manifest(tmp_path, 'resonance_v1', mode)
-            assert len(manifest.describe()['instruments']) == 8 and manifest.describe()['fixed_instruments']
-            with pytest.raises(ValueError):
-                manifest.settings(RunOptions(instruments=['SSE.ETF.510300']))
-            with pytest.raises(ValueError):
-                manifest.settings(RunOptions(parameters={'capital': 5, 'fee_reserve': 5}))
-
-        request_body = dict(group_id='mock', strategy='resonance_v1', parameters={'capital': 750000})
-        # 未配置 online.local.json 时直接返回 409 阻断启动
-        assert client.post(CONTROL, json=dict(request_body, action='start', operation_id=uuid4().hex)).status_code == 409
-        assert not groups
-        (target / 'online.local.json').write_text('{}')
-        start_direct(client, request_body)
-        assert groups[0]['entry'] == 'run.py' and groups[0]['parameters']['capital'] == 750000
 
 
 def test_strategy_root_requires_an_absolute_path(tmp_path):

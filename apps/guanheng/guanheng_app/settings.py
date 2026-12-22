@@ -80,7 +80,7 @@ class ConsoleSettings(BaseModel):
     qmt_account_pair_dir: str = ''
     # 显式配置的旧版外部账户快照。
     qmt_account_snapshot_file: str = ''
-    # CTA、HFT 和八 ETF 启动清单及脚本所在的策略根目录，Web 启动时读取。
+    # CTA、HFT 启动清单及脚本所在的策略根目录，Web 启动时读取。
     strategy_root: str = Field(default_factory=default_strategy_root)
     # wtpy 单独安装时填写其解释器绝对路径，留空使用启动观衡的 Python。
     backtest_python: str = ""

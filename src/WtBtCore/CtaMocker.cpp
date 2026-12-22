@@ -1800,8 +1800,8 @@ WTSKlineSlice* CtaMocker::stra_get_bars(const char* stdCode, const char* period,
 
 	WTSKlineSlice* kline = _replayer->get_kline_slice(stdCode, basePeriod, count, times, isMain);
 
-	KlineTag& tag = _kline_tags[key];
-	tag._closed = false;
+	// on_bar 中重读主周期不能清掉尚未由 on_schedule 消费的闭合标记。
+	_kline_tags.try_emplace(key);
 
 	if (kline)
 	{

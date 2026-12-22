@@ -205,13 +205,12 @@ test('同一策略同一区间以实际启动时间选中最新运行，未知�
   expect(rows[0].querySelector('input')).toBeChecked()
 })
 
-test('八 ETF 的原生报告只向目录明确登记的执行版本开放参数带入', async () => {
+test('已撤下的八 ETF 回测报告仍可查看', async () => {
   const { WorkspaceAccess } = await import('./workspaceAccess')
   const alias = { id: 'resonance-regime-v1', version: '1.2.2' }
-  const executable = { ...current, strategy_id: 'resonance_v1', strategy_version: 'resonance-regime-v1', archive_alias: alias }
   const native = { ...left, scope: api.WTPY_ARCHIVE_SCOPE, summary: summary('1.2.2') }
   const old = { ...right, scope: api.WTPY_ARCHIVE_SCOPE, summary: summary('1.2.1') }
-  vi.mocked(catalog.fetchStrategyCatalog).mockResolvedValue([executable])
+  vi.mocked(catalog.fetchStrategyCatalog).mockResolvedValue([current])
   vi.mocked(api.fetchBacktestArchiveSummaries).mockResolvedValue(index([native, old]))
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   clients.push(client)
@@ -239,13 +238,14 @@ test('八 ETF 的原生报告只向目录明确登记的执行版本开放参数
       <BacktestWorkspace />
     </WorkspaceAccess.Provider>
   </MemoryRouter></QueryClientProvider>)
-  expect(await screen.findByRole('button', { name: '按本次参数再跑' })).toBeVisible()
+  expect(await screen.findByRole('heading', { name: 'wtpy 回测分析' })).toBeVisible()
+  expect(screen.queryByRole('button', { name: '按本次参数再跑' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '带入在线预览' })).toBeNull()
   expect(screen.getByLabelText('平仓分析')).toHaveTextContent('33.33%')
-  expect(screen.getByLabelText('选择版本')).toHaveValue('resonance_v1@resonance-regime-v1')
+  expect(screen.getByLabelText('选择版本')).toHaveValue('resonance-regime-v1@1.2.2')
   expect(screen.getByLabelText('选择历史回测').querySelectorAll('option')).toHaveLength(1)
-  fireEvent.click(screen.getByRole('button', { name: '带入在线预览' }))
-  expect(carry).toHaveBeenCalledWith(expect.objectContaining({ strategy: 'resonance_v1@resonance-regime-v1', values }))
-  fireEvent.change(screen.getByLabelText('选择策略'), { target: { value: 'resonance-regime-v1' } })
+  expect(carry).not.toHaveBeenCalled()
+  fireEvent.change(screen.getByLabelText('选择版本'), { target: { value: 'resonance-regime-v1@1.2.1' } })
   expect(screen.getByLabelText('选择版本')).toHaveValue('resonance-regime-v1@1.2.1')
   expect(screen.getByRole('button', { name: '新建回测' })).toBeDisabled()
 })

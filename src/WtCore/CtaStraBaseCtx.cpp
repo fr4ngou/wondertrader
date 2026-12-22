@@ -936,17 +936,6 @@ void CtaStraBaseCtx::on_tick(const char* stdCode, WTSTickData* newTick, bool bEm
 	}
 }
 
-void CtaStraBaseCtx::reset_closed_bars()
-{
-	for (auto& entry : _kline_tags)
-		entry.second._closed = false;
-}
-
-bool CtaStraBaseCtx::reload_adjustment_factors()
-{
-	return _engine->reload_adjustment_factors();
-}
-
 bool CtaStraBaseCtx::on_schedule(uint32_t curDate, uint32_t curTime)
 {
 	_is_in_schedule = true;//开始调度, 修改标记
@@ -1345,13 +1334,17 @@ void CtaStraBaseCtx::stra_exit_short(const char* stdCode, double qty, const char
 double CtaStraBaseCtx::stra_get_price(const char* stdCode)
 {
 	auto it = _price_map.find(stdCode);
-	if (it != _price_map.end())
-		return it->second;
+	if (it == _price_map.end())
+		return _engine ? _engine->get_cur_price(stdCode) : 0.0;
 
-	if (_engine)
-		return _engine->get_cur_price(stdCode);
-	
-	return 0.0;
+	// 后复权优先按原始 Tick 重算。
+	if (!it->first.empty() && it->first.back() == SUFFIX_HFQ)
+	{
+		const auto price = _engine->get_cur_price(stdCode);
+		if (price || !_engine->get_exright_factor(stdCode))
+			return price;
+	}
+	return it->second;
 }
 
 double CtaStraBaseCtx::stra_get_day_price(const char* stdCode, int flag /* = 0 */)
@@ -1407,7 +1400,7 @@ void CtaStraBaseCtx::stra_set_position(const char* stdCode, double qty, const ch
 
 void CtaStraBaseCtx::append_signal(const char* stdCode, double qty, const char* userTag /* = "" */, uint32_t sigType)
 {
-	double curPx = _price_map[stdCode];
+	double curPx = stra_get_price(stdCode);
 
 	SigInfo& sInfo = _sig_map[stdCode];
 	sInfo._volume = qty;
@@ -1618,7 +1611,10 @@ WTSKlineSlice* CtaStraBaseCtx::stra_get_bars(const char* stdCode, const char* pe
 	if (strlen(period) > 1)
 		times = strtoul(period + 1, NULL, 10);
 
-	WTSKlineSlice* kline = _engine->get_kline_slice(_context_id, stdCode, basePeriod, count, times);
+	// 即使单线程执行，同一回调内的下一次扩窗也可能替换 Reader 或合成周期的缓存。
+	auto kline = getOwnedSlice(*_engine, [&] {
+		return _engine->get_kline_slice(_context_id, stdCode, basePeriod, count, times);
+	});
 	if(kline)
 	{
 		//如果K线获取不到,说明也不会有闭合事件发生,所以不更新本地标记
@@ -1655,16 +1651,18 @@ WTSKlineSlice* CtaStraBaseCtx::stra_get_bars(const char* stdCode, const char* pe
 		}
 	}
 
-	return kline;
+	return kline.release();
 }
 
 WTSTickSlice* CtaStraBaseCtx::stra_get_ticks(const char* stdCode, uint32_t count)
 {
-	WTSTickSlice* ret = _engine->get_tick_slice(_context_id, stdCode, count);
-	if (ret)
+	auto ticks = getOwnedSlice(*_engine, [&] {
+		return _engine->get_tick_slice(_context_id, stdCode, count);
+	});
+	if (ticks)
 		_engine->sub_tick(id(), stdCode);
 
-	return ret;
+	return ticks.release();
 }
 
 WTSTickData* CtaStraBaseCtx::stra_get_last_tick(const char* stdCode)

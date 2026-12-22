@@ -4,8 +4,6 @@ from .adapters import (
     AllocationBatchCoordinator,
     GuardedCtaContext,
     GuardedHftContext,
-    HostAccountPort,
-    HostAwareStrategy,
     build_managed_cta_adapter,
     build_managed_hft_adapter,
 )
@@ -22,8 +20,6 @@ __all__ = [
     'DriverSession',
     'GuardedCtaContext',
     'GuardedHftContext',
-    'HostAccountPort',
-    'HostAwareStrategy',
     'HostHeartbeat',
     'OnlineRunner',
     'QmtProxyDriver',

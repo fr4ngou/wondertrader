@@ -56,14 +56,11 @@ public:
 
 public:
 	//////////////////////////////////////////////////////////////////////////
-	//IBtDataLoader
+	//IHisDataLoader
 	virtual bool loadFinalHisBars(void* obj, const char* stdCode, WTSKlinePeriod period, FuncReadBars cb) override;
 
 	virtual bool loadRawHisBars(void* obj, const char* stdCode, WTSKlinePeriod period, FuncReadBars cb) override;
 
-	bool supportsBarsByRange() const override { return _ext_range_loader != nullptr; }
-	bool loadBarsByRange(void* obj, const char* stdCode, WTSKlinePeriod period,
-		uint64_t firstLabel, uint64_t lastLabel, FuncReadBars cb) override;
 
 	virtual bool loadAllAdjFactors(void* obj, FuncReadFactors cb) override;
 
@@ -97,17 +94,11 @@ public:
 
 	void registerExecuterPorter(FuncExecInitCallback cbInit, FuncExecCmdCallback cbExec);
 
-	bool registerExtDataLoader(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader, FuncLoadAdjFactors fctLoader,
-		FuncLoadRawTicks tickLoader = NULL, FuncLoadBarsByRange rangeLoader = nullptr)
+	void		registerExtDataLoader(FuncLoadFnlBars fnlBarLoader, FuncLoadRawBars rawBarLoader, FuncLoadAdjFactors fctLoader, FuncLoadRawTicks tickLoader = NULL)
 	{
-		// Reader 在初始化时锁定区间模式，旧入口也不能再移除正在使用的回调。
-		if ((rangeLoader || _ext_range_loader) && _data_mgr.loader())
-			return false;
 		_ext_fnl_bar_loader = fnlBarLoader;
 		_ext_raw_bar_loader = rawBarLoader;
 		_ext_adj_fct_loader = fctLoader;
-		_ext_range_loader = rangeLoader;
-		return true;
 	}
 
 	bool			createExtParser(const char* id);
@@ -244,20 +235,17 @@ private:
 
 	WTSVariant*			_config;
 	TraderAdapterMgr	_traders;
-	ParserAdapterMgr	_parsers;
+	std::once_flag		_shutdown;
 	WtExecuterFactory	_exe_factory;
-
-	WtCtaEngine			_cta_engine;
-	WtHftEngine			_hft_engine;
-	WtSelEngine			_sel_engine;
-	WtEngine*			_engine;
 
 	WtDataStorage*		_data_store;
 
-	WtDtMgr				_data_mgr;
-
 	WTSBaseDataMgr		_bd_mgr;
 	WTSHotMgr			_hot_mgr;
+
+	// Parser workers own tick pools. Join after engines and tick caches, before base data.
+	ParserAdapterMgr	_parsers;
+	WtDtMgr				_data_mgr;
 	EventNotifier		_notifier;
 
 	CtaStrategyMgr		_cta_mgr;
@@ -267,16 +255,21 @@ private:
 
 	bool				_is_hft;
 	bool				_is_sel;
-	bool				_to_exit;
+	std::atomic<bool>	_to_exit;
 
 	FuncLoadFnlBars		_ext_fnl_bar_loader;
 	FuncLoadRawBars		_ext_raw_bar_loader;
 	FuncLoadAdjFactors	_ext_adj_fct_loader;
-	FuncLoadBarsByRange	_ext_range_loader = nullptr;
 
 	void*			_feed_obj;
 	FuncReadBars	_feeder_bars;
 	FuncReadFactors	_feeder_fcts;
 	StdUniqueMutex	_feed_mtx;
+
+	// Destroy engine tickers before their data manager, callbacks and strategy modules.
+	WtCtaEngine			_cta_engine;
+	WtHftEngine			_hft_engine;
+	WtSelEngine			_sel_engine;
+	WtEngine*			_engine;
 };
 

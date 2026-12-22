@@ -27,8 +27,8 @@ def check():
                            check=True, cwd=ROOT, env=env, timeout=180)
 
         run('test_network_sdk.py')
-        run('wtpy_range_history.py', '--reader-dir', RUNTIME)
-        run('wtpy_cta_rollover.py', '--runtime', RUNTIME)
+        run('wtpy_local_history.py', '--reader-dir', RUNTIME)
+        run('wtpy_live_sessions.py', '--runtime', RUNTIME)
         run('wtpy_bt_range_history.py', '--runtime', RUNTIME)
         run('plugin_rpc.py', probes / 'QmtPluginProbe.exe', '--parser-smoke', probes / 'QmtParserSmoke.exe',
             '--parser-library', RUNTIME / 'ParserQmtProxy.dll', '--dll-dir', RUNTIME)

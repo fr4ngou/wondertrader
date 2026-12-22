@@ -1,6 +1,7 @@
 """Managed WT portfolios. Each native group owns an independent controller and run history."""
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 import re
 import sqlite3
 from time import monotonic, time
@@ -12,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .backtest_jobs import STRATEGY_ID, demo_manifest, strategy_version
 from .job_publication import atomic, read
 from .native_wt_monitor import NativeWtMonitor
+from .process_evidence import identity
 from .run_admission import problem
 from .strategy_control import OperationRequest, StrategyControl
 from .strategy_manifest import RunOptions
@@ -19,6 +21,30 @@ from .strategy_manifest import RunOptions
 CHINA = timezone(timedelta(hours=8))
 CLOCK = r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$'
 OBSERVATION_GRACE_SECONDS = 60
+MARKET_DRAIN_TIME = '15:05'
+
+
+def readers_stopped(work):
+    # Independent CLI launches may have a different state root. The storage
+    # root is shared by all Readers, including processes not owned by WatchDog.
+    try:
+        entries = list((work / 'strategy-readers').iterdir())
+    except FileNotFoundError:
+        return True
+    for path in entries:
+        if path.suffix != '.json':
+            continue
+        record = read(path)
+        if record is None:
+            continue
+        pid, created = record.get('pid'), record.get('process_created')
+        if (path.is_symlink() or record.get('reader_id', record.get('run_id')) != path.stem or type(pid) is not int
+                or not 0 < pid < 2**31 or not isinstance(created, str) or not created):
+            return False
+        if identity(pid, expected_created=created) is not None:
+            return False
+        path.unlink(missing_ok=True)
+    return True
 
 
 def has_portfolio_allocation(root, uid):
@@ -82,10 +108,37 @@ class Groups:
         self.gate = base.admission
         self.controls = {}
         self.path = self.gate.root / 'groups.json' if self.gate.root else None
+        self.daily_path = self.gate.root / 'daily-primary.json' if self.gate.root else None
         base.groups = self
 
     def rows(self):
         return (read(self.path) or {}) if self.path else {}
+
+    def scheduled(self):
+        # A directly managed primary slot has no group definition. Its restart
+        # evidence must not give it a portfolio ID or change its recovery path.
+        daily = (read(self.daily_path) or {}) if self.daily_path and self.base.settings.collection_enabled else {}
+        return {**{k: v for k, v in daily.items() if k == self.primary()}, **self.rows()}
+
+    def market(self):
+        cfg = read(Path(self.base.settings.market_data_config))
+        if not cfg or not cfg.get('storage_root') or not Path(cfg['storage_root']).is_absolute():
+            raise ValueError('未配置行情存储目录')
+        return cfg
+
+    @staticmethod
+    def drain_marker(cfg, now):
+        work = Path(cfg['storage_root']) / 'work'
+        day = now.strftime('%Y%m%d')
+        if (work / f'strategy-recovery-required-{day}').is_file():
+            return work / f'strategy-recovered-{day}'
+        if now.strftime('%H:%M') >= MARKET_DRAIN_TIME or (work / f'strategy-drain-request-{day}').is_file():
+            return work / f'strategy-drained-{day}'
+        return None
+
+    @staticmethod
+    def data_ready(cfg, now):
+        return (Path(cfg['storage_root']) / 'work' / f'strategy-data-ready-{now:%Y%m%d}').is_file()
 
     def primary(self):
         return self.base.monitor.bound_group() if self.base.monitor else None
@@ -214,12 +267,13 @@ class Groups:
 
     def event(self, group, revision, expected=None, **updates):
         with self.gate.lock:
-            rows = self.rows()
+            path = self.daily_path if revision.startswith('daily-') else self.path
+            rows = read(path) or {}
             if expected is not None and rows.get(group) != expected:
                 return
             if group in rows and rows[group]['revision'] == revision:
                 rows[group].update(updates)
-                atomic(self.path, rows)
+                atomic(path, rows)
 
     def reserve_writer(self, group, mode):
         if mode == 'read_only':
@@ -238,6 +292,8 @@ class Groups:
             current = controller.current_run(deadline, reconcile=False)
             if current['state'] in ('unregistered', 'stopped'):
                 continue
+            if current['state'] in ('starting', 'awaiting_report'):
+                raise problem(409, 'writer_pending', '其他组合仍在启动，等待核实执行方式')
             if current['state'] == 'running' and (
                 current.get('execution_mode') == 'read_only'
                 or (
@@ -256,28 +312,51 @@ class Groups:
 
     def submitted(self, body, launch_plan, run, automatic):
         row = self.rows().get(body.group_id)
+        collection = self.base.settings.collection_enabled
         if launch_plan is not None:
+            if collection:
+                try:
+                    cfg, now = self.market(), datetime.now(CHINA)
+                    marker = self.drain_marker(cfg, now)
+                    ready = self.data_ready(cfg, now)
+                except (OSError, TypeError, ValueError) as exc:
+                    raise problem(503, 'market_unverified', '无法核实行情存储目录，暂停策略启动') from exc
+                if marker:
+                    raise problem(409, 'market_closing', '正在等待盘中缓存清理或已收盘，请稍后或下一交易日再启动')
+                if not ready:
+                    raise problem(409, 'market_not_ready', '采集器尚未核对当天的盘中缓存，请稍后重试')
             self.reserve_writer(body.group_id, launch_plan['target_info']['execution_mode'])
-        if not row:
+        direct = not row and collection and body.group_id == self.primary()
+        if not row and not direct:
             return
         if body.action == 'stop':
             if not automatic:
-                self.event(body.group_id, row['revision'], arm=None, alert=None)
+                if direct:
+                    self.daily_path.unlink(missing_ok=True)
+                else:
+                    self.event(body.group_id, row['revision'], arm=None, alert=None)
             return
         values = launch_plan['values']
         target_info = launch_plan['target_info']
-        if values.get('group_revision') != row['revision']:
+        if direct:
+            row = dict(
+                revision='daily-' + run,
+                definition=Definition(name='WT', strategy=values['strategy']).model_dump(),
+                strategy_version=launch_plan['version'],
+            )
+        elif values.get('group_revision') != row['revision']:
             raise problem(409, 'group_changed', '组合已修改，请刷新后重试')
         spec = row['definition']
         primary_settings = {k: values[k] for k in ('instruments', 'benchmarks', 'parameters')}
         arm = None
-        if spec['start'] or spec['stop'] or spec['guard']:
-            # 严格保留定时与自动拉起红线：仅允许只读观察或本地仿真启用自动任务，qmt_counter 实盘严禁无人值守拉起
-            if (
-                not target_info.get('automation_pin')
-                or target_info['execution_mode'] not in ('read_only', 'local_paper')
-            ):
-                raise problem(409, 'manual_only', '柜台可写或身份未核实，须先关闭自动任务')
+        mode = target_info['execution_mode']
+        live = mode == 'qmt_counter'
+        if live and spec['guard']:
+            raise problem(409, 'manual_only', '实盘仅支持正常收盘后次交易日恢复，请关闭异常重启')
+        eligible = target_info.get('automation_pin') and (mode in ('read_only', 'local_paper') or (collection and live))
+        if spec['start'] or spec['stop'] or spec['guard'] or (collection and eligible):
+            if not eligible:
+                raise problem(409, 'manual_only', '请先核实账户身份，实盘次日恢复还需启用托管采集')
             if automatic and values.get('inventory'):
                 raise problem(409, 'manual_only', '首次持仓接管分账须由人工确认启动')
             arm = dict(
@@ -289,6 +368,14 @@ class Groups:
                 config=launch_plan['config_version'],
                 retried=False,
             )
+            if live:
+                # Only a confirmed close can park this run. A clock match alone
+                # must never turn an unconfirmed exit into a live restart.
+                arm['live_day'] = now.strftime('%Y%m%d')
+        if direct:
+            self.daily_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic(self.daily_path, {body.group_id: dict(row, arm=arm)})
+            return
         self.event(
             body.group_id,
             row['revision'],
@@ -297,16 +384,104 @@ class Groups:
             primary_settings=primary_settings,
         )
 
+    def drain(self, marker, now, stopping):
+        # The Writer is a separate process. Only a fresh stopped observation,
+        # never the acceptance of a stop request, authorizes its DMB cleanup.
+        if marker.is_file():
+            return
+        # Close the shared admission gate before scanning live processes.
+        # Recovery already has its own gate set by the collector.
+        if marker.name.startswith('strategy-drained-'):
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.with_name(f'strategy-drain-request-{now:%Y%m%d}').touch()
+        if not self.base.monitor and self.rows():
+            return
+        clear = True
+        for control in self.all():
+            if stopping is not None and stopping.is_set():
+                return
+            current = control.current_run(monotonic() + 3)
+            group, run = current.get('group_id'), current.get('run_id')
+            if current.get('target_conflict') or current['state'] not in ('running', 'stopped', 'unregistered'):
+                clear = False
+                continue
+            with self.gate.lock:
+                row = self.scheduled().get(group)
+                arm = (row or {}).get('arm') or {}
+                matched = run and arm.get('run') == run
+                if current['state'] == 'running':
+                    clear = False
+                    if (not run or current.get('launch_source') == 'cli' or not control.authorized(group)
+                            or any(r['group_id'] == group for r in control.pending())
+                            or (matched and arm.get('stop_pending'))):
+                        continue
+                    op = OperationRequest(action='stop', operation_id=uuid4(), group_id=group, run_id=run)
+                    control.submit(op, 'scheduler', automatic=True)
+                    if matched:
+                        self.event(group, row['revision'], expected=row,
+                                   arm=dict(arm, stop_pending=time(), stop_operation_id=op.operation_id.hex))
+                elif matched and not arm.get('parked') and current['state'] == 'stopped':
+                    self.confirm_stop(group, row, current)
+        with self.gate.lock:
+            if (clear and not self.base.pending() and not self.base.discover_all_live_cli_runs()
+                    and readers_stopped(marker.parent)
+                    and self.drain_marker(self.market(), now) == marker):
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.touch(exist_ok=False)
+
+    def confirm_stop(self, group, row, current):
+        # An exited process releases its mappings even on a crash. Only a
+        # confirmed drain authorizes a subsequent automated restart.
+        arm = row['arm']
+        operation = arm.get('stop_operation_id')
+        if (not current.get('last_error') and current.get('run_id') == arm['run']
+                and (current.get('daily_stop') or (operation and current.get('stop_operation_id') == operation))):
+            self.event(group, row['revision'], expected=row,
+                       arm=dict(arm, stop_pending=None, seen=False, parked=True))
+        else:
+            self.event(group, row['revision'], expected=row, arm=None, alert='未确认策略正常排空，自动启动已暂停')
+
     def tick(self, now=None, *, stopping=None):
         now = now or datetime.now(CHINA)
-        for group, row in self.rows().items():
+        rows = self.scheduled()
+        if self.base.settings.collection_enabled:
+            cfg = self.market()
+            marker = self.drain_marker(cfg, now)
+            if marker:
+                self.drain(marker, now, stopping)
+                return
+            if not any(r.get('arm') for r in rows.values()):
+                return
+            from strategies.market_data import local_days
+
+            try:
+                trading = local_days(read(Path(cfg['calendar_file'])) or {}, now.date(), now.date())
+            except (KeyError, TypeError, ValueError, OSError):
+                return
+            if not trading:
+                return
+        for group, row in rows.items():
             if stopping is not None and stopping.is_set():
                 return
             if not row.get('arm'):
                 continue
             try:
                 self.check(group, row, now)
-            except (OSError, RuntimeError, HTTPException, ValueError, KeyError, TypeError):
+            except (OSError, RuntimeError, HTTPException, ValueError, KeyError, TypeError) as error:
+                # Recovery may start while an automatic launch is probing QMT.
+                # No request was accepted; keep the parked run for the next tick.
+                code = error.detail.get('code') if isinstance(error, HTTPException) and isinstance(error.detail, dict) else None
+                # Concurrent morning starts may include a read-only group.
+                # Wait for its report and recheck exclusivity on the next tick.
+                if code in ('market_closing', 'market_not_ready') or (
+                        code == 'writer_pending' and self.base.settings.collection_enabled):
+                    continue
+                if code == 'proxy_probe_failed' and self.base.settings.collection_enabled:
+                    delay = min(60, 2 * row['arm'].get('probe_delay', 3))
+                    self.event(group, row['revision'], expected=row,
+                               arm=dict(row['arm'], probe_delay=delay, probe_after=time() + delay),
+                               alert='等待 QMT Proxy 就绪，稍后重新核实交易路由')
+                    continue
                 self.event(group, row['revision'], expected=row, alert='自动任务暂停，请核对监控、运行身份和交易路由', arm=None)
 
     def check(self, group, row, now):
@@ -318,9 +493,14 @@ class Groups:
         state = current['state']
         if current.get('target_conflict') or current.get('run_id') not in (None, arm['run']):
             raise ValueError('Run target changed')
+        if (state == 'stopped' and current.get('daily_stop') and current['run_id'] == arm['run']
+                and self.base.settings.collection_enabled):
+            # Host fallback ran while the Web scheduler was offline. Resume only
+            # after the matching process was confirmed gone by current_run().
+            arm = dict(arm, stop_pending=None, seen=False, parked=True)
         if arm.get('stop_pending'):
             if state == 'stopped' and current['run_id'] == arm['run']:
-                self.event(group, rev, expected=row, arm=dict(arm, stop_pending=None, seen=False, parked=True))
+                self.confirm_stop(group, row, current)
             elif state == 'unregistered' or time() - arm['stop_pending'] >= OBSERVATION_GRACE_SECONDS:
                 raise ValueError('Stop not confirmed')
             return
@@ -346,7 +526,10 @@ class Groups:
         action = None
         if scheduled_stop:
             action = 'stop'
-        elif due and stamp[-5:] == spec['start']:
+        elif 'live_day' not in arm and due and stamp[-5:] == spec['start']:
+            action = 'start'
+        elif (self.base.settings.collection_enabled and due and arm.get('parked')
+              and (spec['start'] or '09:00') <= stamp[-5:] < min(spec['stop'] or '15:00', '15:00')):
             action = 'start'
         retry = False
         if state == 'running':
@@ -358,7 +541,18 @@ class Groups:
                 return
             op = OperationRequest(action='stop', operation_id=uuid4(), run_id=arm['run'], group_id=group)
         else:
+            if 'live_day' in arm:
+                if not self.base.settings.collection_enabled or spec['guard']:
+                    raise ValueError('Live restart requires a managed trading day')
+                if not arm.get('parked'):
+                    self.confirm_stop(group, row, current)
+                    return
+                if stamp[:8] <= arm['live_day']:
+                    return
             if action == 'stop':
+                if self.base.settings.collection_enabled and not arm.get('parked'):
+                    self.confirm_stop(group, row, current)
+                    return
                 self.event(group, rev, expected=row, arm=dict(arm, seen=False, parked=True), last=scheduled_stop)
                 return
             if action != 'start':
@@ -370,6 +564,10 @@ class Groups:
                     self.event(group, rev, expected=row, alert='策略进程意外退出，请核对日志', arm=None)
                     return
                 retry = True
+            if self.base.settings.collection_enabled and not self.data_ready(self.market(), now):
+                return
+            if time() < arm.get('probe_after', 0):
+                return
             if control.version() != arm['config']:
                 raise ValueError('Deployment configuration has changed')
 
@@ -381,18 +579,18 @@ class Groups:
                 group_id=group,
                 strategy=spec['strategy'],
                 version=row['strategy_version'],
+                expected_execution_mode='qmt_counter' if 'live_day' in arm else None,
                 **arm['settings'],
             )
             manifest, _, resolved_vals = control._resolve(op, current)
             alloc_seeds = extract_allocation_seeds(manifest, resolved_vals, resolved_vals.get('portfolio_uid') or group)
-            target_info = control.probe_deployment_target(manifest, resolved_vals, alloc_seeds)
-            if (
-                target_info['execution_mode'] not in ('read_only', 'local_paper')
-                or target_info.get('automation_pin') != arm['pin']
-            ):
+            target_info = control.probe_deployment_target(manifest, resolved_vals, alloc_seeds, strict=True)
+            allowed = ('qmt_counter',) if 'live_day' in arm else ('read_only', 'local_paper')
+            if (target_info['execution_mode'] not in allowed or not arm.get('pin')
+                    or target_info.get('automation_pin') != arm['pin']):
                 raise ValueError('Account or deployment changed')
         with self.gate.lock:
-            if self.rows().get(group) != row:
+            if self.scheduled().get(group) != row:
                 return
             self.gate.require_open()
             control.submit(
@@ -402,7 +600,8 @@ class Groups:
                 expected_automation_pin=arm['pin'] if op.action == 'start' else None,
             )
             if op.action == 'stop':
-                self.event(group, rev, last=scheduled_stop, arm=dict(arm, seen=False, stop_pending=time()))
+                self.event(group, rev, last=scheduled_stop,
+                           arm=dict(arm, seen=False, stop_pending=time(), stop_operation_id=op.operation_id.hex))
             else:
-                updated = self.rows()[group]['arm']
-                self.event(group, rev, last=stamp, arm=dict(updated, retried=retry))
+                updated = self.scheduled()[group]
+                self.event(group, updated['revision'], last=stamp, arm=dict(updated['arm'], retried=retry))

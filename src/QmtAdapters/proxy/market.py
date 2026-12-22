@@ -56,12 +56,31 @@ def codes(items):
     return frozenset(result)
 
 
-def _source_quotes(payload, message_type):
+def _capture_batch(rows):
+    # Agent 已经输出 proto 字段名和数值。构造器会把布尔值当作整数，
+    # 还会把空字符串或空字典当作空 repeated 字段，须保留旧解析器的拒绝语义。
+    for row in rows:
+        check(isinstance(row, dict), 'DATA_LOSS')
+        for field in ('time_ms', 'trading_day', 'volume', 'source_stock_status'):
+            check(type(row.get(field)) is not bool, 'DATA_LOSS')
+        for key in ('bids', 'asks'):
+            if key not in row:
+                continue
+            side = row[key]
+            check(isinstance(side, dict), 'DATA_LOSS')
+            levels = side.get('levels', [])
+            check(isinstance(levels, list), 'DATA_LOSS')
+            for level in levels:
+                check(isinstance(level, dict) and type(level.get('quantity')) is not bool, 'DATA_LOSS')
+    return market.TickBatch(ticks=rows)
+
+
+def _source_quotes(payload, message_type, *, capture=False):
     """发布前仅转换一次。订阅日志复用已解析的 Tick，读者无需重新解析源 JSON。"""
     check(isinstance(payload, dict) and isinstance(payload.get('ticks'), list), 'DATA_LOSS')
     try:
-        result = ParseDict(payload, message_type())
-    except (ParseError, TypeError, ValueError, OverflowError):
+        result = _capture_batch(payload['ticks']) if capture else ParseDict(payload, message_type())
+    except (ParseError, TypeError, ValueError, OverflowError, AttributeError, KeyError):
         raise SourceError('DATA_LOSS') from None
     check(all(t.time_ms > 0 and _STOCK_CODE.fullmatch(t.instrument.stock_code) for t in result.ticks), 'DATA_LOSS')
     return result
@@ -295,7 +314,8 @@ class MarketServices:
             if not rows:
                 continue
             active = True
-            ticks = _source_quotes({'ticks': rows}, market.TickBatch).ticks
+            ticks = _source_quotes({'ticks': rows}, market.TickBatch,
+                                   capture=self.collection_symbols is not None).ticks
             if getattr(self, 'paper_symbols', ()):
                 self.match_paper(ticks)
             with self.lock:

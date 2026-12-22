@@ -34,7 +34,7 @@ void on_mq_log(unsigned long id, const char* message, bool bServer)
 EventNotifier::EventNotifier()
 	: _mq_sid(0)
 	, _publisher(NULL)
-	, _stopped(false)
+	, _remover(nullptr)
 {
 	
 }
@@ -42,11 +42,9 @@ EventNotifier::EventNotifier()
 
 EventNotifier::~EventNotifier()
 {
-	_stopped = true;
+	_asyncio.stop();
 	if (_worker)
 		_worker->join();
-
-	_asyncio.stop();
 
 	if (_remover && _mq_sid != 0)
 		_remover(_mq_sid);
@@ -94,14 +92,9 @@ bool EventNotifier::init(WTSVariant* cfg)
 
 	if (_worker == NULL)
 	{
-		boost::asio::io_service::work work(_asyncio);
 		_worker.reset(new StdThread([this]() {
-			while (!_stopped)
-			{
-				std::this_thread::sleep_for(std::chrono::milliseconds(2));
-				_asyncio.run_one();
-				//m_asyncIO.run();
-			}
+			boost::asio::io_service::work work(_asyncio);
+			_asyncio.run();
 		}));
 	}
 
@@ -196,15 +189,12 @@ void EventNotifier::notify(const char* trader, uint32_t localid, const char* std
 	if (trdInfo == NULL || _mq_sid == 0)
 		return;
 
-	std::string strTrader = trader;
-	std::string strCode = stdCode;
-	trdInfo->retain();
-	_asyncio.post([this, strTrader, strCode, localid, trdInfo]() {
-		std::string data;
-		tradeToJson(strTrader.c_str(), localid, strCode.c_str(), trdInfo, data);
+	// A broker's thread-local object pool can disappear before the queued publish.
+	std::string data;
+	tradeToJson(trader, localid, stdCode, trdInfo, data);
+	_asyncio.post([this, data = std::move(data)]() {
 		if (_publisher)
 			_publisher(_mq_sid, "TRD_TRADE", data.c_str(), (unsigned long)data.size());
-		trdInfo->release();
 	});
 }
 
@@ -213,17 +203,13 @@ void EventNotifier::notify(const char* trader, uint32_t localid, const char* std
 	if (ordInfo == NULL || _mq_sid == 0)
 		return;
 
-	std::string strTrader = trader;
-	std::string strCode = stdCode;
-	ordInfo->retain();
-	_asyncio.post([this, strTrader, strCode, localid, ordInfo]() {
-		std::string data;
-		orderToJson(strTrader.c_str(), localid, strCode.c_str(), ordInfo, data);
+	// A broker's thread-local object pool can disappear before the queued publish.
+	std::string data;
+	orderToJson(trader, localid, stdCode, ordInfo, data);
+	_asyncio.post([this, data = std::move(data)]() {
 		if (_publisher)
 			_publisher(_mq_sid, "TRD_ORDER", data.c_str(), (unsigned long)data.size());
 	});
-
-	
 }
 
 void EventNotifier::tradeToJson(const char* trader, uint32_t localid, const char* stdCode, WTSTradeInfo* trdInfo, std::string& output)

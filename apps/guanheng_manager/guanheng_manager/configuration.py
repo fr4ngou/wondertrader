@@ -116,6 +116,6 @@ def initialize_settings(store):
     # 已运行的服务仍使用原配置版本，新启动的服务使用独立程序目录。
     published = store.config / str(version)
     if ('runtime_dir' not in read(published / 'collection.json')
-            or 'session_file' not in read(published / 'market_data.json')):
+            or not {'session_file', 'collection_enabled'} <= read(published / 'market_data.json').keys()):
         return store.publish(config, version)
     return version

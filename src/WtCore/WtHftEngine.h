@@ -17,7 +17,6 @@ NS_WTP_BEGIN
 
 class WTSVariant;
 class WtHftRtTicker;
-class WtDaySessionTicker;
 
 typedef std::shared_ptr<IHftStraCtx> HftContextPtr;
 
@@ -33,6 +32,9 @@ public:
 	virtual void init(WTSVariant* cfg, IBaseDataMgr* bdMgr, WtDtMgr* dataMgr, IHotMgr* hotMgr, EventNotifier* notifier) override;
 
 	virtual void run() override;
+
+	// Called by the owner after parser callbacks have drained.
+	void stop();
 
 	virtual void handle_push_quote(WTSTickData* newTick) override;
 	virtual void handle_push_order_detail(WTSOrdDtlData* curOrdDtl) override;
@@ -66,12 +68,11 @@ public:
 	void sub_transaction(uint32_t sid, const char* stdCode);
 
 private:
-	void init_contexts();
 	typedef wt_hashmap<uint32_t, HftContextPtr> ContextMap;
 	ContextMap		_ctx_map;
 
 	WtHftRtTicker*	_tm_ticker;
-	std::unique_ptr<WtDaySessionTicker> _day_ticker;
+	std::atomic<bool> _ticker_ready{false};
 	WTSVariant*		_cfg;
 
 

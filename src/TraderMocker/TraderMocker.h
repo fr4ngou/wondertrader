@@ -41,7 +41,7 @@ private:
 
 private:
 	StdThreadPtr	_thrd_match;
-	bool			_terminated;
+	std::atomic<bool>	_terminated;
 
 	StdUniqueMutex		_mutex_api;
 

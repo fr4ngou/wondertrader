@@ -25,7 +25,7 @@ namespace
 // 不会误读上一次启动残留的 ready 标记。
 std::mutex managedMutex;
 std::map<std::string, LiveTrader*> managed;
-enum class HostStatus : int { Active = 0, RestartRequired = -2, TradingDayChanged = -3 };
+enum class HostStatus : int { Active = 0, RestartRequired = -2 };
 
 void checkRpc(const grpc::Status& status)
 {
@@ -93,7 +93,6 @@ public:
             auto flag = settings->getString("writes_enabled");
             requireSource(!opt || flag == "true" || flag == "false", "writes_enabled must be a boolean");
             writesEnabled_ = opt && flag == "true";
-            keepMarketOnDayChange_ = settings->getBoolean("keep_market_on_day_change");
             channel_ = openChannel(config_);
             runtime_ = wire::ReferenceDataService::NewStub(channel_);
             runId_ = settings->getString("run_id");
@@ -127,8 +126,7 @@ public:
 
     void connect() override
     {
-        // 原版 WT 的 TraderAdapter 在 connect 返回时才写入登录中状态。
-        // 在属主线程完成握手和回调，避免同步登录把已就绪状态提前交给宿主。
+        // 在属主线程完成握手和回调，不阻塞宿主启动。
         try {
             owner_.post([this] {
                 invoke([&] {
@@ -307,17 +305,7 @@ public:
                 spi_->onRspEntrust(order,nullptr);
         }, &reason);
         if (result == 0 || !notCalled) return result;
-        WtRef<wtp::WTSEntrust> row(wtp::WTSEntrust::create(order->getCode(),order->getVolume(),order->getPrice(),
-                                                         order->getExchg(),order->getBusinessType()));
-        row->setContractInfo(order->getContractInfo());
-        row->setEntrustID(order->getEntrustID());
-        row->setUserTag(order->getUserTag());
-        row->setDirection(order->getDirection());
-        row->setOffsetType(order->getOffsetType());
-        row->setPriceType(order->getPriceType());
-        row->setOrderFlag(order->getOrderFlag());
-        if (order->isNet()) row->setNetDirection(order->isBuy());
-        try { postFailure(std::move(row),reason); }
+        try { postFailure(copyEntrust(*order),reason); }
         catch (const std::runtime_error&) { return -1; }
         return 0;
     }
@@ -456,17 +444,16 @@ private:
     }
 
     // 原版 WT 没有整套替换回调。让旧通道退出，交由新进程按持久身份重新对账。
-    void requireFreshHost(const char* reason, HostStatus state = HostStatus::RestartRequired)
+    void requireFreshHost(const char* reason)
     {
-        hostStatus_ = state;
+        hostStatus_ = HostStatus::RestartRequired;
         if (spi_) spi_->handleTraderLog(wtp::LL_ERROR,reason);
         disconnect();
     }
 
     void onTradingDayChanged()
     {
-        requireFreshHost("QMT trading day changed; restart WT to load the new account snapshot",
-                         keepMarketOnDayChange_ ? HostStatus::TradingDayChanged : HostStatus::RestartRequired);
+        requireFreshHost("QMT trading day changed; restart WT to load the new account snapshot");
     }
 
     template<class Read, class Callback> int query(Read read, Callback cb, unsigned bit)
@@ -923,7 +910,6 @@ private:
     std::unique_ptr<wire::OrderService::Stub> orders_;          // 提交、撤单和原命令核查。
     std::unique_ptr<wire::TradeReportService::Stub> reports_;   // 独立回报流。
     bool writesEnabled_ = false, logged_ = false;          // 配置写入授权和已登录状态。
-    bool keepMarketOnDayChange_ = false;
     bool collecting_ = false;                             // 初始查询只暂存完整响应，等待 WT 的嵌套回调。
     bool baselinePublished_ = false;                      // 此插件实例已向原版 WT 交付唯一一轮基线。
     std::atomic<int> publishedDay_{0};                   // 四项基线交付完成后才发布券商交易日。
@@ -944,7 +930,17 @@ private:
     grpc::ClientContext* active_ = nullptr;                 // 退出时取消当前读流。
 };
 
-wtp::ITraderApi* createLiveTrader() { return new LiveTrader(); }
+extern "C" EXPORT_FLAG wtp::ITraderApi* createTrader()
+{
+    try { return new LiveTrader(); }
+    catch (...) { return nullptr; }
+}
+
+extern "C" EXPORT_FLAG void deleteTrader(wtp::ITraderApi*& api)
+{
+    delete api;
+    api = nullptr;
+}
 
 // -1 未加载，-2 须重启，-3 换日后隔离账户通道，0 等待基线或流追平。
 extern "C" EXPORT_FLAG int qmtChannelState(const char* run) noexcept

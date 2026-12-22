@@ -135,11 +135,11 @@ class MarketChartSourceDateSource(MarketChartSourceLabelSource):
 
 
 class MarketChartQmtProxySource(MarketModel):
-    """Proxy 已归一化的 OHLC，保留同一次历史查询的版本。"""
+    """QMT 已归一化的 OHLC，保留图表数据的内容标识。"""
     transport: Literal["qmt_proxy"] = "qmt_proxy"  # 由观衡读取的 gRPC 来源。
     provider: Literal["Qmt"] = "Qmt"  # QMT 终端是价格来源。
-    dataset_version: str = Field(pattern=r"^[0-9a-f]{64}$")  # QueryBars 分页的固定来源版本。
-    content_id: str = Field(pattern=r"^[0-9a-f]{64}$")  # Proxy 对窗口与实际记录的摘要。
+    dataset_version: str = Field(pattern=r"^[0-9a-f]{64}$")  # 展示数据摘要。
+    content_id: str = Field(pattern=r"^[0-9a-f]{64}$")  # 与本图表的 dataset_version 一致。
     coverage: Literal["Scanned", "Partial"]  # 请求成功返回数据，或图表窗口已缩短、无数据。
     adjustment: Literal["none"] = "none"  # 不复权。
     timezone: Literal["Asia/Shanghai"] = "Asia/Shanghai"  # 交易日及图表显示时区。

@@ -91,8 +91,3 @@ typedef bool(PORTER_FLAG *FuncLoadFnlBars)(const char* stdCode, const char* peri
 typedef bool(PORTER_FLAG *FuncLoadRawBars)(const char* stdCode, const char* period);
 typedef bool(PORTER_FLAG *FuncLoadAdjFactors)(const char* stdCode);
 typedef bool(PORTER_FLAG *FuncLoadRawTicks)(const char* stdCode, uint32_t uDate);
-
-// 区间请求使用本次调用独有的上下文，数据须在回调返回前同步交付。
-typedef void(*FuncFeedRangeBars)(void* obj, WTSBarStruct* bars, uint32_t count);
-typedef bool(PORTER_FLAG *FuncLoadBarsByRange)(const char* stdCode, const char* period,
-	uint64_t firstLabel, uint64_t lastLabel, void* obj, FuncFeedRangeBars feed);

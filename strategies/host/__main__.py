@@ -9,6 +9,8 @@ import sys
 
 from .runner import BacktestRunner, OnlineRunner
 
+_BT_DEPLOYMENT_HELP = '未指定 --market-data-config 时，从部署配置定位本地行情与日历。回测不连接 QMT'
+
 
 def build_parser() -> ArgumentParser:
     parser = ArgumentParser(prog='python -m strategies.host', description='WonderTrader 原生 wtpy 策略通用宿主')
@@ -31,7 +33,7 @@ def build_parser() -> ArgumentParser:
     bt_p.add_argument('--end', type=date.fromisoformat, help='回测结束日期 YYYY-MM-DD（缺省取清单默认值）')
     bt_p.add_argument('--params', help='参数覆盖 JSON 文件路径或内联 JSON 对象')
     bt_p.add_argument('--settings', type=Path, help='观衡回测任务传入的 settings.json 路径')
-    bt_p.add_argument('--deployment', type=Path, help='可选部署配置（用于本地 DSB 缺口惰性连接 QMT 补数）')
+    bt_p.add_argument('--deployment', type=Path, help=_BT_DEPLOYMENT_HELP)
     bt_p.add_argument('--strategy-root', type=Path, help='指定策略扫描根目录 strategy_root')
     bt_p.add_argument('--market-data-config', type=Path, help='行情存储与日历配置文件路径')
     bt_p.add_argument('--slippage', type=int, help='CTA 模拟滑点数值')
@@ -181,8 +183,8 @@ def forward_script_backtest(strategy_folder: str | Path, argv: list[str] | None 
     parser.add_argument('--end', type=date.fromisoformat)
     parser.add_argument('--settings', type=Path)
     parser.add_argument('--params')
-    parser.add_argument('--deployment', type=Path)
-    parser.add_argument('--market-data-config', type=Path)
+    parser.add_argument('--deployment', type=Path, help=_BT_DEPLOYMENT_HELP)
+    parser.add_argument('--market-data-config', type=Path, help='行情存储与日历配置文件路径')
     parser.add_argument('--capital', type=float)
     parser.add_argument('--fee-reserve', type=float)
     parser.add_argument('--budget-fraction', type=float)

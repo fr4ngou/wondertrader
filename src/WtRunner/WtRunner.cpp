@@ -47,13 +47,21 @@ WtRunner::WtRunner()
 		WTSLogger::error(message);
 	}, [this](bool bStopped) {
 		_to_exit = bStopped;
-		WTSLogger::info("Exit flag is {}", _to_exit);
+		WTSLogger::info("Exit flag is {}", _to_exit.load());
 	});
 }
 
 
 WtRunner::~WtRunner()
 {
+	// Drain parser callbacks before any engines or data managers are destroyed.
+	_sel_engine.stop_request();
+	_parsers.stop();
+	// Stop the clocks before draining reports, while all strategy sinks still exist.
+	_cta_engine.stop();
+	_hft_engine.stop();
+	_sel_engine.stop();
+	_traders.stop();
 }
 
 void WtRunner::init(const std::string& filename)

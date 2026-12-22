@@ -11,8 +11,6 @@
 #include "WtHftEngine.h"
 #include "TraderAdapter.h"
 #include "WtHelper.h"
-#include <memory>
-#include <type_traits>
 
 #include "../Includes/WTSContractInfo.hpp"
 #include "../Includes/IBaseDataMgr.h"
@@ -407,19 +405,6 @@ std::string HftStraBaseCtx::stra_get_rawcode(const char* stdCode)
 	return _engine->get_rawcode(stdCode);
 }
 
-namespace
-{
-	template<class Fetch>
-	auto getOwnedSlice(WtHftEngine& engine, Fetch fetch)
-	{
-		using Slice = std::remove_pointer_t<decltype(fetch())>;
-		auto guard = engine.lock_data();
-		auto release = [](Slice* slice) { slice->release(); };
-		std::unique_ptr<Slice, decltype(release)> raw(fetch(), release);
-		return std::unique_ptr<Slice, decltype(release)>(Slice::createOwned(raw.get()), release);
-	}
-}
-
 WTSKlineSlice* HftStraBaseCtx::stra_get_bars(const char* stdCode, const char* period, uint32_t count)
 {
 	thread_local static char basePeriod[2] = { 0 };
@@ -436,11 +421,6 @@ WTSKlineSlice* HftStraBaseCtx::stra_get_bars(const char* stdCode, const char* pe
 		_engine->sub_tick(id(), stdCode);
 
 	return ret.release();
-}
-
-bool HftStraBaseCtx::reload_adjustment_factors()
-{
-	return _engine->reload_adjustment_factors();
 }
 
 WTSTickSlice* HftStraBaseCtx::stra_get_ticks(const char* stdCode, uint32_t count)

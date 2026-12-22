@@ -71,20 +71,16 @@ public:
 private:
 	WTSVariant*			_config;
 	TraderAdapterMgr	_traders;
-	ParserAdapterMgr	_parsers;
 	WtExecuterFactory	_exe_factory;
-
-	WtCtaEngine			_cta_engine;
-	WtHftEngine			_hft_engine;
-	WtSelEngine			_sel_engine;
-	WtEngine*			_engine;
 
 	WtDataStorage*		_data_store;
 
-	WtDtMgr				_data_mgr;
-
 	WTSBaseDataMgr		_bd_mgr;
 	WTSHotMgr			_hot_mgr;
+
+	// Parser workers own tick pools. Join after engines and tick caches, before base data.
+	ParserAdapterMgr	_parsers;
+	WtDtMgr				_data_mgr;
 	EventNotifier		_notifier;
 
 	CtaStrategyMgr		_cta_stra_mgr;
@@ -95,6 +91,12 @@ private:
 	bool				_is_hft;
 	bool				_is_sel;
 
-	bool				_to_exit;
+	std::atomic<bool>	_to_exit;
+
+	// Destroy engine tickers before their data manager, callbacks and strategy modules.
+	WtCtaEngine			_cta_engine;
+	WtHftEngine			_hft_engine;
+	WtSelEngine			_sel_engine;
+	WtEngine*			_engine;
 };
 

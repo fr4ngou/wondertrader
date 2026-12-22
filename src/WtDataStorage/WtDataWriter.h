@@ -7,6 +7,7 @@
 #include "../Share/BoostMappingFile.hpp"
 #include "../Share/SpinMutex.hpp"
 
+#include <atomic>
 #include <queue>
 #include <map>
 
@@ -186,6 +187,8 @@ private:
 	StdCondVariable			_task_cond;
 
 	std::string		_base_dir;
+	std::string		_clear_after;
+	std::string		_tick_staging;
 	std::string		_cache_file;
 	uint32_t		_log_group_size;
 	bool			_async_proc;
@@ -195,7 +198,7 @@ private:
 	std::queue<std::string> _proc_que;
 	StdThreadPtr	_proc_thrd;
 	StdThreadPtr	_proc_chk;
-	bool			_terminated;
+	std::atomic_bool	_terminated;
 
 	bool			_save_tick_log;
 	bool			_skip_notrade_tick;

@@ -82,6 +82,7 @@ class WatchDog:
     def start_selected(self, _deadline, group, _manifest, descriptor, _python):
         assert group == GROUP
         self.commands.append(('start', descriptor['run_id']))
+        self.last_start = descriptor
         self.snapshot = dict(run_id=descriptor['run_id'], strategy_version=descriptor['strategy_version'],
                              settings={key: descriptor[key] for key in ('strategy', 'entry', 'instruments',
                                                                         'benchmarks', 'parameters')})
@@ -448,13 +449,15 @@ def test_waiting_for_worker_identity_keeps_task_accepted(tmp_path, monkeypatch):
 @pytest.mark.parametrize(('source', 'kind'), [('qmt_proxy', 'qmt_terminal'), ('wt_local', 'local_archive')])
 def test_etf_native_settings_keep_report_identity_and_numbers(tmp_path, source, kind):
     from guanheng_app.wtpy_native_results import read
+    from guanheng_app.settings import StrategyRegistration
     from guanheng_app.strategy_catalog import strategy_catalog
     from guanheng_app.backtest_jobs import local_registrations
 
-    catalog = strategy_catalog(registered=local_registrations(ConsoleSettings()))
-    entry, = [item for item in catalog['strategies'] if item['strategy_id'] == 'resonance_v1']
-    assert entry['strategy_version'] == 'resonance-regime-v1'
-    assert entry['archive_alias'] == {'id': 'resonance-regime-v1', 'version': '1.2.2'}
+    old_registration = StrategyRegistration(
+        strategy_id='resonance_v1', strategy_version='resonance-regime-v1', display_name='八 ETF 共振',
+    )
+    catalog = strategy_catalog(registered=local_registrations(ConsoleSettings(strategy_registrations=(old_registration,))))
+    assert all(item['strategy_id'] != 'resonance_v1' for item in catalog['strategies'])
     output = tmp_path/'resonance_v1'/'20261211-160000-abcdef012345'
     output.mkdir(parents=True)
     (output/'funds.csv').write_text(FUNDS)
@@ -470,7 +473,7 @@ def test_etf_native_settings_keep_report_identity_and_numbers(tmp_path, source, 
                                             benchmarks=[], slippage=dict(value=4, unit='bps', ignored='not-public')))
     item, detail, _ = read(tmp_path, output, 'test', lambda: None, summaries=True)
     assert detail['source'] == source and detail['provenance']['kind'] == kind
-    assert item['summary']['strategy'] == detail['strategy'] == entry['archive_alias']
+    assert item['summary']['strategy'] == detail['strategy'] == {'id': 'resonance-regime-v1', 'version': '1.2.2'}
     assert detail['receipt_sha256'] != legacy['receipt_sha256']
     assert 'slippage' not in legacy['provenance']
     assert detail['provenance']['slippage'] == dict(value=4, unit='bps')
@@ -510,9 +513,9 @@ def test_local_replay_uses_published_market_paths(tmp_path, monkeypatch):
     assert '--client' not in command and '--stubs' not in command
     checked = {}
     monkeypatch.setattr(market_data, '_configure_replay',
-                        lambda _engine, _manifest, _values, _args, _output, config, _assets, _stack: checked.update(config))
+                        lambda _engine, _manifest, _values, _args, _output, config, _assets: checked.update(config))
     market_data.configure_backtest(None, manifest.data, values, SimpleNamespace(
-        market_data_config=path, start=None), work, stack=None)
+        market_data_config=path, start=None), work)
     assert checked['storage_root'] == storage and checked['calendar'] == {'version': 'mock'}
     assert str(storage) not in (work/'run-settings.json').read_text()
 
@@ -578,7 +581,7 @@ def test_group_crud_members_and_discovery(tmp_path):
     assert 'another' not in discover(root)
 
 
-def test_automation_rechecks_pin_and_blocks_qmt_counter(tmp_path, monkeypatch):
+def test_automation_rechecks_pin_and_blocks_live_crash_guard(tmp_path, monkeypatch):
     from datetime import datetime
     from guanheng_app.strategy_groups import Definition
     settings = workspace(tmp_path)
@@ -596,7 +599,7 @@ def test_automation_rechecks_pin_and_blocks_qmt_counter(tmp_path, monkeypatch):
         spec = Definition(strategy='dual_thrust_etf', name='etf', guard=True, start='09:30', stop='15:30')
         groups.save(GROUP, '', spec)
 
-        # 安全红线：qmt_counter 实盘可写模式严禁启用定时或守护自动拉起
+        # 实盘次日恢复不开放异常退出后的守护拉起。
         mode_box[0] = 'qmt_counter'
         blocked_live = client.post(
             CONTROL,
@@ -633,6 +636,7 @@ def test_automation_rechecks_pin_and_blocks_qmt_counter(tmp_path, monkeypatch):
         assert calls == ['start','stop']
         groups.tick(datetime(2026,12,14,15,30))
         current['state'] = 'stopped'
+        current['stop_operation_id'] = groups.rows()[GROUP]['arm']['stop_operation_id']
         groups.tick(datetime(2026,12,14,15,31))
         assert groups.rows()[GROUP]['arm']['parked']
         pin[0] = 'different'
@@ -662,8 +666,290 @@ def test_scheduled_stop_waits_for_same_run_evidence_after_version_change(tmp_pat
         groups.tick(datetime(2026,12,14,15,31))
         assert calls == [('stop', run)]
         current.update(state='stopped')
+        current['stop_operation_id'] = groups.rows()[GROUP]['arm']['stop_operation_id']
         groups.tick(datetime(2026,12,14,15,31))
         assert groups.rows()[GROUP]['arm']['parked']
+
+
+@pytest.mark.parametrize('mode,configured,stop_path', [
+    ('read_only', False, 'scheduler'), ('local_paper', True, 'scheduler'), ('qmt_counter', False, 'scheduler'),
+    ('qmt_counter', True, 'scheduler'), ('qmt_counter', True, 'manual'),
+    ('qmt_counter', True, 'crash'), ('qmt_counter', False, 'wrongack'),
+    ('qmt_counter', False, 'fallback'), ('qmt_counter', True, 'changed'),
+    ('read_only', False, 'fallback'), ('local_paper', True, 'manual'),
+    ('read_only', True, 'crash'), ('local_paper', False, 'wrongack'),
+])
+def test_market_close_waits_for_exit_and_only_resumes_verified_runs(tmp_path, monkeypatch, mode, configured, stop_path):
+    from datetime import datetime
+    from guanheng_app import strategy_control, strategy_groups
+    from guanheng_app.job_publication import read
+
+    work = tmp_path / 'work'
+    marker = work / 'strategy-drained-20261211'
+    now = datetime(2026, 12, 11, 15, 4)
+
+    class Clock:
+        @staticmethod
+        def now(_):
+            return now
+
+    dog = WatchDog()
+    monkeypatch.setattr(strategy_groups, 'datetime', Clock)
+    monkeypatch.setattr(strategy_control, 'identity', lambda *_a, **_k: 123 if dog.running else None)
+    cfg, calendar = tmp_path / 'market.json', tmp_path / 'calendar.json'
+    atomic(cfg, dict(storage_root=str(tmp_path), calendar_file=str(calendar)))
+    atomic(calendar, dict(version='test', calendar_coverage={m: [20260101, 20261231] for m in ('SH', 'SZ')},
+                          calendar_weekday_closures={m: [20261214] for m in ('SH', 'SZ')}))
+    settings = workspace(tmp_path).model_copy(update=dict(collection_enabled=True, market_data_config=str(cfg)))
+
+    def acknowledge(_):
+        assert not marker.exists()
+        folder = tmp_path / 'runs' / dog.snapshot['run_id']
+        req = read(folder / 'stop-request.json')
+        if req:
+            atomic(folder / 'status.json', dict(run_id=req['run_id'], pid=123, process_created='mock',
+                   sequence=2, heartbeat_at=time(), runtime_state='stopping',
+                   stop_ready=True, stop_operation_id=req['operation_id']))
+
+    monkeypatch.setattr(strategy_control, 'sleep', acknowledge)
+    live_pin = 'verified'
+    def probe_target(*_):
+        if mode == 'qmt_counter':
+            return dict(execution_mode=mode, automation_pin=live_pin, expected_identity=dict(binding_id='live'))
+        return dict(execution_mode=mode)
+
+    with browser(settings, tmp_path, dog, probe_target) as client:
+        client.get(CONTROL)
+        base = client.app.state.strategy_control
+        groups = base.groups
+        if configured:
+            groups.save(GROUP, '', strategy_groups.Definition(name='ETF', strategy='dual_thrust_etf',
+                        start='09:03' if mode == 'qmt_counter' else None))
+        start = dict(action='start', group_id=GROUP, operation_id=uuid4().hex, strategy='dual_thrust_etf')
+        assert client.post(CONTROL, json=start, headers=ORIGIN).json()['detail']['code'] == 'market_not_ready'
+        work.mkdir()
+        (work / 'strategy-data-ready-20261211').touch()
+        if configured and mode == 'qmt_counter':
+            start['parameters'] = {'initial_cash': 200000}
+            unconfirmed = client.post(CONTROL, json=start, headers=ORIGIN)
+            assert unconfirmed.status_code == 409
+            assert unconfirmed.json()['detail']['code'] == 'execution_target_changed'
+            start.update(expected_execution_mode=mode, operation_id=uuid4().hex,
+                         inventory_baseline='b'*64, inventory_quantities={GROUP+'/dual_thrust_etf': {'510300.SH': 200}})
+        assert client.post(CONTROL, json=start, headers=ORIGIN).status_code == 200
+        first = eventually(client, CONTROL+'/operations/'+start['operation_id'], {'succeeded'})['run_id']
+        atomic(tmp_path/'runs'/first/'status.json', dict(run_id=first, pid=123, process_created='mock',
+               sequence=1, heartbeat_at=time()))
+        groups.tick(now)
+        assert dog.running
+        (work / 'strategy-data-ready-20261211').unlink()
+        now = datetime(2026, 12, 11, 15, 5)
+        if stop_path == 'fallback':
+            dog.running = False
+            atomic(tmp_path/'runs'/first/'status.json', dict(run_id=first, pid=123, process_created='mock',
+                   sequence=2, heartbeat_at=time(), runtime_state='stopping', daily_stop=True))
+        else:
+            if stop_path == 'manual':
+                stop = dict(action='stop', group_id=GROUP, operation_id=uuid4().hex, run_id=first)
+                assert client.post(CONTROL, json=stop, headers=ORIGIN).status_code == 200
+            else:
+                groups.tick(now)
+                assert not marker.exists()
+                stop = next(r for r in base.records() if r['action'] == 'stop')
+            eventually(client, CONTROL+'/operations/'+stop['operation_id'], {'succeeded'})
+        assert not dog.running
+        if stop_path in ('crash', 'wrongack'):
+            # A missing or mismatched final receipt must never arm a restart,
+            # even when WatchDog confirms exit and the operation is terminal.
+            atomic(tmp_path/'runs'/first/'status.json', dict(
+                run_id=first, pid=123, process_created='mock', sequence=3, heartbeat_at=time(),
+                runtime_state='running' if stop_path == 'crash' else 'stopping',
+                stop_ready=stop_path == 'wrongack', stop_operation_id=uuid4().hex))
+        groups.tick(now)
+        assert marker.is_file()
+        if stop_path in ('crash', 'wrongack'):
+            assert not groups.scheduled()[GROUP]['arm'] and groups.scheduled()[GROUP]['alert']
+        assert (work / 'strategy-drain-request-20261211').is_file()
+        denied = client.post(CONTROL, json={**start, 'operation_id': uuid4().hex}, headers=ORIGIN)
+        assert denied.status_code == 409 and denied.json()['detail']['code'] == 'market_closing'
+        for day in (12, 14):
+            groups.tick(datetime(2026, 12, day, 9, 0))
+        assert dog.commands == [('start', first)] + ([] if stop_path == 'fallback' else [('stop', first)])
+        now = datetime(2026, 12, 15, 9, 3)
+        groups.tick(now)
+        assert not dog.running
+        (work / 'strategy-data-ready-20261215').touch()
+        if mode == 'read_only' and stop_path == 'scheduler':
+            probe = base.probe_deployment_target
+            attempts = []
+
+            def unavailable(*args, strict=False):
+                assert strict
+                attempts.append(strict)
+                raise strategy_groups.problem(503, 'proxy_probe_failed', '暂时不可用')
+
+            monkeypatch.setattr(base, 'probe_deployment_target', unavailable)
+            groups.tick(now)
+            groups.tick(now)
+            assert attempts == [True] and groups.scheduled()[GROUP]['arm']['parked']
+            monkeypatch.setattr(base, 'probe_deployment_target', probe)
+            monkeypatch.setattr(strategy_groups, 'time', lambda: time() + 61)
+        if mode == 'local_paper' and stop_path == 'scheduler':
+            # The collector finds yesterday's DMB after the scheduler began
+            # validating the account but before the start reaches admission.
+            required = work / 'strategy-recovery-required-20261215'
+            def request_recovery(*_):
+                required.touch()
+                return dict(execution_mode=mode)
+            monkeypatch.setattr(base, 'runtime_probe', request_recovery)
+            groups.tick(now)
+            assert required.exists() and groups.rows()[GROUP]['arm']['parked']
+            groups.tick(now)
+            assert (work / 'strategy-recovered-20261215').is_file()
+            assert not (work / 'strategy-drain-request-20261215').exists()
+            required.unlink()
+            monkeypatch.setattr(base, 'runtime_probe', lambda *_: dict(execution_mode=mode))
+        if stop_path == 'changed':
+            live_pin = 'other-account'
+        groups.tick(now)
+        if stop_path == 'changed':
+            assert groups.scheduled()[GROUP]['alert'] and not groups.scheduled()[GROUP]['arm']
+        if stop_path in ('manual', 'crash', 'wrongack', 'changed'):
+            assert dog.commands == [('start', first), ('stop', first)]
+        else:
+            restart = next(r for r in base.records() if r['action'] == 'start' and r['run_id'] != first)
+            eventually(client, CONTROL+'/operations/'+restart['operation_id'], {'succeeded'})
+            assert dog.commands[-1] == ('start', restart['run_id'])
+            assert bool(groups.rows()) == configured
+            if mode == 'qmt_counter':
+                assert groups.scheduled()[GROUP]['arm']['live_day'] == '20261215'
+                assert dog.last_start['launch_target']['automation_only'] is True
+                assert dog.last_start['launch_target']['expected'] == {'binding_id': 'live'}
+                if configured:
+                    assert dog.last_start['parameters']['initial_cash'] == 200000
+                    assert 'inventory' not in dog.last_start
+                groups.tick(now)
+                assert len([cmd for cmd in dog.commands if cmd[0] == 'start']) == 2
+
+
+@pytest.mark.parametrize('other_mode', ['read_only', 'local_paper'])
+def test_daily_restart_waits_for_other_group_to_finish_starting(tmp_path, monkeypatch, other_mode):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from guanheng_app import strategy_groups
+
+    now = datetime(2026, 12, 14, 9, 0)
+    monkeypatch.setattr(strategy_groups, 'datetime', SimpleNamespace(now=lambda _: now))
+    cfg, calendar = tmp_path / 'market.json', tmp_path / 'calendar.json'
+    atomic(cfg, dict(storage_root=str(tmp_path), calendar_file=str(calendar)))
+    atomic(calendar, dict(version='test', calendar_coverage={m: [20260101, 20261231] for m in ('SH', 'SZ')},
+                          calendar_weekday_closures={m: [] for m in ('SH', 'SZ')}))
+    (tmp_path / 'work').mkdir()
+    (tmp_path / 'work/strategy-data-ready-20261214').touch()
+    settings = workspace(tmp_path).model_copy(update=dict(collection_enabled=True, market_data_config=str(cfg)))
+    dog = WatchDog()
+    with browser(settings, tmp_path, dog, lambda *_: dict(execution_mode='local_paper', automation_pin='pin')) as client:
+        base = client.app.state.strategy_control
+        groups = base.groups
+        groups.save(GROUP, '', strategy_groups.Definition(name='paper', strategy='dual_thrust_etf'))
+        run = uuid4().hex
+        dog.snapshot = dict(run_id=run, strategy_version='v1', settings=dict(strategy='dual_thrust_etf'))
+        groups.event(GROUP, groups.rows()[GROUP]['revision'], arm=dict(
+            run=run, parked=True, seen=False, pin='pin', config=2, retried=False,
+            settings=dict(instruments=['SSE.ETF.510300'], benchmarks=[], parameters={})))
+
+        other = dict(group_id='other', run_id=uuid4().hex, state='starting')
+        controller = SimpleNamespace(monitor=SimpleNamespace(bound_group=lambda: 'other'),
+                                     current_run=lambda *a, **k: other, records=base.records)
+        monkeypatch.setattr(groups, 'all', lambda: [base, controller])
+        with monkeypatch.context() as pending:
+            pending.setattr(base, 'pending', lambda: [dict(group_id='other', action='start')])
+            groups.tick(now)
+            assert groups.rows()[GROUP]['arm']['parked'] and not base.records()
+        for state in ('awaiting_report', 'starting'):
+            other.update(state=state)
+            groups.tick(now)
+            assert groups.rows()[GROUP]['arm']['parked'] and not base.records()
+        other.update(state='running', execution_mode=other_mode)
+        groups.tick(now)
+        if other_mode == 'read_only':
+            operation, = base.records()
+            eventually(client, CONTROL+'/operations/'+operation['operation_id'], {'succeeded'})
+            assert dog.commands == [('start', operation['run_id'])]
+        else:
+            assert not groups.rows()[GROUP]['arm'] and not base.records()
+
+
+def test_recovery_blocks_launch_and_waits_for_all_run_evidence(tmp_path, monkeypatch):
+    from datetime import datetime
+    from guanheng_app import strategy_groups
+    from types import SimpleNamespace
+
+    now = datetime(2026, 12, 14, 9, 0)
+    monkeypatch.setattr(strategy_groups, 'datetime', SimpleNamespace(now=lambda _: now))
+    work = tmp_path / 'work'
+    work.mkdir()
+    (work / 'strategy-recovery-required-20261214').touch()
+    marker = work / 'strategy-recovered-20261214'
+    cfg = tmp_path / 'market.json'
+    atomic(cfg, dict(storage_root=str(tmp_path)))
+    settings = workspace(tmp_path).model_copy(update=dict(collection_enabled=True, market_data_config=str(cfg)))
+    with browser(settings, tmp_path, WatchDog()) as client:
+        client.get(CONTROL)
+        base = client.app.state.strategy_control
+        start = dict(action='start', group_id=GROUP, operation_id=uuid4().hex, strategy='dual_thrust_etf')
+        assert client.post(CONTROL, json=start, headers=ORIGIN).json()['detail']['code'] == 'market_closing'
+        curr = dict(state='unknown', group_id=GROUP, run_id=None)
+        monkeypatch.setattr(base, 'current_run', lambda *_: curr)
+        base.groups.tick(now)
+        assert not marker.exists()
+        curr.update(state='unregistered')
+        monkeypatch.setattr(base, 'discover_all_live_cli_runs', lambda: [{'group_id': 'other'}])
+        base.groups.tick(now)
+        assert not marker.exists()
+        monkeypatch.setattr(base, 'discover_all_live_cli_runs', lambda: [])
+        readers = work / 'strategy-readers'
+        readers.mkdir()
+        reader = readers / 'external.json'
+        atomic(reader, dict(reader_id='external', run_id='other-state', pid=os.getpid(), process_created='birth'))
+        monkeypatch.setattr(strategy_groups, 'identity', lambda pid, *, expected_created:
+                            123 if pid == os.getpid() and expected_created == 'birth' else None)
+        base.groups.tick(now)
+        assert not marker.exists()
+        atomic(reader, dict(run_id='external', pid=os.getpid(), process_created='old-birth'))
+        base.groups.tick(now)
+        assert marker.is_file()
+        assert not reader.exists()
+        assert not (work / 'strategy-drained-20261214').exists()
+        assert strategy_groups.Groups.drain_marker({'storage_root': str(tmp_path)}, datetime(2026, 12, 15)) is None
+
+
+def test_close_without_monitor_establishes_intent_before_scanning_readers(tmp_path, monkeypatch):
+    from datetime import datetime
+    from guanheng_app import strategy_groups
+
+    cfg = tmp_path / 'market.json'
+    atomic(cfg, dict(storage_root=str(tmp_path)))
+    settings = workspace(tmp_path).model_copy(update=dict(collection_enabled=True, market_data_config=str(cfg)))
+    work = tmp_path / 'work'
+    marker = work / 'strategy-drained-20261214'
+    request = work / 'strategy-drain-request-20261214'
+    active = [True]
+
+    def check_readers(directory):
+        assert directory == work and request.is_file()
+        return not active[0]
+
+    monkeypatch.setattr(strategy_groups, 'readers_stopped', check_readers)
+    with browser(settings, tmp_path) as client:
+        groups = client.app.state.strategy_control.groups
+        groups.tick(datetime(2026, 12, 14, 15, 4))
+        assert not request.exists()
+        groups.tick(datetime(2026, 12, 14, 15, 5))
+        assert request.is_file() and not marker.exists()
+        active[0] = False
+        groups.tick(datetime(2026, 12, 14, 15, 6))
+        assert marker.is_file()
 
 
 def test_group_delete_keeps_existing_allocation_namespace(tmp_path):

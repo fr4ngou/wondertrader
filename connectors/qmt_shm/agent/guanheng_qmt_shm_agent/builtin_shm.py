@@ -17,7 +17,7 @@ import threading
 import time
 from uuid import uuid4
 
-from .protocol import ProtocolError, canonical, decode, identity
+from .protocol import ProtocolError, canonical, identity, wire_bytes, wire_message
 
 
 # 本仓新配对版本；install-008无schema配置须重新配对，不能隐式转为此版本。
@@ -28,8 +28,10 @@ HEADER_BYTES, SLOT_HEADER_BYTES = 256, 64
 CLAIM_OFFSET, SELECTED_OFFSET = 96, 144
 CLOSE_OFFSETS = {'host': 192, 'agent': 200}
 MAX_SEQUENCE = 2 ** 53 - 1
-# Proxy 窗口只容许无副作用且回复较小的独立查询，两个端点共同使用此表。
+# 轻量只读窗口和历史窗口分别组帧，两端共用白名单。
 READ_WINDOW_OPS = ('GetAccount', 'GetInstrument')
+HISTORY_WINDOW_OPS = ('QueryDailySuspensions', 'QueryAdjustmentFactors')
+HISTORY_WIRE = 'bars-protobuf-v2'
 
 
 def read_window_slots(transport):
@@ -249,7 +251,9 @@ class BuiltinMemoryFramer(object):
 
     def try_send(self, value, deadline):
         self._check()
-        return self._try_send_packet(canonical(value), deadline)
+        packet = wire_bytes(value)
+        self._try_send_packet(packet, deadline)
+        return len(packet)
 
     def _try_send_packet(self, packet, deadline):
         self._check()
@@ -278,7 +282,7 @@ class BuiltinMemoryFramer(object):
         self._check()
         # 默认阻塞路径与原实现一样，只冻结一次完整packet。等待ACK期间
         # 调用方修改原dict不会改变已经开始的发送动作或复用未确认槽。
-        packet = canonical(value)
+        packet = wire_bytes(value)
         while True:
             try:
                 return self._try_send_packet(packet, deadline)
@@ -307,7 +311,7 @@ class BuiltinMemoryFramer(object):
         if (struct.unpack('<Q', self.view[offset:offset+8])[0] != sequence or
                 not hmac.compare_digest(proof, self._packet_mac(direction, sequence, packet))):
             raise ProtocolError('builtin SHM frame authentication differs')
-        result = decode(packet)
+        result = wire_message(packet)
         self._check()
         if time.monotonic() >= deadline:
             raise TimeoutError('builtin SHM decode deadline expired')
