@@ -205,6 +205,8 @@ strategies/<strategy_id>/
 
 ### 3.4 L4 · 命令行、观衡 Web 与共享状态契约
 
+后续 Web 工作区调整、单策略自动建组与 CTA 联合回测见 [观衡策略工作区设计](../guanheng-web-design.md#策略管理在线运行与回测拟议)。本节仍描述现有启动入口。
+
 #### （1）统一 CLI 与 `--params` 覆盖
 
 ```powershell
