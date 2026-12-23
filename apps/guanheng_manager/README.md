@@ -87,7 +87,7 @@ A 提供公网 HTTPS，B 主动建立 SSH 反向隧道。登录后，公网和�
 
 采集切换时在旧宿主关闭采集和自启，核对独占锁及 Writer 已退出。随后迁移 `work`、`history`、历史按日清单和归档回执。确认最后已归档日期后，在新宿主登记全推只读凭据和存储根目录。用 “行情采集” 观察采集、归档与缺数状态。
 
-在「系统管理 → 行情采集」勾选「托管 QuoteFactory」，核对行情存储根目录、QMT 正式归档时间和自选采集清单。页面路径为 `/management?tab=collection`。页面显示「仅归档 QMT 日线、1 分钟线和 5 分钟线」，保存后 `collection.archive_tick` 固定为 `false`。初始化自动发现原生组件。缺少组件时按[构建说明](../../docs/wt-native-build.md)安装。
+在「系统管理 → 行情采集」勾选「启用采集服务」，核对行情存储根目录、QMT 正式归档时间和自选采集清单。页面路径为 `/management?tab=collection`。页面显示「仅归档 QMT 日线、1 分钟线和 5 分钟线」，保存后 `collection.archive_tick` 固定为 `false`。初始化自动发现原生组件。缺少组件时按[构建说明](../../docs/wt-native-build.md)安装。
 
 Windows 新部署在「行情存储根目录」填 `D:\market-data` 即可。程序和派生配置在工程的 `build/quote-factory`。下面以沪市 510300 为例核对文件。
 

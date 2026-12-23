@@ -343,6 +343,12 @@ def history_query_busy(error):
     return getattr(error, 'details', lambda: '')() in (HISTORY_BUSY, 'QMT channel queue full', 'QMT workers in use')
 
 
+def _yielded_at_deadline(error, should_stop):
+    timeout = isinstance(error, HistoryDeadline) or (
+        isinstance(error, grpc.RpcError) and error.code() == grpc.StatusCode.DEADLINE_EXCEEDED)
+    return timeout and should_stop is not None and should_stop()
+
+
 def suspension_outcomes(source, code, days, cache, should_stop, cancelled):
     pending = [day for day in days if (code, day) not in cache]
     if pending and hasattr(type(source), 'query_daily_suspensions'):
@@ -354,7 +360,7 @@ def suspension_outcomes(source, code, days, cache, should_stop, cancelled):
         try:
             observed = source.query_daily_suspensions(code, pending[0], pending[-1])
         except (OSError, ValueError, grpc.RpcError) as error:
-            if history_query_busy(error):
+            if history_query_busy(error) or _yielded_at_deadline(error, should_stop):
                 for day in days:
                     yield day, WAITING_FOR_SUSPENSION
                 raise
@@ -367,7 +373,7 @@ def suspension_outcomes(source, code, days, cache, should_stop, cancelled):
 
 
 def sync_batch(codec, source, published, symbols, period, days, *, overwrite, should_stop=None, cancelled=None,
-               interrupt_on_rpc=False, suspension_cache=None, progress=None):
+               interrupt_on_rpc=False, suspension_cache=None, progress=None, on_window_read=None):
     """返回每项的补数结果，停牌与待补分别计入回执。"""
     if suspension_cache is None:
         suspension_cache = {}
@@ -389,13 +395,17 @@ def sync_batch(codec, source, published, symbols, period, days, *, overwrite, sh
             for symbol in symbols:
                 if (symbol, day) not in progress and symbol not in missing:
                     yield symbol, day, None, None
+        # 仅外层计划推进预取。权限拆批的子查询不继承回调，最后一个窗口也可能已全部覆盖。
         if missing:
             yield from _sync_missing(codec, source, published, missing, period, window, overwrite,
-                                     should_stop, cancelled, interrupt_on_rpc, suspension_cache)
+                                     should_stop, cancelled, interrupt_on_rpc, suspension_cache,
+                                     on_read=on_window_read, last_window=window[-1] == days[-1])
+        elif on_window_read and window[-1] == days[-1]:
+            on_window_read(True)
 
 
 def _sync_missing(codec, source, published, symbols, period, days, overwrite, should_stop, cancelled,
-                  interrupt_on_rpc, suspension_cache, *, single=False):
+                  interrupt_on_rpc, suspension_cache, *, single=False, on_read=None, last_window=False):
     start, end = batch_bounds(days)
     codes = {symbol: f'{EXCHANGE[symbol[-2:]]}.{symbol[:6]}' for symbol in symbols}
     batch = {}
@@ -403,6 +413,11 @@ def _sync_missing(codec, source, published, symbols, period, days, overwrite, sh
     # 区间任务遇到瞬时断线需从已提交的检查点续跑。每日归档仍使用逐项失败回执。
     interruptions = (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED,
                      grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.UNIMPLEMENTED)
+
+    def interrupted(error, status):
+        transient = status in interruptions or isinstance(error, (HistoryDeadline, HistoryProtocolError))
+        return (interrupt_on_rpc and transient) or history_query_busy(error) or _yielded_at_deadline(error, should_stop)
+
     if should_stop and should_stop():
         return
     if not single and hasattr(type(source), 'query_batch'):
@@ -410,7 +425,7 @@ def _sync_missing(codec, source, published, symbols, period, days, overwrite, sh
             batch = source.query_batch(list(codes.values()), period, start, end, as_of=end) or {}
         except errors as error:
             status = getattr(error, 'code', lambda: None)()
-            if history_query_busy(error) or (interrupt_on_rpc and (status in interruptions or isinstance(error, (HistoryDeadline, HistoryProtocolError)))):
+            if interrupted(error, status):
                 raise
             # 目录跨日变化时隔离已移出的证券，保留其余证券的归档机会。
             if status == grpc.StatusCode.PERMISSION_DENIED:
@@ -420,6 +435,8 @@ def _sync_missing(codec, source, published, symbols, period, days, overwrite, sh
                         yield from sync_batch(codec, source, published, part, period, days,
                                               overwrite=overwrite, should_stop=should_stop, cancelled=cancelled,
                                               interrupt_on_rpc=interrupt_on_rpc, suspension_cache=suspension_cache)
+                    if on_read:
+                        on_read(last_window)
                     return
                 # 单查仍须由 Proxy 核验当前标的权限。
             else:
@@ -427,6 +444,8 @@ def _sync_missing(codec, source, published, symbols, period, days, overwrite, sh
                     for day in days:
                         yield symbol, day, status.name if status else type(error).__name__, None
                 return
+    if on_read:
+        on_read(last_window)
     for symbol, code in codes.items():
         if cancelled and cancelled():
             return
@@ -441,7 +460,7 @@ def _sync_missing(codec, source, published, symbols, period, days, overwrite, sh
                 result = source.query(code, period, start, end, as_of=end, adjustment='none')
             except errors as error:
                 status = getattr(error, 'code', lambda: None)()
-                if history_query_busy(error) or (interrupt_on_rpc and (status in interruptions or isinstance(error, (HistoryDeadline, HistoryProtocolError)))):
+                if interrupted(error, status):
                     raise
                 reasons = dict.fromkeys(days, status.name if status else type(error).__name__)
         values = split_result(result, period, days)
@@ -638,7 +657,7 @@ def publish_day(codec, source, staging, published, day, symbols, *,
                                               should_stop=should_stop, suspension_cache=suspension_cache,
                                               retained_on_empty=retained_on_empty, interrupt_on_rpc=final_recovery,
                                               deferred=deferred)
-                except grpc.RpcError:
+                except (grpc.RpcError, HistoryDeadline, HistoryProtocolError):
                     receipt['in_progress'] = False
                     save_progress()
                     raise

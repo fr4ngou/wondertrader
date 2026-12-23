@@ -74,7 +74,7 @@ export function ConfigForms({ page, settings, act, disabled, reload, control }: 
       return '证券目录已刷新。'
     })}>刷新证券目录</button>)}
     {form('collection', '行情采集', <>
-      <label className="mgmt-check"><input type="checkbox" name="enabled" defaultChecked={config.collection_enabled} />托管 QuoteFactory</label>
+      <label className="mgmt-check"><input type="checkbox" name="enabled" defaultChecked={config.collection_enabled} />启用采集服务</label>
       <label>行情存储根目录<input name="root" defaultValue={config.storage_root} /></label>
       <div className="mgmt-fields">
         <label>QMT 正式归档时间<input required type="time" min="15:30" name="archive_time" defaultValue={collection.archive_time} /></label>

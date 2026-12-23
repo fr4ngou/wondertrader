@@ -74,13 +74,15 @@ QuoteFactory 使用 C++ Parser 连接采集端口，接收有序增量后交给�
 默认调度下，按以下顺序核对收盘进度。
 
 1. **15:05 起，观衡请求策略退出。** 暂停当日新启动，核对 WatchDog 和 `work/strategy-readers` 登记的进程，全部退出后写 `work/strategy-drained-YYYYMMDD`。使用托管行情的 CLI 宿主也会自行停止。
-2. **15:55 起，采集服务检查排空标记。** 检查从 `proctime` 前 5 分钟开始。未确认排空就提前停 Writer，保留 DMB、记录缺口。原生 Writer 不读取观衡标记，保护措施依赖采集服务正常调度。进程状态不明时先核对占用者和日志，不要手工补写标记。
+2. **15:55 起，采集服务独立核对 Reader 占用。** 采集器将旧日补数、区间预取、停牌和复权查询的等待时间限制到 `proctime` 前 5 分钟。到点先写入 `strategy-drain-request-YYYYMMDD` 阻止新 Reader 打开映射，再按进程号和创建时间核对登记。仍有占用或无法核实时提前停 Writer，保留 DMB、记录缺口。确认无占用时，即使 Web 离线，Writer 也可正常收盘。采集器不会代替 Web 写组合排空凭证。
 3. **16:00，仍在运行的 Writer 开始原生收盘作业。** [采集服务](../apps/guanheng_manager/guanheng_manager/collection.py)核对 `history/marker.ini` 日期、当日 `history/his/snapshot/YYYYMMDD.csv` 非空，以及 `history/rt` 下 `min1`、`min5`、`ticks`、`orders`、`queue`、`trans` 子目录均已清除。全部满足后停止 QuoteFactory 子进程。
 4. **22:00，采集服务开始正式归档。** 通过 `QueryBarsBatch` 读取清单内的原价日线、1 分钟线和 5 分钟线。以 `history/qmt-archive-YYYYMMDD.json` 核对结果。收盘快照和标记无法证明正式归档成功。
 
 两个时间独立生效。若 `archive_time` 早于 `proctime`，当天的 Writer 仍在运行且缺少收盘标记时，调度会等待。Writer 已停或已到原生处理时间时，可以按清单独立查询 QMT，缺少标记的回执记为 `history_only: true`。
 
 ### 次日恢复
+
+启动时若发现跨日或损坏的 DMB，采集器先关闭 Reader 入口，核实登记进程已退出后隔离文件，再发布当日就绪标记。Web 离线时也能完成。登记损坏或无法查询进程身份会阻止清理，应核对日志与实际占用。
 
 启用托管采集后，首次在观衡手动启动的只读、本地仿真和实盘组合，正常收盘并确认进程退出后，可在下一交易日自动恢复。采集器核验当日行情目录就绪后，观衡按组合的执行日和启动时间恢复，未设置时间时默认从 09:00 开始，最迟在 15:00 前启动。手工停止取消计划，独立 CLI 需自行启动。
 
@@ -108,11 +110,11 @@ QMT 前置机只运行 QMT Proxy 管理器、网关和券商终端。观衡宿�
 2. 在 QMT「模型研究」新建同名 Python 模型，保存、编译并关闭编辑器。到「QMT Agent 与配对」安装模型，启动 Proxy，在 QMT 中运行模型，再核对握手。
 3. 在观衡宿主完成[首次构建](qmt-setup.md#windows-快速部署)。从旧版 WT 升级时，先停策略、回测和基础服务，再按[原生构建说明](wt-native-build.md)配套安装 ABI 12 的运行包和 wtpy。已经使用配套 ABI 12 时，仅调整目录无需重编 WT。
 4. 运行 `.\scripts\start-guanheng.cmd`，点击「打开观衡 Web」，在「系统管理 → 上游网关连接」登记独立的全推只读凭据，确认全推 Proxy 和 Agent 就绪。
-5. 在「行情采集」勾选「托管 QuoteFactory」，核对行情存储根目录和 QMT 正式归档时间。新部署默认用 `D:\market-data`，已有部署沿用保存的路径。发布配置后点击「启动采集」。盘中核对 `work/capture-status` 和 `history/rt`。Writer 收盘时间由原生配置决定。
+5. 在「行情采集」勾选「启用采集服务」，核对行情存储根目录和 QMT 正式归档时间。新部署默认用 `D:\market-data`，已有部署沿用保存的路径。发布配置后点击「启动采集服务」。盘中核对 `work/capture-status` 和 `history/rt`。Writer 收盘时间由原生配置决定。
 
 QuoteFactory 的程序、插件、派生配置和运行状态集中在工程的 `build/quote-factory`。Writer 在 `history/rt` 写入盘中数据，Reader 同时读取这里和 `history/his` 中的正式归档。更换根目录时需先停止读写进程，再迁移正式行情。
 
-升级历史协议时，先从观衡 Web 停止 QuoteFactory，再从 Windows 托盘退出观衡启动器。停止目标 QMT 模型并关闭编辑器，从托盘退出 QMT Proxy 管理器，再执行 `.\scripts\build.cmd guanheng` 和 `.\scripts\build.cmd qmt-proxy`。启动 Proxy 管理器并保持目标实例停止，逐个「原地更新配对」并「安装 / 更新 QMT Agent」。启动 Proxy 和对应 QMT 模型，等业务和全推都握手后启动观衡，再从「行情采集」恢复 QuoteFactory。此流程复用已有配对凭据、部署设置和历史目录。
+升级历史协议时，先从观衡 Web 停止采集服务，再从 Windows 托盘退出观衡启动器。停止目标 QMT 模型并关闭编辑器，从托盘退出 QMT Proxy 管理器，再执行 `.\scripts\build.cmd guanheng` 和 `.\scripts\build.cmd qmt-proxy`。启动 Proxy 管理器并保持目标实例停止，逐个「原地更新配对」并「安装 / 更新 QMT Agent」。启动 Proxy 和对应 QMT 模型，等业务和全推都握手后启动观衡，再从「行情采集」启动采集服务。此流程复用已有配对凭据、部署设置和历史目录。
 
 默认自动获取上游沪深股票和 ETF。若只采集白名单，在「自选采集清单」填写 `D:/wondertrader/build/contracts.json`。文件按 WT 格式保存，例如 `{"SSE":{"510300":{"product":"ETF"}},"SZSE":{}}`。实际范围取白名单与当日可用目录的交集。新增证券在下一次生成日清单时纳入，使用白名单时也须更新该文件。新网关无需随证券变化重新配对或安装 Agent。
 

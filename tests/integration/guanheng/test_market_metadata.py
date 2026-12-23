@@ -145,6 +145,9 @@ def test_daily_closes_use_versioned_batch_and_keep_retry_for_each_request(monkey
             return grpc.StatusCode.UNAVAILABLE
 
     class TodayNotPublished(grpc.RpcError):
+        def trailing_metadata(self):
+            return (('x-qmt-error-code', 'CALENDAR_RANGE'),)
+
         def code(self):
             return grpc.StatusCode.FAILED_PRECONDITION
 
@@ -178,3 +181,83 @@ def test_daily_closes_use_versioned_batch_and_keep_retry_for_each_request(monkey
         code: {20261221: 2.5} for code in symbols}
     assert requests == [(symbols, to_ms(now)), (symbols, to_ms(now)), (symbols, to_ms(midnight(today)))]
     assert pauses == [.5]
+
+
+@pytest.mark.parametrize('reason', ['BAR_CLOCK_SKEW', 'BAR_PROTOCOL', None])
+def test_market_never_drops_today_on_noncalendar_errors(monkeypatch, reason):
+    import grpc
+    from guanheng_app import qmt_market as module
+
+    today = date(2026, 12, 22)
+    yesterday = today - timedelta(days=1)
+    now = midnight(today) + timedelta(hours=10)
+    monkeypatch.setattr(module, 'utc_now', lambda: now)
+    calls = []
+
+    def fail(req, **kw):
+        calls.append(req.range['end_ms'])
+        error = grpc.RpcError()
+        error.code = lambda: grpc.StatusCode.FAILED_PRECONDITION
+        error.trailing_metadata = lambda: (('x-qmt-error-code', reason),) if reason else ()
+        raise error
+
+    market = QmtMarket.__new__(QmtMarket)
+    market.grpc, market.timeout, market.history_supported = grpc, 5, True
+    market.coverage = {'SH': (yesterday, today)}
+    rpc = SimpleNamespace(with_call=fail)
+    market.history = SimpleNamespace(QueryBarsBatch=rpc, QueryBars=rpc)
+    market.history_pb = SimpleNamespace(QueryBarsBatchRequest=SimpleNamespace, QueryBarsRequest=SimpleNamespace,
+                                        BAR_PERIOD_MINUTE=1, BAR_PERIOD_MINUTE_5=5, BAR_PERIOD_DAY=3, ADJUSTMENT_RAW=0)
+    chart = market.chart('510300.SH', '1d', 10, None, monotonic()+5)
+    assert not chart.data_available
+    if reason:
+        match = '时钟' if reason == 'BAR_CLOCK_SKEW' else '协议'
+        assert match in chart.missing_reason
+        with pytest.raises(module.QmtHistoryError, match=match):
+            market.daily_closes_batch(['510300.SH'], yesterday, monotonic()+5)
+    else:
+        assert market.daily_closes_batch(['510300.SH'], yesterday, monotonic()+5) == {}
+    assert calls == [to_ms(now)] * 2
+
+
+def test_daily_valuation_locks_first_cutoff_across_batches(monkeypatch):
+    import grpc
+    from guanheng_app import qmt_market as module
+
+    now = midnight(date(2026, 12, 22)) + timedelta(hours=15)
+    monkeypatch.setattr(module, 'utc_now', lambda: now)
+    calls = []
+
+    def query(req, *, metadata, timeout):
+        calls.append(req.as_of_ms)
+        cutoff = to_ms(now) - len(calls)
+        reply = SimpleNamespace(results=[SimpleNamespace(instrument=SimpleNamespace(**s), bars=[])
+                                         for s in req.instruments])
+        return reply, SimpleNamespace(trailing_metadata=lambda: metadata + (('x-qmt-as-of-ms', str(cutoff)),))
+
+    market = QmtMarket.__new__(QmtMarket)
+    market.grpc, market.timeout, market.history_supported = grpc, 5, True
+    market.coverage = {'SH': (now.date(), now.date())}
+    market.history = SimpleNamespace(QueryBarsBatch=SimpleNamespace(with_call=query))
+    market.history_pb = SimpleNamespace(QueryBarsBatchRequest=SimpleNamespace, BAR_PERIOD_MINUTE=1,
+                                        BAR_PERIOD_MINUTE_5=5, BAR_PERIOD_DAY=3, ADJUSTMENT_RAW=0)
+    with pytest.raises(module.QmtHistoryError, match='协议'):
+        market.daily_closes_batch([f'{i:06d}.SH' for i in range(17)], now.date(), monotonic()+5)
+    assert calls == [0, to_ms(now) - 1]
+
+
+def test_market_error_formats_without_history_sdk(monkeypatch):
+    import grpc
+    from guanheng_app import qmt_market as module
+
+    def missing_sdk():
+        raise module.QmtHistoryError('缺少 QMT K 线客户端')
+
+    monkeypatch.setattr(module, '_bars_client', missing_sdk)
+    market = QmtMarket.__new__(QmtMarket)
+    market.grpc = grpc
+    error = grpc.RpcError()
+    error.code = lambda: grpc.StatusCode.FAILED_PRECONDITION
+    assert market.error(error) == module.ERRORS['FAILED_PRECONDITION']
+    error.trailing_metadata = lambda: (('x-qmt-error-code', 'BAR_CLOCK_SKEW'),)
+    assert '时钟' in market.error(error)

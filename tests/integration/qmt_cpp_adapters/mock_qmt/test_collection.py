@@ -1098,12 +1098,18 @@ def test_stale_dmb_cleanup_requires_stopped_strategies_and_keeps_current_bars(co
     original = old.read_bytes()
     required, recovered = (c.work / f'strategy-{step}-20261214' for step in ('recovery-required', 'recovered'))
     (c.work / 'strategy-drained-20261211').touch()
+    reader = c.work / 'strategy-readers/unknown.json'
+    reader.parent.mkdir()
+    c.api.write(reader, {})
     recovered.touch()  # No current request, so this acknowledgement must not authorize cleanup.
     with pytest.raises(RuntimeError, match='等待策略停止确认'):
         c.api._isolate_stale_minutes(c.work, c.archive, 20261214)
     assert required.exists() and not recovered.exists()
     assert old.exists() and broken.exists() and tick.exists()
     recovered.touch()
+    with pytest.raises(RuntimeError):
+        c.api._isolate_stale_minutes(c.work, c.archive, 20261214)
+    reader.unlink()
     assert c.api._isolate_stale_minutes(c.work, c.archive, 20261214)
     assert not required.exists() and not recovered.exists()
     assert not c.api._isolate_stale_minutes(c.work, c.archive, 20261214)
@@ -1241,6 +1247,9 @@ def test_waiting_for_writer_does_not_block_22h_archive(collector, drained, marke
             dmb.write_bytes(b'still mapped')
             if drained:
                 (c.work / 'strategy-drained-20261209').touch()
+            else:
+                (c.work / 'strategy-readers').mkdir()
+                c.api.write(c.work / 'strategy-readers/unknown.json', {})
             if marker_bytes is not None:
                 marker.write_bytes(marker_bytes)
         elif now[0] == 21:
@@ -1270,10 +1279,7 @@ def test_preopen_stale_recovery_precedes_strategy_start_even_offline(collector):
     previous.touch()
     ready.touch()
     c.api.run(c.cfg)
-    assert old.exists() and not ready.exists() and (c.work / 'strategy-recovery-required-20261209').is_file()
-    c.event.is_set.return_value = False
-    (c.work / 'strategy-recovered-20261209').touch()
-    c.api.run(c.cfg)
+    assert not (c.work / 'strategy-recovered-20261209').exists()
     assert ready.is_file() and not old.exists() and not previous.exists()
     assert not (c.work / 'strategy-recovery-required-20261209').exists()
     c.writer.assert_not_called()
@@ -2505,7 +2511,8 @@ def test_prefetch_skips_covered_days_and_overlaps_suspension_check(tmp_path):
     with patch('history.bars.HistorySource', return_value=worker), closing(
             _RangeReader(main, Mock, tmp_path, False, lambda: False)) as reader:
         for period, window, group in reader.batches([('m1', days[:1], symbols[:1]), ('d1', days, symbols)]):
-            outcomes = list(sync_batch(codec, reader, tmp_path, group, period, window, overwrite=False))
+            outcomes = list(sync_batch(codec, reader, tmp_path, group, period, window, overwrite=False,
+                                       on_window_read=reader.window_read))
             assert len(outcomes) == len(window) * len(group)
             if period == 'd1':
                 assert all(error is None for _, _, error, _ in outcomes)
@@ -2654,3 +2661,176 @@ def test_agent_codec_follows_descriptor_numbers_and_added_fields():
     ast.parse(source, feature_version=(3, 6))
     assert 'proxy.agent_codegen' not in source and 'google.protobuf' not in source
     assert source == inline_market_codec((ADAPTER/'agent/market.py').read_text(encoding='utf-8'))
+
+
+@pytest.mark.parametrize('occupied', [True, False])
+def test_writer_guard_bounds_inflight_prior_day_rpc_without_web(collector, occupied):
+    from history.bars import HistoryDeadline
+
+    c = collector
+    c.clock.return_value = c.clock.return_value.replace(hour=9)
+    elapsed = Mock(return_value=0)
+    req = c.api.archive_request_path(c.cfg)
+    calls = []
+
+    def advance(_):
+        if c.clock.return_value.hour == 9:
+            c.api._manifest(c.cfg, c.native, 20261208, c.calendar)
+            c.api.write(req, {'day': 20261208})
+            c.clock.return_value = c.clock.return_value.replace(hour=15, minute=54, second=58)
+            elapsed.return_value += 60
+        elif (c.work / 'strategy-drain-request-20261209').exists():
+            assert c.writer.return_value.stop.called == occupied
+            c.event.is_set.return_value = True
+        else:
+            assert calls == [pytest.approx(2, abs=.01)]
+            assert req.exists()
+            assert not c.writer.return_value.stop.called
+            assert c.clock.return_value.minute == 55
+
+    def query(request, timeout, metadata):
+        calls.append(timeout)
+        assert timeout == pytest.approx(2, abs=.01)
+        c.clock.return_value += timedelta(seconds=2)
+        raise HistoryDeadline('Writer guard')
+
+    if occupied:
+        from guanheng_app.process_evidence import identity
+        (c.work / 'strategy-readers').mkdir()
+        c.api.write(c.work / 'strategy-readers/cli.json', dict(
+            run_id='cli', pid=os.getpid(), process_created=identity(os.getpid())['created']))
+    c.event.wait.side_effect = advance
+    with patch.object(c.api, 'monotonic', elapsed), patch('history.bars.monotonic', elapsed), \
+            patch.object(c.api, '_prepare'), patch('history.bars.HistorySource', HistorySource), \
+            patch('sdk.python_client.Client') as client:
+        client.return_value.timeout = 60
+        client.return_value.history.QueryBarsBatch.with_call.side_effect = query
+        c.api.run(c.cfg)
+    receipt = c.api.read(c.archive / 'qmt-archive-20261208.json')
+    assert not receipt['in_progress'] and not receipt['failures'] and receipt['pending_attempt']
+    assert not (c.work / 'strategy-drained-20261209').exists()
+
+
+def test_calendar_and_clock_failures_have_distinct_rpc_metadata(tmp_path):
+    profile = collection_profile(json.loads((ADAPTER/'proxy/readonly.example.json').read_bytes()), [CODE])
+    with ExitStack() as stack, patch('proxy.services.datetime', wraps=datetime) as clock:
+        sdk, agent = start(stack, tmp_path/'errors', profile)
+        first = datetime(2024, 1, 4, 10, tzinfo=SHANGHAI)
+        clock.now.return_value = first + timedelta(seconds=1)
+        from time import monotonic
+        agent.namespace['time'] = SimpleNamespace(time=lambda: first.timestamp(), monotonic=monotonic)
+
+        def query(start):
+            return HistorySource(sdk).query_batch(['SSE.510300'], 'm1', start, start + timedelta(hours=1))
+
+        query(first)
+        clock.now.return_value += timedelta(seconds=3)
+        with pytest.raises(grpc.RpcError) as error:
+            query(first)
+        assert dict(error.value.trailing_metadata())['x-qmt-error-code'] == 'BAR_CLOCK_SKEW'
+        clock.now.return_value = first
+        with pytest.raises(grpc.RpcError) as error:
+            query(first.replace(year=2027))
+        assert dict(error.value.trailing_metadata())['x-qmt-error-code'] == 'CALENDAR_RANGE'
+
+
+def test_generated_sdk_serves_standalone_web_without_repo_imports(tmp_path):
+    import shutil
+    import subprocess
+    from proxy.generate import generate
+
+    assert generate(tmp_path / 'sdk') == 0
+    shutil.copytree(ADAPTER.parents[1] / 'apps/guanheng/guanheng_app', tmp_path / 'guanheng_app',
+                    ignore=shutil.ignore_patterns('__pycache__', 'static'))
+    subprocess.run([sys.executable, '-I', '-B', '-c', """
+import sys
+sys.path[:0] = ['.', 'sdk']
+from guanheng_app.qmt_market import QmtMarket, _bars_client
+assert _bars_client().__name__ == 'qmt.proxy.v1.bars_client'
+assert QmtMarket.daily_closes_batch(None, (), None, 0) == {}
+assert 'src' not in sys.modules
+"""], cwd=tmp_path, check=True)
+
+
+def test_split_range_prefetch_advances_once_after_both_halves(tmp_path):
+    from guanheng_manager.archive_range import _RangeReader
+    from proxy.collection_archive import sync_batch
+
+    calls = []
+
+    class Source:
+        def query_batch(self, codes, period, start, end, **kw):
+            calls.append((period, tuple(codes)))
+            if len(codes) > 1:
+                denied = grpc.RpcError()
+                denied.code = lambda: grpc.StatusCode.PERMISSION_DENIED
+                raise denied
+            return {code: HistoryResult((SourceBar(start, 2, 2, 2, 2, 1, 2),), 'qmt', True) for code in codes}
+
+    plan = [('m1', [DAY], [CODE, '000001.SZ']), ('d1', [DAY], [CODE])]
+    with patch('history.bars.HistorySource', return_value=Source()), closing(
+            _RangeReader(Source(), Mock, tmp_path, True, lambda: False)) as reader:
+        for period, days, symbols in reader.batches(plan):
+            results = list(sync_batch(Files(), reader, tmp_path, symbols, period, days, overwrite=True,
+                                      on_window_read=reader.window_read))
+            assert len(results) == len(symbols)
+    assert calls == [('m1', ('SSE.510300', 'SZSE.000001')), ('m1', ('SSE.510300',)),
+                     ('m1', ('SZSE.000001',)), ('d1', ('SSE.510300',))]
+
+
+@pytest.mark.parametrize('failure', ['HistoryDeadline', 'HistoryProtocolError'])
+def test_final_recovery_checkpoints_interrupted_batch(tmp_path, failure):
+    from history import bars
+    from proxy.collection_archive import AUTO_RETRY_LIMIT
+
+    periods = []
+
+    class Source:
+        def query_batch(self, codes, period, start, end, **kw):
+            periods.append(period)
+            if len(periods) == 2:
+                raise getattr(bars, failure)('interrupted')
+            return {c: HistoryResult((SourceBar(start, 2, 2, 2, 2, 1, 2),), 'qmt', True) for c in codes}
+
+    def run():
+        return publish_day(Files(), Source(), tmp_path/'work', tmp_path/'history', DAY, [CODE],
+                           reconcile=True, history_only=True, manifest_version='v1',
+                           retry_plan=dict(auto_retry_count=AUTO_RETRY_LIMIT, last_attempt_at_ms=1))
+
+    with pytest.raises(getattr(bars, failure)):
+        run()
+    saved = json.loads((tmp_path/f'history/qmt-archive-{DAY}.json').read_bytes())
+    assert not saved['in_progress'] and saved['pending_attempt'] and not saved.get('final_recovery_done')
+    assert saved['finished'] == [CODE + '/m1']
+    assert run()['final_recovery_done']
+    assert periods == ['m1', 'm5', 'm5', 'd1']
+
+
+def test_writer_guard_recomputes_remaining_for_factors_and_suspensions(collector):
+    from history.bars import HistoryDeadline
+    c = collector
+    guard = c.clock.return_value + timedelta(seconds=3)
+    sdk = Mock(timeout=60)
+    client = c.api._GuardedHistory(sdk, guard)
+    sdk.history.QueryDailySuspensions.return_value.days = []
+    HistorySource(client).query_daily_suspensions('SSE.510300', DAY, DAY)
+    assert sdk.history.QueryDailySuspensions.call_args.kwargs['timeout'] == 3
+    c.clock.return_value += timedelta(seconds=2)
+    sdk.history.QueryAdjustmentFactors.side_effect = HistoryDeadline('end')
+    with pytest.raises(HistoryDeadline):
+        query_events(client, 'SSE.510300', date(2024, 1, 2), date(2024, 1, 3))
+    assert sdk.history.QueryAdjustmentFactors.call_args.kwargs['timeout'] == 1
+    c.clock.return_value = guard
+    with pytest.raises(HistoryDeadline):
+        HistorySource(client).query_daily_suspensions('SSE.510300', DAY, DAY)
+    sdk.history.QueryDailySuspensions.assert_called_once()
+
+
+def test_factor_sync_keeps_completed_symbols_at_writer_deadline():
+    from history.bars import HistoryDeadline
+
+    done, pending = 'SSE.510300', 'SZSE.159915'
+    with patch('history.factors.query_events', side_effect=[([], 'v1'), HistoryDeadline()]):
+        records, errors = revisions(Mock(), [done, pending], {}, date(2026, 12, 21))
+    assert records == {done: dict(through=20261221, source_version='v1', events=[])}
+    assert errors == {pending: 'DEADLINE_EXCEEDED'}

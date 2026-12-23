@@ -290,6 +290,8 @@ $runtime = (Resolve-Path build/wt-native/runtime).Path
 
 ### 从观衡运行策略
 
+开发新策略时，可按 [ETF CTA 策略开发与观衡接入](etf-cta-strategy-guide.md) 编写策略类和清单，再依次验证回测、在线观察、仿真和实盘。
+
 受管部署默认使用 `build/wtpy/Scripts/python.exe` 启动回测和在线策略。「系统管理 → WT 策略服务」配置监控端口、策略目录、回测目录和策略组。正式 CTA 和 HFT 在线使用同一套 WT 本地实时与历史目录。
 
 **仅独立调试 Web** 时，可在传给 `guanheng-console --config` 的独立配置中指定解释器。例如在测试环境中使用以下字段。

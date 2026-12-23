@@ -71,10 +71,11 @@ function StopDialog({ service, busy, close, proceed, result, error }: {
     return () => dialog.close()
   }, [])
   const all = service === 'all'
+  const detail = service === 'collection' ? '盘中全推采集、正式归档和手工补数将停止调度。' : '其他服务将继续运行。'
   return <dialog className="mgmt-dialog" aria-labelledby="mgmt-stop-title" ref={ref}
     onCancel={event => { event.preventDefault(); if (!busy) close() }}>
     <h2 id="mgmt-stop-title">停止{all ? '基础服务' : services[service]}</h2>
-    <p role="status">{error || (all ? result ? activitySummary(result) : '正在核对活动，请稍候…' : '其他服务将继续运行。')}</p>
+    <p role="status">{error || (all ? result ? activitySummary(result) : '正在核对活动，请稍候…' : detail)}</p>
     {all && <p className="mgmt-note">关闭提示后仍暂停新任务。若要取消停机，请选择「恢复任务准入」。</p>}
     <div className="mgmt-actions">
       {all && <>
@@ -174,7 +175,7 @@ export default function ManagementWorkspace() {
     const label = stop ? (unit.pid ? '停止' : '取消启动') : '启动'
     const recovery = name === 'wt_monitor' && !stop && ['waiting', 'prepared'].includes(exit?.state ?? '')
     return <button disabled={busy || (pending && !recovery) || unit.state === 'stopping'} aria-label={label + services[name]}
-      onClick={() => stop ? confirmStop(name) : void service(name, 'start')}>{label}{showName && ' ' + services[name]}</button>
+      onClick={() => stop ? confirmStop(name) : void service(name, 'start')}>{label}{showName && services[name]}</button>
   }
   function refresh() {
     void status.refetch()

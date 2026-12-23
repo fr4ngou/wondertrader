@@ -4,11 +4,13 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
+import logging
 import re
 import sys
 from threading import Lock
 from time import monotonic
 
+from .qmt_market import QmtHistoryError
 from .contracts.market import SHANGHAI_TIME_ZONE as SH
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -425,9 +427,14 @@ def build_strategy_allocation_view(
             if need_daily and monotonic() < budget_end:
                 fetched_daily: dict[str, dict[int, int]] = {}
                 batch_fn = getattr(qmt_market, 'daily_closes_batch', None)
+                allow_fallback = True
                 if callable(batch_fn):
                     try:
                         raw_batch = batch_fn(need_daily, start_date, budget_end) or {}
+                    except QmtHistoryError as error:
+                        logging.getLogger(__name__).warning('分账日线估值不可用，%s', error)
+                        allow_fallback = False
+                        raw_batch = {}
                     except Exception:
                         raw_batch = {}
                     for sym, day_px_map in raw_batch.items():
@@ -438,7 +445,7 @@ def build_strategy_allocation_view(
                         }
                         if sym_map:
                             fetched_daily[sym] = sym_map
-                if not fetched_daily:
+                if allow_fallback and not fetched_daily:
                     # 批量接口不可用时逐只回退（仅对缓存未命中标的发起查询）
                     for sym in need_daily:
                         if monotonic() >= budget_end:

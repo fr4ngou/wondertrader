@@ -1,6 +1,8 @@
 """策略历史配置。WT 原价存储与演示数据严格分开，正式窗口按闭合时间核对。"""
 from datetime import date, datetime, time, timedelta, timezone
 import json
+import logging
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
@@ -219,7 +221,7 @@ def configure_backtest(engine, manifest, values, args, output, *, assets=Path('.
         (output/'run-settings.json').write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding='utf8')
 
 
-def _check_replay_bars(helper, path, period, first, last):
+def _check_replay_bars(helper, path, period, first, last, *, days=None):
     # 原生 HisDataReplayer 不再提供工程扩展的历史错误查询接口。
     if not path.is_file():
         raise ValueError(f'缺少本地回测 K 线文件 {path}')
@@ -233,6 +235,32 @@ def _check_replay_bars(helper, path, period, first, last):
     start = labels.searchsorted(first * divisor)
     if start == len(labels) or int(labels[start]) // divisor > last:
         raise ValueError(f'本地 K 线未覆盖回测区间 {path}')
+    if days is None:
+        return
+
+    # 按交易日定位首根记录，避免按分钟展开全量日历。停牌或上市前无行情均可正常回放。
+    starts = labels.searchsorted([day * divisor for day in days])
+    missing = {day for day, index in zip(days, starts)
+               if index == len(labels) or int(labels[index]) // divisor != day}
+    if not missing:
+        return
+    if len(missing) == len(days):
+        raise ValueError(f'本地 K 线未覆盖回测交易日 {path}')
+
+    # 仅在归档记录与当前文件摘要匹配、且明确记载有该日数据时判定矛盾。
+    root = path.parents[3]
+    evidence = root / '.coverage' / path.relative_to(root).with_suffix('.json')
+    try:
+        record = json.loads(evidence.read_bytes())
+    except (OSError, ValueError):
+        record = None
+    if isinstance(record, dict) and isinstance(record.get('days'), list):
+        conflict = missing.intersection(day for day in record['days'] if type(day) is int)
+        if conflict and record.get('sha256') == sha256(path.read_bytes()).hexdigest():
+            raise ValueError(f'本地 K 线缺少归档已核实的交易日 {min(conflict)} {path}')
+    edges = sorted(missing.intersection((first, last)))
+    if edges:
+        logging.getLogger(__name__).warning('回测边界 %s 无 K 线，可能停牌或未覆盖，按实际数据回放 %s', edges, path)
 
 
 def _configure_replay(engine, manifest, values, args, output, cfg, assets):
@@ -250,8 +278,8 @@ def _configure_replay(engine, manifest, values, args, output, cfg, assets):
     if cutoff > datetime.now(SHANGHAI):
         raise ValueError('正式回测时段尚未收盘')
     hft = manifest['engine'] == 'hft'
-    instruments = list((values or {}).get('instruments', manifest['instruments']))
-    if not instruments:
+    instruments = (values or {}).get('instruments', spec.get('instruments', manifest.get('instruments')))
+    if not isinstance(instruments, (list, tuple)) or not instruments:
         raise ValueError('正式回测缺少有效的回测标的')
     contracts = json.loads((common/'qmt_contracts.json').read_bytes())
     parsed_codes = []
@@ -301,7 +329,7 @@ def _configure_replay(engine, manifest, values, args, output, cfg, assets):
             helper = WtDataHelper()
             for _, exchange, symbol in parsed_codes:
                 path = cfg['storage_root'] / 'history/his' / PERIODS[period][0] / exchange / (symbol + '.dsb')
-                _check_replay_bars(helper, path, period, days[0], days[-1])
+                _check_replay_bars(helper, path, period, days[0], days[-1], days=days)
     storage = str(cfg['storage_root']/'history')
     replay.update(store=dict(path=storage), path=storage)
     engine.init_with_config(str(common), data)

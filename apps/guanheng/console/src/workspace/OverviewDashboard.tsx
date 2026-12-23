@@ -114,7 +114,7 @@ function serviceRows(data?: OperationsStatus) {
       { name: '策略 QMT Proxy', state: gateway?.strategy.state, to: '/management?tab=gateways', gateway: true },
       { name: '市场观察采集', state: service?.observation?.state, to: '/management?tab=observation', gateway: false },
     ] : []),
-    ...(managed || collectionState && collectionState !== 'disabled' ? [{ name: 'QuoteFactory', state: collectionState,
+    ...(managed || collectionState && collectionState !== 'disabled' ? [{ name: '采集服务', state: collectionState,
       to: managed ? '/management?tab=collection' : '/operations', gateway: false }] : []),
     ...(managed || native ? [{ name: 'WtMonSvr', state: service?.wt_monitor?.state ?? (native === 'available' ? 'responding' : native),
       to: managed ? '/management?tab=wt_monitor' : '/strategies', gateway: false }] : []),

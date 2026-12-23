@@ -1,6 +1,7 @@
 """HTTP assembly for native strategy operations, backtest tasks and exit admission."""
 from asyncio import to_thread
 from contextlib import asynccontextmanager
+import logging
 import os
 from pathlib import Path
 from threading import Event, Thread
@@ -35,6 +36,14 @@ def require_control_write(request):
         raise problem(403, 'loopback_required', '请登录观衡并从同源页面操作，或使用本机页面')
 
 
+def _automation(groups, stopping):
+    while not stopping.wait(3):
+        try:
+            groups.tick(stopping=stopping)
+        except Exception:
+            logging.getLogger(__name__).exception("策略调度异常，下一轮重试")
+
+
 def router(
     settings,
     monitor,
@@ -66,13 +75,6 @@ def router(
 
     groups = Groups(strategy)
 
-    def automation(stopping):
-        while not stopping.wait(3):
-            try:
-                groups.tick(stopping=stopping)
-            except (OSError, ValueError, HTTPException):
-                continue
-
     def recover(stopping):
         while not stopping.is_set():
             try:
@@ -95,7 +97,7 @@ def router(
         stopping = Event()
         thread = Thread(target=recover, args=(stopping,), daemon=True, name='guanheng-backtest-recovery')
         thread.start()
-        scheduler = Thread(target=automation, args=(stopping,), daemon=True, name='guanheng-groups')
+        scheduler = Thread(target=_automation, args=(groups, stopping), daemon=True, name='guanheng-groups')
         scheduler.start()
         try:
             yield

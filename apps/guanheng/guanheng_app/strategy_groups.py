@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import logging
 import re
 import sqlite3
 from time import monotonic, time
@@ -13,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .backtest_jobs import STRATEGY_ID, demo_manifest, strategy_version
 from .job_publication import atomic, read
 from .native_wt_monitor import NativeWtMonitor
+from . import process_evidence
 from .process_evidence import identity
 from .run_admission import problem
 from .strategy_control import OperationRequest, StrategyControl
@@ -25,26 +27,7 @@ MARKET_DRAIN_TIME = '15:05'
 
 
 def readers_stopped(work):
-    # Independent CLI launches may have a different state root. The storage
-    # root is shared by all Readers, including processes not owned by WatchDog.
-    try:
-        entries = list((work / 'strategy-readers').iterdir())
-    except FileNotFoundError:
-        return True
-    for path in entries:
-        if path.suffix != '.json':
-            continue
-        record = read(path)
-        if record is None:
-            continue
-        pid, created = record.get('pid'), record.get('process_created')
-        if (path.is_symlink() or record.get('reader_id', record.get('run_id')) != path.stem or type(pid) is not int
-                or not 0 < pid < 2**31 or not isinstance(created, str) or not created):
-            return False
-        if identity(pid, expected_created=created) is not None:
-            return False
-        path.unlink(missing_ok=True)
-    return True
+    return process_evidence.readers_stopped(work, probe=identity)
 
 
 def has_portfolio_allocation(root, uid):
@@ -397,37 +380,50 @@ class Groups:
         if not self.base.monitor and self.rows():
             return
         clear = True
-        for control in self.all():
+        with self.gate.lock:
+            primary = self.primary()
+            groups = [primary, *(g for g in self.rows() if g != primary)]
+        for group in groups:
             if stopping is not None and stopping.is_set():
                 return
-            current = control.current_run(monotonic() + 3)
-            group, run = current.get('group_id'), current.get('run_id')
-            if current.get('target_conflict') or current['state'] not in ('running', 'stopped', 'unregistered'):
-                clear = False
-                continue
-            with self.gate.lock:
-                row = self.scheduled().get(group)
-                arm = (row or {}).get('arm') or {}
-                matched = run and arm.get('run') == run
-                if current['state'] == 'running':
+            try:
+                with self.gate.lock:
+                    control = self.controller(group)
+                if not self._drain_group(control):
                     clear = False
-                    if (not run or current.get('launch_source') == 'cli' or not control.authorized(group)
-                            or any(r['group_id'] == group for r in control.pending())
-                            or (matched and arm.get('stop_pending'))):
-                        continue
-                    op = OperationRequest(action='stop', operation_id=uuid4(), group_id=group, run_id=run)
-                    control.submit(op, 'scheduler', automatic=True)
-                    if matched:
-                        self.event(group, row['revision'], expected=row,
-                                   arm=dict(arm, stop_pending=time(), stop_operation_id=op.operation_id.hex))
-                elif matched and not arm.get('parked') and current['state'] == 'stopped':
-                    self.confirm_stop(group, row, current)
+            except Exception:
+                clear = False
+                logging.getLogger(__name__).exception('组合 %s 排空未确认，将重试', group)
         with self.gate.lock:
             if (clear and not self.base.pending() and not self.base.discover_all_live_cli_runs()
                     and readers_stopped(marker.parent)
                     and self.drain_marker(self.market(), now) == marker):
                 marker.parent.mkdir(parents=True, exist_ok=True)
                 marker.touch(exist_ok=False)
+
+    def _drain_group(self, control):
+        current = control.current_run(monotonic() + 3)
+        group, run = current.get('group_id'), current.get('run_id')
+        if current.get('target_conflict') or current['state'] not in ('running', 'stopped', 'unregistered'):
+            return False
+        with self.gate.lock:
+            row = self.scheduled().get(group)
+            arm = (row or {}).get('arm') or {}
+            matched = run and arm.get('run') == run
+            if current['state'] == 'running':
+                if (not run or current.get('launch_source') == 'cli' or not control.authorized(group)
+                        or any(r['group_id'] == group for r in control.pending())
+                        or (matched and arm.get('stop_pending'))):
+                    return False
+                op = OperationRequest(action='stop', operation_id=uuid4(), group_id=group, run_id=run)
+                control.submit(op, 'scheduler', automatic=True)
+                if matched:
+                    self.event(group, row['revision'], expected=row,
+                               arm=dict(arm, stop_pending=time(), stop_operation_id=op.operation_id.hex))
+                return False
+            if matched and not arm.get('parked') and current['state'] == 'stopped':
+                self.confirm_stop(group, row, current)
+        return True
 
     def confirm_stop(self, group, row, current):
         # An exited process releases its mappings even on a crash. Only a

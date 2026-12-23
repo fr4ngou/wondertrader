@@ -9,6 +9,8 @@
 | 每个接口读哪份行情、哪些文件能清理 | [行情来源与文件布局](specs/qmt-raw-bars-loader.md) |
 | Writer 的配置、Tick 和 K 线的存储关系 | [采集与 Writer 配置](qmt-market-collection.md#行情根目录与-writer-配置) |
 | 收盘、补数和次日恢复 | [日内调度](qmt-market-collection.md#收盘归档) |
+| 从编写 ETF 策略到观衡回测、仿真和实盘 | [ETF CTA 策略开发与观衡接入](etf-cta-strategy-guide.md) |
+| 盘口策略登记、HFT 回报与 Tick DSB 回测 | [HFT 策略配置与观衡接入](hft-strategy-guide.md) |
 | CTA 和 HFT 的启动入口、分账与回测 | [通用策略宿主](specs/strategy-standalone-launch-v2.md) |
 
 ## 专题索引

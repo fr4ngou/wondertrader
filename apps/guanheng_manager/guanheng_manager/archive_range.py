@@ -8,7 +8,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from .collection import (HISTORY_TURN_SECONDS, _archive_calendar, _archive_window, _calendar, _clock, _native,
-                         _read_manifest, _today, archive_allowed, locations)
+                         _history_client, _remaining, _read_manifest, _today, archive_allowed, locations)
 from .connections import RuntimeUnavailable, adapter_imports, runtime, verify_runtime_role
 from .state import encode, lease, read, write
 
@@ -154,8 +154,8 @@ class _RangeReader:
         self.client_factory = client_factory
         self.root, self.overwrite, self.should_stop = root, overwrite, should_stop
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='qmt-range-read')
-        self.client = self.pending = self.current = self.following = None
-        self.disabled = False
+        self.client = self.pending = self.following = None
+        self.disabled = not hasattr(type(source), 'query_batch')
         self.windows = iter(())
 
     def close(self):
@@ -171,7 +171,7 @@ class _RangeReader:
         it = iter(batches)
         current = next(it, None)
         while current is not None:
-            self.current, self.following = current, next(it, None)
+            self.following = next(it, None)
             yield current
             current = self.following
 
@@ -189,11 +189,11 @@ class _RangeReader:
         method = getattr(self.source, 'query_daily_suspensions', None)
         return method(*args) if method else {}
 
-    def _prefetch(self, start_next):
+    def window_read(self, start_next):
         from history.bars import HistorySource
         from proxy.collection_archive import missing_windows
 
-        if self.disabled or self.should_stop():
+        if self.disabled or self.pending is not None or self.should_stop():
             return
         try:
             if start_next:
@@ -218,38 +218,34 @@ class _RangeReader:
             self.disabled = True
 
     def query_batch(self, codes, period, start, end, *, as_of):
-        from proxy.collection_archive import batch_bounds
-
         if not hasattr(type(self.source), 'query_batch'):
             return None
         key = codes, period, start, end
         if self.pending is not None and (as_of != end or key != self.prefetched_key):
             # 正式读重新核验覆盖。任务内计划改变时，过期结果不得交给其他窗口。
-            self.pending.cancel()
+            if not self.pending.cancel() and not self.pending.done():
+                # 已发出的旧请求不能靠 Future.cancel() 撤销。关闭专用连接后才改走串行。
+                self.client.close()
+                self.client = None
+                self.disabled = True
             self.pending = None
             self.windows = iter(())
         if self.pending is None:
-            result = self.source.query_batch(*key, as_of=as_of)
-        else:
-            while not self.pending.done():
-                if self.should_stop():
-                    raise _YieldRead()
-                wait([self.pending], timeout=.1)
-            pending, self.pending = self.pending, None
-            result = pending.result()
-
-        # 每次消费才派发下一段，停牌核验、单查和暂停期间不会继续排队。
-        self._prefetch(end == batch_bounds(self.current[1])[1])
-        return result
+            return self.source.query_batch(*key, as_of=as_of)
+        while not self.pending.done():
+            if self.should_stop():
+                raise _YieldRead()
+            wait([self.pending], timeout=.1)
+        pending, self.pending = self.pending, None
+        return pending.result()
 
 
-def process(cfg, native, stop, *, calendar=None, should_yield=None):
+def process(cfg, native, stop, *, calendar=None, should_yield=None, guard=None):
     import grpc
     from history.bars import HistoryDeadline, HistorySource, archive_batches
     from proxy.collection_archive import (ArchiveLockBusy, Dsb, EXCHANGE, NO_DATA, SUSPENDED, SUSPENSION_EVIDENCE_VERSION,
                                           WAITING, check_retained_bars_on_empty, has_legacy_suspensions,
                                           history_query_busy, publication_lease, sync_batch)
-    from sdk.python_client import Client
 
     work, _, archive = locations(cfg)
     job = status(cfg)
@@ -292,7 +288,10 @@ def process(cfg, native, stop, *, calendar=None, should_yield=None):
         if pause():
             return
         try:
-            info = runtime(cfg['client_config'], cfg['client_stubs'])
+            info = runtime(cfg['client_config'], cfg['client_stubs'], timeout=_remaining(guard, 1.25))
+        except HistoryDeadline:
+            defer('等待 Writer 收盘保护结束')
+            return
         except RuntimeUnavailable as error:
             if error.retryable:
                 defer('全推代理暂时不可用，等待自动重试')
@@ -329,8 +328,8 @@ def process(cfg, native, stop, *, calendar=None, should_yield=None):
         job.setdefault('suspended_count', 0)
         job.setdefault('no_data_count', 0)
         try:
-            with (closing(Client(cfg['client_config'])) as sdk, publication_lease(archive),
-                  closing(_RangeReader(HistorySource(sdk), lambda: Client(cfg['client_config']),
+            with (closing(_history_client(cfg, guard)) as sdk, publication_lease(archive),
+                  closing(_RangeReader(HistorySource(sdk), lambda: _history_client(cfg, guard),
                                        archive, job['overwrite'], yield_batch)) as source):
                 for period, days, symbols in source.batches(batches):
                     if check_cancel(work):
@@ -345,7 +344,8 @@ def process(cfg, native, stop, *, calendar=None, should_yield=None):
                         for symbol, day, error, _ in sync_batch(
                                 codec, source, archive, symbols, period, days, overwrite=job['overwrite'],
                                 should_stop=yield_batch, cancelled=marker.is_file, interrupt_on_rpc=True,
-                                suspension_cache=suspension_cache, progress=progress.copy()):
+                                suspension_cache=suspension_cache, progress=progress.copy(),
+                                on_window_read=source.window_read):
                             progress[symbol, day] = error
                     finally:
                         if progress:

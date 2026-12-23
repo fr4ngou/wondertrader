@@ -1513,6 +1513,7 @@ class BacktestRunner:
             compat_manifest = dict(
                 manifest.data,
                 backtest=dict(
+                    instruments=resolved['instruments'],
                     start=(start_dt.isoformat() if start_dt else (manifest.start or '')),
                     end=(end_dt.isoformat() if end_dt else (manifest.end or '')),
                     market_data=manifest.market_data,

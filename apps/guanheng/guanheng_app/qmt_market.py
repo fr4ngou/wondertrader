@@ -1,6 +1,7 @@
 """观衡独立的 QMT 只读行情连接，只使用快照及已闭合 K 线。"""
 from collections import deque
 from datetime import date, datetime, time, timedelta, timezone
+from functools import cache
 from hashlib import sha256
 import json
 from math import isfinite
@@ -77,6 +78,35 @@ def market_metadata(directory, stubs, capabilities):
     else:
         raise ValueError('QMT market client metadata is missing')
     return sdk.resolve(strict=True), profile
+
+
+class QmtHistoryError(ValueError):
+    """历史协议或时钟异常，不能当作无数据逐只降级。"""
+
+
+@cache
+def _bars_client():
+    try:
+        from qmt.proxy.v1 import bars_client
+    except ImportError:
+        # 兼容旧版 SDK 的工程内启动。独立安装时须更新配对 SDK。
+        from importlib.util import module_from_spec, spec_from_file_location
+
+        path = Path(__file__).resolve().parents[3] / 'src/QmtAdapters/history/bars.py'
+        if not path.is_file():
+            raise QmtHistoryError('缺少 QMT K 线客户端，请更新配对 SDK') from None
+        spec = spec_from_file_location('qmt_bars_client', path)
+        bars_client = module_from_spec(spec)
+        spec.loader.exec_module(bars_client)
+    return bars_client
+
+
+def _precondition_reason(error):
+    if error.code().name != 'FAILED_PRECONDITION':
+        return None
+    trailers = getattr(error, 'trailing_metadata', lambda: ())() or ()
+    reasons = [value for key, value in trailers if key == 'x-qmt-error-code']
+    return reasons[0] if len(reasons) == 1 else None
 
 
 class QmtMarket:
@@ -177,6 +207,8 @@ class QmtMarket:
 
     def error(self, error):
         if isinstance(error, self.grpc.RpcError):
+            if _precondition_reason(error) == 'BAR_CLOCK_SKEW':
+                return 'QMT Agent 与 Proxy 时钟不同步，请核对系统时间'
             return ERRORS.get(error.code().name, 'QMT Proxy 行情暂不可用')
         if isinstance(error, TimeoutError):
             return 'QMT Proxy 行情查询超时'
@@ -246,8 +278,6 @@ class QmtMarket:
 
     def daily_closes_batch(self, symbols, first_date, deadline) -> dict[str, dict[int, float]]:
         """用新版历史协议批量读取分账估值所需的原价日线。"""
-        from src.QmtAdapters.history.bars import MAX_CLOSED_BATCH, bar_ranges
-
         codes = [s for s in dict.fromkeys(symbols) if isinstance(s, str) and s and not s.endswith('.BJ')]
         if not codes or first_date is None:
             return {}
@@ -258,6 +288,7 @@ class QmtMarket:
         pb = self.history_pb
         if not self.history_supported or not hasattr(self.history, 'QueryBarsBatch'):
             return {}
+        client = _bars_client()
         now = utc_now()
         today_ms = to_ms(midnight(now.astimezone(SH).date()))
         windows = {}
@@ -271,16 +302,20 @@ class QmtMarket:
             if lo < hi:
                 windows.setdefault((lo, hi), []).append(code)
         output: dict[str, dict[int, float]] = {}
+        locked_cutoff = 0
         for (lo, hi), covered_codes in windows.items():
-            for offset in range(0, len(covered_codes), MAX_CLOSED_BATCH):
-                chunk = covered_codes[offset:offset + MAX_CLOSED_BATCH]
+            for offset in range(0, len(covered_codes), client.MAX_CLOSED_BATCH):
+                chunk = covered_codes[offset:offset + client.MAX_CLOSED_BATCH]
                 end = hi
                 while True:
                     try:
-                        for left, right, results, cutoff in bar_ranges(
+                        for left, right, results, cutoff in client.bar_ranges(
                                 self.history, pb, chunk, pb.BAR_PERIOD_DAY, pb.ADJUSTMENT_RAW,
-                                lo, end, 0, lambda: self.remaining(deadline), batch=True,
+                                lo, end, locked_cutoff, lambda: self.remaining(deadline), batch=True,
                                 retry=lambda call: self._call_with_unavailable_retry(call, deadline)):
+                            if locked_cutoff and locked_cutoff != cutoff:
+                                raise client.HistoryProtocolError('QMT 分账日线各批次的截止时间不一致')
+                            locked_cutoff = cutoff
                             for code, bars in results:
                                 closes = output.setdefault(code, {})
                                 for bar in bars:
@@ -290,10 +325,13 @@ class QmtMarket:
                                             and stamp.time() == time.min and isfinite(bar.close) and bar.close > 0):
                                         closes[int(stamp.strftime('%Y%m%d'))] = float(bar.close)
                     except self.grpc.RpcError as error:
-                        if (error.code() == self.grpc.StatusCode.FAILED_PRECONDITION
-                                and lo < today_ms < end):
+                        if client.history_error_code(error) == 'BAR_CLOCK_SKEW':
+                            raise QmtHistoryError(self.error(error)) from error
+                        if _precondition_reason(error) == 'CALENDAR_RANGE' and lo < today_ms < end:
                             end = today_ms
                             continue
+                    except client.HistoryProtocolError as error:
+                        raise QmtHistoryError('QMT K 线协议校验失败，请检查 SDK、Proxy 和 Agent 版本') from error
                     except (TimeoutError, ValueError, OverflowError, OSError):
                         pass
                     break
@@ -357,7 +395,7 @@ class QmtMarket:
             try:
                 page = self.reference.GetTradingDays(request, timeout=self.remaining(deadline))
             except self.grpc.RpcError as error:
-                if error.code() != self.grpc.StatusCode.FAILED_PRECONDITION or last != today or last == floor:
+                if _precondition_reason(error) != 'CALENDAR_RANGE' or last != today or last == floor:
                     raise
                 last -= timedelta(days=1)
                 continue
@@ -436,14 +474,17 @@ class QmtMarket:
         lo, hi = to_ms(midnight(first)), to_ms(end)
         # 原日期查询仅限制显示条数。累计只保留图表消费的尾部，逐段检查查询边界。
         tail = deque(maxlen=(2000 if years or calendar_days or calendar_months or from_date else samples))
-        from src.QmtAdapters.history.bars import HistoryProtocolError, single_bar_chunks
+        try:
+            client = _bars_client()
+        except QmtHistoryError as error:
+            return empty_chart(symbol, period, str(error))
 
         today_ms = to_ms(midnight(now.astimezone(SH).date()))
         partial = False
         while True:
             previous, earliest = lo - 1, None
             try:
-                for left, right, bars, cutoff in single_bar_chunks(
+                for left, right, bars, cutoff in client.single_bar_chunks(
                         self.history, pb, symbol, wire_period, pb.ADJUSTMENT_RAW, lo, hi, 0,
                         lambda: self.remaining(deadline),
                         retry=lambda call: self._call_with_unavailable_retry(call, deadline)):
@@ -462,10 +503,10 @@ class QmtMarket:
                         tail.append(MarketChartCandle(occurred_at=stamp, open=row.open, high=row.high,
                                                      low=row.low, close=row.close, volume=row.volume))
                 break
-            except HistoryProtocolError:
+            except client.HistoryProtocolError:
                 return empty_chart(symbol, period, 'QMT K 线协议校验失败，请检查 SDK、Proxy 和 Agent 版本')
             except (self.grpc.RpcError, TimeoutError, ValueError, OverflowError, OSError) as error:
-                if (isinstance(error, self.grpc.RpcError) and error.code() == self.grpc.StatusCode.FAILED_PRECONDITION
+                if (isinstance(error, self.grpc.RpcError) and _precondition_reason(error) == 'CALENDAR_RANGE'
                         and lo < today_ms < hi):
                     hi, partial = today_ms, True
                     tail.clear()

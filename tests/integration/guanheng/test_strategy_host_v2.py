@@ -985,7 +985,8 @@ def test_two_file_v2_strategy_web_backtest_and_watchdog_commands(tmp_path):
     assert snap is not None and snap['run_id'] == vals['run_id']
 
 
-def test_generic_v2_cta_custom_parameters_wt_local_backtest(tmp_path, monkeypatch):
+@pytest.mark.parametrize('overrides', [True, False])
+def test_generic_v2_cta_custom_parameters_wt_local_backtest(tmp_path, monkeypatch, overrides):
     """复现并回归：仅声明自定义参数（如 window，无 period/barCnt/days）的 V2 CTA 策略在 wt_local 回测装配下不报 KeyError。"""
     from datetime import date
     from strategies import market_data as md
@@ -1022,9 +1023,9 @@ def test_generic_v2_cta_custom_parameters_wt_local_backtest(tmp_path, monkeypatc
         'schema_version': 2,
         'id': 'custom_window_cta',
         'engine': 'cta',
-        'instruments': ['SSE.ETF.510300'],
         'parameters': {'window': {'type': 'integer', 'default': 20}},
         'backtest': {
+            'instruments': ['SSE.ETF.510300'],
             'start': '2024-09-02',
             'end': '2024-09-06',
             'market_data': {'mode': 'wt_local', 'adjustment': 'none', 'allow_sample_data': False, 'require_complete': True},
@@ -1036,7 +1037,7 @@ def test_generic_v2_cta_custom_parameters_wt_local_backtest(tmp_path, monkeypatc
     md.configure_backtest(
         engine,
         manifest,
-        {'instruments': ['SSE.ETF.510300'], 'parameters': {'window': 15}},
+        {'instruments': ['SSE.ETF.510300'], 'parameters': {'window': 15}} if overrides else None,
         SimpleNamespace(start=date(2024, 9, 2), end=date(2024, 9, 6), market_data_config=md_cfg),
         out_dir,
         assets=ROOT / 'strategies/wtpy_demos/cta',

@@ -21,12 +21,19 @@ const config = {
     strategy_root: 'strategies', backtest_archive_root: 'backtests',
   },
 }
-function mount(path: string, authorized = true, interrupted = false, range = {}) {
+function mount(path: string, authorized = true, interrupted = false, range = {}, runningCollection = false) {
   if (authorized) setSessionProof('mock-csrf')
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/v1/ui/capabilities') return Response.json({ read_only: true, features: { minute_chart: { available: false } } })
-    if (path === '/admin/api/status') return authorized ? Response.json(status) : Response.json({}, { status: 401 })
+    if (path === '/admin/api/status') {
+      const services = runningCollection
+        ? { ...status.services, collection: { state: 'ready', desired: true, pid: 123 } } : status.services
+      return authorized ? Response.json({ ...status, services }) : Response.json({}, { status: 401 })
+    }
     if (path === '/admin/api/config') return Response.json(config)
+    if (path === '/admin/api/services/collection/stop') {
+      return Response.json({ detail: '行情归档正在执行，请稍后停止采集' }, { status: 409 })
+    }
     if (path === '/v1/ui/archive/status') return Response.json({
       enabled: true, status: 'unknown', trading_day: '2026-12-14', missing_count: null, in_progress: !interrupted,
       progress: { trading_day: '2026-12-14', updated_at: '2026-12-14T14:37:53Z',
@@ -99,7 +106,7 @@ test('点击系统管理保留搜索、主题和导航，写入使用统一会�
   const workers = await screen.findByLabelText('并行任务数')
   fireEvent.change(workers, { target: { value: '6' } })
   fireEvent.click(tabs.getByText('行情采集'))
-  expect(screen.getByLabelText('托管 QuoteFactory')).toBeVisible()
+  expect(screen.getByLabelText('启用采集服务')).toBeVisible()
   fireEvent.click(tabs.getByText('市场观察'))
   expect(screen.getByLabelText('并行任务数')).toHaveValue(6)
   fireEvent.click(screen.getByRole('button', { name: '保存设置' }))
@@ -162,6 +169,21 @@ test('行情采集保存独立的 QMT 归档时间', async () => {
   await waitFor(() => expect(fetch.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(true))
   const payload = fetch.mock.calls.find(([, init]) => init?.method === 'PUT')![1]!.body
   expect(JSON.parse(String(payload)).config.collection).toEqual({ ...config.config.collection, archive_time: '22:30' })
+})
+
+test('停止采集服务显示影响范围和归档阻止原因', async () => {
+  // jsdom 缺少原生对话框方法，测试只需要切换打开状态。
+  HTMLDialogElement.prototype.showModal ??= function () { this.open = true }
+  HTMLDialogElement.prototype.close ??= function () { this.open = false }
+  const fetch = mount('/management?tab=collection', true, false, {}, true)
+  const stop = await screen.findByRole('button', { name: '停止采集服务' })
+  expect(stop).toHaveTextContent('停止采集服务')
+  fireEvent.click(stop)
+  const dialog = await screen.findByRole('dialog', { name: '停止采集服务' })
+  expect(within(dialog).getByText('盘中全推采集、正式归档和手工补数将停止调度。')).toBeVisible()
+  fireEvent.click(within(dialog).getByRole('button', { name: '确认停止' }))
+  expect(await within(dialog).findByText('行情归档正在执行，请稍后停止采集')).toBeVisible()
+  expect(fetch).toHaveBeenCalledWith('/admin/api/services/collection/stop', expect.objectContaining({ method: 'POST' }))
 })
 
 test('归档中断时保留上次进度，回执不显示正在归档', async () => {

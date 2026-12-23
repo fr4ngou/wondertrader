@@ -267,3 +267,10 @@ strategies/<strategy_id>/
 - [宿主与清单](../../tests/integration/guanheng/test_strategy_host_v2.py)核对 CLI 和观衡使用相同参数、交易路由与账户锁。对账不通过时保留原运行记录和未决命令。
 - [采集回归](../../tests/integration/qmt_cpp_adapters/mock_qmt/test_collection.py)核对共享目录、收盘排空、未确认退出时停 Writer、正式归档与次日恢复。
 - 按[原生构建与验证](../wt-native-build.md)检查 ABI、CTA 和 HFT 本地取线、原生回放，并单独验证模拟 Parser 和 Trader。
+
+## 六、暂缓验证的原生 WT 拒单问题
+
+以下行为来自当前使用的原生 WT `08b230dd`。QMT Proxy 链路上的实际表现待用模拟券商验证。
+
+1. **拆单拒单的未完成量和 HFT 标签。** `TraderAdapter` 按合约维护未完成量（`undone`），收到拒单后按该合约的总量判断是否扣减。HFT 的 `buy()` 和 `sell()` 返回委托编号后才写入 `userTag`。后续分别核对拆单与异步拒单交错时的 `undone`，以及 HFT 拒单回报中的 `userTag` 是否为空。[未完成量处理](../../src/WtCore/TraderAdapter.cpp#L1479)、[HFT 下单上下文](../../src/WtCore/HftStraBaseCtx.cpp#L250)
+2. **CTA 拒单早于执行器登记。** `WtMinImpactExeUnit` 在 `buy()` 或 `sell()` 返回后才向 `_orders_mon` 登记 `localid`。如果拒单先到，`undone` 即使已回滚，执行器仍可能随后把已拒订单登记成未完成订单。后续用同步屏障固定两种先后顺序，覆盖发单已返回但尚未登记的间隙，分别断言 `undone` 和 `_orders_mon` 的最终状态，并确认结果未知的委托保持未决。[拒单处理](../../src/WtExeFact/WtMinImpactExeUnit.cpp#L254)、[发单与登记](../../src/WtExeFact/WtMinImpactExeUnit.cpp#L466)

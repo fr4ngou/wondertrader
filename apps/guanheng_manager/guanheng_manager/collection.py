@@ -153,12 +153,28 @@ def _read_manifest(path, day):
     return manifest
 
 
+def _readers_clear(gate):
+    # Reader 先登记再检查入口。先关入口再扫描，晚到的 Reader 不能打开映射。
+    # 采集器只判断文件占用，不替 Web 签发组合排空或重启凭证。
+    from guanheng_app.process_evidence import readers_stopped
+
+    try:
+        if gate.is_symlink():
+            return False
+        gate.touch()
+        return gate.is_file() and readers_stopped(gate.parent)
+    except (OSError, ValueError, RuntimeError, OverflowError) as error:
+        print(f'无法核实 Reader 登记 ({type(error).__name__})', flush=True)
+        return False
+
+
 def _isolate_stale_minutes(work, archive, day):
     rt = archive / 'rt'
     isolated = work / 'stale-minute-cache' / uuid4().hex
     required = work / f'strategy-recovery-required-{day}'
     recovered = work / f'strategy-recovered-{day}'
     damaged = False
+    cleared = False
 
     def check_link(path):
         if path.is_symlink() or path.is_junction():
@@ -195,11 +211,12 @@ def _isolate_stale_minutes(work, archive, day):
                     damaged = True
                     group = 'invalid'
                 # 异常退出后，策略可能仍映射旧文件。须等策略进程排空后才可移动。
-                if not required.is_file():
-                    recovered.unlink(missing_ok=True)
-                    required.touch()
-                if not recovered.is_file():
-                    raise RuntimeError('盘中缓存待隔离，等待策略停止确认')
+                if not cleared:
+                    if not required.is_file():
+                        recovered.unlink(missing_ok=True)
+                    if not _readers_clear(required):
+                        raise RuntimeError('盘中缓存待隔离，等待策略停止确认')
+                    cleared = True
                 target = isolated / group / path.relative_to(rt)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 path.rename(target)
@@ -293,20 +310,50 @@ def _previous_trading_day(now, calendar):
     return None
 
 
-def _collection_runtime(cfg, calendar_version):
-    info = runtime(cfg['client_config'], cfg['client_stubs'])
+def _remaining(guard, timeout):
+    if guard is None:
+        return timeout
+    left = (guard - _clock()).total_seconds()
+    if left <= 0:
+        from history.bars import HistoryDeadline
+        raise HistoryDeadline('已到 Writer 收盘保护时间')
+    return min(timeout, left)
+
+
+class _GuardedHistory:
+    """所有查询共用同一个绝对截止时间，包括预取、停牌和复权分页。"""
+
+    def __init__(self, sdk, guard):
+        self.sdk, self.guard = sdk, guard
+        self.history = sdk.history
+
+    @property
+    def timeout(self):
+        return _remaining(self.guard, self.sdk.timeout)
+
+    def close(self):
+        self.sdk.close()
+
+
+def _history_client(cfg, guard):
+    from sdk.python_client import Client
+    sdk = Client(cfg['client_config'])
+    return _GuardedHistory(sdk, guard) if guard is not None else sdk
+
+
+def _collection_runtime(cfg, calendar_version, guard=None):
+    info = runtime(cfg['client_config'], cfg['client_stubs'], timeout=_remaining(guard, 1.25))
     verify_runtime_role(info, 'fullpush')
     if not info['agent_ready'] or info['calendar_version'] != calendar_version:
         raise ValueError('全推 Agent 或交易日历尚未就绪')
     return info
 
 
-def _sync_factors(cfg, archive, manifest, calendar_version, stop):
+def _sync_factors(cfg, archive, manifest, calendar_version, stop, guard=None):
     from history.bars import from_day
     from history.factors import SNAPSHOT, WT_FILE, read_snapshot, revisions, wt_document
-    from sdk.python_client import Client
 
-    info = _collection_runtime(cfg, calendar_version)
+    info = _collection_runtime(cfg, calendar_version, guard)
     if 'QueryAdjustmentFactors' not in info['operations']:
         print('全推配对尚未启用复权因子查询', flush=True)
         return True
@@ -324,7 +371,7 @@ def _sync_factors(cfg, archive, manifest, calendar_version, stop):
         raise ValueError('复权因子缺少当日证券范围')
     codes.sort(key=lambda code: ('.ETF.' not in code, code))
 
-    with closing(Client(cfg['client_config'])) as sdk:
+    with closing(_history_client(cfg, guard)) as sdk:
         records, errors = revisions(sdk, codes, previous, from_day(day), stop)
     if (records or not current) and (records != previous or not (archive / WT_FILE).is_file()
                                      or not (archive / SNAPSHOT).is_file()):
@@ -337,8 +384,7 @@ def _sync_factors(cfg, archive, manifest, calendar_version, stop):
 
 
 def _publish_manifest(cfg, native, path, day, history_only, refresh, should_stop, *,
-                      recover_exhausted=False, request_id=None):
-    from sdk.python_client import Client
+                      recover_exhausted=False, request_id=None, guard=None):
     from history.bars import HistorySource
     from proxy.collection_archive import Dsb, archive_retry_plan, has_legacy_suspensions, publish_day
 
@@ -372,7 +418,7 @@ def _publish_manifest(cfg, native, path, day, history_only, refresh, should_stop
     staging = work
     if same_progress_scope and progress.get('staging') == str(work / 'market'):
         staging = work / 'market'  # 兼容升级前未完成的 K 线回执
-    with closing(Client(cfg['client_config'])) as sdk:
+    with closing(_history_client(cfg, guard)) as sdk:
         result = publish_day(Dsb(native['data_helper']), HistorySource(sdk), staging, archive, day,
                              manifest['symbols'], reconcile=True, refresh=refresh, history_only=history_only,
                              should_stop=should_stop, manifest_version=manifest['version'],
@@ -384,7 +430,7 @@ def _publish_manifest(cfg, native, path, day, history_only, refresh, should_stop
 
 
 def archived(cfg, native, requested=None, should_stop=None, *, writer_idle=False, automatic=False, calendar=None,
-             recovery_day=None, request_id=None, should_yield=None):
+             recovery_day=None, request_id=None, should_yield=None, guard=None):
     """按日归档，手工补历史时可直接查询 QMT，无需等待当天 Writer。"""
     from grpc import RpcError
     from proxy.collection_archive import archived_through
@@ -440,7 +486,7 @@ def archived(cfg, native, requested=None, should_stop=None, *, writer_idle=False
         try:
             result = _publish_manifest(cfg, native, path, day, history_only, refresh, paused,
                                        recover_exhausted=day == recovery_day,
-                                       request_id=request_id if refresh else None)
+                                       request_id=request_id if refresh else None, guard=guard)
             if result and (requested is None or refresh):
                 processed = not result.get('pending_attempt')
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError, sqlite3.Error, RpcError) as error:
@@ -449,7 +495,7 @@ def archived(cfg, native, requested=None, should_stop=None, *, writer_idle=False
 
 
 def _archive_cycle(cfg, native, stop, writer_idle, *, calendar=None, recovery_day=None, manual_only=False,
-                   should_yield=None):
+                   should_yield=None, guard=None):
     now = _clock()
     if calendar is None:
         calendar = _archive_calendar(cfg, now)
@@ -474,14 +520,14 @@ def _archive_cycle(cfg, native, stop, writer_idle, *, calendar=None, recovery_da
     done = False
     if not manual_only or (requested is not None and requested < _today(now) and _calendar_covers(calendar, requested)):
         done = archived(cfg, native, requested, stop, writer_idle=writer_idle, automatic=not manual_only,
-                        calendar=calendar, recovery_day=recovery_day, request_id=request_id, should_yield=should_yield)
+                        calendar=calendar, recovery_day=recovery_day, request_id=request_id, should_yield=should_yield, guard=guard)
     if requested is not None and done:
         request.unlink(missing_ok=True)
     if not _archive_window(now, native, calendar) and _archive_window(_clock(), native, calendar):
         return  # 先在下一轮处理刚到时间的自动归档。
     if (locations(cfg)[0] / 'archive-range.json').is_file():
         from .archive_range import process
-        process(cfg, native, stop, calendar=calendar, should_yield=should_yield)
+        process(cfg, native, stop, calendar=calendar, should_yield=should_yield, guard=guard)
 
 
 def _writer_close_complete(market, day):
@@ -569,6 +615,7 @@ def run(cfg):
         writer = None
         captured_day = None
         flagged_day = None
+        cleared_day = None
         next_archive = 0.0
         next_attempt = 0.0
         next_calendar = 0.0
@@ -588,14 +635,20 @@ def run(cfg):
             while not stop():
                 now = _clock()
                 day = _today(now)
+                guard = None
                 if writer is not None:
                     # 原生 Writer 到 proctime 自动转存、清理，不认识观衡的排空标记。
                     # 提前停止未排空的采集，遗留映射由下次启动的恢复流程处理。
                     close = datetime.combine(now.date(), native['writer_close_after'], tzinfo=now.tzinfo)
-                    if (captured_day == day and now >= close - timedelta(minutes=5)
-                            and not (work / f'strategy-drained-{day}').is_file()):
+                    if captured_day == day and cleared_day != day:
+                        guard = close - timedelta(minutes=5)
+                        if now >= guard and _readers_clear(work / f'strategy-drain-request-{day}'):
+                            cleared_day = day
+                            guard = None
+                    if guard is not None and now >= guard:
                         writer.stop()
                         writer = None
+                        guard = None
                         idle_status = 'degraded'
                         _gap(capture_dir, day)
                         print(f'{day} 未确认策略排空，已提前停止 Writer，保留盘中缓存', flush=True)
@@ -634,7 +687,7 @@ def run(cfg):
                     next_calendar = monotonic() + 30
                     try:
                         calendar = _calendar(cfg)
-                        _collection_runtime(cfg, calendar['version'])
+                        _collection_runtime(cfg, calendar['version'], guard)
                         calendar_ready = _calendar_covers(calendar, day)
                         previous_day = _previous_trading_day(now.date(), calendar) if calendar_ready else None
                         calendar_day = day
@@ -689,6 +742,8 @@ def run(cfg):
                     if not stop() and _today(current) == day and Time(9) <= current.time() < Time(15):
                         writer = Writer([str(binary), '-c', 'dtcfg.json'], job, lock, register)
                         captured_day = day
+                        guard = datetime.combine(current.date(), native['writer_close_after'],
+                                                 tzinfo=current.tzinfo) - timedelta(minutes=5)
                         idle_status = last_idle = None
                 if writer is None:
                     current_idle = {'state': idle_status or 'closed', 'day': day}
@@ -713,7 +768,7 @@ def run(cfg):
                         print(f'区间任务停止请求异常 ({type(error).__name__})', flush=True)
                 def yield_to_capture():
                     current = _clock()
-                    return stop() or _today(current) != day or (
+                    return stop() or _today(current) != day or (guard is not None and current >= guard) or (
                         trading_day and writer is None and Time(9) <= current.time() < Time(15)
                         and (now.time() < Time(9) or monotonic() >= next_attempt))
 
@@ -733,7 +788,7 @@ def run(cfg):
                         allow_history_only = writer is None or now.time() >= native['writer_close_after']
                         _archive_cycle(cfg, native, yield_to_capture, writer_idle=allow_history_only,
                                        calendar=calendar, recovery_day=previous_day, manual_only=not calendar_ready,
-                                       should_yield=yield_archive)
+                                       should_yield=yield_archive, guard=guard)
                     except (OSError, ValueError, RuntimeError, IniError, KeyError, TypeError, AttributeError, grpc.RpcError) as error:
                         print(f'归档待重试 ({type(error).__name__})', flush=True)
                 if calendar_day == day and monotonic() >= next_factor and not yield_to_capture():
@@ -749,7 +804,7 @@ def run(cfg):
 
                         try:
                             factor_manifest = _read_manifest(work / 'manifests' / f'{target}.json', target)
-                            if _sync_factors(cfg, work.parent / 'factors', factor_manifest, calendar['version'], yield_factor):
+                            if _sync_factors(cfg, work.parent / 'factors', factor_manifest, calendar['version'], yield_factor, guard):
                                 factor_days.add(target)
                         except (OSError, ValueError, KeyError, TypeError, RuntimeError, grpc.RpcError) as error:
                             print(f'{target} 复权因子待重试（{type(error).__name__}）', flush=True)

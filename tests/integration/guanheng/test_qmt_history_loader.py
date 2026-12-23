@@ -190,3 +190,32 @@ def test_native_cta_replay_checks_declared_dsb_before_running(tmp_path, period, 
     _check_replay_bars(helper, path, period, 20261217, 20261217)
     with pytest.raises(ValueError, match='未覆盖'):
         _check_replay_bars(helper, path, period, 20261218, 20261218)
+
+
+def test_cta_sparse_replay_only_rejects_verified_missing_days(tmp_path, caplog):
+    import json
+    from hashlib import sha256
+    import numpy as np
+    from strategies.market_data import _check_replay_bars
+
+    path = tmp_path / 'his/day/SSE/510300.dsb'
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'sparse')
+    helper = Mock()
+    days = [20261214, 20261215, 20261216, 20261217]
+    helper.read_dsb_bars.return_value = SimpleNamespace(ndarray=np.array(
+        [(20261215,), (20261217,)], dtype=[('date', 'u4')]))
+
+    def check():
+        _check_replay_bars(helper, path, 'd1', days[0], days[-1], days=days)
+
+    check()
+    assert '20261214' in caplog.text
+    evidence = tmp_path / '.coverage/his/day/SSE/510300.json'
+    evidence.parent.mkdir(parents=True)
+    evidence.write_text(json.dumps(dict(days=days, sha256='stale')))
+    check()
+    digest = sha256(path.read_bytes()).hexdigest()
+    evidence.write_text(json.dumps(dict(days=days[1:], sha256=digest)))
+    with pytest.raises(ValueError, match='20261216'):
+        check()

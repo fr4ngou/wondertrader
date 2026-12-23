@@ -153,7 +153,7 @@ class RuntimeUnavailable(RuntimeError):
         self.retryable = retryable
 
 
-def runtime(path, stubs):
+def runtime(path, stubs, *, timeout=1.25):
     """预检仅建立 mTLS 通道调用 GetRuntimeInfo。"""
     import grpc
 
@@ -166,7 +166,7 @@ def runtime(path, stubs):
     with grpc.secure_channel(config['endpoint'], grpc.ssl_channel_credentials(ca, key, cert)) as channel:
         try:
             reply = reference_pb2_grpc.ReferenceDataServiceStub(channel).GetRuntimeInfo(
-                reference_pb2.RuntimeInfoRequest(), timeout=1.25)
+                reference_pb2.RuntimeInfoRequest(), timeout=timeout)
         except grpc.RpcError as exc:
             code = exc.code()
             if code == grpc.StatusCode.UNIMPLEMENTED:

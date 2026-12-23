@@ -1,7 +1,7 @@
 import { consoleFetch } from '../../sessionApi'
 import { downloadInAndroid } from '../../nativeDownload'
 
-export const services = { wt_monitor: 'WtMonSvr', observation: '市场观察', collection: 'QuoteFactory' }
+export const services = { wt_monitor: 'WtMonSvr', observation: '市场观察', collection: '采集服务' }
 export const roles = { business: '业务只读', fullpush: '全推只读', strategy: '策略交易' }
 export type Service = keyof typeof services
 export type Role = keyof typeof roles

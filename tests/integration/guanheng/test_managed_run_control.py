@@ -1120,3 +1120,37 @@ def test_group_member_version_and_inventory_reach_watchdog(tmp_path):
         assert descriptor['members'] == saved['members']
         assert len(descriptor['inventory']['instruments']) == 7
         assert 'SSE.ETF.588030' in descriptor['inventory']['instruments']
+
+
+def test_group_drain_continues_after_monitor_failure(tmp_path):
+    from datetime import datetime
+    from unittest.mock import Mock
+    from guanheng_app.strategy_groups import Groups
+    from threading import RLock
+
+    groups = Groups.__new__(Groups)
+    groups.gate = Mock(lock=RLock())
+    groups.base = Mock()
+    groups.primary = lambda: 'broken'
+    groups.rows = lambda: {'broken': {}, 'healthy': {}}
+    groups.scheduled = lambda: {}
+    healthy = Mock()
+    groups.base.current_run.side_effect = RuntimeError('monitor')
+    healthy.current_run.return_value = dict(state='running', group_id='healthy', run_id=uuid4().hex)
+    healthy.pending.return_value = []
+    groups.controller = {'broken': groups.base, 'healthy': healthy}.__getitem__
+    marker = tmp_path / 'strategy-drained-20261214'
+    groups.drain(marker, datetime(2026, 12, 14, 15, 5), None)
+    healthy.submit.assert_called_once()
+    assert not marker.exists()
+
+
+def test_strategy_scheduler_retries_after_unexpected_failure():
+    from unittest.mock import Mock
+    from guanheng_app.wt_run_control import _automation
+
+    groups, stopping = Mock(), Mock()
+    stopping.wait.side_effect = [False, False, True]
+    groups.tick.side_effect = [RuntimeError('temporary failure'), None]
+    _automation(groups, stopping)
+    assert groups.tick.call_count == 2

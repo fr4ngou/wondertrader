@@ -5,7 +5,7 @@ from datetime import date, datetime, time, timedelta
 import json
 from math import isfinite
 
-from .bars import SHANGHAI, day_number, from_day, milliseconds, qmt_code
+from .bars import HistoryDeadline, SHANGHAI, day_number, from_day, milliseconds, qmt_code
 
 
 FIRST_DAY = date(1990, 1, 1)
@@ -69,6 +69,9 @@ def revisions(sdk, codes, previous, through, stop=lambda: False):
             record = {'through': cutoff, 'source_version': version, 'events': prefix + events}
             wt_rows(record, cutoff)  # 核验累计结果，失败时保留上次记录。
             result[code] = record
+        except HistoryDeadline:
+            errors[code] = 'DEADLINE_EXCEEDED'
+            break
         except (grpc.RpcError, ValueError, OverflowError) as error:
             errors[code] = error.code().name if isinstance(error, grpc.RpcError) else type(error).__name__
             if errors[code] in {'UNAVAILABLE', 'DEADLINE_EXCEEDED', 'RESOURCE_EXHAUSTED', 'PERMISSION_DENIED'}:

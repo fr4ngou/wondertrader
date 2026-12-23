@@ -201,7 +201,8 @@ class Source:
         if packet is not None:
             require(re.fullmatch('[0-9a-f]{64}', packet['version']), 'FAILED_PRECONDITION')
             bounds = packet['bounds']
-            require(bounds[0] <= first <= last <= bounds[1], 'FAILED_PRECONDITION')
+            require(bounds[0] <= first, 'CALENDAR_START')
+            require(last <= bounds[1], 'CALENDAR_RANGE')
             closures = set(packet['holidays'])
             current, end = source_day(first), source_day(last)
             expected = []
@@ -211,7 +212,8 @@ class Source:
                 current += timedelta(days=1)
             return {'days': expected}
         bounds = self.cfg['calendar_coverage'][market]
-        require(bounds[0] <= first <= last <= bounds[1], 'FAILED_PRECONDITION')
+        require(bounds[0] <= first, 'CALENDAR_START')
+        require(last <= bounds[1], 'CALENDAR_RANGE')
         getter = self.api.get('get_trading_calendar') or getattr(self.context, 'get_trading_calendar', None)
         if callable(getter):
             try:
@@ -235,7 +237,7 @@ class Source:
         if snapshot is None and not callable(getter):
             self.calendar_log('unavailable', market, (), (first, last))
         found = {d for d in (snapshot or ()) if first <= d <= last}
-        require(found == expected, 'FAILED_PRECONDITION')
+        require(found == expected, 'CALENDAR_RANGE' if expected - found == {last} and not found - expected else 'FAILED_PRECONDITION')
         return {'days': sorted(found)}
 
     def instrument(self, args):
@@ -391,7 +393,9 @@ class Source:
         now = int(time.time() * 1000)
         codes, cutoff, shape = args['codes'], args['as_of_ms'], args['bar_shape']
         require(isinstance(codes, list) and 1 <= len(codes) <= 16 and type(cutoff) is int and cutoff > 0)
-        require(cutoff <= now, 'FAILED_PRECONDITION')
+        # 仅容忍同一闭合分钟内的轻微时差。跨分钟时不能让同批证券看到不同的收线。
+        require(cutoff <= now or (cutoff - now <= 2000 and cutoff // 60000 == now // 60000),
+                'BAR_CLOCK_SKEW')
         require(shape == 'batch' or (shape == 'single' and len(codes) == 1))
         wanted = {symbol(item) for item in codes}
         require(len(wanted) == len(codes))
@@ -407,7 +411,7 @@ class Source:
                  for market in {item[-2:] for item in codes}}
         require(sum(len(dates[item[-2:]]) for item in codes) * _BATCH_ROWS[period] <= 10000, 'BAR_LIMIT')
         query_start = int(day_start(earliest).timestamp() * 1000) if period == '1d' else start
-        download_end = min(end, cutoff + 1)
+        download_end = min(end, min(now, cutoff) + 1)
         if period == '1d':
             closed = local_time(cutoff)
             boundary = day_start(closed) + timedelta(days=closed.hour >= 15)
@@ -423,7 +427,7 @@ class Source:
         result = {}
         for item in codes:
             frame = frames.get(item)
-            result[item] = self.bar_rows(frame, period, start, end, cutoff) if frame is not None else []
+            result[item] = self.bar_rows(frame, period, start, end, cutoff, now) if frame is not None else []
         return dict(shape=shape, protobuf=encode_bar_response(codes, result, period, shape))
 
     @staticmethod
@@ -431,7 +435,7 @@ class Source:
         expires = args.get('expires_ms')
         require(expires is None or int(time.time() * 1000) < expires, 'DEADLINE_EXCEEDED')
 
-    def bar_rows(self, frame, period, start, end, now):
+    def bar_rows(self, frame, period, start, end, cutoff, now):
         columns = list(frame.columns)
         require(len(set(columns)) == len(columns), 'DATA_LOSS')
         if not len(frame):
@@ -444,8 +448,9 @@ class Source:
             stamp = int(row[i_time])
             require(stamp > 0 and stamp % 1000 == 0, 'DATA_LOSS')
             closed_at = int(day_start(local_time(stamp)).timestamp()*1000) + 15 * 3600000 if period == '1d' else stamp
-            if not start <= stamp < end or closed_at > now:
+            if not start <= stamp < end or closed_at > cutoff:
                 continue
+            require(closed_at <= now, 'BAR_CLOCK_SKEW')
             opening, high, low, close = num(row[i_open]), num(row[i_high]), num(row[i_low]), num(row[i_close])
             require(stamp > previous, 'DATA_LOSS')
             previous = stamp

@@ -385,6 +385,18 @@ class AllocationReadViewTests(unittest.TestCase):
                 self.assertIsNotNone(m2["summary"]["pnl_cny"])
                 self.assertIsNotNone(m2["summary"]["market_value_cny"])
                 self.assertIsNotNone(m2["summary"]["unrealized_cny"])
+
+                from unittest.mock import Mock
+                clear_allocation_view_cache()
+                mkt.daily_closes_batch = Mock(side_effect=sav.QmtHistoryError("协议不匹配"))
+                mkt.chart = Mock()
+                with self.assertLogs(sav.__name__, level="WARNING") as logs:
+                    partial = build_strategy_allocation_view(
+                        settings, ctrl, mkt, None, group_id="g1", strategy_id="a"
+                    )
+                self.assertTrue(partial["available"])
+                self.assertIn("协议不匹配", logs.output[0])
+                mkt.chart.assert_not_called()
         finally:
             clear_allocation_view_cache()
 

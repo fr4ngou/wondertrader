@@ -1,5 +1,7 @@
 # wtpy 策略示例
 
+编写自己的策略可参照 [ETF CTA 策略开发与观衡接入](../../docs/etf-cta-strategy-guide.md) 或 [HFT 策略配置与观衡接入](../../docs/hft-strategy-guide.md)。
+
 在线与回测均使用 [strategies.host](../host/runner.py)，按 `strategy.json` 中的 `entrypoint` 加载策略类。各目录的 `run.py` 和 `runBT.py` 将参数转发到宿主。在线用 `WtEngine`，回测用 `WtBtEngine`，标的与数据源可以分别声明。
 
 从工程根目录依次执行 `scripts/setup.cmd` 和 `scripts/build.cmd native`，下表中的 `python` 使用 `build/wtpy/Scripts/python.exe`。Windows 和 Linux x64 均使用 Python 3.12，依赖见[原生构建说明](../../docs/wt-native-build.md)。以下命令从工程根目录执行，每个入口单独运行。

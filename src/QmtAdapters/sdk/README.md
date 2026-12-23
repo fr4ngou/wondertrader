@@ -74,6 +74,8 @@ finally:
 
 ### 批量查询历史 K 线
 
+`proxy/generate.py` 将共用历史客户端随协议桩发布到 `qmt.proxy.v1.bars_client`。独立部署观衡时请更新 SDK。历史查询失败时可读取尾部字段 `x-qmt-error-code`。只有 `CALENDAR_RANGE` 表示日历末端缺失，观衡在查询包含今天时可重试到昨天。`CALENDAR_START` 表示起始日期过早，`BAR_PROTOCOL` 表示协议不匹配，`BAR_CLOCK_SKEW` 表示 Agent 无法安全使用 Proxy 的截止时间。Agent 仅容忍同一分钟内最多 2 秒的超前偏差，返回记录仍须在两端均已闭合。
+
 通过 `history.bars.HistorySource(client)` 的 `query` 和 `query_batch` 传入 WT 标准证券代码和带时区的起止时间。业务 Proxy 和全推 Proxy 统一使用 `QueryBars` 和 `QueryBarsBatch`。Agent 同步下载并读取 K 线，过滤分钟线的北京时间 09:30 标签，直接编码 Protobuf。每个请求一次返回，单查读 `bars`，批查按请求证券顺序读 `results`。允许部分记录和空结果。K 线没有分页令牌和来源版本。调用方按需核对停牌和覆盖范围。
 
 单次最多 16 只证券，共用周期、时间窗口与复权口径。1 分钟、5 分钟和日线每批分别最多跨 90、366 和 731 个上海自然日。每批按交易日估算最多 10,000 根，单个交易日按 240、48、1 根估算。SDK 按证券和日期拆分，共用总超时。只有明确的 `BAR_LIMIT` 会触发进一步拆分。队列满或工作线程满应稍后重试。全推端全天可查获授权证券的原价，业务端支持原有复权选项。

@@ -64,6 +64,36 @@ def identity(pid, *, expected_created=None, raise_on_mismatch=False):
     return record
 
 
+def readers_stopped(work, *, probe=identity):
+    from .job_publication import read
+
+    # Independent CLI launches may have a different state root. The storage
+    # root is shared by all Readers, including processes not owned by WatchDog.
+    directory = work / 'strategy-readers'
+    if directory.is_symlink() or directory.is_junction():
+        return False
+    try:
+        entries = list(directory.iterdir())
+    except FileNotFoundError:
+        return True
+    for path in entries:
+        if path.suffix != '.json':
+            continue
+        if path.is_symlink():
+            return False
+        record = read(path)
+        if record is None:
+            continue
+        pid, created = record.get('pid'), record.get('process_created')
+        if (record.get('reader_id', record.get('run_id')) != path.stem or type(pid) is not int
+                or not 0 < pid < 2**31 or not isinstance(created, str) or not created):
+            return False
+        if probe(pid, expected_created=created) is not None:
+            return False
+        path.unlink(missing_ok=True)
+    return True
+
+
 def match(record):
     if record is None:
         return False

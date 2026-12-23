@@ -44,6 +44,9 @@ def rpc(fn):
             ctx.set_trailing_metadata((('x-qmt-error-code', 'QUEUE_FULL'),))
             ctx.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, 'QMT channel queue full')
         except SourceError as err:
+            if err.code in ('CALENDAR_RANGE', 'CALENDAR_START', 'BAR_CLOCK_SKEW'):
+                ctx.set_trailing_metadata((('x-qmt-error-code', err.code),))
+                ctx.abort(grpc.StatusCode.FAILED_PRECONDITION, err.code)
             if err.code == 'BAR_LIMIT':
                 ctx.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, 'BAR_LIMIT')
             ctx.abort(getattr(grpc.StatusCode, err.code, grpc.StatusCode.UNKNOWN), err.code)
@@ -280,7 +283,8 @@ class Services:
             market = args['exchange']
             check(market in ('SH', 'SZ'))
             start, end = calendar['calendar_coverage'][market]
-            check(start <= args['first_day'] and args['last_day'] <= end, 'FAILED_PRECONDITION')
+            check(start <= args['first_day'], 'CALENDAR_START')
+            check(args['last_day'] <= end, 'CALENDAR_RANGE')
             args = dict(args, calendar=dict(version=calendar['version'], bounds=[start, end],
                         holidays=calendar['calendar_weekday_closures'][market]))
         return self.channel.call('GetTradingDays', args, deadline)

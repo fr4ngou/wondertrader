@@ -39,12 +39,12 @@ CTA 和 HFT 共用目录和原生 [WtDataReader](../../src/WtDataStorage/WtDataR
 
 ## 收盘和次日启动
 
-上海时间 15:05 起观衡请求排空，核实进程退出后写 `work/strategy-drained-YYYYMMDD`。原生 Writer 到时自动收盘，不读取观衡标记。采集服务从原生收盘前 5 分钟起检查标记，默认 15:55 未确认排空时提前停 Writer，记录缺口并保留缓存。该检查依赖采集进程正常调度。遗留旧日或损坏的映射须在确认读者退出后隔离。
+上海时间 15:05 起观衡请求排空，核实进程退出后写 `work/strategy-drained-YYYYMMDD`。原生 Writer 到时自动收盘，不读取观衡标记。采集服务在原生收盘前 5 分钟（默认 15:55）关闭新 Reader 入口并独立核实进程登记。确认无占用时允许 Writer 正常收盘，仍有占用或无法确认时提前停 Writer，记录缺口并保留缓存。该检查依赖采集进程正常调度。遗留旧日或损坏的映射须在确认读者退出后隔离。
 
 默认 16:00 原生 Writer 开始收盘，22:00 采集器独立从全推 QMT Proxy 发布正式日线、1 分钟和 5 分钟线。缺少收盘标记时仍可发布 K 线。次日通过新进程读取本地行情。详见[采集与归档](../qmt-market-collection.md#收盘归档)。
 
 ## 回测与验证
 
-[HisDataReplayer](../../src/WtBtCore/HisDataReplayer.cpp) 使用原生历史接口。正式 CTA 回测对明确声明的周期预查 DSB，拒绝空文件、重复或倒序标签以及区间内没有记录的文件。策略动态选择的其他周期仍由策略校验。HFT 正式回测要求在回测行情配置中声明 `archive_tick: true`，按标的和交易日核验文件非空、Tick 的交易日与目标日期一致。该字段声明数据已准备好，采集服务仍固定关闭 Tick 转存。示例 `hft_if` 使用随包 IF 逐笔 DSB。独立研究可显式注册固定区间的 [QmtHistoryLoader](../../src/QmtAdapters/history/wtpy_loader.py)。回测复权因子使用本地文件，原生 Porter 未导出 `feed_adj_factors` 和 `get_backtest_history_error`。
+[HisDataReplayer](../../src/WtBtCore/HisDataReplayer.cpp) 使用原生历史接口。正式 CTA 回测对明确声明的周期预查 DSB，拒绝空文件、重复或倒序标签以及回测交易日内没有记录的文件。首尾交易日无记录时给出提示。中间允许停牌等正常缺口。仅当与当前 DSB 摘要匹配的 `.coverage` 明确记载有数据而文件缺失该日时才按归档矛盾拒绝。纯本地回测无需归档回执或覆盖文件。策略动态选择的其他周期仍由策略校验。HFT 正式回测要求在回测行情配置中声明 `archive_tick: true`，按标的和交易日核验文件非空、Tick 的交易日与目标日期一致。该字段声明数据已准备好，采集服务仍固定关闭 Tick 转存。示例 `hft_if` 使用随包 IF 逐笔 DSB。独立研究可显式注册固定区间的 [QmtHistoryLoader](../../src/QmtAdapters/history/wtpy_loader.py)。回测复权因子使用本地文件，原生 Porter 未导出 `feed_adj_factors` 和 `get_backtest_history_error`。
 
 [构建与验证](../wt-native-build.md)使用 ABI 12。[本地取线](../../tests/integration/qmt_cpp_adapters/wtpy_local_history.py)覆盖 CTA、HFT 从共享目录取线、忽略旧临时归档和复权。[回测探针](../../tests/integration/qmt_cpp_adapters/wtpy_bt_range_history.py)的 `--native` 覆盖 CSV、DSB、QMT 原价 Loader 和 5 分钟线。用[采集服务测试](../../tests/integration/qmt_cpp_adapters/mock_qmt/test_collection.py)核对目录、排空与归档，用[启动测试](../../tests/integration/guanheng/test_qmt_history_loader.py)核对旧模板不会覆盖共享目录。
