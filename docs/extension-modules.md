@@ -8,6 +8,7 @@
 wondertrader/
 ├── docs/
 │   ├── README.md                      文档总入口
+│   ├── development-and-review.md      开发、发布与代码评审规范（10 项必查清单）
 │   ├── changelog.md                   架构演进与修改历史
 │   ├── wt-native-build.md             原生构建、升级与 ABI 验收
 │   ├── overview.md                    原生内核机制与系统全局概览

@@ -12,9 +12,12 @@
 | 从编写 ETF 策略到观衡回测、仿真和实盘 | [ETF CTA 策略开发与观衡接入](etf-cta-strategy-guide.md) |
 | 盘口策略登记、HFT 回报与 Tick DSB 回测 | [HFT 策略配置与观衡接入](hft-strategy-guide.md) |
 | 单策略自动建组、统一参数入口和 CTA 联合回测规划 | [观衡策略工作区设计](guanheng-web-design.md#策略管理在线运行与回测拟议) |
+| 开发、发布顺序与代码评审 10 项必查原则 | [开发、发布与代码评审规范](development-and-review.md) |
 | CTA 和 HFT 的启动入口、分账与回测 | [通用策略宿主](specs/strategy-standalone-launch-v2.md) |
 
 ## 专题索引
+
+- [开发、发布与代码评审规范](development-and-review.md) · 开发验证、停机与发布流程、10 项评审必查清单及多轮共识机制
 
 - [全局概览](overview.md) · WonderTrader 原生内核机制与全栈系统五大核心模块总览
 - [系统设计](system-design.md) · 策略、QMT、历史查询和观衡之间的数据流
