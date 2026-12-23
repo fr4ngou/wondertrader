@@ -1,4 +1,5 @@
 import { QueryClientProvider, QueryClient } from '@tanstack/react-query'
+import { MemoryRouter } from 'react-router-dom'
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, expect, test, vi } from 'vitest'
 import { fetchReadJson } from '../api'
@@ -8,7 +9,7 @@ import WtpyArchiveReport from './WtpyArchiveReport'
 
 vi.mock('../api', () => ({ fetchReadJson: vi.fn() }))
 vi.mock('./BacktestVisualChart', () => ({ default: () => <div>资金图</div> }))
-afterEach(() => { cleanup(); vi.resetAllMocks() })
+afterEach(() => { cleanup(); vi.resetAllMocks(); vi.unstubAllGlobals() })
 const entry = { run_id: '1'.repeat(32), owner_id: null, request_id: null, receipt_sha256: 'a'.repeat(64),
   report_sha256: 'a'.repeat(64), record_count: 2, scope: WTPY_ARCHIVE_SCOPE,
   configuration: {label: 'wtpy 研究回测', name: 'wtpy', start: 202401020930, end: 202401031500, session_sha256: 'c'.repeat(64), max_seconds: null},
@@ -19,6 +20,51 @@ const report = { schema: 'guanheng.wtpy-backtest-view.v1', run_id: entry.run_id,
     {date:'20240103',closeprofit:'0',positionprofit:'0',dynbalance:'-0.450',fee:'0.450'}],
   trades: {total:1,offset:0,items:[{index:0,date:'20240103',time:'202401030930',symbol:'SSE.ETF.510300',
     side:'BUY', direction:'LONG', action:'OPEN', price:'3.10350', quantity:'100', fee_cny:'0.450', tag:'test', barno:'103'}]} }
+
+test('操作者没有策略权限时，报告只提供返回配置入口', async () => {
+  vi.mocked(fetchReadJson).mockResolvedValue(report)
+  const fetchControl = vi.fn()
+  vi.stubGlobal('fetch', fetchControl)
+  const client = new QueryClient()
+  render(<QueryClientProvider client={client}><MemoryRouter>
+    <WtpyArchiveReport entry={entry} mainSelector={null} />
+  </MemoryRouter></QueryClientProvider>)
+  expect(await screen.findByRole('link', { name: '返回策略配置' })).toBeVisible()
+  expect(screen.queryByRole('link', { name: '用本次参数启动在线' })).toBeNull()
+  expect(fetchControl).not.toHaveBeenCalled()
+  client.clear()
+})
+
+test.each([
+  { group: 'other+1', enabled: true, allowed: true },
+  { group: 'other+1', enabled: false, allowed: false },
+  { group: '', enabled: false, allowed: true },
+  { group: '', enabled: true, allowed: false, unavailable: '缺少本机部署' },
+  { group: '', enabled: true, allowed: false, version: '2' },
+])('报告启动授权：%o', async ({ group, enabled, allowed, unavailable, version }) => {
+  const portfolio = group ? {
+    snapshot: { strategy: 'demo', strategy_version: '1', parameters: {}, portfolio_id: group, group_revision: 'rev' },
+    initial: 10000000, equity: 10000000, pnl: 0, max_drawdown: 0, orders: [], members: {},
+    reconciliation: { group_total_filled_qty: 0, member_allocated_filled_qty: 0, residual: 0 },
+  } : undefined
+  vi.mocked(fetchReadJson).mockResolvedValue({ ...report, portfolio })
+  const control = { enabled, strategies: [{ id: 'demo', strategy_version: version ?? '1', unavailable: unavailable ?? null }] }
+  const fetchControl = vi.fn(async () => Response.json(control))
+  vi.stubGlobal('fetch', fetchControl)
+  const client = new QueryClient()
+  render(<QueryClientProvider client={client}><MemoryRouter>
+    <WtpyArchiveReport entry={entry} mainSelector={null} onOnline={vi.fn()} />
+  </MemoryRouter></QueryClientProvider>)
+  if (allowed) {
+    expect(await screen.findByRole('link', { name: '用本次参数启动在线' })).toBeVisible()
+  } else {
+    expect(await screen.findByText('缺少对应在线版本或部署权限')).toBeVisible()
+    expect(screen.queryByRole('link', { name: '用本次参数启动在线' })).toBeNull()
+  }
+  expect(fetchControl).toHaveBeenCalledWith('/v1/ui/strategy-control' + (group ? '?group_id=other%2B1' : ''), expect.anything())
+  expect(client.getQueryData(group ? ['strategy-control', group] : ['strategy-control'])).toEqual(control)
+  client.clear()
+})
 
 test('无安装所有者的条目仅可进入 wtpy 目录', async () => {
   const index = {schema:'nbw-archive-summary-index-v1',runs:[entry],invalid_receipts:0,unarchived_runs:0,scope:'backtest'}

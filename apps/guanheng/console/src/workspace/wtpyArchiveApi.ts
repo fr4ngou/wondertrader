@@ -1,3 +1,4 @@
+import type { Snapshot } from './StrategyLaunch'
 import { fetchBacktestReadJson, tradingDate, type ArchiveEntry } from './backtestApi'
 import { invalidBacktest, isObject } from './backtestV2'
 
@@ -22,7 +23,44 @@ export type NativeTrade = {
   /** 原生信号标签。 */ tag: string
   /** 原生 K 线序号文本。 */ barno: string | null
 }
+/** 联合账本对成员的归属；金额均为整数厘。 */
+type Contribution = {
+  /** 冻结时点目标。 */ signals?: MemberEvent[]
+  /** 分配成交。 */ trades?: MemberEvent[]
+  /** 剩余需求及原因。 */ exceptions?: MemberEvent[]
+  /** 净贡献。 */ pnl: number
+  /** 手续费。 */ fees: number
+  /** 未成交股数。 */ unexecuted_qty: number
+  /** 冲突股数。 */ conflict_qty: number
+  /** 明确分配本金下的收益率。 */ return_pct?: number
+}
+/** 成员事件按回放时点展示，价格单位厘。 */
+type MemberEvent = {
+  /** 日期与时分。 */ time: number
+  /** WT 标的。 */ code: string
+  /** 目标股数。 */ target?: number
+  /** 成交或拒绝股数。 */ quantity?: number
+  /** 买一卖二。 */ side?: number
+  /** 成交单价。 */ price?: number
+  /** 未执行归因。 */ reason?: string
+}
+/** 联合任务的冻结输入和核对证据。 */
+type Portfolio = Contribution & {
+  /** 共享本金，厘。 */ initial: number
+  /** 最终权益，厘。 */ equity: number
+  /** 合单后的模拟委托。 */ orders: Record<string, unknown>[]
+  /** 原始设置。 */ snapshot: Snapshot
+  /** 最大回撤比例。 */ max_drawdown: number
+  /** 成员归属。 */ members: Record<string, Contribution>
+  /** 对账。 */ reconciliation: {
+    /** 组合成交。 */ group_total_filled_qty: number
+    /** 成员成交合计。 */ member_allocated_filled_qty: number
+    /** 未分配差额。 */ residual: number
+  }
+}
+/** 原生报告的共同数据。 */
 type ReportValues = {
+  /** 联合 CTA 专属明细。 */ portfolio?: Portfolio
   /** 已绑定完成收据的运行身份。 */ run_id: string
   /** 收据原始字节的摘要。 */ receipt_sha256: string
   /** 冻结策略的 ID 与版本。 */ strategy: { id: string; version: string }

@@ -16,3 +16,12 @@
 .bt-run-form[hidden], .run-summary [hidden] { display: none; }
 .backtest-task-list { list-style: none; margin: 8px 0 0; padding: 0; }
 .backtest-task-list li { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; padding-block: 8px; border-top: 1px solid var(--line); }
+.strategy-preview-fields { display: grid; grid-template-columns: minmax(6rem, 1fr) 2fr; gap: 6px; overflow-wrap: anywhere; }
+.strategy-preview-fields > div { display: contents; }
+.strategy-preview-fields dd { margin: 0; }
+.portfolio-scroll { max-height: 24rem; overflow: auto; }
+.portfolio-scroll table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+.portfolio-scroll :is(th, td) { padding: 6px 10px; text-align: start; }
+@media (max-width: 680px) {
+  .portfolio-overview { display: none; }
+}

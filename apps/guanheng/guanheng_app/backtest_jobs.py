@@ -12,17 +12,16 @@ from threading import Lock, Thread
 from typing import Literal
 from uuid import UUID
 
-from pydantic import ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import process_evidence as processes
 from . import backtest_replay
 from .backtest_shelf import is_shelved
 from .job_publication import RUNNING, atomic, completed, digest, now, owned_output, read, visible
 from .run_admission import Admission, problem
-from .strategy_manifest import CtaSlippage, Manifest, RunOptions, discover_strategies as discover
+from .strategy_manifest import STRATEGY_ID, CtaSlippage, Manifest, RunOptions, discover_strategies as discover
 
 
-STRATEGY_ID = r'^[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,63}$'
 BacktestState = Literal['accepted', 'running', 'publishing', 'completed', 'failed', 'cancelling', 'cancelled', 'unknown']
 TERMINAL = {'completed', 'failed', 'cancelled'}
 
@@ -56,13 +55,40 @@ def local_registrations(settings):
     return tuple(items.values())
 
 
+class SimulationFees(BaseModel):
+    """联合现货回测的逐单费率。"""
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
+    commission_bps: float = Field(default=0, ge=0, le=1000)  # 双边佣金，基点
+    minimum_fee: float = Field(default=0, ge=0, le=10**6)  # 单笔最低佣金，元
+    sell_tax_bps: float = Field(default=0, ge=0, le=1000)  # 股票卖出税，基点
+
+
 class BacktestRequest(RunOptions):
-    model_config = ConfigDict(extra='forbid')
-    strategy: str = Field(pattern=STRATEGY_ID)
-    strategy_version: str | None = None
-    start: date
-    end: date
-    slippage: CtaSlippage | None = None
+    """单策略保持旧请求；组合引用受管目录中的版本。"""
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
+    strategy: str | None = Field(default=None, pattern=STRATEGY_ID)  # 单策略或组主策略
+    strategy_version: str | None = None  # 预期版本
+    start: date  # 首日，含
+    end: date  # 末日，含
+    slippage: CtaSlippage | None = None  # 逐次成交滑点
+    kind: Literal['strategy', 'group'] | None = None  # 可省略，由组编号推断
+    group_id: str | None = Field(default=None, pattern=STRATEGY_ID)  # 保存的组合
+    group_revision: str | None = None  # 前端选中时的定义版本
+    overrides: dict[str, RunOptions] = Field(default_factory=dict, max_length=15)  # 逐成员覆盖
+    initial_capital: float | None = Field(default=None, gt=0, le=10**12)  # 共享本金，元
+    fees: SimulationFees | None = None  # 仅组合撮合使用
+    data_source: Literal['wt_local'] | None = None  # 组合仅正式 DSB
+    weights: dict[str, float] = Field(default_factory=dict)  # 成员相对预算
+
+    @model_validator(mode='after')
+    def validate_target(self):
+        if self.group_id:
+            if self.kind == 'strategy' or self.initial_capital is None or round(self.initial_capital, 2) != self.initial_capital:
+                raise ValueError('组合需要以元为单位、最多两位小数的模拟本金')
+        elif (not self.strategy or self.kind == 'group' or self.overrides or self.group_revision
+              or self.weights or self.initial_capital is not None or self.fees or self.data_source):
+            raise ValueError('请指定策略或为组合模拟条件选择组合')
+        return self
 
 
 class BacktestJobs:
@@ -74,6 +100,7 @@ class BacktestJobs:
         self.admission = admission or Admission(self.root/'.control' if self.root else None)
         self.lock = Lock()
         self.dispatching = set()
+        self.groups = None
 
     def availability(self, name):
         if not self.root:
@@ -112,6 +139,8 @@ class BacktestJobs:
     def _prepare(self, body):
         if body.end < body.start:
             raise problem(422, 'invalid_date_range', '结束日期早于开始日期', field='end')
+        if body.group_id:
+            return self._prepare_group(body)
         if body.strategy not in discover(self.strategy_root):
             raise problem(422, 'unknown_strategy', '策略清单不存在或编号重复')
         reason = self.availability(body.strategy)
@@ -122,7 +151,7 @@ class BacktestJobs:
         if body.strategy_version is not None and body.strategy_version != version:
             raise problem(409, 'strategy_version_unavailable', '请求的策略版本当前不可执行', field='strategy_version')
         try:
-            values = manifest.settings(body)
+            values = manifest.settings(RunOptions(**body.model_dump(include=set(RunOptions.model_fields))))
         except ValueError as error:
             raise problem(422, 'invalid_parameters', str(error), field='parameters') from error
         values.update(start=body.start.isoformat(), end=body.end.isoformat(), strategy_version=version)
@@ -130,6 +159,52 @@ class BacktestJobs:
             values['slippage'] = (body.slippage or CtaSlippage()).model_dump()
         elif body.slippage is not None:
             raise problem(422, 'invalid_slippage', 'HFT 示例不支持 CTA 滑点', field='slippage')
+        return manifest, values
+
+    def _prepare_group(self, body):
+        row = self.groups.rows().get(body.group_id) if self.groups else None
+        if not row or (body.group_revision and row['revision'] != body.group_revision):
+            raise problem(409, 'group_changed', '请重新选择已登记组合')
+        strategy = row['strategy_id']
+        if body.strategy and body.strategy != strategy:
+            raise problem(409, 'wrong_group', '主策略已更改')
+        if not self.settings.market_data_config or not Path(self.settings.market_data_config).is_file():
+            raise problem(503, 'market_unconfigured', '联合回测需要本地正式 DSB 与交易日历配置')
+        reason = self.availability(strategy)
+        if reason:
+            raise problem(503, 'backtest_unavailable', reason)
+        manifest = demo_manifest(self.strategy_root, strategy, 'backtest')
+        if manifest.engine != 'cta':
+            raise problem(422, 'cta_required', '联合回测仅支持 CTA')
+        if body.strategy_version and body.strategy_version != manifest.version:
+            raise problem(409, 'strategy_version_unavailable', '缺少对应可执行版本')
+        overrides = body.overrides
+        try:
+            values = manifest.settings(RunOptions(**body.model_dump(include=set(RunOptions.model_fields))))
+            self.groups.attach(body.group_id, manifest, values, row=row, overrides=overrides)
+            members = [dict(values, instance_name=strategy, strategy_version=manifest.version), *values['members']]
+            members[0].pop('members')
+            period = values['parameters'].get('period')
+            if not period or any(item['parameters'].get('period') != period for item in members):
+                raise ValueError('所有 CTA 成员须使用相同主周期')
+            sources = {strategy: body.parameters}
+            for child in row['definition']['members']:
+                name = child['name']
+                sources[name] = {**child['parameters'], **overrides.get(name, RunOptions()).parameters}
+            if body.weights and body.weights.keys() != sources.keys():
+                raise ValueError('模拟权重须覆盖所有成员')
+            weights = body.weights or {key: float(params.get('initial_cash') or params.get('allocation_cash') or 1)
+                                       for key, params in sources.items()}
+            if any(not 0 < weight <= 10**12 for weight in weights.values()):
+                raise ValueError('模拟权重须为正数')
+        except (TypeError, ValueError) as exc:
+            raise problem(422, 'invalid_group_parameters', str(exc)) from exc
+        values.update(kind='group', group_id=body.group_id, strategy_version=manifest.version,
+                      start=body.start.isoformat(), end=body.end.isoformat(), period=period,
+                      weights=weights, explicit_weights=bool(body.weights), data_source='wt_local',
+                      initial_capital=body.initial_capital, fees=(body.fees or SimulationFees()).model_dump(),
+                      slippage=(body.slippage or CtaSlippage()).model_dump(),
+                      manifests={key: digest(item.data) for key, item in manifest.member_manifests.items()})
         return manifest, values
 
     def start(self, key, body):
@@ -168,6 +243,11 @@ class BacktestJobs:
 
     def _command(self, directory, manifest, body):
         extra = ['--settings', str(directory/'settings.json')]
+        if body.group_id:
+            worker = Path(__file__).with_name('backtest_worker.py')
+            return [sys.executable, '-B', str(worker), self.python, '-B', '-m', 'strategies.host.joint_backtest',
+                    *extra, '--strategy-root', str(self.strategy_root.resolve()),
+                    '--market-data-config', str(Path(self.settings.market_data_config).resolve())]
         script = manifest.folder/manifest.entry
         if (manifest.market_data.get('mode') == 'wt_local'
                 and self.settings.market_data_config):
@@ -249,6 +329,12 @@ class BacktestJobs:
         base = dict(key=str(key), strategy=body.get('strategy'), strategy_version=(
             body.get('strategy_version') or (read(directory/'settings.json') or {}).get('strategy_version')),
                     start=body.get('start'), end=body.get('end'), accepted_at=accepted.get('accepted_at'))
+        if body.get('group_id'):
+            snapshot = read(directory/'settings.json')
+            base.update(kind='group', group_id=body['group_id'])
+            if snapshot:
+                base.update(strategy=snapshot.get('strategy'), group_revision=snapshot.get('group_revision'),
+                            data_source=snapshot.get('data_source'), snapshot=snapshot)
         try:
             return dict(base, **self._reconcile(key, directory))
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
@@ -272,8 +358,12 @@ class BacktestJobs:
                     raise ValueError('Legacy backtest evidence is absent')
                 return dict(state='completed', run_id=sha256(relative.encode()).hexdigest()[:32],
                             finished_at=terminal.get('finished_at'))
-            return dict(state=terminal['state'], finished_at=terminal.get('finished_at'),
-                        message='回测失败，请查看任务目录内的 run.log' if terminal['state'] == 'failed' else None)
+            message = None
+            if terminal['state'] == 'failed':
+                message = '回测失败，请查看任务目录内的 run.log'
+                if (read(directory/'request.json') or {}).get('group_id'):
+                    message = '联合回测失败，请核对正式 DSB 标的、周期、交易日历和冻结版本，详见任务 run.log'
+            return dict(state=terminal['state'], finished_at=terminal.get('finished_at'), message=message)
         exit_evidence = read(directory/'engine_exit.json')
         tree_exited = exit_evidence is not None and exit_evidence.get('tree_exited') is True
         # 引擎退出凭证已发布后，旧 PID 即使被复用也不再属于本任务。

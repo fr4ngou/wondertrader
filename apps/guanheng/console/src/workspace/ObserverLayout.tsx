@@ -14,7 +14,8 @@ const destinations = [
   { id: 'dashboard', label: '总览', icon: LayoutDashboard },
   { id: 'market', label: '行情', icon: CandlestickChart },
   { id: 'observation', label: '市场观察', icon: Activity },
-  { id: 'strategies', label: '策略', icon: Lightbulb },
+  { id: 'strategy-management', label: '策略管理', icon: Lightbulb },
+  { id: 'strategies', label: '在线运行', icon: Activity },
   { id: 'backtests', label: '回测', icon: BarChart3 },
   { id: 'account', label: '账户', icon: UserRound },
   { id: 'orders', label: '交易记录', icon: ReceiptText },
@@ -24,8 +25,8 @@ const destinations = [
 
 const navigationGroups = [
   { label: '总览与市场', items: destinations.slice(0, 3) },
-  { label: '策略与账户', items: destinations.slice(3, 7) },
-  { label: '运维', items: destinations.slice(7) },
+  { label: '策略与账户', items: destinations.slice(3, 8) },
+  { label: '运维', items: destinations.slice(8) },
 ]
 const homepageKey = 'guanheng.workspace.homepage'
 
@@ -73,7 +74,7 @@ export function ObserverLayout({ children, connected, failed = false, currentRun
       <nav aria-label="主要工作区">{navigationGroups.map(group => <div key={group.label} className="observer-nav-group">
         <span className="observer-nav-label">{group.label}</span>
         {group.items.map(({ id, label, icon: Icon }) =>
-        <NavLink key={id} to={`/${id}${strategy && (id === 'strategies' || id === 'backtests') ? `?${new URLSearchParams({ strategy })}` : ''}`} className={({ isActive }) => isActive ? 'nav-item nav-item-active' : 'nav-item'}>
+        <NavLink key={id} to={`/${id}${strategy && (id === 'strategy-management' || id === 'strategies' || id === 'backtests') ? `?${new URLSearchParams({ strategy })}` : ''}`} className={({ isActive }) => isActive ? 'nav-item nav-item-active' : 'nav-item'}>
           <Icon size={18} strokeWidth={1.7} aria-hidden="true" /><span>{label}</span>
         </NavLink>)}
       </div>)}

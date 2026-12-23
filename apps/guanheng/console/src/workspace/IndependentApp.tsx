@@ -12,6 +12,7 @@ import { useOperationsStatus } from './useOperationsStatus'
 const MinuteWorkspace = lazy(() => import('./MinuteWorkspace'))
 const AccountWorkspace = lazy(() => import('./AccountWorkspace'))
 const StrategyWorkspace = lazy(() => import('./StrategyWorkspace'))
+const StrategyLaunch = lazy(() => import('./StrategyLaunch'))
 const NativeStrategyWorkspace = lazy(() => import('./NativeStrategyWorkspace'))
 const BacktestWorkspace = lazy(() => import('./BacktestWorkspace'))
 const ManagementWorkspace = lazy(() => import('./management/ManagementWorkspace'))
@@ -106,6 +107,8 @@ export default function IndependentApp() {
                 capability={features.account ?? unknownFeatures.account} />
               {features.native_wt_monitor?.available ? <NativeStrategyWorkspace tradesOnly /> : null}
             </>} />
+            <Route path="/strategy-management" element={<StrategyLaunch mode="manage" />} />
+            <Route path="/online" element={<Navigate replace to={'/strategies' + location.search + location.hash} state={location.state} />} />
             <Route path="/strategies" element={features.native_wt_monitor?.available && new URLSearchParams(location.search).get("tab") !== "backtests" ? <NativeStrategyWorkspace /> : <StrategyWorkspace />} />
             <Route path="/management" element={<ManagementWorkspace />} />
             <Route path="/operations" element={<OperationsWorkspace />} />

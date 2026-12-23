@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
-from secrets import token_urlsafe
+from secrets import token_hex, token_urlsafe
 import sys
 from threading import Lock, Thread
 from time import monotonic, sleep, time
@@ -33,14 +33,14 @@ from .job_publication import atomic, digest, now, read
 from .native_wt_monitor import StartNotSent, registration_snapshot
 from .process_evidence import ProcessIdentityChanged, identity
 from .run_admission import problem
-from .strategy_manifest import RunOptions
+from .strategy_manifest import GROUP_PATTERN, RunOptions
 
 
 SESSION = 'guanheng_control_session'
 TERMINAL = {'succeeded', 'failed'}
 WEB_RESTART_REQUIRED = 'Web 启动配置已变化，请从观衡启动器重启 Guanheng Server'
 
-GROUP_PATTERN = r'^[A-Za-z0-9_.+@-]{1,64}$'
+PREVIEW_TTL_SECONDS = 120
 
 
 def _mask_binding(value: str | None) -> str | None:
@@ -50,21 +50,35 @@ def _mask_binding(value: str | None) -> str | None:
 
 
 class OperationRequest(BaseModel):
+    """在线控制请求；预览与确认使用相同策略输入。"""
     model_config = ConfigDict(extra='forbid')
-    group_id: str = Field(pattern=GROUP_PATTERN)
-    action: Literal['start', 'stop']
-    operation_id: UUID
-    strategy: str | None = Field(default=None, pattern=STRATEGY_ID)
-    version: str | None = Field(default=None, max_length=64)
-    instruments: list[str] | None = None
-    benchmarks: list[str] | None = None
-    parameters: dict[str, bool | int | float | str | None] = Field(default_factory=dict)
-    inventory_baseline: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
-    inventory_quantities: dict[str, dict[str, StrictInt]] = Field(default_factory=dict, max_length=16)
-    expected_execution_mode: Literal['read_only', 'local_paper', 'qmt_counter'] | None = None
-    expected_deployment_digest: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
-    run_id: UUID | None = None
-    force_after: UUID | None = None
+    group_id: str | None = Field(default=None, pattern=GROUP_PATTERN)  # 省略表示独立策略
+    tab_id: UUID | None = None  # 浏览器页面实例；旧入口可省略
+    preview_digest: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')  # 服务端一次性预览编号（兼容旧字段）
+    action: Literal['start', 'stop']  # 启停动作
+    operation_id: UUID  # 幂等键
+    strategy: str | None = Field(default=None, pattern=STRATEGY_ID)  # 本机清单编号
+    version: str | None = Field(default=None, max_length=64)  # 要求的可执行版本
+    instruments: list[str] | None = None  # 交易标的
+    benchmarks: list[str] | None = None  # 对照标的
+    parameters: dict[str, bool | int | float | str | None] = Field(default_factory=dict)  # 清单字段覆盖
+    overrides: dict[str, RunOptions] = Field(default_factory=dict, max_length=15)  # 本次组成员参数
+    inventory_baseline: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')  # 持仓基线摘要
+    inventory_quantities: dict[str, dict[str, StrictInt]] = Field(default_factory=dict, max_length=16)  # 按成员分配的接管数量
+    expected_execution_mode: Literal['read_only', 'local_paper', 'qmt_counter'] | None = None  # 确认的执行方式
+    expected_deployment_digest: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')  # 确认的部署摘要
+    run_id: UUID | None = None  # 停止目标
+    force_after: UUID | None = None  # 超时停止凭证
+
+    @model_validator(mode='before')
+    @classmethod
+    def preview_alias(cls, values):
+        if isinstance(values, dict) and 'preview_id' in values:
+            values = values.copy()
+            identifier = values.pop('preview_id')
+            if values.setdefault('preview_digest', identifier) != identifier:
+                raise ValueError('预览编号不一致')
+        return values
 
     @model_validator(mode='after')
     def action_fields(self):
@@ -74,6 +88,9 @@ class OperationRequest(BaseModel):
             return self
         if (
             self.action == 'stop'
+            and self.group_id is not None
+            and not self.overrides
+            and self.preview_digest is None
             and self.run_id is not None
             and self.strategy is None
             and self.version is None
@@ -87,6 +104,13 @@ class OperationRequest(BaseModel):
         ):
             return self
         raise ValueError('停止请求须提供本次运行编号且不得附带启动参数')
+
+
+class PreviewRequest(OperationRequest):
+    """只读预检；编号不进入操作历史。"""
+    action: Literal['start'] = 'start'  # 预览仅允许启动
+    operation_id: UUID = Field(default_factory=uuid4)  # 兼容已携带编号的调用者
+    preview_digest: None = None  # 预览阶段由服务端发放凭证
 
 
 def _timestamp(value):
@@ -121,6 +145,7 @@ class StrategyControl:
         self.group_lock = Lock()
         self.memory_lock = Lock()
         self.sessions = OrderedDict()
+        self.previews = OrderedDict()
         self.heartbeats = {}
         self.last_current = None
         self.dispatching = set()
@@ -874,7 +899,7 @@ class StrategyControl:
         except ValueError as error:
             raise problem(422, 'invalid_parameters', str(error), field='parameters') from error
         if self.groups:
-            self.groups.attach(body.group_id, manifest, values)
+            self.groups.attach(body.group_id, manifest, values, overrides=body.overrides)
         return manifest, version, values
 
     def _python(self):
@@ -883,24 +908,33 @@ class StrategyControl:
             raise ValueError('在线策略解释器无效，请检查 online_python')
         return python
 
-    def submit(self, body, session=None, *, automatic=False, expected_automation_pin=None):
+    def replay(self, body):
+        """在准入锁内按原请求查重，自动槽位属于结果而非用户输入。"""
+        previous = read(self._operation_path(body.operation_id.hex))
+        if previous:
+            recorded = OperationRequest.model_validate(previous['request'])
+            if body.model_dump() != recorded.model_dump():
+                raise problem(409, 'operation_key_conflict', '操作编号已用于其他请求')
+            return self.public(previous)
+
+    def submit(self, body, session=None, *, automatic=False, expected_automation_pin=None,
+               preview=False, candidate=None, original=None):
         key = body.operation_id.hex
-        path = self._operation_path(key)
-        request_data = body.model_dump(mode='json')
+        request = original or body
+        request_data = request.model_dump(mode='json', exclude_none=False)
         if not self.authorized(body.group_id):
             raise problem(403, 'strategy_control_denied', '此实例未授权该组合启停')
-
-        with self.admission.lock:
-            previous = read(path)
-            if previous:
-                if request_data != previous['request']:
-                    raise problem(409, 'operation_key_conflict', '操作编号已用于其他请求')
-                return self.public(previous)
-
+        if not preview:
+            with self.admission.lock:
+                previous = self.replay(request)
+                if previous:
+                    return previous
         launch_plan = None
         if body.action == 'start':
             current = self.current_run(monotonic() + 3)
             manifest, version, values = self._resolve(body, current)
+            if candidate:
+                self.groups.attach(body.group_id, manifest, values, row=candidate)
             if current['state'] not in ('unregistered', 'stopped'):
                 raise problem(409, 'group_running', '当前策略组状态须确认为未登记或已停止')
             try:
@@ -958,6 +992,26 @@ class StrategyControl:
                 paper_only = any(m.position_policy == 'paper_allocation' for m in manifest.member_manifests.values())
                 if mode != 'local_paper' and (mode != 'qmt_counter' or paper_only):
                     raise problem(409, 'allocation_route_mismatch', '分账需要可写交易通道，仿真专用策略仅支持本地仿真')
+            if preview or body.preview_digest:
+                pin_version = self.version()
+                pin = digest([session, str(body.tab_id), request.group_id, body.group_id, version, values, pin_version,
+                              {key: item.data for key, item in manifest.member_manifests.items()},
+                              target_info['execution_mode'], target_info['deployment_digest'],
+                              target_info['recovery_id'], target_info.get('automation_pin')])
+                if preview:
+                    static, reason = self.inspect_static_deployment(manifest)
+                    if reason or static['deployment_digest'] != target_info['deployment_digest']:
+                        raise problem(409, 'deployment_changed', reason or '部署已变化，请重新预览')
+                    identifier = token_hex(32)
+                    with self.admission.lock:
+                        self.previews[identifier] = (pin, monotonic() + PREVIEW_TTL_SECONDS)
+                        if len(self.previews) > 256:
+                            self.previews.popitem(last=False)
+                    return dict(static, group_id=body.group_id, strategy_version=version,
+                                preview_id=identifier, expires_at=int(time()) + PREVIEW_TTL_SECONDS,
+                                effective=values, preview_digest=identifier,
+                                execution_mode=target_info['execution_mode'],
+                                conditions=dict(writable=target_info['writable'], allocation=bool(allocation_seeds)))
             launch_plan = dict(
                 manifest=manifest,
                 version=version,
@@ -969,15 +1023,19 @@ class StrategyControl:
             )
 
         with self.admission.lock:
-            previous = read(path)
+            previous = self.replay(request)
             if previous:
-                if request_data != previous['request']:
-                    raise problem(409, 'operation_key_conflict', '操作编号已用于其他请求')
-                return self.public(previous)
+                return previous
             existing = [row for row in self.pending() if row['group_id'] == body.group_id]
             if body.action == 'start':
                 self.admission.require_open()
                 version_num = self.version()
+                if body.preview_digest:
+                    credential = self.previews.get(body.preview_digest)
+                    if not credential or credential[1] <= monotonic():
+                        raise problem(409, 'preview_expired', '预览已过期或已使用，请重新预览')
+                    if credential[0] != pin or version_num != pin_version:
+                        raise problem(409, 'preview_changed', '会话、标签页、策略或交易目标已变化，请重新预览')
                 if self.restart_required(version_num):
                     raise problem(409, 'web_restart_required', WEB_RESTART_REQUIRED)
                 if self.runs_root is None:
@@ -1012,6 +1070,8 @@ class StrategyControl:
                                 'CLI 直跑进程不支持远程强制结束，请在终端核实进程与在挂委托后手工处理',
                             )
             if self.groups:
+                if candidate:
+                    self.groups.register_auto(body.group_id, candidate)
                 self.groups.submitted(body, launch_plan, run, automatic)
             item = self._record(
                 dict(
@@ -1026,6 +1086,8 @@ class StrategyControl:
                     execution_mode=launch_plan['target_info']['execution_mode'] if launch_plan else None,
                 )
             )
+            if body.preview_digest:
+                self.previews.pop(body.preview_digest, None)
             self.dispatching.add(key)
         Thread(target=self._execute, args=(item, launch_plan), daemon=False).start()
         return self.public(item)

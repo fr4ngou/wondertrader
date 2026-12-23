@@ -197,6 +197,13 @@ class NativeWtMonitor:
                     or group.get('path') != values.get('runtime_dir', watch['folder'])):
                 return None
             settings = {key: values[key] for key in ('strategy', 'entry', 'instruments', 'benchmarks', 'parameters')}
+            if values.get('portfolio_id'):
+                settings.update({key: values[key] for key in ('portfolio_id', 'group_revision') if key in values})
+                settings['members'] = [
+                    {key: member[key] for key in ('instance_name', 'strategy', 'strategy_version',
+                                                   'instruments', 'benchmarks', 'parameters') if key in member}
+                    for member in values.get('members', [])
+                ]
             # 过滤标的以实际启动快照为准，不能使用停机后编辑的组定义。
             member_codes = [code for member in values.get('members', []) for code in member['instruments']]
             return dict(settings=settings, digest=match[3], **({'member_codes': member_codes} if member_codes else {}), **{

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -20,9 +21,10 @@ from .backtest_jobs import (
     strategy_version,
 )
 from .backtest_shelf import router as shelf_router
-from .job_publication import now
+from .job_publication import atomic, now, read
+from .strategy_manifest import DRAFTS_FILENAME, RunOptions, StrategyDraft
 from .run_admission import Admission, problem
-from .strategy_control import WEB_RESTART_REQUIRED, OperationRequest, StrategyControl
+from .strategy_control import WEB_RESTART_REQUIRED, OperationRequest, PreviewRequest, StrategyControl
 from .strategy_groups import Definition, Groups
 from .ui_origin import require_ui_origin, ui_control_allowed
 
@@ -74,6 +76,7 @@ def router(
     )
 
     groups = Groups(strategy)
+    jobs.groups = groups
 
     def recover(stopping):
         while not stopping.is_set():
@@ -211,16 +214,77 @@ def router(
             enabled=enabled,
             group_id=group,
             strategies=choices('online', selected),
+            preview_supported=True,
             start_enabled=enabled and strategy.runs_root is not None and not restart_needed and open_for_start,
             start_blocker=WEB_RESTART_REQUIRED if restart_needed else None,
             stop_enabled=enabled,
             current_run=current,
         )
 
+    def draft_path():
+        if not admission.root:
+            raise problem(503, 'control_unconfigured', '请配置运行控制目录')
+        return admission.root / DRAFTS_FILENAME
+
+    @ui.get('/strategy-control/drafts')
+    def drafts(request: Request):
+        require_ui_origin(request, '策略草稿仅接受观衡同源请求')
+        if not ui_control_allowed(request):
+            raise problem(403, 'local_only', '请登录观衡或使用本机页面')
+        return read(draft_path()) or {}
+
+    @ui.post('/strategy-control/resolve')
+    def resolve_draft(body: StrategyDraft, request: Request, mode: Literal['online', 'backtest']):
+        require_control_write(request)
+        try:
+            manifest = demo_manifest(jobs.strategy_root, body.strategy, mode)
+        except (ValueError, KeyError, OSError):
+            raise problem(409, 'strategy_version_unavailable', '目标模式缺少本机可执行版本') from None
+        if manifest.version != body.version:
+            raise problem(409, 'strategy_version_unavailable', '本机缺少原策略版本，请安装对应版本')
+        try:
+            values = manifest.settings(RunOptions(**body.model_dump(include=set(RunOptions.model_fields))))
+        except ValueError as exc:
+            raise problem(422, 'invalid_parameters', str(exc)) from exc
+        if body.group_id:
+            row = groups.rows().get(body.group_id)
+            if not row or row['revision'] != body.group_revision:
+                raise problem(409, 'group_changed', '组定义已变化，请重新选择')
+            groups.attach(body.group_id, manifest, values, row=row, overrides=body.overrides)
+        elif body.overrides:
+            raise problem(422, 'invalid_member', '成员参数需要组合')
+        differences = sorted(set(body.parameters) ^ set(values['parameters']))
+        for member in values.get('members', []):
+            name = member['instance_name']
+            if name in body.overrides:
+                differences.extend(f'{name}.{key}' for key in sorted(
+                    set(body.overrides[name].parameters) ^ set(member['parameters'])))
+        return dict(effective=values, differences=differences)
+
+    @ui.put('/strategy-control/drafts')
+    def save_draft(body: StrategyDraft, request: Request, mode: Literal['online', 'backtest'] = 'online'):
+        result = resolve_draft(body, request, mode)
+        with admission.lock:
+            if body.group_id and groups.rows().get(body.group_id, {}).get('revision') != body.group_revision:
+                raise problem(409, 'group_changed', '组定义已变化，请重新选择')
+            target = draft_path()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            saved = read(target) or {}
+            saved['group:' + body.group_id if body.group_id else 'strategy:' + body.strategy] = body.model_dump()
+            atomic(target, saved)
+            return result
+
+    @ui.post('/strategy-control/preview')
+    def preview(body: PreviewRequest, request: Request):
+        require_control_write(request)
+        if not body.strategy and 'action' not in body.model_fields_set:
+            raise problem(404, 'target_required', '请选择启动目标')
+        return groups.launch(body, strategy.session(request), preview=True)
+
     @ui.post('/strategy-control')
     def submit(body: OperationRequest, request: Request):
         require_control_write(request)
-        return groups.select(body.group_id).submit(body, strategy.session(request))
+        return groups.launch(body, strategy.session(request))
 
     @ui.get('/strategy-control/operations/{operation_id}')
     def operation(operation_id: UUID):

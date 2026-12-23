@@ -37,7 +37,7 @@ test('服务刷新失败保留当前工作区和完整导航，状态说明不�
   expect(screen.getByRole('heading', { name: '账户' })).toBeVisible()
   expect(screen.getByText('已读取的账户结果')).toBeVisible()
   expect(screen.getByRole('link', { name: '账户' })).toHaveAttribute('aria-current', 'page')
-  expect(screen.getByRole('navigation', { name: '主要工作区' }).querySelectorAll('a')).toHaveLength(9)
+  expect(screen.getByRole('navigation', { name: '主要工作区' }).querySelectorAll('a')).toHaveLength(10)
   expect(screen.getByRole('link', { name: '系统管理' })).toHaveAttribute('href', '/management')
 })
 

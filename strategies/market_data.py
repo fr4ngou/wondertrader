@@ -202,11 +202,12 @@ def online_store(market, template=None):
     return store
 
 
-def configure_backtest(engine, manifest, values, args, output, *, assets=Path('.')):
+def configure_backtest(engine, manifest, values, args, output, *, assets=Path('.'), timelines=None):
     shared_path = getattr(args, 'market_data_config', None)
     shared = json.loads(shared_path.read_bytes()) if shared_path else None
     cfg = market_config(manifest, 'backtest', values, shared)
-    _configure_replay(engine, manifest, values, args, output, cfg, assets)
+    options = {} if timelines is None else {'timelines': timelines}
+    _configure_replay(engine, manifest, values, args, output, cfg, assets, **options)
     # sample_csv 是 WT 的回放模式，随包的 HFT 逐笔样本实际为 DSB。
     if cfg['mode'] == 'sample_csv':
         source = 'sample_tick_dsb' if manifest['engine'] == 'hft' else 'sample_csv'
@@ -221,7 +222,7 @@ def configure_backtest(engine, manifest, values, args, output, *, assets=Path('.
         (output/'run-settings.json').write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding='utf8')
 
 
-def _check_replay_bars(helper, path, period, first, last, *, days=None):
+def _check_replay_bars(helper, path, period, first, last, *, days=None, timelines=None, code=None):
     # 原生 HisDataReplayer 不再提供工程扩展的历史错误查询接口。
     if not path.is_file():
         raise ValueError(f'缺少本地回测 K 线文件 {path}')
@@ -235,6 +236,9 @@ def _check_replay_bars(helper, path, period, first, last, *, days=None):
     start = labels.searchsorted(first * divisor)
     if start == len(labels) or int(labels[start]) // divisor > last:
         raise ValueError(f'本地 K 线未覆盖回测区间 {path}')
+    if timelines is not None:
+        end = labels.searchsorted((last + 1) * divisor)
+        timelines[code] = labels[start:end].copy()
     if days is None:
         return
 
@@ -263,7 +267,7 @@ def _check_replay_bars(helper, path, period, first, last, *, days=None):
         logging.getLogger(__name__).warning('回测边界 %s 无 K 线，可能停牌或未覆盖，按实际数据回放 %s', edges, path)
 
 
-def _configure_replay(engine, manifest, values, args, output, cfg, assets):
+def _configure_replay(engine, manifest, values, args, output, cfg, assets, timelines=None):
     mode = cfg['mode']
     common = assets/'../common'
     replay_config = assets/'configbt.yaml'
@@ -327,9 +331,10 @@ def _configure_replay(engine, manifest, values, args, output, cfg, assets):
         if period is not None:
             from wtpy.wrapper import WtDataHelper
             helper = WtDataHelper()
-            for _, exchange, symbol in parsed_codes:
+            for code, exchange, symbol in parsed_codes:
                 path = cfg['storage_root'] / 'history/his' / PERIODS[period][0] / exchange / (symbol + '.dsb')
-                _check_replay_bars(helper, path, period, days[0], days[-1], days=days)
+                _check_replay_bars(helper, path, period, days[0], days[-1], days=days,
+                                   timelines=timelines, code=code)
     storage = str(cfg['storage_root']/'history')
     replay.update(store=dict(path=storage), path=storage)
     engine.init_with_config(str(common), data)

@@ -5,6 +5,7 @@ from pathlib import Path
 import logging
 import re
 import sqlite3
+from threading import Lock
 from time import monotonic, time
 from uuid import uuid4
 
@@ -12,7 +13,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .backtest_jobs import STRATEGY_ID, demo_manifest, strategy_version
-from .job_publication import atomic, read
+from .job_publication import atomic, digest, read
 from .native_wt_monitor import NativeWtMonitor
 from . import process_evidence
 from .process_evidence import identity
@@ -90,6 +91,7 @@ class Groups:
         self.base = base
         self.gate = base.admission
         self.controls = {}
+        self.creation_lock = Lock()
         self.path = self.gate.root / 'groups.json' if self.gate.root else None
         self.daily_path = self.gate.root / 'daily-primary.json' if self.gate.root else None
         base.groups = self
@@ -158,8 +160,8 @@ class Groups:
         monitor = self.base.monitor
         if not monitor or not monitor.control_enabled() or not self.path:
             return []
-        ids = monitor.group_ids(monotonic() + 2) if hasattr(monitor, 'group_ids') else []
-        return [g for g in ids or [self.primary()] if g and re.fullmatch(STRATEGY_ID, g)]
+        ids = monitor.group_ids(monotonic() + 2) if hasattr(monitor, 'group_ids') else [self.primary()]
+        return [g for g in ids if g and re.fullmatch(STRATEGY_ID, g)]
 
     def public(self):
         rows = self.rows()
@@ -174,11 +176,100 @@ class Groups:
     def assemble(self, manifest, spec):
         return manifest.resolve_members([m.model_dump() for m in spec.members], self.base.strategy_root)
 
-    def attach(self, group, manifest, values):
-        row = self.rows().get(group)
+    def register_auto(self, group, candidate):
+        """在组锁和准入锁内发布已核验的空槽。"""
+        rows = self.rows()
+        if group in rows or group not in self.slots():
+            raise problem(409, 'slot_changed', '授权槽已变化，请重新预览')
+        rows[group] = candidate
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        atomic(self.path, rows)
+
+    def launch(self, body, session, *, preview=False):
+        """显式组沿用原身份；自动组按策略复用，跨标签页串行选槽。"""
+        if not preview:
+            with self.gate.lock:
+                previous = self.base.replay(body)
+                if previous:
+                    return previous
+                if body.action == 'start':
+                    self.gate.require_open()
+                    if body.tab_id and not body.preview_digest:
+                        raise problem(409, 'preview_required', '请在当前标签页重新预览')
+        if body.action != 'start':
+            if preview:
+                raise problem(422, 'start_required', '请选择启动操作')
+            return self.select(body.group_id).submit(body, session)
+        if body.group_id:
+            control = self.select(body.group_id)
+            with control.group_lock:
+                return control.submit(body, session, preview=True) if preview else control.submit(body, session)
+        if not body.strategy or not (preview or body.preview_digest):
+            raise problem(409, 'preview_required', '请先预览独立策略启动条件')
+        with self.creation_lock:
+            rows = self.rows()
+            matches = {key: row for key, row in rows.items() if row['strategy_id'] == body.strategy}
+            existing = next((key for key, row in matches.items() if row.get('auto_created')), None)
+            if existing:
+                old = rows[existing]['strategy_version']
+                try:
+                    current = strategy_version(demo_manifest(self.base.strategy_root, body.strategy, 'online'))
+                except (OSError, KeyError, TypeError, ValueError) as exc:
+                    raise problem(409, 'strategy_unavailable', '本机缺少自动组对应的可执行策略') from exc
+                if old != current:
+                    raise problem(409, 'auto_group_version_conflict',
+                                  f'自动组 {existing} 使用 {old}，本机为 {current}，请恢复原版本或核对持仓后手工处理原组')
+            live = self.base.discover_all_live_cli_runs()
+            candidates = [existing] if existing else sorted(set(self.slots()) - rows.keys())
+            for key in candidates:
+                with self.gate.lock:
+                    control = self.controller(key)
+                with control.group_lock:
+                    if existing and self.rows().get(key) != rows[key]:
+                        raise problem(409, 'group_changed', '组合定义已变化，请重新预览')
+                    candidate = None
+                    if not existing:
+                        if (key in self.rows() or not control.authorized(key)
+                                or control.current_run(monotonic() + 3)['state'] != 'unregistered'
+                                or any(item['group_id'] == key for item in control.pending())):
+                            continue
+                        manifest, version, _ = control._resolve(body, {})
+                        identity_key = digest(['single_strategy_auto', key, body.strategy])
+                        candidate = dict(auto_created=True, uid=identity_key[:32], revision=identity_key[32:],
+                                         strategy_id=body.strategy, strategy_version=version,
+                                         directory=manifest.folder.relative_to(control.strategy_root.resolve()).as_posix(),
+                                         definition=Definition(name=body.strategy[:48],
+                                                               strategy=body.strategy).model_dump(exclude={'revision'}))
+                    if not preview and any(item['strategy_id'] == body.strategy and item['group_id'] != key
+                                           for item in live):
+                        raise problem(409, 'cli_running', '同策略已有命令行进程，请先停止或选择原组合')
+                    result = control.submit(body.model_copy(update={'group_id': key}), session,
+                                            preview=preview, candidate=candidate, original=body)
+                    if preview:
+                        result.update(auto_create=not existing, reuse_auto=bool(existing),
+                                      existing_groups=[dict(group_id=slot, name=row['definition']['name'])
+                                                       for slot, row in matches.items()],
+                                      live_groups=[item['group_id'] for item in live if item['strategy_id'] == body.strategy])
+                    return result
+            raise problem(409, 'no_authorized_slot', '请启用 WT 组合控制并配置空闲授权槽，或直接选择已登记组合')
+
+    def attach(self, group, manifest, values, *, row=None, overrides=None):
+        row = row or self.rows().get(group)
         if not row:
+            if overrides:
+                raise problem(422, 'invalid_member', '请选择已登记组合')
             return
         spec = Definition.model_validate(row['definition'])
+        if overrides:
+            if overrides.keys() - {member.name for member in spec.members}:
+                raise problem(409, 'group_changed', '组合成员已变化，请重新选择')
+            for member in spec.members:
+                override = overrides.get(member.name)
+                if override:
+                    member.parameters.update(override.parameters)
+                    for field in ('instruments', 'benchmarks'):
+                        if getattr(override, field) is not None:
+                            setattr(member, field, getattr(override, field))
         if spec.strategy != values['strategy'] or strategy_version(manifest) != row['strategy_version']:
             raise problem(409, 'wrong_group', '请选择组合登记的策略版本')
         try:
@@ -233,6 +324,7 @@ class Groups:
                         member.version = values['strategy_version']
                     rows[group] = dict(
                         uid=old.get('uid') or uuid4().hex,
+                        auto_created=bool(old.get('auto_created') and old['strategy_id'] == spec.strategy and not spec.members),
                         revision=uuid4().hex,
                         definition=spec.model_dump(exclude={'revision'}),
                         strategy_id=spec.strategy,
@@ -347,7 +439,7 @@ class Groups:
                 run=run,
                 seen=False,
                 created=time(),
-                settings=primary_settings,
+                settings=dict(primary_settings, overrides=body.model_dump()['overrides']),
                 config=launch_plan['config_version'],
                 retried=False,
             )

@@ -11,14 +11,16 @@ import { ReplayProgress } from './ReplayProgress'
 import { taskStates, useBacktestTasks, type Job, type JobState } from './backtestTasks'
 import './run-controls.css'
 
+/** 当前运行模式可见的清单字段。 */
 type Field = {
-  label: string
-  type: 'integer' | 'number' | 'boolean' | 'string'
-  default: string | number | boolean
-  editable?: boolean
-  min?: number
-  max?: number
-  options?: (string | number)[]
+  /** 表单名称。 */ label: string
+  /** 输入值类型。 */ type: 'integer' | 'number' | 'boolean' | 'string'
+  /** 清单默认值。 */ default: string | number | boolean
+  /** 可由操作者覆盖。 */ editable?: boolean
+  /** 下界。 */ min?: number
+  /** 上界。 */ max?: number
+  /** 可选值。 */ options?: (string | number)[]
+  /** 缺省为两种模式共用。 */ modes?: ('online' | 'backtest')[]
 }
 
 export type DeploymentTarget = {
@@ -70,7 +72,13 @@ function backtestValue(key: string, value: unknown) {
   return String(value)
 }
 
-function RunFields({ item, backtest = false, research }: { item: Choice; backtest?: boolean; research?: ResearchParameters }) {
+/** 清单字段在配置、在线和回测间共用；回测条件仅用于主表单。 */
+export function RunFields({ item, backtest = false, research, draft }: {
+  /** 当前模式清单。 */ item: Choice
+  /** 是否展示日期与模拟滑点。 */ backtest?: boolean
+  /** 原报告的重放输入。 */ research?: ResearchParameters
+  /** 管理页保存或从另一模式携带的参数。 */ draft?: Pick<ResearchParameters, 'values' | 'instruments' | 'benchmarks'>
+}) {
   const fields = Object.entries(item.parameters ?? {})
   const replay = backtest ? research : undefined
   const missing = research ? fields.filter(([key, field]) => field.editable !== false && savedValue(field, research.values[key]) === undefined).map(([, field]) => field.label) : []
@@ -88,12 +96,12 @@ function RunFields({ item, backtest = false, research }: { item: Choice; backtes
       <label>结束日期<input type="date" name="end" required defaultValue={research?.end ?? item.end} /></label>
     </>}
     {item.parameters && <>
-      <label>交易标的<input name="instrument" required readOnly={item.fixed_instruments} defaultValue={(item.fixed_instruments ? item.instruments : replay?.instruments ?? item.instruments)?.join(', ')} /></label>
-      <label>业绩基准（多个用逗号分隔）<input name="benchmarks" defaultValue={(replay?.benchmarks ?? item.benchmarks)?.join(', ')} /></label>
+      <label>交易标的<input name="instrument" required readOnly={item.fixed_instruments} defaultValue={(item.fixed_instruments ? item.instruments : draft?.instruments ?? replay?.instruments ?? item.instruments)?.join(', ')} /></label>
+      <label>业绩基准（多个用逗号分隔）<input name="benchmarks" defaultValue={(draft?.benchmarks ?? replay?.benchmarks ?? item.benchmarks)?.join(', ')} /></label>
       {fields.map(([key, field]) => {
-        const value = savedValue(field, research?.values[key]) ?? field.default
+        const value = savedValue(field, draft?.values[key] ?? research?.values[key]) ?? field.default
         const step = field.type === 'integer' ? 1 : 'any'
-        return <label key={key}>{field.label}
+        return <label key={key}>{field.label}{field.modes?.length === 1 ? (field.modes[0] === 'online' ? '（仅在线）' : '（仅回测）') : ''}
           {field.type === 'boolean' ? (
             <input type="checkbox" name={key} disabled={field.editable === false} defaultChecked={value === true} />
           ) : field.options?.length ? (
@@ -114,8 +122,8 @@ function RunFields({ item, backtest = false, research }: { item: Choice; backtes
   </>
 }
 
-function formOptions(item: Choice, data: FormData) {
-  if (!item.parameters) return { instruments: [] as string[], benchmarks: [] as string[], parameters: {} as Record<string, unknown> }
+export function formOptions(item: Choice, data: FormData) {
+  if (!item.parameters) return { instruments: [] as string[], benchmarks: [] as string[], parameters: {} as Record<string, unknown>, slippage: undefined }
   const parameters = Object.fromEntries(Object.entries(item.parameters).map(([key, field]) => {
     if (field.editable === false) return [key, field.default]
     const raw = data.get(key)
@@ -136,29 +144,34 @@ type Operation = {
   state: 'accepted' | 'running' | 'succeeded' | 'failed' | 'unknown'; message?: string
 }
 
+/** 已选组的本地输入及服务端预览凭证。 */
 type LocalStartDraft = {
-  group_id: string
-  strategy: string
-  version: string | null
-  entry?: string
-  instruments: string[]
-  benchmarks: string[]
-  parameters: Record<string, unknown>
-  parameter_differences: Record<string, { previous: unknown; value: unknown }>
-  deployment_target?: DeploymentTarget | null
-  reuse: boolean
-  requestPayload: {
-    strategy?: string
-    version?: string
-    instruments?: string[]
-    benchmarks?: string[]
-    parameters?: Record<string, unknown>
+  /** 新控制端签发的一次性预览编号。 */ preview_id?: string
+  /** 目标组合。 */ group_id: string
+  /** 策略编号。 */ strategy: string
+  /** 精确版本。 */ version: string | null
+  /** 入口。 */ entry?: string
+  /** 交易标的。 */ instruments: string[]
+  /** 业绩基准。 */ benchmarks: string[]
+  /** 参数摘要。 */ parameters: Record<string, unknown>
+  /** 与上次运行的差异。 */ parameter_differences: Record<string, { /** 原值。 */ previous: unknown; /** 新值。 */ value: unknown }>
+  /** 脱敏执行目标。 */ deployment_target?: DeploymentTarget | null
+  /** 复用当前登记。 */ reuse: boolean
+  /** 预览与确认共用的显式输入。 */ requestPayload: Partial<Pick<LocalStartDraft, 'strategy' | 'instruments' | 'benchmarks' | 'parameters'>> & {
+    /** 指定版本，复用登记时省略。 */ version?: string
   }
 }
 
+/** 本机控制能力和组运行事实。 */
 export type ControlAccess = {
-  enabled: boolean; start_enabled?: boolean; start_blocker?: string | null; stop_enabled?: boolean; group_id?: string | null
-  strategies?: Choice[]; current_run?: CurrentRun | null
+  /** 当前授权。 */ enabled: boolean
+  /** 服务端支持绑定会话的预检。 */ preview_supported?: boolean
+  /** 启动准入。 */ start_enabled?: boolean
+  /** 启动阻断原因。 */ start_blocker?: string | null
+  /** 停止授权。 */ stop_enabled?: boolean
+  /** 目标槽。 */ group_id?: string | null
+  /** 可选策略。 */ strategies?: Choice[]
+  /** 已注册的运行。 */ current_run?: CurrentRun | null
 }
 
 class ActionRequestError extends Error {
@@ -393,7 +406,7 @@ function readOperation(groupId: string) {
   try { return sessionStorage.getItem(`${operationStorageKey}:${groupId}`) ?? sessionStorage.getItem(operationStorageKey) ?? undefined }
   catch { return undefined }
 }
-function keepOperation(groupId: string, key: string) {
+export function keepOperation(groupId: string, key: string) {
   try { sessionStorage.setItem(`${operationStorageKey}:${groupId}`, key) }
   catch { /* 当前页面仍可按原操作编号核对。 */ }
 }
@@ -486,6 +499,25 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
   const environment = formatEnvironment(staticTarget?.account_environment)
 
   function setWorking(next: boolean) { inFlight.current = next; setBusy(next) }
+  const [tabId] = useState(() => crypto.randomUUID())
+  async function previewStart(next: NonNullable<typeof pending>) {
+    if (!access.data?.preview_supported) {
+      setPending(next)
+      return
+    }
+    setWorking(true)
+    const input = next.draft
+    try {
+      const result = await request<DeploymentTarget & { /** 服务端一次性编号。 */ preview_id: string }>(
+        'strategy-control/preview', 'POST', { action: 'start', group_id: input.group_id, tab_id: tabId,
+          expected_execution_mode: input.deployment_target?.execution_mode,
+          expected_deployment_digest: input.deployment_target?.deployment_digest, ...input.requestPayload })
+      if (!result.preview_id) throw Error('未取得启动预览，请重试')
+      setPending({ ...next, draft: { ...input, deployment_target: result, preview_id: result.preview_id } })
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : '预览失败，请重试')
+    } finally { setWorking(false) }
+  }
   function prepare(data: FormData) {
     if (inFlight.current || !canStart || !bound || (!startChoice && !(reuse && canReuse))) return
     setMessage('')
@@ -503,7 +535,7 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
           .filter(([k, v]) => baselineParams[k] !== v)
           .map(([k, v]) => [k, { previous: baselineParams[k], value: v }]),
       )
-      setPending({
+      void previewStart({
         selection,
         viewKey,
         definitionVersion,
@@ -536,7 +568,7 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
         setMessage(reuseChoice.unavailable)
         return
       }
-      setPending({
+      void previewStart({
         selection,
         viewKey,
         definitionVersion,
@@ -574,6 +606,7 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
         ...(draft!.deployment_target?.deployment_digest
           ? { expected_deployment_digest: draft!.deployment_target.deployment_digest }
           : {}),
+        ...(draft!.preview_id ? { preview_id: draft!.preview_id, tab_id: tabId } : {}),
         ...draft!.requestPayload,
       }
       : { operation_id, action, group_id: bound, run_id: runId, ...(forceRequest ? { force_after: forceRequest } : {}) }

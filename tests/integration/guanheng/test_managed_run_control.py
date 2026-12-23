@@ -1154,3 +1154,167 @@ def test_strategy_scheduler_retries_after_unexpected_failure():
     groups.tick.side_effect = [RuntimeError('temporary failure'), None]
     _automation(groups, stopping)
     assert groups.tick.call_count == 2
+
+
+def test_preview_identity_expiry_and_inputs(tmp_path, monkeypatch):
+    from guanheng_app import strategy_control
+    body = dict(strategy='dual_thrust_etf', version='v1', tab_id=uuid4().hex)
+    with browser(workspace(tmp_path), tmp_path, WatchDog()) as client:
+        choices = client.get(CONTROL).json()['strategies']
+        assert choices[0]['parameters']['initial_cash']['modes'] == ['online']
+        for invalid in (dict(group_id=GROUP), dict(group_revision='one'), dict(strategy='../x')):
+            draft = dict(strategy=body['strategy'], version='v1') | invalid
+            assert client.put(CONTROL+'/drafts', json=draft, headers=ORIGIN).status_code == 422
+        preview = client.post(CONTROL+'/preview', json=body, headers=ORIGIN).json()
+        assert preview['expires_at'] > time()
+        confirm = dict(body, action='start', operation_id=uuid4().hex, preview_id=preview['preview_id'])
+        wrong_tab = client.post(CONTROL, json=dict(confirm, tab_id=uuid4().hex), headers=ORIGIN)
+        assert 'preview_changed' in wrong_tab.text
+        client.cookies.clear()
+        client.get(CONTROL)
+        assert 'preview_changed' in client.post(CONTROL, json=confirm, headers=ORIGIN).text
+        monkeypatch.setattr(strategy_control, 'PREVIEW_TTL_SECONDS', -1)
+        expired = client.post(CONTROL+'/preview', json=body, headers=ORIGIN).json()
+        assert 'preview_expired' in client.post(CONTROL, json=dict(confirm, preview_id=expired['preview_id']),
+                                                headers=ORIGIN).text
+        assert not client.get(CONTROL+'/groups').json()['groups']
+
+
+def test_consumed_preview_cannot_restart_stopped_group(tmp_path, monkeypatch):
+    from guanheng_app import strategy_control
+
+    monitor = WatchDog()
+    monkeypatch.setattr(strategy_control, 'identity', lambda pid, **kwargs:
+                        dict(pid=pid, created='mock') if pid == 123 and monitor.running else None)
+    with browser(workspace(tmp_path), tmp_path, monitor) as client:
+        client.get(CONTROL)
+        target = dict(strategy='dual_thrust_etf', version='v1', tab_id=uuid4().hex)
+        preview = client.post(CONTROL+'/preview', json=target, headers=ORIGIN).json()
+        start = dict(target, action='start', operation_id=uuid4().hex, preview_id=preview['preview_id'])
+        assert client.post(CONTROL, json=start, headers=ORIGIN).status_code == 200
+        started = eventually(client, CONTROL+'/operations/'+start['operation_id'], {'succeeded'})
+        run = started['run_id']
+        status = tmp_path/'runs'/run/'status.json'
+        heartbeat = dict(run_id=run, pid=123, process_created='mock', sequence=1, heartbeat_at=time())
+        atomic(status, heartbeat)
+        stop = dict(action='stop', group_id=GROUP, operation_id=uuid4().hex, run_id=run)
+
+        def acknowledge(_):
+            request = strategy_control.read(status.parent/'stop-request.json')
+            if request and monitor.running:
+                atomic(status, dict(heartbeat, sequence=2, stop_ready=True, stop_operation_id=request['operation_id']))
+
+        monkeypatch.setattr(strategy_control, 'sleep', acknowledge)
+        assert client.post(CONTROL, json=stop, headers=ORIGIN).status_code == 200
+        eventually(client, CONTROL+'/operations/'+stop['operation_id'], {'succeeded'})
+        assert client.get(CONTROL).json()['current_run']['state'] == 'stopped'
+        assert client.post(CONTROL, json=start, headers=ORIGIN).json() == started
+        retry = client.post(CONTROL, json=dict(start, operation_id=uuid4().hex), headers=ORIGIN)
+        assert retry.status_code == 409 and retry.json()['detail']['code'] == 'preview_expired'
+        assert monitor.commands == [('start', run), ('stop', run)]
+
+
+def test_wrong_tab_preserves_preview_for_original_tab(tmp_path):
+    monitor = WatchDog()
+    with browser(workspace(tmp_path), tmp_path, monitor) as client:
+        client.get(CONTROL)
+        target = dict(strategy='dual_thrust_etf', version='v1', tab_id=uuid4().hex)
+        preview = client.post(CONTROL+'/preview', json=target, headers=ORIGIN).json()
+        start = dict(target, action='start', operation_id=uuid4().hex, preview_id=preview['preview_id'])
+        rejected = client.post(CONTROL, json=dict(start, tab_id=uuid4().hex), headers=ORIGIN)
+        assert rejected.status_code == 409 and rejected.json()['detail']['code'] == 'preview_changed'
+        assert not monitor.commands
+        assert client.post(CONTROL, json=start, headers=ORIGIN).status_code == 200
+        started = eventually(client, CONTROL+'/operations/'+start['operation_id'], {'succeeded'})
+        assert monitor.commands == [('start', started['run_id'])]
+
+
+def test_auto_preview_restart_and_concurrent_confirmation(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from guanheng_app.job_publication import read
+    settings = workspace(tmp_path)
+    monitor = WatchDog()
+    body = dict(strategy='dual_thrust_etf', version='v1', action='start')
+    with browser(settings, tmp_path, monitor) as client:
+        client.get(CONTROL)
+        preview = client.post(CONTROL+'/preview', json=body, headers=ORIGIN)
+        assert preview.status_code == 200, preview.text
+        assert preview.json()['auto_create'] and not monitor.commands
+        assert not client.get(CONTROL+'/groups').json()['groups']
+        def confirm(key):
+            return client.post(CONTROL, json=dict(body, operation_id=key,
+                               preview_digest=preview.json()['preview_digest']), headers=ORIGIN)
+        with ThreadPoolExecutor(2) as pool:
+            replies = list(pool.map(confirm, [uuid4().hex, uuid4().hex]))
+        assert sorted(reply.status_code for reply in replies) == [200, 409], [reply.text for reply in replies]
+        accepted = next(reply.json() for reply in replies if reply.status_code == 200)
+        eventually(client, CONTROL+'/operations/'+accepted['operation_id'], {'succeeded'})
+        assert len(monitor.commands) == 1
+        assert confirm(accepted['operation_id']).json()['operation_id'] == accepted['operation_id']
+    row = read(tmp_path/'.web-control/groups.json')[GROUP]
+    assert row['auto_created']
+    monitor.running = False
+    with browser(settings, tmp_path, monitor) as client:
+        client.get(CONTROL)
+        again = client.post(CONTROL+'/preview', json=dict(body, parameters=dict(days=2)), headers=ORIGIN).json()
+        assert again['reuse_auto'] and again['effective']['portfolio_uid'] == row['uid']
+        path = tmp_path/'.web-control/groups.json'
+        atomic(path, {GROUP: dict(row, strategy_version='old')})
+        assert 'auto_group_version_conflict' in client.post(CONTROL+'/preview', json=body, headers=ORIGIN).text
+        atomic(path, {})
+        assert confirm(accepted['operation_id']).json()['operation_id'] == accepted['operation_id']
+
+
+def test_manual_choice_drafts_and_revision(tmp_path):
+    settings = workspace(tmp_path)
+    monitor = WatchDog()
+    group = CONTROL+'/groups/'+GROUP
+    draft = dict(strategy='dual_thrust_etf', version='v1', parameters=dict(days=2))
+    with browser(settings, tmp_path, monitor) as client:
+        client.get(CONTROL)
+        assert client.put(CONTROL+'/drafts', json=draft, headers=ORIGIN).status_code == 200
+        for mode in ('online', 'backtest'):
+            url = CONTROL+'/resolve?mode='+mode
+            result = client.post(url, json=draft, headers=ORIGIN)
+            assert result.json()['effective']['parameters']['days'] == 2 and result.json()['differences']
+            assert client.post(url, json=dict(draft, version='missing'), headers=ORIGIN).status_code == 409
+        spec = dict(name='manual', strategy=draft['strategy'])
+        assert client.put(group, json=spec, headers=ORIGIN).status_code == 200
+        blocked = client.post(CONTROL+'/preview', json=draft, headers=ORIGIN)
+        assert blocked.status_code == 409 and 'no_authorized_slot' in blocked.text
+        body = dict(draft, group_id=GROUP, action='start', operation_id=uuid4().hex)
+        preview = client.post(CONTROL+'/preview', json=body, headers=ORIGIN).json()
+        revision = preview['effective']['group_revision']
+        assert client.put(group, json=dict(spec, revision=revision, name='changed'), headers=ORIGIN).status_code == 200
+        result = client.post(CONTROL, json=dict(body, preview_digest=preview['preview_digest']), headers=ORIGIN)
+        assert result.status_code == 409 and not monitor.commands
+    with browser(settings, tmp_path, monitor) as client:
+        assert client.get(CONTROL+'/drafts', headers=ORIGIN).json()['strategy:dual_thrust_etf']['parameters'] == draft['parameters']
+
+
+def test_group_job_snapshot_survives_edit(tmp_path, monkeypatch):
+    from guanheng_app.backtest_jobs import BacktestJobs
+    from guanheng_app.job_publication import read
+    monkeypatch.setattr(BacktestJobs, '_launch', lambda *args: None)
+    config = tmp_path/'market.json'
+    atomic(config, {})
+    settings = workspace(tmp_path).model_copy(update=dict(market_data_config=str(config)))
+    with browser(settings, tmp_path, WatchDog()) as client:
+        client.get(CONTROL)
+        group = CONTROL+'/groups/'+GROUP
+        spec = dict(name='manual', strategy=BODY['strategy'], members=[dict(name='second', parameters=dict(days=2))])
+        assert client.put(group, json=spec, headers=ORIGIN).status_code == 200
+        revision = client.get(CONTROL+'/groups').json()['groups'][GROUP]['revision']
+        key = str(uuid4())
+        job = UI+'/backtest-jobs/'+key
+        atomic(tmp_path/'.web-control/strategy-drafts.json',
+               {'group:' + GROUP: dict(group_revision=revision, parameters={'unknown': 1}, overrides={})})
+        path = tmp_path/'.web-control/groups.json'
+        atomic(path, {GROUP: dict(read(path)[GROUP], primary_settings=dict(parameters={'unknown': 2}))})
+        result = client.put(job, json=dict(BODY, group_id=GROUP, group_revision=revision, initial_capital=5000), headers=ORIGIN)
+        assert result.status_code == 200, result.text
+        snapshot = result.json()['snapshot']
+        assert snapshot['members'][0]['parameters']['days'] == 2
+        assert client.put(group, json=dict(spec, revision=revision, members=[]), headers=ORIGIN).status_code == 200
+        assert client.get(job).json()['snapshot'] == snapshot
+        assert read(tmp_path/'reports'/'.jobs'/key.replace('-', '')/'settings.json') == snapshot

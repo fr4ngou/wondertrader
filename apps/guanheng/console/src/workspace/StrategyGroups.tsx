@@ -2,7 +2,15 @@ import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { request, type Choice } from './WtRunControls'
 
-type Member = { name: string; instruments?: string[]; parameters?: Record<string, unknown> }
+/** 目录中的成员输入，未指定策略时继承主策略。 */
+type Member = {
+  /** 实例名称。 */ name: string
+  /** 可选独立清单。 */ strategy?: string
+  /** 本地执行版本。 */ version?: string
+  /** 覆盖交易标的。 */ instruments?: string[]
+  /** 基准。 */ benchmarks?: string[]
+  /** 参数覆盖。 */ parameters?: Record<string, unknown>
+}
 type Definition = {
   name: string; strategy: string; revision: string; members: Member[]; guard: boolean
   weekdays: string; start?: string; stop?: string; alert?: string; armed?: boolean
@@ -56,7 +64,7 @@ export function StrategyGroups({ directory, selected, primary, choose, strategie
             const parameters = JSON.parse(String(data.get('params' + i) ?? '').trim() || '{}')
             if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) throw new SyntaxError()
             if (data.has('cash' + i)) parameters.initial_cash = Number(data.get('cash' + i))
-            return { name: data.get('id' + i), instruments: [data.get('code' + i)], parameters }
+            return { ...members[i], name: data.get('id' + i), instruments: [data.get('code' + i)], parameters }
           }) })
       } else await request(path + '?revision=' + encodeURIComponent(original!.revision), 'DELETE')
       onDefinitionChange?.()

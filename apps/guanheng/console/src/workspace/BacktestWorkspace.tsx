@@ -1,3 +1,4 @@
+import StrategyLaunch from './StrategyLaunch'
 import { Component, lazy, Suspense, useState, type ReactNode } from 'react'
 import { useNavigate, useSearchParams, Link } from 'react-router-dom'
 import { WTPY_ARCHIVE_SCOPE } from './backtestApi'
@@ -85,6 +86,7 @@ export default function BacktestWorkspace() {
         </div> : null}
       </div>
     </header>
+    {!runId && <StrategyLaunch mode="backtest" />}
     {!runId && <BacktestLauncher key={replay?.report ?? 'new'} selectedStrategy={strategy} research={replay} onClearResearch={() => setReplay(undefined)} />}
     {!runId && !params.has('job') && permissions?.backtest.enabled && <BacktestShelf entries={entries} />}
       {query.isPending ? <p role="status">正在读取回测记录…</p> : null}

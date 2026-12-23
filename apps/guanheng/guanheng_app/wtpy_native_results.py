@@ -8,7 +8,7 @@ import re
 from guanheng_market_client.runtime_status import _open_status_file
 from . import wtpy_archive as archive
 from .backtest_performance import _fraction, _money, preview_navs
-from .job_publication import visible
+from .job_publication import JOINT_CTA_STRATEGY, PORTFOLIO_FILE, visible
 from .backtest_replay import Replay
 
 
@@ -268,7 +268,14 @@ def read(root, directory, run_id, check, *, dataset=None, offset=0, limit=0, sum
         run = directory.parent
         if run.name == 'outputs_bt':
             run = run.parent
-    if strategy_name in DEMO_ENGINES and run.is_relative_to(root.resolve()) and (run/'run-settings.json').is_file():
+    portfolio = None
+    if strategy_name == JOINT_CTA_STRATEGY and run.is_relative_to(root.resolve()):
+        portfolio = supplementary(run, PORTFOLIO_FILE)
+        settings = portfolio['snapshot']
+        meta = dict(strategy_id=settings['strategy'], strategy_version=settings['strategy_version'],
+                    parameters=settings['parameters'], initial_capital_cny=str(settings['initial_capital']),
+                    kind=DEMO_SOURCES['wt_local'][0], source='wt_local', adjustment='none')
+    elif strategy_name in DEMO_ENGINES and run.is_relative_to(root.resolve()) and (run/'run-settings.json').is_file():
         settings = supplementary(run, 'run-settings.json')
         meta = _demo_metadata(settings, strategy_name, engine)
     elif strategy_name == 'resonance_v1' and run.is_relative_to(root.resolve()):
@@ -316,6 +323,8 @@ def read(root, directory, run_id, check, *, dataset=None, offset=0, limit=0, sum
                       **_replay_inputs(settings, engine),
                       **{k:meta.get(k) for k in ('history_start','history_end','fees_sha256')}))
     if not summaries and dataset is None and offset == 0:
+        if portfolio:
+            detail['portfolio'] = portfolio
         detail['trade_days'] = trade_days
         if replay.series:
             detail['replay'] = replay.public()

@@ -86,4 +86,6 @@ wondertrader/
 
 ## 常用改动与控制流入口
 
+策略管理、在线与回测共享 [StrategyLaunch.tsx](../apps/guanheng/console/src/workspace/StrategyLaunch.tsx) 和 [strategy_manifest.py](../apps/guanheng/guanheng_app/strategy_manifest.py)；[strategy_groups.py](../apps/guanheng/guanheng_app/strategy_groups.py) 管理自动组身份与槽位。联合 CTA 的正式 DSB 时钟与成员上下文在 [joint_backtest.py](../strategies/host/joint_backtest.py)，资金、冲突和分配在 [joint_execution.py](../strategies/host/joint_execution.py)，报告由 [wtpy_native_results.py](../apps/guanheng/guanheng_app/wtpy_native_results.py) 读取。验证入口：[页面交互](../apps/guanheng/console/src/workspace/StrategyLaunch.test.tsx)、[登记与快照](../tests/integration/guanheng/test_managed_run_control.py)、[原生回放和对账](../tests/integration/qmt_cpp_adapters/test_joint_backtest.py)。
+
 观衡页面的回测提交及组合启停在 [WtRunControls.tsx](../apps/guanheng/console/src/workspace/WtRunControls.tsx)。[wt_run_control.py](../apps/guanheng/guanheng_app/wt_run_control.py) 组装控制路由，[strategy_control.py](../apps/guanheng/guanheng_app/strategy_control.py) 与 [策略宿主驱动](../strategies/host/drivers.py) 完成预检、身份绑定与幂等启停，[backtest_jobs.py](../apps/guanheng/guanheng_app/backtest_jobs.py) 与 [backtest_worker.py](../apps/guanheng/guanheng_app/backtest_worker.py) 管理回测进程树并在退出后写最终回执，[native_wt_monitor.py](../apps/guanheng/guanheng_app/native_wt_monitor.py) 向已登记的 WtMonSvr 组合发出启停请求。

@@ -337,7 +337,7 @@ class StrategyManifest:
             instruments=list(self.instruments),
             fixed_instruments=self.fixed_instruments,
             benchmarks=list(self.benchmarks),
-            parameters={k: { fk: fv for fk, fv in v.items() if fk != 'modes' } for k, v in self.fields.items()},
+            parameters={k: dict(v) for k, v in self.fields.items()},
             **public,
         )
 

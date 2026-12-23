@@ -6,6 +6,29 @@ import { afterEach, expect, test, vi } from 'vitest'
 import { BacktestLauncher, GroupControl } from './WtRunControls'
 import { WorkspaceAccess } from './workspaceAccess'
 
+test('旧组合入口在支持预检的服务端沿用同一标签页确认凭证', async () => {
+  const calls = vi.fn()
+  vi.stubGlobal('fetch', vi.fn(async (path, options) => {
+    if (options.method === 'POST') {
+      calls(path, JSON.parse(options.body))
+      if (path.endsWith('/preview')) return Response.json({ ...runner.deployment_target, preview_id: 'issued' })
+      return Response.json({ group_id, action: 'start', state: 'accepted' })
+    }
+    if (path.includes('/operations/')) return Response.json({ group_id, action: 'start', state: 'succeeded' })
+    return Response.json({ ...baseControl, preview_supported: true })
+  }))
+  const cache = show(<GroupControl selectedStrategy={hft} refresh={vi.fn()} />)
+  const button = await screen.findByRole('button', { name: '预览启动' })
+  await waitFor(() => expect(button).toBeEnabled())
+  fireEvent.click(button)
+  fireEvent.click(await screen.findByRole('button', { name: '确认启动策略组' }))
+  await waitFor(() => expect(calls).toHaveBeenCalledTimes(2))
+  expect(calls.mock.calls[0][0]).toMatch(/preview$/)
+  expect(calls.mock.calls[0][1].tab_id).toBeTruthy()
+  expect(calls.mock.calls[1][1]).toMatchObject({ tab_id: calls.mock.calls[0][1].tab_id, preview_id: 'issued' })
+  cache.clear()
+})
+
 const hft = { strategy_id: 'hft_if', strategy_version: '1.0', display_name: 'IF 示例', description: '高频示例', historical_versions: [] }
 const runner = {
   id: 'hft_if', strategy_version: '1.0', name: 'IF 示例', engine: 'hft', entry: 'custom_bt.py', unavailable: null,

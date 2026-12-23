@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import wtpy_native_results as native
-from .job_publication import OWNER, RUNNING, atomic, now, read, result_files, successful_exit
+from .job_publication import JOINT_CTA_STRATEGY, OWNER, RUNNING, atomic, now, read, result_files, successful_exit
 from .run_admission import problem
 
 
@@ -64,6 +64,10 @@ def _inspect(root, directory):
                 revision=marker.get('revision', directory.name),
                 receipt_sha256=marker.get('receipt_sha256') if archived else None,
                 archived_at=marker.get('archived_at') if archived else None)
+    if relative.parent.name == JOINT_CTA_STRATEGY:
+        snapshot = _record(directory/'settings.json')
+        item.update(kind='group', group_id=snapshot['group_id'], group_revision=snapshot['group_revision'],
+                    strategy=snapshot['strategy'])
     return item, source, destination
 
 

@@ -117,7 +117,7 @@ test.each([['/research', '/market', '行情'], ['/research/legacy?tab=news', '/m
     expect(await screen.findByRole('heading', { name: heading, level: 1 }, { timeout: 5000 })).toBeInTheDocument()
     expect(screen.getByLabelText('当前路径')).toHaveTextContent(target)
     const nav = screen.getByRole('navigation', { name: '主要工作区' })
-    expect([...nav.querySelectorAll('a')].map(a => a.textContent)).toEqual(['总览', '行情', '市场观察', '策略', '回测', '账户', '交易记录', '系统状态', '系统管理'])
+    expect([...nav.querySelectorAll('a')].map(a => a.textContent)).toEqual(['总览', '行情', '市场观察', '策略管理', '在线运行', '回测', '账户', '交易记录', '系统状态', '系统管理'])
     expect(nav.querySelector('a[href="/research"]')).toBeNull()
     expect(document.querySelector('iframe')).toBeNull()
     await waitFor(() => expect(requests).toEqual(target === '/operations'

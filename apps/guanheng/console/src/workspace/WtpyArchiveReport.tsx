@@ -1,3 +1,6 @@
+import { Link, useInRouterContext } from 'react-router-dom'
+import { reportDraft } from './StrategyLaunch'
+import { request, type ControlAccess } from './WtRunControls'
 import { ReplayCandles } from './ReplayCandles'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
@@ -9,6 +12,35 @@ import BacktestVisualChart from './BacktestVisualChart'
 import { WtpyDatasets, WtpyRunContext } from './WtpyRunDetails'
 import { fetchWtpyArchive, TRADE_PAGE_SIZE, originLabels, type NativeReport } from './wtpyArchiveApi'
 import type { ResearchParameters } from './workspaceAccess'
+
+export function PortfolioSummary({ portfolio }: { /** 已核验的组合报告。 */ portfolio: NonNullable<NativeReport['portfolio']> }) {
+  return <section className="surface-card run-summary"><h2>组合概览 · 本地 DSB</h2>
+        <p>本金 {portfolio.initial / 1000} 元 · 权益 {portfolio.equity / 1000} 元 · 净盈亏 {portfolio.pnl / 1000} 元</p>
+        <details><summary>模拟委托 · {portfolio.orders.length} 笔</summary>
+          <div className="portfolio-scroll"><table><thead><tr><th>时点</th><th>标的</th><th>方向</th><th>净需求</th><th>成交</th></tr></thead>
+            <tbody>{portfolio.orders.map((order, index) => <tr key={index}><td>{String(order.time)}</td>
+              <td>{String(order.code)}</td><td>{order.side === 1 ? '买' : '卖'}</td>
+              <td>{String(order.requested)}</td><td>{String(order.filled)}</td></tr>)}</tbody></table></div></details>
+        <p>最大回撤 {(portfolio.max_drawdown * 100).toFixed(2)}% · 未成交 {portfolio.unexecuted_qty} · 冲突 {portfolio.conflict_qty}</p>
+        <p>成交对账：组 {portfolio.reconciliation.group_total_filled_qty} / 成员 {portfolio.reconciliation.member_allocated_filled_qty} · 权益差额 {portfolio.reconciliation.residual} 厘</p>
+        <h3>成员贡献</h3>
+        <div className="portfolio-scroll portfolio-overview"><table><thead><tr><th>成员</th><th>净盈亏（元）</th><th>手续费（元）</th><th>未成交</th><th>冲突</th><th>收益率</th></tr></thead>
+          <tbody>{Object.entries(portfolio.members).map(([name, value]) => <tr key={name}><td>{name}</td>
+            <td>{value.pnl / 1000}</td><td>{value.fees / 1000}</td><td>{value.unexecuted_qty}</td>
+            <td>{value.conflict_qty}</td><td>{value.return_pct == null ? '—' : value.return_pct.toFixed(2) + '%'}</td></tr>)}</tbody></table></div>
+        {Object.entries(portfolio.members).map(([name, value]) => <details key={name}>
+          <summary>{name} · 净盈亏 {value.pnl / 1000} 元 · 手续费 {value.fees / 1000} 元 · 未成交 {value.unexecuted_qty} · 冲突 {value.conflict_qty}{value.return_pct != null && ' · 收益率 ' + value.return_pct.toFixed(2) + '%'}</summary>
+          <div className="portfolio-scroll"><table><thead><tr><th>时点</th><th>标的</th><th>事件</th><th>数量</th><th>说明</th></tr></thead>
+            <tbody>{[...(value.signals ?? []).map(row => ({ ...row, event: '目标' })),
+              ...(value.trades ?? []).map(row => ({ ...row, event: row.side === 1 ? '买入' : '卖出' })),
+              ...(value.exceptions ?? []).map(row => ({ ...row, event: '未成交' }))]
+              .sort((left, right) => left.time - right.time).map((row, index) =>
+                <tr key={index}><td>{row.time}</td><td>{row.code}</td><td>{row.event}</td>
+                  <td>{row.quantity ?? row.target}</td><td>{row.reason ?? (row.price == null ? '—' : row.price / 1000 + ' 元')}</td></tr>)}</tbody></table></div>
+        </details>)}
+        <details><summary>冻结参数与模拟条件</summary><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(portfolio.snapshot, null, 2)}</pre></details>
+      </section>
+}
 
 function chartData(report?: NativeReport) {
   if (!report) return undefined
@@ -72,6 +104,17 @@ export default function WtpyArchiveReport({ entry, mainSelector, comparison, res
   const selectedIndex = dayIndex >= 0 ? dayIndex : (report?.funds.length ?? 0) - 1
   const day = report?.funds[selectedIndex]
   const meta = report?.schema === 'guanheng.wtpy-backtest-view.v2' ? report.provenance : undefined
+  const routed = useInRouterContext()
+  const portfolio = report?.portfolio
+  const source = report && reportDraft(report)
+  const groupId = source?.group_id
+  const control = useQuery({ queryKey: groupId ? ['strategy-control', groupId] : ['strategy-control'],
+    enabled: routed && !!onOnline && !!source,
+    queryFn: ({ signal }) => request<ControlAccess>('strategy-control' + (groupId ? '?group_id=' + encodeURIComponent(groupId) : ''), 'GET', undefined, signal) })
+  const available = control.data?.strategies?.some(choice => choice.id === source?.strategy &&
+    choice.strategy_version === source?.version && !choice.unavailable)
+  const destination = source && new URLSearchParams({ strategy: source.strategy + '@' + source.version,
+    source_report: entry.run_id, ...(source.group_id ? { monitor_group: source.group_id } : {}) })
   const research = report && researchStrategy ? {
     strategy: researchStrategy, report: entry.run_id,
     start: reportDate(Math.floor(entry.configuration.start / 10000)),
@@ -83,8 +126,15 @@ export default function WtpyArchiveReport({ entry, mainSelector, comparison, res
     {first.isPending ? <p role="status">正在读取原生回测结果…</p> : null}
     {first.isError ? <p role="alert">原生资金与成交读取失败。<button onClick={() => void first.refetch()}>重新读取报告</button></p> : null}
     {report && chart && day ? <>
+      {routed && source && <div className="run-actions">
+        <Link to={'/strategy-management?' + destination} state={{ draft: source }}>返回策略配置</Link>
+        {onOnline && (available && (!groupId || control.data?.enabled)
+          ? <Link to={'/strategies?' + destination + '&launch=1'} state={{ draft: source }}>用本次参数启动在线</Link>
+          : <span>{control.isPending ? '正在核对在线版本' : '缺少对应在线版本或部署权限'}</span>)}
+      </div>}
+      {portfolio && <PortfolioSummary portfolio={portfolio} />}
       <div className="bt-report-meta">{report.schema === 'guanheng.wtpy-backtest-view.v2' ? report.display_name : report.strategy.id} · {report.strategy.version} · 行情来源：{report.schema === 'guanheng.wtpy-backtest-view.v2' ? originLabels[report.provenance.kind] : '未记录'}</div>
-      {research && (onReplay || onOnline) ? <div className="run-actions">
+      {!portfolio && research && (onReplay || onOnline) ? <div className="run-actions">
         {onReplay ? <button type="button" onClick={() => onReplay(research)}>按本次参数再跑</button> : null}
         {onOnline ? <button type="button" onClick={() => onOnline(research)}>带入在线预览</button> : null}
       </div> : null}

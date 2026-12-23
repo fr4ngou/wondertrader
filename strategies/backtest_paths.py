@@ -9,6 +9,10 @@ from uuid import uuid4
 from time import monotonic
 
 
+JOINT_CTA_STRATEGY = 'joint_cta'
+PORTFOLIO_FILE = 'portfolio.json'
+
+
 def check_backtest():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src/QmtAdapters'))
     from native_runtime import check_wheel

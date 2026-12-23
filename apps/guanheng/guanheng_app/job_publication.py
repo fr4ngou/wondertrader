@@ -8,6 +8,11 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import UUID
 
+if __package__:
+    from .strategy_manifest import JOINT_CTA_STRATEGY, PORTFOLIO_FILE
+else:
+    from strategies.backtest_paths import JOINT_CTA_STRATEGY, PORTFOLIO_FILE
+
 RUNNING = '.wtpy-running'
 OWNER = '.guanheng-job.json'
 
@@ -96,6 +101,12 @@ def result_files(target):
                     raise ValueError('WT original has no settled funds')
             status = os.fstat(stream.fileno())
         result[name] = [status.st_size, status.st_mtime_ns]
+    if target.parent.name == JOINT_CTA_STRATEGY:
+        portfolio = target/PORTFOLIO_FILE
+        if portfolio.resolve() != portfolio or not portfolio.is_file():
+            raise ValueError('联合回测缺少组合明细')
+        status = portfolio.stat()
+        result[portfolio.name] = [status.st_size, status.st_mtime_ns]
     return result
 
 
