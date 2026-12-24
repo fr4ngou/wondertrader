@@ -227,11 +227,14 @@ def router(
         return admission.root / DRAFTS_FILENAME
 
     @ui.get('/strategy-control/drafts')
-    def drafts(request: Request):
+    def drafts(request: Request, response: Response):
+        response.headers['Cache-Control'] = 'no-store'
         require_ui_origin(request, '策略草稿仅接受观衡同源请求')
         if not ui_control_allowed(request):
             raise problem(403, 'local_only', '请登录观衡或使用本机页面')
-        return read(draft_path()) or {}
+        with admission.lock:
+            draft_path()
+            return groups.drafts()
 
     @ui.post('/strategy-control/resolve')
     def resolve_draft(body: StrategyDraft, request: Request, mode: Literal['online', 'backtest']):
@@ -253,23 +256,26 @@ def router(
             groups.attach(body.group_id, manifest, values, row=row, overrides=body.overrides)
         elif body.overrides:
             raise problem(422, 'invalid_member', '成员参数需要组合')
-        differences = sorted(set(body.parameters) ^ set(values['parameters']))
+        differences = sorted(body.parameters.keys() - values['parameters'].keys())
+        saved = {item['name']: item['parameters'] for item in row['definition']['members']} if body.group_id else {}
         for member in values.get('members', []):
             name = member['instance_name']
-            if name in body.overrides:
-                differences.extend(f'{name}.{key}' for key in sorted(
-                    set(body.overrides[name].parameters) ^ set(member['parameters'])))
+            supplied = saved.get(name, {}).keys() | body.overrides.get(name, RunOptions()).parameters.keys()
+            differences.extend(f'{name}.{key}' for key in sorted(supplied - member['parameters'].keys()))
         return dict(effective=values, differences=differences)
 
     @ui.put('/strategy-control/drafts')
     def save_draft(body: StrategyDraft, request: Request, mode: Literal['online', 'backtest'] = 'online'):
+        require_control_write(request)
+        strategy.session(request)
         result = resolve_draft(body, request, mode)
         with admission.lock:
+            admission.require_open()
             if body.group_id and groups.rows().get(body.group_id, {}).get('revision') != body.group_revision:
                 raise problem(409, 'group_changed', '组定义已变化，请重新选择')
             target = draft_path()
             target.parent.mkdir(parents=True, exist_ok=True)
-            saved = read(target) or {}
+            saved = groups.drafts()
             saved['group:' + body.group_id if body.group_id else 'strategy:' + body.strategy] = body.model_dump()
             atomic(target, saved)
             return result
@@ -277,7 +283,7 @@ def router(
     @ui.post('/strategy-control/preview')
     def preview(body: PreviewRequest, request: Request):
         require_control_write(request)
-        if not body.strategy and 'action' not in body.model_fields_set:
+        if not body.strategy and not body.group_id:
             raise problem(404, 'target_required', '请选择启动目标')
         return groups.launch(body, strategy.session(request), preview=True)
 

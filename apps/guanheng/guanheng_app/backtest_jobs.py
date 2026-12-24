@@ -19,7 +19,7 @@ from . import backtest_replay
 from .backtest_shelf import is_shelved
 from .job_publication import RUNNING, atomic, completed, digest, now, owned_output, read, visible
 from .run_admission import Admission, problem
-from .strategy_manifest import STRATEGY_ID, CtaSlippage, Manifest, RunOptions, discover_strategies as discover
+from .strategy_manifest import GROUP_PATTERN, STRATEGY_ID, CtaSlippage, Manifest, RunOptions, discover_strategies as discover
 
 
 BacktestState = Literal['accepted', 'running', 'publishing', 'completed', 'failed', 'cancelling', 'cancelled', 'unknown']
@@ -72,12 +72,13 @@ class BacktestRequest(RunOptions):
     end: date  # 末日，含
     slippage: CtaSlippage | None = None  # 逐次成交滑点
     kind: Literal['strategy', 'group'] | None = None  # 可省略，由组编号推断
-    group_id: str | None = Field(default=None, pattern=STRATEGY_ID)  # 保存的组合
+    group_id: str | None = Field(default=None, pattern=GROUP_PATTERN)  # 保存的组合
     group_revision: str | None = None  # 前端选中时的定义版本
     overrides: dict[str, RunOptions] = Field(default_factory=dict, max_length=15)  # 逐成员覆盖
     initial_capital: float | None = Field(default=None, gt=0, le=10**12)  # 共享本金，元
     fees: SimulationFees | None = None  # 仅组合撮合使用
     data_source: Literal['wt_local'] | None = None  # 组合仅正式 DSB
+    t0_etfs: list[str] | None = None  # 联合回测允许当日卖出的 ETF 标准代码
     weights: dict[str, float] = Field(default_factory=dict)  # 成员相对预算
 
     @model_validator(mode='after')
@@ -86,7 +87,7 @@ class BacktestRequest(RunOptions):
             if self.kind == 'strategy' or self.initial_capital is None or round(self.initial_capital, 2) != self.initial_capital:
                 raise ValueError('组合需要以元为单位、最多两位小数的模拟本金')
         elif (not self.strategy or self.kind == 'group' or self.overrides or self.group_revision
-              or self.weights or self.initial_capital is not None or self.fees or self.data_source):
+              or self.t0_etfs is not None or self.weights or self.initial_capital is not None or self.fees or self.data_source):
             raise ValueError('请指定策略或为组合模拟条件选择组合')
         return self
 
@@ -193,12 +194,24 @@ class BacktestJobs:
                 sources[name] = {**child['parameters'], **overrides.get(name, RunOptions()).parameters}
             if body.weights and body.weights.keys() != sources.keys():
                 raise ValueError('模拟权重须覆盖所有成员')
-            weights = body.weights or {key: float(params.get('initial_cash') or params.get('allocation_cash') or 1)
-                                       for key, params in sources.items()}
+            defaults = {key: next((float(params[k]) for k in ('initial_cash', 'allocation_cash')
+                                   if params.get(k) and float(params[k]) > 0), 0) for key, params in sources.items()}
+            weights = body.weights or (defaults if all(defaults.values()) else dict.fromkeys(sources, 1.0))
             if any(not 0 < weight <= 10**12 for weight in weights.values()):
                 raise ValueError('模拟权重须为正数')
         except (TypeError, ValueError) as exc:
             raise problem(422, 'invalid_group_parameters', str(exc)) from exc
+        t0 = body.t0_etfs
+        if t0 is None:
+            try:
+                t0 = (read(Path(self.settings.market_data_config)) or {}).get('t0_etfs')
+            except (ValueError, OSError) as exc:
+                raise problem(503, 'market_unconfigured', '无法读取联合回测行情配置') from exc
+        if t0 is not None:
+            if not isinstance(t0, list) or any(not isinstance(code, str) or not re.fullmatch(
+                    r'(SSE|SZSE)\.ETF\.[0-9]{6}', code) for code in t0):
+                raise problem(422, 'invalid_t0_etfs', '请使用沪深 ETF 标准代码数组')
+            values['t0_etfs'] = t0
         values.update(kind='group', group_id=body.group_id, strategy_version=manifest.version,
                       start=body.start.isoformat(), end=body.end.isoformat(), period=period,
                       weights=weights, explicit_weights=bool(body.weights), data_source='wt_local',

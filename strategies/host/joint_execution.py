@@ -3,7 +3,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from fractions import Fraction
 from math import isfinite
 
-from src.QmtAdapters.account_ledger import AccountLedger, cumulative_fee, sell_fee_reserve
+from src.QmtAdapters.account_ledger import AccountLedger, cumulative_fee
 
 
 def allocate(total, limits, weights):
@@ -40,6 +40,7 @@ class Portfolio:
     def __init__(self, settings, rules):
         self.settings = settings
         self.rules = rules
+        self.t0 = frozenset(settings.get('t0_etfs') or ())
         self.ledger = AccountLedger.open(settings['initial_capital'])
         self.weights = settings['weights']
         expected = {settings['strategy'], *(member['instance_name'] for member in settings['members'])}
@@ -59,8 +60,8 @@ class Portfolio:
         self.drawdown = 0
         self.fees = {key: str(value) for key, value in settings['fees'].items()}
 
-    def position(self, name, code, day):
-        return self.books[name].position(code, day)['quantity']
+    def position(self, name, code, day, valid=False):
+        return self.books[name].position(code, day, t0=code in self.t0)['sellable_quantity' if valid else 'quantity']
 
     def reject(self, name, code, stamp, qty, reason):
         if qty:
@@ -88,20 +89,33 @@ class Portfolio:
                 self.pending.setdefault(code, {})[name] = (stamp, delta)
 
     def match(self, stamp, opens):
+        purchases = []
         for code in sorted(self.pending.keys() & opens.keys()):
             pending = self.pending[code]
-            if max(when for when, _ in pending.values()) >= stamp or opens[code] <= 0:
+            if max(when for when, _ in pending.values()) >= stamp or not isfinite(opens[code]) or opens[code] <= 0:
                 continue
             del self.pending[code]
             buys = {key: qty for key, (_, qty) in pending.items() if qty > 0}
-            sells = {key: -qty for key, (_, qty) in pending.items() if qty < 0}
+            sells = {}
+            for name, (_, delta) in pending.items():
+                if delta < 0:
+                    qty = min(-delta, self.position(name, code, stamp // 10000, valid=True))
+                    self.reject(name, code, stamp, -delta - qty, 'not_sellable')
+                    if qty:
+                        sells[name] = qty
             conflict = min(sum(buys.values()), sum(sells.values()))
             for side, demands in ((2, sells), (1, buys)):
                 if sum(demands.values()) > conflict:
-                    self.execute(code, stamp, opens[code], side, demands, conflict)
+                    if side == 2:
+                        self.execute(code, stamp, opens[code], side, demands, conflict)
+                    else:
+                        purchases.append((code, demands, conflict))
                 else:
                     for name, qty in demands.items():
                         self.reject(name, code, stamp, qty, 'conflict')
+
+        for code, buys, conflict in purchases:
+            self.execute(code, stamp, opens[code], 1, buys, conflict)
 
     def execute(self, code, stamp, opening, side, demands, conflict):
         day = stamp // 10000
@@ -116,13 +130,7 @@ class Portfolio:
             raise ValueError('滑点后成交价格须为正数')
         taxable = side == 2 and rule.get('taxable', False)
         requested = sum(demands.values()) - conflict
-        limits = {}
-        unavailable = {}
-        for name, qty in demands.items():
-            available = qty if side == 1 else self.books[name].position(code, day)['sellable_quantity']
-            allowed = min(qty, available)
-            unavailable[name] = qty - allowed
-            limits[name] = allowed // lot
+        limits = {name: qty // lot for name, qty in demands.items()}
         maximum = min(requested // lot, sum(limits.values()))
         weights = {key: Fraction(str(self.weights[key])) * qty for key, qty in limits.items()}
         net = allocate(maximum, limits, weights)
@@ -137,19 +145,19 @@ class Portfolio:
                 else:
                     high = middle - 1
             maximum = low
-        elif sell_fee_reserve(price, 0, 0, self.fees, taxable=taxable) > self.ledger.cash:
-            maximum = 0
+        else:
+            gross = maximum * lot * price
+            if cumulative_fee(gross, self.fees, taxable=taxable) > self.ledger.cash + gross:
+                maximum = 0
         sizes = allocate(maximum, net, weights)
         fills = {key: size * lot for key, size in sizes.items() if size}
         for name, size in sizes.items():
             self.reject(name, code, stamp, (net[name] - size) * lot, 'cash')
             remaining = demands[name] - net[name] * lot
-            blocked = min(residual, unavailable[name])
-            odd = min(residual - blocked, remaining - blocked)
-            residual -= blocked + odd
-            self.reject(name, code, stamp, blocked, 'not_sellable')
+            odd = min(residual, remaining)
+            residual -= odd
             self.reject(name, code, stamp, odd, 'lot_size')
-            self.reject(name, code, stamp, remaining - blocked - odd, 'conflict')
+            self.reject(name, code, stamp, remaining - odd, 'conflict')
         quantity = maximum * lot
         order = dict(code=code, time=stamp, side=side, requested=requested, filled=quantity)
         self.orders.append(order)
@@ -159,7 +167,8 @@ class Portfolio:
             raise ArithmeticError('组与成员成交数量不一致')
         fee = cumulative_fee(price * quantity, self.fees, taxable=taxable)
         fees = allocate(fee, dict.fromkeys(fills, fee), fills)
-        self.ledger.apply_fill(code, day, side, quantity, price, fee)
+        self.ledger.apply_fill(code, day, side, quantity, price, fee, t0=code in self.t0)
+        self.marks.setdefault(code, price)
         self.trades.append(dict(order, price=price, fee=fee, allocations=fills))
         for name, qty in fills.items():
             book = self.books[name]
@@ -167,7 +176,7 @@ class Portfolio:
             advance = max(0, fees[name] + (qty * price if side == 1 else 0) - book.cash)
             book.initial += advance
             book.cash += advance
-            book.apply_fill(code, day, side, qty, price, fees[name])
+            book.apply_fill(code, day, side, qty, price, fees[name], t0=code in self.t0)
             self.members[name]['fees'] += fees[name]
             self.members[name]['trades'].append(dict(code=code, time=stamp, side=side, price=price,
                                                       quantity=qty, fee=fees[name]))

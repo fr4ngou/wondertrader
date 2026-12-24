@@ -19,7 +19,7 @@
      ```
    - **策略宿主与 WT 回测（wtpy 环境）**：
      ```powershell
-     .\build\wtpy\Scripts\python.exe -m pytest tests/integration/qmt_cpp_adapters/test_strategy_allocation.py tests/integration/qmt_cpp_adapters/test_paper_broker.py
+     .\build\wtpy\Scripts\python.exe -m pytest tests/integration/qmt_cpp_adapters/test_strategy_allocation.py tests/integration/qmt_cpp_adapters/test_paper_broker.py tests/integration/qmt_cpp_adapters/test_joint_backtest.py
      .\build\wtpy\Scripts\python.exe -IB .\tests\integration\qmt_cpp_adapters\wtpy_local_history.py
      .\build\wtpy\Scripts\python.exe -I -B .\tests\integration\qmt_cpp_adapters\wtpy_bt_range_history.py --native
      ```

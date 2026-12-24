@@ -94,7 +94,7 @@ class WatchDog:
         self.running = False
 
 
-def test_restart_required_blocks_direct_start_and_retired_preview_returns_404(tmp_path, monkeypatch):
+def test_restart_required_blocks_direct_start_and_empty_primary_needs_strategy(tmp_path, monkeypatch):
     from guanheng_app.strategy_control import WEB_RESTART_REQUIRED
 
     monkeypatch.setenv('GUANHENG_CONFIG_VERSION', '2')
@@ -102,7 +102,7 @@ def test_restart_required_blocks_direct_start_and_retired_preview_returns_404(tm
     monitor = WatchDog()
     with browser(workspace(tmp_path), tmp_path, monitor, config_version=lambda: version[0]) as client:
         client.get(CONTROL)
-        # 旧两阶段 /preview 接口已下线
+        # 空槽尚无可复用策略。
         assert client.post(CONTROL+'/preview', json={'group_id': GROUP}, headers=ORIGIN).status_code in (404, 405)
         version[0] = None
         status = client.get(CONTROL).json()
@@ -783,7 +783,7 @@ def test_market_close_waits_for_exit_and_only_resumes_verified_runs(tmp_path, mo
             probe = base.probe_deployment_target
             attempts = []
 
-            def unavailable(*args, strict=False):
+            def unavailable(*args, strict=False, preview=False):
                 assert strict
                 attempts.append(strict)
                 raise strategy_groups.problem(503, 'proxy_probe_failed', '暂时不可用')
@@ -1276,7 +1276,7 @@ def test_manual_choice_drafts_and_revision(tmp_path):
         for mode in ('online', 'backtest'):
             url = CONTROL+'/resolve?mode='+mode
             result = client.post(url, json=draft, headers=ORIGIN)
-            assert result.json()['effective']['parameters']['days'] == 2 and result.json()['differences']
+            assert result.json()['effective']['parameters']['days'] == 2 and result.json()['differences'] == []
             assert client.post(url, json=dict(draft, version='missing'), headers=ORIGIN).status_code == 409
         spec = dict(name='manual', strategy=draft['strategy'])
         assert client.put(group, json=spec, headers=ORIGIN).status_code == 200
@@ -1297,12 +1297,12 @@ def test_group_job_snapshot_survives_edit(tmp_path, monkeypatch):
     from guanheng_app.job_publication import read
     monkeypatch.setattr(BacktestJobs, '_launch', lambda *args: None)
     config = tmp_path/'market.json'
-    atomic(config, {})
+    atomic(config, dict(t0_etfs=['SSE.ETF.510300']))
     settings = workspace(tmp_path).model_copy(update=dict(market_data_config=str(config)))
     with browser(settings, tmp_path, WatchDog()) as client:
         client.get(CONTROL)
         group = CONTROL+'/groups/'+GROUP
-        spec = dict(name='manual', strategy=BODY['strategy'], members=[dict(name='second', parameters=dict(days=2))])
+        spec = dict(name='manual', strategy=BODY['strategy'], members=[dict(name='second', parameters=dict(days=2, initial_cash=50000))])
         assert client.put(group, json=spec, headers=ORIGIN).status_code == 200
         revision = client.get(CONTROL+'/groups').json()['groups'][GROUP]['revision']
         key = str(uuid4())
@@ -1315,6 +1315,154 @@ def test_group_job_snapshot_survives_edit(tmp_path, monkeypatch):
         assert result.status_code == 200, result.text
         snapshot = result.json()['snapshot']
         assert snapshot['members'][0]['parameters']['days'] == 2
+        assert snapshot['weights'] == {BODY['strategy']: 1, 'second': 1}
+        assert snapshot['t0_etfs'] == ['SSE.ETF.510300']
+        draft = dict(strategy=BODY['strategy'], version='v1', group_id=GROUP, group_revision=revision)
+        for overrides in ({}, {'second': dict(parameters=dict(initial_cash=300))}):
+            resolved = client.post(CONTROL+'/resolve?mode=backtest', json=dict(draft, overrides=overrides), headers=ORIGIN)
+            assert resolved.json()['differences'] == ['second.initial_cash']
         assert client.put(group, json=dict(spec, revision=revision, members=[]), headers=ORIGIN).status_code == 200
         assert client.get(job).json()['snapshot'] == snapshot
         assert read(tmp_path/'reports'/'.jobs'/key.replace('-', '')/'settings.json') == snapshot
+
+
+@pytest.mark.parametrize('products', [[], ''])
+def test_unrestricted_slots_and_monitor_failure(tmp_path, products):
+    monitor = WatchDog()
+    monitor.group_ids = lambda deadline: products
+    with browser(workspace(tmp_path), tmp_path, monitor) as client:
+        client.get(CONTROL)
+        assert client.get(CONTROL+'/groups').json()['slots'] == [GROUP]
+        def unavailable(deadline):
+            raise TimeoutError()
+        monitor.group_ids = unavailable
+        result = client.post(CONTROL+'/preview', json=dict(strategy=BODY['strategy']), headers=ORIGIN)
+        assert result.status_code == 503 and 'monitor_unavailable' in result.text
+
+
+def test_failed_admission_and_two_tab_auto_identity(tmp_path, monkeypatch):
+    from guanheng_app.strategy_groups import Groups, problem
+    monitor = WatchDog()
+    path = tmp_path/'.web-control/groups.json'
+    with browser(workspace(tmp_path), tmp_path, monitor) as client:
+        client.get(CONTROL)
+        def preview():
+            body = dict(strategy=BODY['strategy'], tab_id=uuid4().hex)
+            response = client.post(CONTROL+'/preview', json=body, headers=ORIGIN)
+            assert response.status_code == 200, response.text
+            return dict(body, action='start', operation_id=uuid4().hex, preview_digest=response.json()['preview_digest'])
+        first, second = preview(), preview()
+        def busy(*args):
+            raise problem(409, 'account_busy', '账户占用')
+        with monkeypatch.context() as scoped:
+            scoped.setattr(Groups, 'reserve_writer', busy)
+            assert 'account_busy' in client.post(CONTROL, json=first, headers=ORIGIN).text
+            assert 'account_busy' in client.post(CONTROL+'/preview', json=dict(strategy=BODY['strategy']), headers=ORIGIN).text
+            assert not path.exists() and not monitor.commands
+        assert client.post(CONTROL, json=first, headers=ORIGIN).status_code == 200
+        eventually(client, CONTROL+'/operations/'+first['operation_id'], {'succeeded'})
+        assert 'preview_changed' in client.post(CONTROL, json=second, headers=ORIGIN).text
+        monitor.running = False
+        monitor.snapshot = None
+        old = client.get(CONTROL+'/groups').json()['groups'][GROUP]
+        assert old['auto_created']
+        current = client.post(CONTROL+'/preview', json=dict(group_id=GROUP), headers=ORIGIN)
+        assert current.status_code == 200, current.text
+        uid = current.json()['effective']['portfolio_uid']
+        draft = dict(group_id=GROUP, group_revision=old['revision'], strategy=BODY['strategy'], version='v1')
+        assert client.put(CONTROL+'/drafts', json=draft, headers=ORIGIN).is_success
+        assert client.delete(CONTROL+'/groups/'+GROUP+'?revision='+old['revision'], headers=ORIGIN).is_success
+        assert 'group:'+GROUP not in client.get(CONTROL+'/drafts').json()
+        new = client.post(CONTROL+'/preview', json=dict(strategy=BODY['strategy']), headers=ORIGIN).json()['effective']
+        assert new['portfolio_uid'] != uid and new['group_revision'] != old['revision']
+
+
+def test_draft_admission_corruption_and_empty_target(tmp_path):
+    with browser(workspace(tmp_path), tmp_path, WatchDog()) as client:
+        draft = dict(strategy=BODY['strategy'], version='v1')
+        url = CONTROL+'/drafts'
+        assert client.put(url, json=draft, headers=ORIGIN).status_code == 403
+        client.get(CONTROL)
+        assert client.get(url).headers['cache-control'] == 'no-store'
+        assert 'target_required' in client.post(CONTROL+'/preview', json={'action': 'start'}, headers=ORIGIN).text
+        root = tmp_path/'.web-control'
+        root.mkdir(exist_ok=True)
+        atomic(root/'drain.json', dict(active_drain_id='pending'))
+        assert 'admission_paused' in client.put(url, json=draft, headers=ORIGIN).text
+        (root/'strategy-drafts.json').write_text('{')
+        assert client.get(url).status_code == 503
+
+
+def test_live_allocation_preview_uses_actual_route(tmp_path):
+    settings = workspace(tmp_path)
+    atomic(Path(settings.strategy_root)/'wtpy_demos/cta/online.local.json', dict(enable_execution=True))
+    def probe(*args):
+        return dict(execution_mode='qmt_counter', allocation_preview=dict(status='ready', available_cash=2345,
+                    holdings=[], requires_inventory=False, inventory_baseline='b'*64))
+    with browser(settings, tmp_path, WatchDog(), runtime_probe=probe) as client:
+        client.get(CONTROL)
+        body = dict(strategy=BODY['strategy'], parameters=dict(initial_cash=500))
+        for expected in ({}, dict(expected_execution_mode='local_paper', expected_deployment_digest='a'*64)):
+            result = client.post(CONTROL+'/preview', json=dict(body, **expected), headers=ORIGIN)
+            assert result.status_code == 200, result.text
+            assert result.json()['allocation_preview']['available_cash'] == 2345
+            assert result.json()['execution_mode'] == 'qmt_counter'
+            confirm = dict(body, **expected, action='start', operation_id=uuid4().hex, preview_digest=result.json()['preview_id'])
+            assert 'execution_target_changed' in client.post(CONTROL, json=confirm, headers=ORIGIN).text
+
+
+def test_reserved_joint_namespace_and_corrupt_portfolio(tmp_path):
+    from guanheng_app.job_publication import result_files
+    from guanheng_app.strategy_manifest import discover_strategies
+    target = tmp_path/'joint_cta'/'run'
+    target.mkdir(parents=True)
+    atomic(target/'strategy.json', dict(id='joint_cta', name='collision'))
+    assert 'joint_cta' not in discover_strategies(tmp_path)
+    (target/'funds.csv').write_text(FUNDS)
+    (target/'trades.csv').write_text(TRADES)
+    for raw in ('{', '{}', '{"orders": []}'):
+        (target/'portfolio.json').write_text(raw)
+        with pytest.raises(ValueError):
+            result_files(target)
+
+
+def test_proxy_inventory_preview_matches_first_opening(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from guanheng_app.strategy_control import StrategyControl
+    from strategies.host.runner import _ensure_strategies_on_path
+    _ensure_strategies_on_path(Path(__file__).resolve().parents[3])
+    import paper_allocation
+    from account_allocation import Allocation
+    from runtime_paths import ledger_identity
+
+    expected = dict(active_trade_route='qmt_counter', source_id='fixture', binding_id='fixture',
+                    paper_ledger_generation='', route_epoch=1)
+    obs = dict(working=False, frozen=0, available=1234000, positions={'510300.SH': 200}, sellable={'510300.SH': 100})
+    monkeypatch.setattr(paper_allocation, 'snapshot', lambda *args: obs)
+    values = dict(instruments=['SSE.ETF.510300'])
+    seeds = [['uid/first', '500']]
+    preview = StrategyControl._allocation_preview(SimpleNamespace(runs_root=tmp_path/'runs'), None, expected,
+        'mock', values, seeds, dict(live_allocation_rules=dict(t0_etfs=[])), None)
+    assert preview['requires_inventory'] and preview['available_cash'] == 1234
+    assert preview['holdings'][0]['parts'][0]['member'] == 'uid/first'
+    assert not (tmp_path/'allocation').exists()
+    book = Allocation(':memory:', ledger_identity(expected), None)
+    try:
+        plan = book.inventory(obs, dict(seeds), dict(values, baseline=preview['inventory_baseline'],
+                              quantities={'uid/first': {'510300.SH': 150}}))
+        assert plan['holdings'][0]['remaining'] == 50
+    finally:
+        book.close()
+
+
+def test_explicit_preview_identifies_independent_cli(tmp_path, monkeypatch):
+    from guanheng_app.strategy_control import StrategyControl
+    monkeypatch.setattr(StrategyControl, 'discover_all_live_cli_runs',
+                        lambda self: [dict(strategy_id=BODY['strategy'], group_id=None, execution_mode='read_only')])
+    with browser(workspace(tmp_path), tmp_path, WatchDog()) as client:
+        client.get(CONTROL)
+        body = dict(strategy=BODY['strategy'], group_id=GROUP)
+        preview = client.post(CONTROL+'/preview', json=body, headers=ORIGIN)
+        assert preview.json()['live_groups'] == ['命令行独立进程']
+        confirm = dict(body, action='start', operation_id=uuid4().hex, preview_digest=preview.json()['preview_id'])
+        assert 'cli_running' in client.post(CONTROL, json=confirm, headers=ORIGIN).text

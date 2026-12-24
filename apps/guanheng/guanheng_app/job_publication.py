@@ -105,7 +105,14 @@ def result_files(target):
         portfolio = target/PORTFOLIO_FILE
         if portfolio.resolve() != portfolio or not portfolio.is_file():
             raise ValueError('联合回测缺少组合明细')
-        status = portfolio.stat()
+        with portfolio.open(encoding='utf-8') as stream:
+            report = json.load(stream)
+            status = os.fstat(stream.fileno())
+        if (not isinstance(report, dict)
+                or not all(isinstance(report.get(key), dict) for key in ('snapshot', 'members', 'reconciliation'))
+                or not all(type(report.get(key)) is int for key in ('initial', 'equity'))
+                or not isinstance(report.get('orders'), list)):
+            raise ValueError('联合回测组合明细格式无效')
         result[portfolio.name] = [status.st_size, status.st_mtime_ns]
     return result
 

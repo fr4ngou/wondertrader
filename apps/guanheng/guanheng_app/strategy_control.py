@@ -172,7 +172,10 @@ class StrategyControl:
         return version is None and callable(self.config_version)
 
     def authorized(self, group):
-        return bool(self.monitor and self.monitor.control_enabled() and self.monitor.bound_group() == group)
+        try:
+            return bool(self.monitor and self.monitor.control_enabled() and self.monitor.bound_group() == group)
+        except (OSError, RuntimeError, TimeoutError, ValueError, KeyError):
+            raise problem(503, 'monitor_unavailable', '无法核对 WT 监控授权') from None
 
     def session(self, request, response=None):
         managed_session = getattr(request.state, 'user_session_id', None)
@@ -244,6 +247,31 @@ class StrategyControl:
             base = base / 'groups' / values['portfolio_uid']
         return base / values['strategy']
 
+    def _allocation_preview(self, sdk, expected, generation, values, seeds, config, info):
+        """只读复用分账快照，已有账本时沿用原归属。"""
+        from strategies.host.runner import _ensure_strategies_on_path
+        from strategies.host.adapters import wt_code_to_qmt_symbol
+        from strategies.runtime_paths import has_allocation
+        _ensure_strategies_on_path(_REPO_ROOT)
+        from paper_allocation import snapshot, Allocation
+
+        obs = snapshot(sdk, expected, generation)
+        if obs['available'] is None:
+            raise ValueError('账户可用资金未知')
+        live = expected['active_trade_route'] == 'qmt_counter'
+        existing = has_allocation(self.runs_root.parent, expected)
+        universe = {wt_code_to_qmt_symbol(code) for code in group_instruments(values)}
+        if existing:
+            rows = [dict(symbol=symbol, quantity=qty, sellable=obs['sellable'][symbol], parts=[])
+                    for symbol, qty in obs['positions'].items()]
+            return dict(status='existing', available_cash=obs['available'] / 1000, holdings=rows,
+                        requires_inventory=False)
+        t0 = config['live_allocation_rules']['t0_etfs'] if live else info.account.paper_rules.t0_etfs
+        plan = Allocation.opening_inventory(obs, dict(seeds), {}, universe, t0, live)
+        rows = [row for row in plan['holdings'] if row['quantity']]
+        return dict(status='ready', available_cash=obs['available'] / 1000, holdings=rows,
+                    inventory_baseline=plan['baseline'], requires_inventory=any(row['parts'] for row in rows))
+
     def probe_deployment_target(
         self,
         manifest,
@@ -251,6 +279,7 @@ class StrategyControl:
         allocation_seeds: list[list[str]] | None,
         *,
         strict: bool = False,
+        preview: bool = False,
     ) -> dict:
         """解析部署配置并在可能时向驱动探测实时五元组与恢复目录（不生成 expected.json）。
 
@@ -290,6 +319,7 @@ class StrategyControl:
                     writable=writable,
                     deployment_digest=dep_digest,
                     expected_identity=probed.get('expected_identity'),
+                    allocation_preview=probed.get('allocation_preview'),
                 )
 
         # 若配置了连接证书包，尝试快速调用驱动的 GetRuntimeInfo 以解析精确 recovery_id 与路由身份
@@ -330,16 +360,23 @@ class StrategyControl:
                         sdk = self._driver._open_sdk(dep_path, dep_cfg, proxy_cfg, Path(probe_dir), probe_stack)
                         info, before, after = self._driver._query_runtime_info(sdk, timeout=3.0)
 
-                try:
-                    expected, _, _ = self._driver.verify_runtime_info_response(
-                        info, before, after, dep_cfg, writable
-                    )
-                except ValueError as exc:
-                    # A ready gateway with a committed, incompatible identity
-                    # must not be treated as a transient connection failure.
-                    if strict and info.agent_ready and info.HasField('account') and info.account.route_committed:
-                        raise problem(409, 'execution_target_changed', 'Proxy 身份或执行条件与部署不符，请重新核实') from exc
-                    raise
+                    try:
+                        expected, generation, _ = self._driver.verify_runtime_info_response(
+                            info, before, after, dep_cfg, writable
+                        )
+                    except ValueError as exc:
+                        # A ready gateway with a committed, incompatible identity
+                        # must not be treated as a transient connection failure.
+                        if strict and info.agent_ready and info.HasField('account') and info.account.route_committed:
+                            raise problem(409, 'execution_target_changed', 'Proxy 身份或执行条件与部署不符，请重新核实') from exc
+                        raise
+                    allocation = None
+                    if preview and allocation_seeds:
+                        try:
+                            allocation = self._allocation_preview(sdk, expected, generation, values,
+                                                                  allocation_seeds, dep_cfg, info)
+                        except Exception:
+                            allocation = dict(status='error', error='无法核实分账资金与持仓，请核对代理、冻结和未结委托')
                 identity_digest = canonical_digest([1, *(expected[k] for k in IDENTITY_FIELDS)])
                 scope_digest = ledger_digest(expected) if allocation_seeds else identity_digest
                 rec_id = calc_recovery_id(scope_digest, proxy_cfg)
@@ -357,6 +394,7 @@ class StrategyControl:
                     writable=writable,
                     deployment_digest=dep_digest,
                     expected_identity=expected,
+                    allocation_preview=allocation,
                 )
             except HTTPException:
                 raise
@@ -871,7 +909,12 @@ class StrategyControl:
 
     def _resolve(self, body, registration):
         available = registration.get('settings') or {}
+        row = self.groups.rows().get(body.group_id) if self.groups else None
+        if row and not body.strategy:
+            available = dict(row.get('primary_settings', {}), strategy=row['strategy_id'])
         selected = body.strategy or available.get('strategy')
+        if not selected:
+            raise problem(404, 'target_required', '请选择启动目标')
         if selected not in discover(self.strategy_root):
             raise problem(409, 'strategy_required', '请选择已登记的可执行策略')
         try:
@@ -879,7 +922,9 @@ class StrategyControl:
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise problem(409, 'strategy_unavailable', '当前策略版本缺少可执行的在线入口') from error
         version = strategy_version(manifest)
-        requested_version = body.version or (registration.get('strategy_version') if body.strategy is None else None)
+        requested_version = body.version
+        if not requested_version and body.strategy is None:
+            requested_version = (row or registration).get('strategy_version')
         if requested_version is not None and requested_version != version:
             raise problem(409, 'strategy_version_unavailable', '请求的策略版本当前不可执行', field='version')
         if body.strategy is None:
@@ -922,6 +967,9 @@ class StrategyControl:
         key = body.operation_id.hex
         request = original or body
         request_data = request.model_dump(mode='json', exclude_none=False)
+        if (self.groups and not automatic and request.group_id and body.action == 'start'
+                and body.group_id not in self.groups.slots()):
+            raise problem(403, 'group_denied', '请使用 WT 监控已授权的组合编号')
         if not self.authorized(body.group_id):
             raise problem(403, 'strategy_control_denied', '此实例未授权该组合启停')
         if not preview:
@@ -932,6 +980,8 @@ class StrategyControl:
         launch_plan = None
         if body.action == 'start':
             current = self.current_run(monotonic() + 3)
+            if candidate and current['state'] != 'unregistered':
+                raise problem(409, 'preview_changed', '授权槽已占用，请重新预览')
             manifest, version, values = self._resolve(body, current)
             if candidate:
                 self.groups.attach(body.group_id, manifest, values, row=candidate)
@@ -946,19 +996,12 @@ class StrategyControl:
                 allocation_seeds = extract_allocation_seeds(manifest, values, scope_prefix)
             except ValueError as exc:
                 raise problem(422, 'invalid_allocation', str(exc), field='parameters') from exc
-            if allocation_seeds:
-                if body.inventory_quantities or body.inventory_baseline:
-                    values['inventory'] = dict(
-                        instruments=group_instruments(values),
-                        baseline=body.inventory_baseline,
-                        quantities=body.inventory_quantities,
-                    )
-            elif body.inventory_quantities or body.inventory_baseline:
+            inventory = body.inventory_quantities or body.inventory_baseline
+            if inventory and not allocation_seeds:
                 raise problem(422, 'invalid_inventory', '接管持仓需要启用分账')
-
-            target_info = self.probe_deployment_target(manifest, values, allocation_seeds, strict=True)
+            target_info = self.probe_deployment_target(manifest, values, allocation_seeds, strict=True, preview=preview)
             if (
-                body.expected_execution_mode is not None
+                not preview and body.expected_execution_mode is not None
                 and target_info['execution_mode'] != body.expected_execution_mode
             ):
                 raise problem(
@@ -967,7 +1010,7 @@ class StrategyControl:
                     f"实际部署执行方式已变为 {target_info['execution_mode']}，与页面确认的 {body.expected_execution_mode} 不符，请刷新重新确认",
                 )
             if (
-                body.expected_deployment_digest is not None
+                not preview and body.expected_deployment_digest is not None
                 and target_info.get('deployment_digest') != body.expected_deployment_digest
             ):
                 raise problem(
@@ -986,32 +1029,16 @@ class StrategyControl:
                 )
             if allocation_seeds:
                 mode = target_info['execution_mode']
-                if mode == 'qmt_counter' and body.expected_execution_mode != mode:
+                if not preview and mode == 'qmt_counter' and body.expected_execution_mode != mode:
                     # 旧页面只会请求仿真分账，不可因部署切换而静默启动实盘。
                     raise problem(409, 'execution_target_changed', '请在页面确认实盘分账目标后启动')
                 paper_only = any(m.position_policy == 'paper_allocation' for m in manifest.member_manifests.values())
                 if mode != 'local_paper' and (mode != 'qmt_counter' or paper_only):
                     raise problem(409, 'allocation_route_mismatch', '分账需要可写交易通道，仿真专用策略仅支持本地仿真')
-            if preview or body.preview_digest:
-                pin_version = self.version()
-                pin = digest([session, str(body.tab_id), request.group_id, body.group_id, version, values, pin_version,
-                              {key: item.data for key, item in manifest.member_manifests.items()},
-                              target_info['execution_mode'], target_info['deployment_digest'],
-                              target_info['recovery_id'], target_info.get('automation_pin')])
-                if preview:
-                    static, reason = self.inspect_static_deployment(manifest)
-                    if reason or static['deployment_digest'] != target_info['deployment_digest']:
-                        raise problem(409, 'deployment_changed', reason or '部署已变化，请重新预览')
-                    identifier = token_hex(32)
-                    with self.admission.lock:
-                        self.previews[identifier] = (pin, monotonic() + PREVIEW_TTL_SECONDS)
-                        if len(self.previews) > 256:
-                            self.previews.popitem(last=False)
-                    return dict(static, group_id=body.group_id, strategy_version=version,
-                                preview_id=identifier, expires_at=int(time()) + PREVIEW_TTL_SECONDS,
-                                effective=values, preview_digest=identifier,
-                                execution_mode=target_info['execution_mode'],
-                                conditions=dict(writable=target_info['writable'], allocation=bool(allocation_seeds)))
+            live = [item.get('group_id') or '命令行独立进程' for item in self.discover_all_live_cli_runs()
+                    if item['strategy_id'] == values['strategy']]
+            if not preview and any(group != body.group_id for group in live):
+                raise problem(409, 'cli_running', '同策略已有命令行进程，请先停止或选择原组合')
             launch_plan = dict(
                 manifest=manifest,
                 version=version,
@@ -1021,6 +1048,40 @@ class StrategyControl:
                 config_version=self.version(),
                 automatic=automatic,
             )
+            if preview or body.preview_digest:
+                pin_version = launch_plan['config_version']
+                pin = digest([session, str(body.tab_id), request.group_id, body.group_id, bool(candidate), version, values, pin_version,
+                              {key: item.data for key, item in manifest.member_manifests.items()},
+                              target_info['execution_mode'], target_info['deployment_digest'],
+                              target_info['recovery_id'], target_info.get('automation_pin')])
+                if preview:
+                    static, reason = self.inspect_static_deployment(manifest)
+                    if reason or static['deployment_digest'] != target_info['deployment_digest']:
+                        raise problem(409, 'deployment_changed', reason or '部署已变化，请重新预览')
+                    allocation = target_info.get('allocation_preview')
+                    if allocation_seeds and not allocation:
+                        allocation = dict(status='error', error='代理未提供分账账户快照')
+                    identifier = token_hex(32)
+                    with self.admission.lock:
+                        self.admission.require_open()
+                        if self.restart_required(pin_version):
+                            raise problem(409, 'web_restart_required', WEB_RESTART_REQUIRED)
+                        if any(row['group_id'] == body.group_id for row in self.pending()):
+                            raise problem(409, 'operation_pending', '策略组仍有未决操作')
+                        if self.groups:
+                            self.groups.submitted(body, launch_plan, identifier, automatic, candidate=candidate, preview=True)
+                        self.previews[identifier] = (pin, monotonic() + PREVIEW_TTL_SECONDS, candidate, allocation)
+                        if len(self.previews) > 256:
+                            self.previews.popitem(last=False)
+                    return dict(static, group_id=body.group_id, strategy_version=version,
+                                preview_id=identifier, expires_at=int(time()) + PREVIEW_TTL_SECONDS,
+                                effective=values, preview_digest=identifier, live_groups=live,
+                                allocation_preview=allocation,
+                                execution_mode=target_info['execution_mode'],
+                                conditions=dict(writable=target_info['writable'], allocation=bool(allocation_seeds)))
+            if inventory:
+                values['inventory'] = dict(instruments=group_instruments(values), baseline=body.inventory_baseline,
+                                           quantities=body.inventory_quantities)
 
         with self.admission.lock:
             previous = self.replay(request)
@@ -1036,6 +1097,12 @@ class StrategyControl:
                         raise problem(409, 'preview_expired', '预览已过期或已使用，请重新预览')
                     if credential[0] != pin or version_num != pin_version:
                         raise problem(409, 'preview_changed', '会话、标签页、策略或交易目标已变化，请重新预览')
+                    allocation = credential[3]
+                    if allocation and allocation.get('status') == 'error':
+                        raise problem(409, 'allocation_unverified', allocation['error'])
+                    if (inventory or (allocation and allocation.get('requires_inventory'))) and (
+                            not body.inventory_baseline or body.inventory_baseline != (allocation or {}).get('inventory_baseline')):
+                        raise problem(409, 'preview_changed', '持仓基线已变化，请重新预览')
                 if self.restart_required(version_num):
                     raise problem(409, 'web_restart_required', WEB_RESTART_REQUIRED)
                 if self.runs_root is None:
@@ -1070,9 +1137,7 @@ class StrategyControl:
                                 'CLI 直跑进程不支持远程强制结束，请在终端核实进程与在挂委托后手工处理',
                             )
             if self.groups:
-                if candidate:
-                    self.groups.register_auto(body.group_id, candidate)
-                self.groups.submitted(body, launch_plan, run, automatic)
+                self.groups.submitted(body, launch_plan, run, automatic, candidate=candidate)
             item = self._record(
                 dict(
                     operation_id=key,

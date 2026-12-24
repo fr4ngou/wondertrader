@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
+from wtpy.CtaContext import CtaContext
 from wtpy import BaseCtaStrategy, EngineType, WtBtEngine
 
 from ..backtest_paths import JOINT_CTA_STRATEGY, PORTFOLIO_FILE, backtest_run, check_backtest
@@ -24,18 +25,54 @@ class MemberBacktestContext:
         self.codes = member['instruments']
         self.data = {}
 
-    def stra_get_bars(self, code, period, count, isMain=False):
-        if code not in self.codes or period != self.clock.period:
-            raise ValueError('成员须读取快照中的标的和主周期')
-        return self.clock.context.stra_get_bars(code, period, count, isMain=code == self.clock.main)
+        CtaContext.__alias__(self)
 
-    stra_prepare_bars = stra_get_bars
+    def _bars(self, read, stdCode, period, count, isMain):
+        if stdCode not in self.codes or (isMain and period != self.clock.period):
+            raise ValueError('成员须使用快照标的和指定主周期')
+        return read(stdCode, period, count, isMain=stdCode == self.clock.main and period == self.clock.period)
 
-    def stra_sub_ticks(self, code):
-        self.clock.context.stra_sub_ticks(code)
+    def stra_get_bars(self, stdCode, period, count, isMain=False):
+        return self._bars(self.clock.context.stra_get_bars, stdCode, period, count, isMain)
 
-    def stra_log_text(self, text):
-        self.clock.context.stra_log_text(f'{self.name}: {text}')
+    def stra_prepare_bars(self, stdCode, period, count, isMain=False):
+        return self._bars(self.clock.context.stra_prepare_bars, stdCode, period, count, isMain)
+
+    def stra_log_text(self, message, level=1):
+        self.clock.context.stra_log_text(f'{self.name}: {message}', level)
+
+    def stra_get_comminfo(self, stdCode):
+        return self.clock.context.stra_get_comminfo(stdCode)
+
+    def stra_get_price(self, stdCode):
+        return self.clock.context.stra_get_price(stdCode)
+
+    def stra_get_tdate(self):
+        return self.clock.context.stra_get_tdate()
+
+    def stra_get_day_price(self, stdCode, flag=0):
+        return self.clock.context.stra_get_day_price(stdCode, flag)
+
+    def stra_get_rawcode(self, stdCode):
+        return self.clock.context.stra_get_rawcode(stdCode)
+
+    def stra_get_sessinfo(self, stdCode):
+        return self.clock.context.stra_get_sessinfo(stdCode)
+
+    def stra_get_ticks(self, stdCode, count):
+        return self.clock.context.stra_get_ticks(stdCode, count)
+
+    def stra_sub_ticks(self, stdCode):
+        return self.clock.context.stra_sub_ticks(stdCode)
+
+    def stra_sub_bar_events(self, stdCode, perriod):
+        return self.clock.context.stra_sub_bar_events(stdCode, perriod)
+
+    def _unsupported(self, *args, **kwargs):
+        raise NotImplementedError('联合现货回测仅支持多头，按成员和标的统计持仓')
+
+    stra_enter_short = stra_exit_short = stra_get_last_entrytag = _unsupported
+    stra_get_detail_cost = stra_get_detail_entertime = stra_get_detail_profit = _unsupported
 
     def user_load_data(self, key, default=None):
         return self.data.get(key, default)
@@ -49,19 +86,70 @@ class MemberBacktestContext:
     def stra_get_time(self):
         return self.clock.stamp % 10000
 
-    def stra_get_position(self, code):
-        return self.clock.portfolio.position(self.name, code, self.stra_get_date())
+    @property
+    def book(self):
+        return self.clock.portfolio.books[self.name]
 
-    def stra_set_position(self, code, qty, usertag=''):
-        if code not in self.codes or not self.clock.stamp:
-            raise ValueError('仅可在闭合 K 线上设置成员标的目标')
-        self.clock.targets[self.name, code] = qty
+    def stra_get_position(self, stdCode: str = '', bonlyvalid: bool = False, usertag: str = '') -> float:
+        if usertag:
+            self._unsupported()
+        return float(self.clock.portfolio.position(self.name, stdCode or self.codes[0], self.stra_get_date(), bonlyvalid))
 
-    def stra_enter_long(self, code, qty, usertag=''):
-        self.stra_set_position(code, self.stra_get_position(code) + qty, usertag)
+    def stra_get_all_position(self):
+        return {code: self.stra_get_position(code) for code in self.book.positions}
 
-    def stra_exit_long(self, code, qty, usertag=''):
-        self.stra_set_position(code, self.stra_get_position(code) - qty, usertag)
+    def stra_get_position_avgpx(self, stdCode=''):
+        lots = self.book.positions.get(stdCode or self.codes[0], ())
+        return sum(lot.cost for lot in lots) / sum(lot.quantity for lot in lots) / 1000 if lots else 0.0
+
+    def stra_get_position_profit(self, stdCode=''):
+        code = stdCode or self.codes[0]
+        mark = self.clock.portfolio.marks.get(code, 0)
+        return sum(mark * lot.quantity - lot.cost for lot in self.book.positions.get(code, ())) / 1000
+
+    def stra_get_fund_data(self, flag=0):
+        portfolio = self.clock.portfolio
+        value = self.book.valuation(portfolio.marks)
+        fees = portfolio.members[self.name]['fees']
+        return (value['equity'], value['realized'] + fees, value['unrealized'], fees)[flag] / 1000
+
+    def _latest(self, code, side, field, index=1):
+        # 每次买入产生一个 FIFO 批次，剩余批次数定位最早尚未平仓的成交。
+        for trade in reversed(self.clock.portfolio.members[self.name]['trades']):
+            if trade['code'] == code and trade['side'] == side:
+                index -= 1
+                if index == 0:
+                    return trade[field]
+        return 0
+
+    def stra_get_first_entrytime(self, stdCode):
+        count = len(self.book.positions.get(stdCode, ()))
+        return self._latest(stdCode, 1, 'time', count) if count else 0
+
+    def stra_get_last_enterprice(self, stdCode):
+        return self._latest(stdCode, 1, 'price') / 1000
+
+    get_last_enterprice = stra_get_last_enterprice
+
+    def stra_get_last_entrytime(self, stdCode):
+        return self._latest(stdCode, 1, 'time')
+
+    def stra_get_last_exittime(self, stdCode):
+        return self._latest(stdCode, 2, 'time')
+
+    def stra_set_position(self, stdCode, qty, usertag='', limitprice=0.0, stopprice=0.0):
+        if stdCode not in self.codes or not self.clock.stamp or limitprice or stopprice:
+            raise ValueError('仅可在闭合 K 线上设置成员标的市价目标')
+        self.clock.targets[self.name, stdCode] = qty
+
+    def _target(self, code):
+        return self.clock.targets.get((self.name, code), self.stra_get_position(code))
+
+    def stra_enter_long(self, stdCode, qty, usertag='', limitprice=0.0, stopprice=0.0):
+        self.stra_set_position(stdCode, self._target(stdCode) + qty, usertag, limitprice, stopprice)
+
+    def stra_exit_long(self, stdCode, qty, usertag='', limitprice=0.0, stopprice=0.0):
+        self.stra_set_position(stdCode, self._target(stdCode) - qty, usertag, limitprice, stopprice)
 
 
 class JointClock(BaseCtaStrategy):
@@ -83,6 +171,10 @@ class JointClock(BaseCtaStrategy):
             if not rule:
                 raise ValueError(f'缺少现货合约规则：{code}')
             rules[code] = dict(rule, taxable=product == 'STK')
+        if 't0_etfs' not in settings:
+            t0 = products.get('t0_etfs', []) + [code for code, rule in rules.items() if code in rule.get('t0_etfs', ())]
+            if t0:
+                settings['t0_etfs'] = t0
         self.portfolio = Portfolio(settings, rules)
         folders = discover_strategies(root)
         self.members = []
@@ -101,6 +193,11 @@ class JointClock(BaseCtaStrategy):
     def select_clock(self, timelines):
         """ABI 12 仅调度主线；只比较时间标签，价格由 WT 按回放时点提供。"""
         import numpy as np
+        settings = self.portfolio.settings
+        scale = 1 if self.period == 'd1' else 10000
+        first, last = (int(settings[key].replace('-', '')) for key in ('start', 'end'))
+        timelines = {code: labels[labels.searchsorted(first * scale):labels.searchsorted((last + 1) * scale)]
+                     for code, labels in timelines.items()}
         self.main = max(self.codes, key=lambda code: len(timelines[code]))
         main = timelines[self.main]
         for code, labels in timelines.items():
@@ -131,12 +228,12 @@ class JointClock(BaseCtaStrategy):
                 return
             self.stamp = stamp
             self.portfolio.match(stamp, {code: float(series.opens[-1]) for code, series in fresh.items()})
+            self.portfolio.mark(stamp, {code: float(series.closes[-1]) for code, series in fresh.items()})
             self.targets = {}
             for strategy, member in self.members:
                 if all(code in fresh for code in member.codes):
                     strategy.on_calculate(member)
             self.portfolio.decide(stamp, self.targets)
-            self.portfolio.mark(stamp, {code: float(series.closes[-1]) for code, series in fresh.items()})
         except Exception as exc:
             self.error = exc
 

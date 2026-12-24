@@ -13,13 +13,13 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .backtest_jobs import STRATEGY_ID, demo_manifest, strategy_version
-from .job_publication import atomic, digest, read
+from .job_publication import atomic, read
 from .native_wt_monitor import NativeWtMonitor
 from . import process_evidence
 from .process_evidence import identity
 from .run_admission import problem
 from .strategy_control import OperationRequest, StrategyControl
-from .strategy_manifest import RunOptions
+from .strategy_manifest import DRAFTS_FILENAME, GROUP_PATTERN, RunOptions
 
 CHINA = timezone(timedelta(hours=8))
 CLOCK = r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$'
@@ -126,7 +126,10 @@ class Groups:
         return (Path(cfg['storage_root']) / 'work' / f'strategy-data-ready-{now:%Y%m%d}').is_file()
 
     def primary(self):
-        return self.base.monitor.bound_group() if self.base.monitor else None
+        try:
+            return self.base.monitor.bound_group() if self.base.monitor else None
+        except (OSError, RuntimeError, TimeoutError, ValueError, KeyError):
+            raise problem(503, 'monitor_unavailable', '无法核对 WT 监控授权') from None
 
     def controller(self, group):
         if group == self.primary():
@@ -158,32 +161,32 @@ class Groups:
 
     def slots(self):
         monitor = self.base.monitor
-        if not monitor or not monitor.control_enabled() or not self.path:
-            return []
-        ids = monitor.group_ids(monotonic() + 2) if hasattr(monitor, 'group_ids') else [self.primary()]
-        return [g for g in ids if g and re.fullmatch(STRATEGY_ID, g)]
+        try:
+            if not monitor or not monitor.control_enabled() or not self.path:
+                return []
+            ids = monitor.group_ids(monotonic() + 2) if hasattr(monitor, 'group_ids') else []
+            return [g for g in ids or [self.primary()] if g and re.fullmatch(GROUP_PATTERN, g)]
+        except (OSError, RuntimeError, TimeoutError, ValueError, KeyError):
+            raise problem(503, 'monitor_unavailable', '无法核对 WT 监控授权') from None
+
+    def drafts(self):
+        try:
+            return read(self.gate.root / DRAFTS_FILENAME) or {}
+        except (OSError, ValueError):
+            raise problem(503, 'drafts_unavailable', '无法读取策略草稿，请检查草稿文件') from None
 
     def public(self):
         rows = self.rows()
         return dict(
             slots=self.slots(),
             groups={
-                k: dict(v['definition'], revision=v['revision'], alert=v.get('alert'), armed=bool(v.get('arm')))
+                k: dict(v['definition'], auto_created=bool(v.get('auto_created')), revision=v['revision'], alert=v.get('alert'), armed=bool(v.get('arm')))
                 for k, v in rows.items()
             },
         )
 
     def assemble(self, manifest, spec):
         return manifest.resolve_members([m.model_dump() for m in spec.members], self.base.strategy_root)
-
-    def register_auto(self, group, candidate):
-        """在组锁和准入锁内发布已核验的空槽。"""
-        rows = self.rows()
-        if group in rows or group not in self.slots():
-            raise problem(409, 'slot_changed', '授权槽已变化，请重新预览')
-        rows[group] = candidate
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        atomic(self.path, rows)
 
     def launch(self, body, session, *, preview=False):
         """显式组沿用原身份；自动组按策略复用，跨标签页串行选槽。"""
@@ -207,6 +210,7 @@ class Groups:
         if not body.strategy or not (preview or body.preview_digest):
             raise problem(409, 'preview_required', '请先预览独立策略启动条件')
         with self.creation_lock:
+            slots = self.slots()
             rows = self.rows()
             matches = {key: row for key, row in rows.items() if row['strategy_id'] == body.strategy}
             existing = next((key for key, row in matches.items() if row.get('auto_created')), None)
@@ -219,8 +223,9 @@ class Groups:
                 if old != current:
                     raise problem(409, 'auto_group_version_conflict',
                                   f'自动组 {existing} 使用 {old}，本机为 {current}，请恢复原版本或核对持仓后手工处理原组')
-            live = self.base.discover_all_live_cli_runs()
-            candidates = [existing] if existing else sorted(set(self.slots()) - rows.keys())
+            candidates = [existing] if existing else sorted(set(slots) - rows.keys())
+            if existing and existing not in slots:
+                raise problem(403, 'group_denied', '组合授权已变化')
             for key in candidates:
                 with self.gate.lock:
                     control = self.controller(key)
@@ -228,29 +233,36 @@ class Groups:
                     if existing and self.rows().get(key) != rows[key]:
                         raise problem(409, 'group_changed', '组合定义已变化，请重新预览')
                     candidate = None
-                    if not existing:
+                    if not preview:
+                        with self.gate.lock:
+                            credential = control.previews.get(body.preview_digest)
+                        if not credential:
+                            continue
+                        if credential[1] <= monotonic():
+                            raise problem(409, 'preview_expired', '预览已过期或已使用，请重新预览')
+                        candidate = credential[2]
+                        if bool(candidate) == bool(existing):
+                            raise problem(409, 'preview_changed', '自动组合已变化，请重新预览')
+                    if not existing and preview:
                         if (key in self.rows() or not control.authorized(key)
                                 or control.current_run(monotonic() + 3)['state'] != 'unregistered'
                                 or any(item['group_id'] == key for item in control.pending())):
                             continue
                         manifest, version, _ = control._resolve(body, {})
-                        identity_key = digest(['single_strategy_auto', key, body.strategy])
-                        candidate = dict(auto_created=True, uid=identity_key[:32], revision=identity_key[32:],
+                        candidate = dict(auto_created=True, uid=uuid4().hex, revision=uuid4().hex,
                                          strategy_id=body.strategy, strategy_version=version,
                                          directory=manifest.folder.relative_to(control.strategy_root.resolve()).as_posix(),
                                          definition=Definition(name=body.strategy[:48],
                                                                strategy=body.strategy).model_dump(exclude={'revision'}))
-                    if not preview and any(item['strategy_id'] == body.strategy and item['group_id'] != key
-                                           for item in live):
-                        raise problem(409, 'cli_running', '同策略已有命令行进程，请先停止或选择原组合')
                     result = control.submit(body.model_copy(update={'group_id': key}), session,
                                             preview=preview, candidate=candidate, original=body)
                     if preview:
                         result.update(auto_create=not existing, reuse_auto=bool(existing),
                                       existing_groups=[dict(group_id=slot, name=row['definition']['name'])
-                                                       for slot, row in matches.items()],
-                                      live_groups=[item['group_id'] for item in live if item['strategy_id'] == body.strategy])
+                                                       for slot, row in matches.items()])
                     return result
+            if not preview:
+                raise problem(409, 'preview_expired', '预览已过期或已使用，请重新预览')
             raise problem(409, 'no_authorized_slot', '请启用 WT 组合控制并配置空闲授权槽，或直接选择已登记组合')
 
     def attach(self, group, manifest, values, *, row=None, overrides=None):
@@ -316,6 +328,9 @@ class Groups:
                                 control.monitor.remove_owned(monotonic() + 3, wd_run)
                         else:
                             control.monitor.remove_owned(monotonic() + 3, current['run_id'])
+                    drafts = self.drafts()
+                    if drafts.pop('group:' + group, None) is not None:
+                        atomic(self.gate.root / DRAFTS_FILENAME, drafts)
                     del rows[group]
                 else:
                     manifest = demo_manifest(control.strategy_root, spec.strategy, 'online')
@@ -385,8 +400,12 @@ class Groups:
                 continue
             raise problem(409, 'account_busy', '同一账户仅允许一个可写组合，请先核对其他组合')
 
-    def submitted(self, body, launch_plan, run, automatic):
-        row = self.rows().get(body.group_id)
+    def submitted(self, body, launch_plan, run, automatic, *, candidate=None, preview=False):
+        """准入复核与组定义发布共用同一把锁，预览仅执行检查。"""
+        rows = self.rows()
+        if candidate and body.group_id in rows:
+            raise problem(409, 'preview_changed', '授权槽已占用，请重新预览')
+        row = candidate or rows.get(body.group_id)
         collection = self.base.settings.collection_enabled
         if launch_plan is not None:
             if collection:
@@ -447,17 +466,15 @@ class Groups:
                 # Only a confirmed close can park this run. A clock match alone
                 # must never turn an unconfirmed exit into a live restart.
                 arm['live_day'] = now.strftime('%Y%m%d')
+        if preview:
+            return
         if direct:
             self.daily_path.parent.mkdir(parents=True, exist_ok=True)
             atomic(self.daily_path, {body.group_id: dict(row, arm=arm)})
             return
-        self.event(
-            body.group_id,
-            row['revision'],
-            arm=arm,
-            alert=None,
-            primary_settings=primary_settings,
-        )
+        rows[body.group_id] = dict(row, arm=arm, alert=None, primary_settings=primary_settings)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        atomic(self.path, rows)
 
     def drain(self, marker, now, stopping):
         # The Writer is a separate process. Only a fresh stopped observation,

@@ -134,9 +134,9 @@ export default function WtpyArchiveReport({ entry, mainSelector, comparison, res
       </div>}
       {portfolio && <PortfolioSummary portfolio={portfolio} />}
       <div className="bt-report-meta">{report.schema === 'guanheng.wtpy-backtest-view.v2' ? report.display_name : report.strategy.id} · {report.strategy.version} · 行情来源：{report.schema === 'guanheng.wtpy-backtest-view.v2' ? originLabels[report.provenance.kind] : '未记录'}</div>
-      {!portfolio && research && (onReplay || onOnline) ? <div className="run-actions">
+      {!portfolio && research && (onReplay || (!routed && onOnline)) ? <div className="run-actions">
         {onReplay ? <button type="button" onClick={() => onReplay(research)}>按本次参数再跑</button> : null}
-        {onOnline ? <button type="button" onClick={() => onOnline(research)}>带入在线预览</button> : null}
+        {!routed && onOnline ? <button type="button" onClick={() => onOnline(research)}>带入在线预览</button> : null}
       </div> : null}
       {report.strategy.id === 'dual_thrust_etf' && meta?.kind === 'local_csv' && <p className="bt-muted">随附的 Dual Thrust 样本使用演示价格和 10,000 倍合约乘数。下方盈亏按 WT 原始结果显示，与仿真账户资金无关。</p>}
       {comparison && right.isPending && <p role="status">正在读取对比报告…</p>}

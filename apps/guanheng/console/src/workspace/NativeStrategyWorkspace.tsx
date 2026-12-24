@@ -1,4 +1,4 @@
-import StrategyLaunch, { carry } from './StrategyLaunch'
+import StrategyLaunch, { carry, singleBacktest, standalone } from './StrategyLaunch'
 import { Suspense, lazy, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import WtMonitor from './WtMonitor'
@@ -116,9 +116,11 @@ function NativeStrategyPage() {
   )
   const runDraft = currentRun?.settings && currentRun.strategy_id && currentRun.strategy_version
     ? carry({ ...currentRun.settings, strategy: currentRun.strategy_id, strategy_version: currentRun.strategy_version }) : undefined
+  const backtestDraft = runDraft && singleBacktest(directory.data?.groups[runDraft.group_id || effectiveGroupId], controlChoice?.engine)
+    ? standalone(runDraft) : runDraft
   const destination = runDraft && new URLSearchParams({ strategy: runDraft.strategy + '@' + runDraft.version,
     ...(currentRun?.run_id ? { source_run: currentRun.run_id } : {}),
-    ...(runDraft.group_id ? { monitor_group: runDraft.group_id } : {}) })
+    ...(effectiveGroupId ? { monitor_group: effectiveGroupId } : {}) })
   return <section className="workspace-page strategy-catalog-workspace">
     <header className="strategy-page-heading"><h1>策略</h1><div className="strategy-page-controls">
       <StrategyPicker selection={selection} archivePending={archive.isPending} />
@@ -127,7 +129,7 @@ function NativeStrategyPage() {
     <StrategyLaunch mode="online" />
     <div className="run-actions">
       <Link to={'/strategy-management?' + (destination ?? params)} state={{ draft: runDraft }}>返回策略配置</Link>
-      {runDraft && <Link to={'/backtests?' + destination + '&launch=1'} state={{ draft: runDraft }}>用本次参数回测</Link>}
+      {runDraft && <Link to={'/backtests?' + destination + '&launch=1'} state={{ draft: backtestDraft }}>用本次参数回测</Link>}
     </div>
     {isAllocation ? (
       <>

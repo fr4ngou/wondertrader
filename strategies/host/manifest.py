@@ -11,6 +11,10 @@ from pathlib import Path
 import re
 import sys
 
+if __package__ == 'host':
+    from backtest_paths import JOINT_CTA_STRATEGY
+else:
+    from ..backtest_paths import JOINT_CTA_STRATEGY
 from .process_identity import read_json
 
 STRATEGY_ID_RE = re.compile(r'^[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,63}$')
@@ -86,6 +90,7 @@ def discover_strategies(strategy_root: str | Path) -> dict[str, Path]:
                 title = spec.get('name')
                 if (
                     not isinstance(name, str)
+                    or name == JOINT_CTA_STRATEGY
                     or not STRATEGY_ID_RE.fullmatch(name)
                     or not STRATEGY_ID_RE.fullmatch(version)
                     or not isinstance(title, str)

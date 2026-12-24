@@ -119,6 +119,26 @@ export type NativeReport = (ReportValues & {
   /** 仅有资金及成交的旧版归档。 */ schema: 'guanheng.wtpy-backtest-view.v1'
 }) | WtpyReportV2
 
+function validPortfolio(data: unknown) {
+  if (!isObject(data) || !isObject(data.snapshot) || !isObject(data.members) || !isObject(data.reconciliation)
+    || !Array.isArray(data.orders) || !data.orders.every(isObject)) return false
+  const snapshot = data.snapshot
+  if (typeof snapshot.strategy !== 'string' || typeof snapshot.strategy_version !== 'string'
+    || !isObject(snapshot.parameters) || !Array.isArray(snapshot.members)
+    || !snapshot.members.every(row => isObject(row) && typeof row.instance_name === 'string'
+      && typeof row.strategy === 'string' && typeof row.strategy_version === 'string' && isObject(row.parameters))) return false
+  const totals = data.reconciliation
+  if (![data.initial, data.equity, data.pnl, data.max_drawdown, data.unexecuted_qty, data.conflict_qty,
+    totals.group_total_filled_qty, totals.member_allocated_filled_qty, totals.residual].every(Number.isFinite)) return false
+  return Object.values(data.members).every(row => isObject(row)
+    && [row.pnl, row.fees, row.unexecuted_qty, row.conflict_qty].every(Number.isFinite)
+    && (row.return_pct == null || Number.isFinite(row.return_pct))
+    && [row.signals, row.trades, row.exceptions].every(events => events === undefined || (Array.isArray(events)
+      && events.every(event => isObject(event) && typeof event.code === 'string' && Number.isFinite(event.time)
+        && (event.reason === undefined || typeof event.reason === 'string')
+        && [event.quantity, event.target, event.price].every(value => value === undefined || Number.isFinite(value))))))
+}
+
 function validReplay(data: unknown) {
   const count = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
   if (!isObject(data) || !['tick', 'm1', 'm5', 'd1'].includes(String(data.period)) || !count(data.unmatched)
@@ -169,6 +189,7 @@ export async function fetchWtpyArchive(entry: ArchiveEntry, offset: number, sign
     || data.receipt_sha256 !== entry.receipt_sha256 || !entry.summary || !isObject(data.strategy)
     || data.strategy.id !== entry.summary.strategy.id || data.strategy.version !== entry.summary.strategy.version
     || data.initial_capital_cny !== entry.summary.initial_capital_cny || typeof data.source !== 'string' || !data.source
+    || (data.portfolio !== undefined && !validPortfolio(data.portfolio))
     || (data.schema === 'guanheng.wtpy-backtest-view.v1' ? data.source !== 'qmt_proxy' : !validMetadata(data, entry))
     || !Array.isArray(data.points) || !Array.isArray(data.funds) || data.points.length !== entry.record_count
     || data.funds.length !== data.points.length || !isObject(data.trades)) return invalidBacktest()

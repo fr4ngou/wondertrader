@@ -43,8 +43,8 @@ test.each([
   { group: '', enabled: true, allowed: false, version: '2' },
 ])('报告启动授权：%o', async ({ group, enabled, allowed, unavailable, version }) => {
   const portfolio = group ? {
-    snapshot: { strategy: 'demo', strategy_version: '1', parameters: {}, portfolio_id: group, group_revision: 'rev' },
-    initial: 10000000, equity: 10000000, pnl: 0, max_drawdown: 0, orders: [], members: {},
+    snapshot: { strategy: 'demo', strategy_version: '1', parameters: {}, portfolio_id: group, group_revision: 'rev', members: [] },
+    initial: 10000000, equity: 10000000, pnl: 0, max_drawdown: 0, unexecuted_qty: 0, conflict_qty: 0, orders: [], members: {},
     reconciliation: { group_total_filled_qty: 0, member_allocated_filled_qty: 0, residual: 0 },
   } : undefined
   vi.mocked(fetchReadJson).mockResolvedValue({ ...report, portfolio })
@@ -217,4 +217,22 @@ test('同次回放的买卖点联动交易日和原生表格，不查询当前�
   expect(within(chart).getByText(/所选日期无行情/)).toBeVisible()
   expect(vi.mocked(fetchReadJson)).toHaveBeenCalledTimes(1)
   client.clear()
+})
+
+
+test('单策略 v2 报告只有一个在线启动入口', async () => {
+  vi.mocked(fetchReadJson).mockResolvedValue({ ...v2, datasets: { ...v2.datasets, positions: null } })
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ enabled: true, strategies: [{ id: 'demo', strategy_version: '1' }] })))
+  const client = new QueryClient()
+  render(<QueryClientProvider client={client}><MemoryRouter>
+    <WtpyArchiveReport entry={entry} mainSelector={null} onOnline={vi.fn()} researchStrategy="demo" />
+  </MemoryRouter></QueryClientProvider>)
+  expect(await screen.findByRole('link', { name: '用本次参数启动在线' })).toBeVisible()
+  expect(screen.queryByText('带入在线预览')).toBeNull()
+  client.clear()
+})
+
+test('组合归档结构损坏时返回明确错误', async () => {
+  vi.mocked(fetchReadJson).mockResolvedValue({ ...v2, portfolio: { members: null } })
+  await expect(fetchWtpyArchive(entry, 0)).rejects.toThrow('格式或身份无效')
 })

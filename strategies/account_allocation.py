@@ -204,6 +204,12 @@ class Allocation:
                 if name in seeds and not book.positions.keys() <= universe:
                     raise ValueError("成员已有持仓超出本次策略范围")
             return {}
+        return self.opening_inventory(snapshot, seeds, request, universe, self.t0, self.live)
+
+    @staticmethod
+    def opening_inventory(snapshot, seeds, request, universe, t0, live):
+        """预览与首次建账共用同一账户快照和成员顺序，预览无需打开账本。"""
+        choices = request.get("quantities", {})
         if snapshot["working"] or snapshot["frozen"]:
             raise ValueError("存在未结委托或冻结")
         baseline = sha256(
@@ -215,13 +221,13 @@ class Allocation:
         for symbol in sorted(universe | snapshot["positions"].keys()):
             total = snapshot["positions"].get(symbol, 0)
             free = snapshot["sellable"][symbol] if total else 0
-            if not 0 <= free <= total or symbol in self.t0 and free != total:
+            if not 0 <= free <= total or symbol in t0 and free != total:
                 raise ValueError("账户可卖量异常")
             prior = snapshot.get("yesterday", {}).get(symbol, free)
             # 实盘昨仓是昨日收盘快照。无冻结时以当前可卖量划分 T+1，T+0 全量可卖。
-            if self.live:
+            if live:
                 prior = free
-            if not 0 <= prior <= total or symbol not in self.t0 and prior != free:
+            if not 0 <= prior <= total or symbol not in t0 and prior != free:
                 raise ValueError("昨仓与可卖数量不符")
             remaining, available = total, free
             parts = []

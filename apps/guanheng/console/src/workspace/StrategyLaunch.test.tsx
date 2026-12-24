@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { afterEach, expect, test, vi } from 'vitest'
 import StrategyLaunch, { carry, type Draft } from './StrategyLaunch'
+import { WorkspaceAccess } from './workspaceAccess'
 import { RunFields } from './WtRunControls'
 import { PortfolioSummary } from './WtpyArchiveReport'
 
@@ -10,26 +11,44 @@ const runner = { id: 'sample', name: '例子', strategy_version: 'v1', engine: '
   parameters: { days: { label: '周期窗口', type: 'integer', default: 10 } }, start: '2024-01-09', end: '2024-01-10' }
 const snapshot = { strategy: runner.id, strategy_version: 'v1', parameters: { days: 12, onlineOnly: 1 } }
 function Address() { return <output aria-label="地址">{useLocation().pathname}</output> }
-function setup(mode: 'manage' | 'online' | 'backtest', draft?: Draft, search = '?launch=1', environment?: string) {
+function setup(mode: 'manage' | 'online' | 'backtest', draft?: Draft, search = '?launch=1', environment?: string, options = {
+  denied: false, unavailable: '', blocker: '', old: false, retry: false,
+}) {
   const submit = vi.fn()
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const runners = [{ ...runner, unavailable: options.unavailable }, { ...runner, name: '高频', engine: 'hft', id: 'hft_if' },
+    { ...runner, name: '样本', id: 'dual_thrust_etf', market_data: { mode: 'sample_csv' } }]
+  const permission = { enabled: !options.denied, reason: '权限受限' }
+  const permissions = { strategy: permission, backtest: permission, watchlist: permission, account: permission }
+  let retry = options.retry
   vi.stubGlobal('fetch', vi.fn(async (url, init) => {
-    if (url.endsWith('/groups')) return Response.json({ slots: ['manual'], groups: { manual: { name: '手工组', strategy: 'sample', revision: 'rev', members: [] } } })
-    if (url.endsWith('/drafts')) return Response.json({})
-    if (url.endsWith('/backtest-jobs')) return Response.json([runner])
-    if (init.method === 'GET') return Response.json({ enabled: true, strategies: [runner],
+    if (url.endsWith('/groups')) return Response.json({ slots: ['manual'], groups: {
+      auto: { name: '自动组', strategy: 'dual_thrust_etf', revision: 'rev', auto_created: true, members: [] },
+      hft: { name: '高频组', strategy: 'hft_if', revision: 'rev', auto_created: true, members: [] },
+      mixed: { name: '等权组', strategy: 'sample', revision: 'rev', members: [{ name: 'child', parameters: { initial_cash: 50000 } }] },
+      manual: { name: '手工组', strategy: 'sample', revision: 'rev', members: [] } } })
+    if (url.endsWith('/drafts')) return Response.json(options.old ? { 'strategy:sample': { ...carry(snapshot), version: 'v0' } } : {})
+    if (url.endsWith('/backtest-jobs')) return Response.json(runners)
+    if (init.method === 'GET') return Response.json({ enabled: true, strategies: runners, start_blocker: options.blocker,
       current_run: { run_id: 'saved', strategy_id: runner.id, strategy_version: 'v1', settings: snapshot } })
     if (url.includes('/resolve?')) return Response.json({ differences: [] })
-    if (url.endsWith('/preview')) return Response.json({ group_id: 'auto', preview_digest: 'pin', auto_create: true,
+    if (url.endsWith('/preview')) return Response.json({ group_id: 'auto', preview_digest: 'pin', auto_create: true, deployment_digest: 'actual',
+      allocation_preview: environment === 'live' ? { status: 'ready', available_cash: 500, requires_inventory: true,
+        inventory_baseline: 'baseline', holdings: [{ symbol: '510300.SH', quantity: 200, sellable: 100, parts: [{ member: 'uid/sample' }] }] } : undefined,
       existing_groups: [{ group_id: 'manual', name: '手工组' }], account_environment: environment,
       execution_mode: environment === 'live' ? 'qmt_counter' : environment === 'simulation' ? 'local_paper' : 'read_only',
       strategy_version: 'v1', effective: { strategy: runner.id, parameters: snapshot.parameters } })
-    submit(JSON.parse(init.body)); return Response.json({})
+    submit(JSON.parse(init.body))
+    if (retry) { retry = false; throw Error('超时') }
+    return Response.json({})
   }))
-  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+  render(<QueryClientProvider client={client}>
     <MemoryRouter initialEntries={[{ pathname: '/', search, state: { draft } }]}>
-      <StrategyLaunch mode={mode} /><Address />
+      <WorkspaceAccess.Provider value={{ permissions, directAccount: false, accountGeneration: 0 }}>
+        <StrategyLaunch mode={mode} /><Address />
+      </WorkspaceAccess.Provider>
     </MemoryRouter></QueryClientProvider>)
-  return submit
+  return Object.assign(submit, { client })
 }
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); sessionStorage.clear() })
 
@@ -111,4 +130,82 @@ test('组合报告显示成员贡献、冲突及对账', () => {
     members: { sample: contribution }, reconciliation: { group_total_filled_qty: 300, member_allocated_filled_qty: 300, residual: 0 } }} />)
   expect(screen.getByText(/组 300 .* 成员 300/)).toBeVisible()
   expect(screen.getByText(/sample · 净盈亏 5 元 · 手续费 1 元 · 未成交 200 · 冲突 100/)).toBeVisible()
+})
+
+
+const defaults = { denied: false, unavailable: '', blocker: '', old: false, retry: false }
+
+test.each([['auto', 'dual_thrust_etf'], ['hft', 'hft_if']])('在线自动组 %s 通过单策略回测', async (group, strategy) => {
+  const submit = setup('backtest', carry({ ...snapshot, strategy, portfolio_id: group, group_revision: 'rev' }),
+    '?launch=1&monitor_group=' + group)
+  const button = await screen.findByText('提交回测任务')
+  expect(screen.queryByText(/组合 · 高频组/)).toBeNull()
+  expect(screen.queryByLabelText('模拟本金（元）')).toBeNull()
+  fireEvent.click(button)
+  await waitFor(() => expect(submit).toHaveBeenCalledOnce())
+  expect(submit.mock.calls[0][0].strategy).toBe(strategy)
+  expect(submit.mock.calls[0][0]).not.toHaveProperty('group_id')
+  expect(submit.mock.calls[0][0]).not.toHaveProperty('group_revision')
+  expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/strategy-control'))).toBe(false)
+})
+
+test('网址高频组转单策略，成员资金缺失时组合默认等权', async () => {
+  setup('backtest', undefined, '?launch=1&monitor_group=hft')
+  const target = await screen.findByLabelText('运行目标')
+  await waitFor(() => expect(target).toHaveValue('strategy:hft_if'))
+  fireEvent.change(target, { target: { value: 'group:mixed' } })
+  expect(await screen.findByLabelText(/指定成员模拟本金比例/)).not.toBeChecked()
+  expect(screen.getByLabelText('child · 模拟权重')).toHaveValue(1)
+  expect(screen.getByLabelText('sample · 模拟权重')).toHaveValue(1)
+})
+
+test('旧草稿使用默认值，后台刷新保留编辑', async () => {
+  const submit = setup('online', undefined, '?launch=1', undefined, { ...defaults, old: true })
+  expect(await screen.findByText(/已忽略旧版本草稿/)).toBeVisible()
+  const field = screen.getByLabelText('周期窗口')
+  expect(field).toHaveValue(10)
+  fireEvent.change(field, { target: { value: '19' } })
+  submit.client.setQueryData(['strategy-drafts'], { 'strategy:sample': carry(snapshot) })
+  await waitFor(() => expect(screen.queryByText(/已忽略旧版本草稿/)).toBeNull())
+  expect(screen.getByLabelText('周期窗口')).toHaveValue(19)
+  expect(screen.getByText('预览在线启动')).toBeEnabled()
+})
+
+test('无效组合可选首个策略恢复', async () => {
+  setup('online', undefined, '?launch=1&monitor_group=deleted')
+  expect(await screen.findByText(/当前目标不可用/)).toBeDisabled()
+  fireEvent.change(screen.getByLabelText('运行目标'), { target: { value: 'strategy:sample' } })
+  expect(await screen.findByText('预览在线启动')).toBeEnabled()
+})
+
+test('实盘确认采用预览部署与接管基线并刷新目录', async () => {
+  const submit = setup('online', undefined, '?launch=1', 'live')
+  const invalidate = vi.spyOn(submit.client, 'invalidateQueries')
+  fireEvent.click(await screen.findByText('预览在线启动'))
+  expect(await screen.findByText(/账户可用资金 500/)).toBeVisible()
+  fireEvent.change(screen.getByLabelText('sample 接管股数'), { target: { value: '100' } })
+  fireEvent.click(screen.getByText('确认启动在线'))
+  await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ['strategy-groups'] }))
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({ expected_execution_mode: 'qmt_counter',
+    expected_deployment_digest: 'actual', inventory_baseline: 'baseline', inventory_quantities: { 'uid/sample': { '510300.SH': 100 } } }))
+})
+
+test.each([
+  ['manage', '保存草稿', { denied: true }], ['backtest', '提交回测任务', { denied: true }],
+  ['online', '预览在线启动', { denied: true }], ['online', '预览在线启动', { blocker: '需要重启' }],
+  ['backtest', '提交回测任务', { unavailable: '缺少数据' }],
+] as const)('%s %s 拦截无权限和不可用状态', async (mode, button, flags) => {
+  setup(mode, undefined, '?launch=1', undefined, { ...defaults, ...flags })
+  expect(await screen.findByText(button)).toBeDisabled()
+})
+
+test('回测超时重试沿用作业编号', async () => {
+  const submit = setup('backtest', undefined, '?launch=1', undefined, { ...defaults, retry: true })
+  fireEvent.click(await screen.findByText('提交回测任务'))
+  await screen.findByText('超时')
+  fireEvent.click(screen.getByText('提交回测任务'))
+  await waitFor(() => expect(submit).toHaveBeenCalledTimes(2))
+  const jobs = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'PUT').map(([url]) => url)
+  expect(jobs).toHaveLength(2)
+  expect(jobs[0]).toBe(jobs[1])
 })

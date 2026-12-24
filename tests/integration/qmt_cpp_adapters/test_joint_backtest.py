@@ -208,3 +208,65 @@ def test_daily_job_publication(tmp_path, monkeypatch):
     assert result['trades'][0]['allocations'] == {strategy: 100, 'second': 100}
     (output/'portfolio.json').unlink()
     assert not visible(jobs.root, output)
+
+
+def test_full_position_rotation_and_bad_close():
+    cfg = dict(settings(), initial_capital=205, slippage=dict(unit='ticks', value=0))
+    cfg['fees']['minimum_fee'] = 5
+    buy, sell = sorted((CODE, AUX_CODE))
+    portfolio = Portfolio(cfg, dict.fromkeys((buy, sell), dict(minlots=100, pricetick=0.001)))
+    portfolio.decide(202401091000, {('first', sell): 200})
+    portfolio.match(202401091001, {sell: 1})
+    portfolio.mark(202401091001, {sell: 0})
+    assert portfolio.ledger.cash == 0 and portfolio.marks[sell] == 1000
+    portfolio.decide(202401101000, {('first', sell): 0, ('second', buy): 100})
+    portfolio.match(202401101001, {sell: 1, buy: 1})
+    assert [(trade['code'], trade['filled']) for trade in portfolio.trades] == [(sell, 200), (sell, 200), (buy, 100)]
+    assert portfolio.ledger.cash == 90000 and portfolio.report()['unexecuted_qty'] == 0
+
+
+@pytest.mark.parametrize('t0', [False, True])
+def test_same_day_netting(t0):
+    portfolio = Portfolio(dict(settings(), t0_etfs=[CODE] if t0 else []), {CODE: dict(minlots=100, pricetick=.001)})
+    portfolio.decide(202401091000, {('first', CODE): 200})
+    portfolio.match(202401091001, {CODE: 1})
+    portfolio.decide(202401091002, {('first', CODE): 0, ('second', CODE): 100})
+    portfolio.match(202401091003, {CODE: 1})
+    report = portfolio.report()
+    assert report['conflict_qty'] == (200 if t0 else 0)
+    assert report['trades'][-1]['allocations'] == ({'first': 100} if t0 else {'second': 100})
+    error, = report['members']['first']['exceptions']
+    assert (error['reason'], error['quantity']) == (('conflict', 100) if t0 else ('not_sellable', 200))
+
+
+def test_member_contract_and_warmup():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import numpy as np
+    from strategies.host.joint_backtest import JointClock, MemberBacktestContext
+    portfolio = Portfolio(dict(settings(), start='2024-01-09', end='2024-01-09'),
+                          {CODE: dict(minlots=100, pricetick=.001)})
+    clock = SimpleNamespace(portfolio=portfolio, stamp=202401091000, targets={}, period='m1',
+                            codes=[CODE, AUX_CODE], context=Mock())
+    JointClock.select_clock(clock, {CODE: np.array([202401081000, 202401091001]),
+                                    AUX_CODE: np.array([202401091001, 202401091002])})
+    assert clock.main == AUX_CODE
+    member = MemberBacktestContext(clock, dict(strategy='first', instruments=[CODE]))
+    member.get_bars(CODE, 'm5', 3)
+    clock.context.stra_get_bars.assert_called_once_with(CODE, 'm5', 3, isMain=False)
+    member.prepare_bars(CODE, 'd1', 2)
+    clock.context.stra_prepare_bars.assert_called_once_with(CODE, 'd1', 2, isMain=False)
+    member.enter_long(CODE, 200)
+    member.stra_enter_long(CODE, 100)
+    member.exit_long(CODE, 100)
+    assert clock.targets == {('first', CODE): 200}
+    portfolio.decide(clock.stamp, clock.targets)
+    clock.stamp += 1
+    portfolio.match(clock.stamp, {CODE: 1})
+    assert member.get_position(CODE, bonlyvalid=True) == 0
+    assert member.get_all_position() == {CODE: 200}
+    assert member.get_first_entertime(CODE) == clock.stamp
+    assert member.get_last_enterprice(CODE) == 1.001
+    assert member.get_position_avgpx(CODE) == pytest.approx(1.006)
+    assert member.get_position_profit(CODE) == -1 and member.get_fund_data(3) == 1
+    assert member.get_date() == 20240109 and member.get_time() == 1001

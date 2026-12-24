@@ -11,11 +11,25 @@ type Member = {
   /** 基准。 */ benchmarks?: string[]
   /** 参数覆盖。 */ parameters?: Record<string, unknown>
 }
-type Definition = {
-  name: string; strategy: string; revision: string; members: Member[]; guard: boolean
-  weekdays: string; start?: string; stop?: string; alert?: string; armed?: boolean
+/** 已保存的受管组合及自动启停状态。 */
+export type Definition = {
+  /** 组合显示名。 */ name: string
+  /** 主策略编号。 */ strategy: string
+  /** 乐观锁版本。 */ revision: string
+  /** 主策略以外的实例。 */ members: Member[]
+  /** 首次独立启动时登记。 */ auto_created?: boolean
+  /** 异常重启开关。 */ guard: boolean
+  /** 星期日到星期六的执行掩码。 */ weekdays: string
+  /** 定时启动。 */ start?: string
+  /** 定时停止。 */ stop?: string
+  /** 最近调度提示。 */ alert?: string
+  /** 已授权调度。 */ armed?: boolean
 }
-type Directory = { slots: string[]; groups: Record<string, Definition> }
+/** 授权槽和组合定义。 */
+type Directory = {
+  /** 监控授权编号。 */ slots: string[]
+  /** 按槽位索引。 */ groups: Record<string, Definition>
+}
 
 export function useStrategyGroups() {
   return useQuery({ queryKey: ['strategy-groups'], queryFn: ({ signal }) =>
@@ -64,7 +78,8 @@ export function StrategyGroups({ directory, selected, primary, choose, strategie
             const parameters = JSON.parse(String(data.get('params' + i) ?? '').trim() || '{}')
             if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) throw new SyntaxError()
             if (data.has('cash' + i)) parameters.initial_cash = Number(data.get('cash' + i))
-            return { ...members[i], name: data.get('id' + i), instruments: [data.get('code' + i)], parameters }
+            const { version, ...member } = members[i]
+            return { ...member, name: data.get('id' + i), instruments: [data.get('code' + i)], parameters }
           }) })
       } else await request(path + '?revision=' + encodeURIComponent(original!.revision), 'DELETE')
       onDefinitionChange?.()
