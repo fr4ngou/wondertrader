@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
 import { apiURL, downloadObservation } from './api'
-import { downloadInAndroid } from '../nativeDownload'
 
 type DownloadProps = { params: Record<string, string | number | undefined>; filename: string; children: string }
 
@@ -16,7 +15,6 @@ function DownloadAction({ params, filename, children }: DownloadProps) {
   useEffect(() => () => active.current?.abort(), [])
   async function download() {
     if (active.current) return
-    if (downloadInAndroid(apiURL('exports', params))) return
     const controller = new AbortController(); active.current = controller
     setBusy(true); setError('')
     try {

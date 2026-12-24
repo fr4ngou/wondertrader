@@ -1,15 +1,23 @@
 package io.guanheng.android;
 
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -23,6 +31,8 @@ import static io.guanheng.android.NativeAppearance.*;
 
 final class NativePanels {
     static final int BLUE = 0xff75a9ff;
+    static final int AMBER = 0xffffb74d;
+    static final int RED = 0xffff6b6b;
 
     static TextView label(Context context, String value, int size, int color, boolean bold) {
         TextView label = text(context, value, size, bold);
@@ -154,7 +164,99 @@ final class NativePanels {
         return rows;
     }
     static void show(Context context, String title, String message) {
-        new AlertDialog.Builder(context).setTitle(title).setMessage(message).setPositiveButton("关闭", null).show();
+        AlertDialog.Builder builder = new AlertDialog.Builder(context)
+                .setTitle(title).setMessage(message).setPositiveButton("关闭", null);
+        if (context instanceof NativeActivity activity) activity.showDialog(builder);
+        else builder.show();
+    }
+
+    static TextView badge(Context context, String value, int color) {
+        TextView view = label(context, value, 11, color, true);
+        view.setPadding(dp(context, 7), dp(context, 3), dp(context, 7), dp(context, 3));
+        GradientDrawable bg = background(context, (color & 0x00ffffff) | 0x26000000, 6);
+        bg.setStroke(1, (color & 0x00ffffff) | 0x66000000);
+        view.setBackground(bg);
+        return view;
+    }
+
+    static void buttonRow(LinearLayout parent, Button... buttons) {
+        Context context = parent.getContext();
+        LinearLayout bar = row(context);
+        LinearLayout.LayoutParams rowMargin = new LinearLayout.LayoutParams(-1, -2);
+        rowMargin.topMargin = dp(context, 8);
+        for (int i = 0; i < buttons.length; i++) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+            if (i > 0) lp.leftMargin = dp(context, 8);
+            bar.addView(buttons[i], lp);
+        }
+        parent.addView(bar, rowMargin);
+    }
+
+    static LinearLayout warningBanner(LinearLayout parent, String title, String detail, int accentColor) {
+        Context context = parent.getContext();
+        LinearLayout box = column(context);
+        GradientDrawable bg = background(context, (accentColor & 0x00ffffff) | 0x22000000, 9);
+        bg.setStroke(dp(context, 1), (accentColor & 0x00ffffff) | 0x88000000);
+        box.setBackground(bg);
+        box.setPadding(dp(context, 12), dp(context, 10), dp(context, 12), dp(context, 10));
+        LinearLayout.LayoutParams margin = new LinearLayout.LayoutParams(-1, -2);
+        margin.bottomMargin = dp(context, 8);
+        box.addView(label(context, title, 14, accentColor, true));
+        if (detail != null && !detail.isBlank()) {
+            TextView body = label(context, detail, 12, INK, false);
+            body.setPadding(0, dp(context, 4), 0, 0);
+            box.addView(body);
+        }
+        parent.addView(box, margin);
+        return box;
+    }
+
+    static EditText multilineField(LinearLayout container, String labelText, String initial, int minLines) {
+        Context context = container.getContext();
+        container.addView(caption(context, labelText));
+        EditText edit = new EditText(context);
+        edit.setContentDescription(labelText);
+        edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        edit.setMinLines(minLines);
+        edit.setMaxLines(12);
+        edit.setGravity(Gravity.TOP | Gravity.START);
+        edit.setTextSize(12);
+        edit.setTypeface(Typeface.MONOSPACE);
+        edit.setTextColor(INK);
+        edit.setBackground(background(context, CANVAS, 7));
+        edit.setPadding(dp(context, 10), dp(context, 8), dp(context, 10), dp(context, 8));
+        if (initial != null) edit.setText(initial);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(context, 4);
+        lp.bottomMargin = dp(context, 8);
+        container.addView(edit, lp);
+        return edit;
+    }
+
+    static void copyableBox(LinearLayout parent, String title, String content) {
+        Context context = parent.getContext();
+        LinearLayout box = column(context);
+        box.setBackground(background(context, CANVAS, 7));
+        box.setPadding(dp(context, 10), dp(context, 8), dp(context, 10), dp(context, 8));
+        LinearLayout head = row(context);
+        head.addView(caption(context, title), new LinearLayout.LayoutParams(0, -2, 1));
+        topAction(head, "复制", () -> {
+            ClipboardManager manager = context.getSystemService(ClipboardManager.class);
+            if (manager != null) {
+                manager.setPrimaryClip(ClipData.newPlainText(title, content));
+                Toast.makeText(context, "已复制" + title, Toast.LENGTH_SHORT).show();
+            }
+        });
+        box.addView(head);
+        TextView value = label(context, content, 11, INK, false);
+        value.setTypeface(Typeface.MONOSPACE);
+        value.setTextIsSelectable(true);
+        box.addView(value);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(context, 4);
+        lp.bottomMargin = dp(context, 8);
+        parent.addView(box, lp);
     }
 
     static void trend(LinearLayout parent, String description, List<Double> values, String first, String last, int color, int height) {

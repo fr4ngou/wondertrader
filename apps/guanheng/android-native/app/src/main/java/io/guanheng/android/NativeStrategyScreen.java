@@ -19,37 +19,87 @@ import static io.guanheng.android.NativePanels.*;
 
 final class NativeStrategyScreen {
     private final NativeActivity app;
+    private final NativeStrategyControlView controlView;
+    private NativeStrategyMonitorView monitorView;
     private int tab;
     private String search = "";
     private JSONObject selected;
     private JSONObject running;
     private String detail;
 
-    NativeStrategyScreen(NativeActivity app) { this.app = app; }
+    NativeStrategyScreen(NativeActivity app) {
+        this.app = app;
+        this.controlView = new NativeStrategyControlView(app, this);
+    }
 
     void header(LinearLayout root) {
-        LinearLayout toolbar = toolbar(root, detail == null ? "策略" : detail, detail == null ? null : this::back);
-        if (detail == null) icon(toolbar, NativeIcon.Kind.SEARCH, "搜索策略", INK, this::search);
-        icon(toolbar, NativeIcon.Kind.REFRESH, "刷新策略", INK, this::renderAgain);
+        if (monitorView != null) {
+            LinearLayout bar = toolbar(root, monitorView.title(), this::back);
+            icon(bar, NativeIcon.Kind.REFRESH, "刷新", INK, this::renderAgain);
+            return;
+        }
+        if (detail != null) {
+            LinearLayout bar = toolbar(root, detail, this::back);
+            icon(bar, NativeIcon.Kind.REFRESH, "刷新策略", INK, this::renderAgain);
+            return;
+        }
+        if (tab == 0 && controlView.hasSubpage()) {
+            LinearLayout bar = toolbar(root, controlView.subpageTitle(), this::back);
+            icon(bar, NativeIcon.Kind.REFRESH, "刷新", INK, this::renderAgain);
+            return;
+        }
+        LinearLayout bar = toolbar(root, "策略", null);
+        icon(bar, NativeIcon.Kind.SEARCH, "搜索策略", INK, this::search);
+        icon(bar, NativeIcon.Kind.REFRESH, "刷新策略", INK, this::renderAgain);
     }
 
     boolean back() {
-        if (detail == null) return false;
-        detail = null;
+        if (monitorView != null) {
+            monitorView = null;
+            renderAgain();
+            return true;
+        }
+        if (detail != null) {
+            detail = null;
+            renderAgain();
+            return true;
+        }
+        if (tab == 0 && controlView.back()) {
+            renderAgain();
+            return true;
+        }
+        return false;
+    }
+
+    void openMonitor(NativeStrategyMonitorView view) {
+        this.monitorView = view;
         renderAgain();
-        return true;
     }
 
     void render(LinearLayout body) {
-        if (detail != null) { details(body); return; }
-        tabs(body, new String[]{"我的策略", "策略库", "运行记录"}, tab, index -> {
+        if (monitorView != null) {
+            monitorView.render(body);
+            return;
+        }
+        if (detail != null) {
+            details(body);
+            return;
+        }
+        if (tab == 0 && controlView.hasSubpage()) {
+            controlView.render(body);
+            return;
+        }
+        tabs(body, new String[]{"运行与控制", "我的策略", "策略库"}, tab, index -> {
             tab = index;
             renderAgain();
         });
         LinearLayout content = column(app);
         body.addView(content);
-        if (!search.isBlank() && tab != 2) entry(content, "筛选  " + search, "清除", () -> { search = ""; renderAgain(); });
-        if (tab == 2) { runs(content); return; }
+        if (tab == 0) {
+            controlView.render(content);
+            return;
+        }
+        if (!search.isBlank()) entry(content, "筛选  " + search, "清除", () -> { search = ""; renderAgain(); });
         TextView note = app.hint("正在读取策略目录…");
         content.addView(note);
         app.request(api -> api.get("/v1/ui/strategy-catalog"), result -> {
@@ -61,7 +111,7 @@ final class NativeStrategyScreen {
                     && !item.optString("strategy_id").toLowerCase(Locale.ROOT).contains(query));
             strategies.sort(Comparator.comparing(item -> active.stream().noneMatch(run -> same(run, item))));
             if (strategies.isEmpty()) { content.addView(app.hint("没有符合条件的登记策略")); return; }
-            if (tab == 0) {
+            if (tab == 1) {
                 JSONObject featured = selected == null ? null : strategies.stream().filter(item -> same(item, selected)).findFirst().orElse(null);
                 if (featured == null) featured = strategies.get(0);
                 JSONObject picked = featured;
@@ -83,7 +133,7 @@ final class NativeStrategyScreen {
         LinearLayout panel = panel(body);
         LinearLayout heading = row(app);
         heading.addView(label(app, name(item), 22, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
-        heading.addView(label(app, status(run), 12, run == null ? MUTED : DOWN, true));
+        heading.addView(badge(app, status(run), run == null ? MUTED : DOWN));
         panel.addView(heading);
         panel.addView(caption(app, version(item)));
         LinearLayout performance = column(app);
@@ -94,9 +144,16 @@ final class NativeStrategyScreen {
         tool(tools, item, run, "目标仓位", NativeIcon.Kind.MARKET);
         panel.addView(tools);
         LinearLayout second = row(app);
-        tool(second, item, run, "线上表现", NativeIcon.Kind.HISTORY);
-        tool(second, item, run, "参数配置", NativeIcon.Kind.SETTINGS);
+        tool(second, item, run, "目标记录", NativeIcon.Kind.HISTORY);
+        tool(second, item, run, "策略成交", NativeIcon.Kind.PULSE);
         panel.addView(second);
+        LinearLayout third = row(app);
+        tool(third, item, run, "分账预览", NativeIcon.Kind.WALLET);
+        tool(third, item, run, "线上表现", NativeIcon.Kind.MARKET);
+        panel.addView(third);
+        LinearLayout fourth = row(app);
+        tool(fourth, item, run, "参数配置", NativeIcon.Kind.SETTINGS);
+        panel.addView(fourth);
         panel.addView(button(app, "发起回测", true, view -> app.newBacktest(item.optString("strategy_id"), version(item))));
     }
 
@@ -104,7 +161,16 @@ final class NativeStrategyScreen {
         LinearLayout slot = row(app);
         slot.addView(new NativeIcon(app, kind, ACCENT, 17), dp(app, 33), dp(app, 48));
         slot.addView(label(app, title, 13, INK, false));
-        action(slot, title, view -> openDetail(item, active, title));
+        action(slot, title, view -> {
+            String sid = item.optString("strategy_id");
+            String ver = version(item);
+            switch (title) {
+                case "目标记录" -> openMonitor(NativeStrategyMonitorView.targetHistory(app, sid, ver));
+                case "策略成交" -> openMonitor(NativeStrategyMonitorView.strategyTrades(app, sid));
+                case "分账预览" -> openMonitor(NativeStrategyMonitorView.allocation(app, controlView.selectedGroupId(), sid));
+                default -> openDetail(item, active, title);
+            }
+        });
         parent.addView(slot, new LinearLayout.LayoutParams(0, dp(app, 48), 1));
     }
 
@@ -119,6 +185,12 @@ final class NativeStrategyScreen {
         LinearLayout identity = panel(body);
         identity.addView(label(app, name(selected), 23, INK, true));
         identity.addView(app.hint(version(selected) + "  ·  " + status(running)));
+        String sid = selected.optString("strategy_id");
+        String ver = version(selected);
+        buttonRow(body,
+                button(app, "目标记录", false, v -> openMonitor(NativeStrategyMonitorView.targetHistory(app, sid, ver))),
+                button(app, "策略成交", false, v -> openMonitor(NativeStrategyMonitorView.strategyTrades(app, sid))),
+                button(app, "分账预览", false, v -> openMonitor(NativeStrategyMonitorView.allocation(app, controlView.selectedGroupId(), sid))));
         if (detail.equals("线上表现")) { loadPerformance(body, selected, true); return; }
         if (detail.equals("参数配置")) {
             body.addView(app.hint(message(selected, "description", "策略定义未发布参数说明")));
@@ -127,12 +199,11 @@ final class NativeStrategyScreen {
         }
         TextView waiting = app.hint("正在核对 WT 状态…");
         identity.addView(waiting);
-        String id = selected.optString("strategy_id");
         String page = detail;
-        app.request(api -> api.get("/v1/ui/strategy-details?strategy_id=" + Uri.encode(id)), result -> {
+        app.request(api -> api.get("/v1/ui/strategy-details?strategy_id=" + Uri.encode(sid)), result -> {
             JSONObject calculation = at(result, "calculation");
             waiting.setText(message(result, "calculation_reason", calculation.length() == 0 ? "暂无此策略的 WT 运行结果" : ""));
-            if (!id.equals(calculation.optString("strategy_id")) || !version(selected).equals(calculation.optString("strategy_version"))) return;
+            if (!sid.equals(calculation.optString("strategy_id")) || !ver.equals(calculation.optString("strategy_version"))) return;
             JSONObject execution = at(result, "execution");
             if (execution.length() > 0) entry(body, "运行状态", message(execution, "state", status(running)), null);
             boolean targets = page.equals("目标仓位");
@@ -142,9 +213,11 @@ final class NativeStrategyScreen {
                 double weight = line.optDouble("target_weight");
                 String value = targets ? "目标 " + (Double.isFinite(weight) ? number(weight * 100, 2) + "%" : "—")
                         : "实际数量 " + number(line.optDouble("broker_quantity"), 0);
-                entry(body, symbol, value, null);
+                entry(body, symbol, value, symbol.matches(SYMBOL)
+                        ? () -> app.openMarket(new Security(symbol, symbol), NativeActivity.Tab.STRATEGY)
+                        : null);
             }
-            if (lines.isEmpty()) body.addView(app.hint(page.equals("目标仓位") ? "暂无已发布的目标仓位明细" : "暂无已发布的策略持仓明细"));
+            if (lines.isEmpty()) body.addView(app.hint(targets ? "暂无已发布的目标仓位明细" : "暂无已发布的策略持仓明细"));
             body.addView(app.hint(at(result, "assignment").optString("reason")));
         }, failure -> waiting.setText(NativeActivity.error(failure)));
     }
@@ -170,28 +243,15 @@ final class NativeStrategyScreen {
         }, failure -> state.setText(NativeActivity.error(failure)));
     }
 
-    private void runs(LinearLayout body) {
-        TextView status = app.hint("正在读取运行记录…");
-        body.addView(status);
-        app.request(api -> api.get("/v1/ui/strategy-control"), data -> {
-            JSONObject current = at(data, "current_run");
-            if (current.length() == 0) { status.setText("当前未发布策略组运行记录"); return; }
-            status.setText("策略组  " + data.optString("group_id"));
-            entry(body, "运行编号", message(current, "run_id", "—"), null);
-            entry(body, "运行状态", message(current, "state", "—"), null);
-            entry(body, "启动时间", message(current, "started_at", "—"), null);
-        }, failure -> status.setText(NativeActivity.error(failure)));
-    }
-
     private void loadPerformance(LinearLayout parent, JSONObject item, boolean expanded) {
         TextView state = app.hint("正在读取线上表现…");
         parent.addView(state);
-        String id = item.optString("strategy_id"), version = item.optString("strategy_version", "");
-        if (version.isBlank()) { state.setText("该策略尚未发布版本"); return; }
+        String id = item.optString("strategy_id"), ver = message(item, "strategy_version", "");
+        if (ver.isBlank()) { state.setText("该策略尚未发布版本"); return; }
         app.request(api -> api.get("/v1/ui/live-strategy-performance?strategy_id=" + Uri.encode(id)
-                + "&strategy_version=" + Uri.encode(version) + "&limit=90"), result -> {
+                + "&strategy_version=" + Uri.encode(ver) + "&limit=90"), result -> {
             JSONObject requested = at(result, "requested");
-            if (!id.equals(requested.optString("strategy_id")) || !version.equals(requested.optString("strategy_version"))) {
+            if (!id.equals(requested.optString("strategy_id")) || !ver.equals(requested.optString("strategy_version"))) {
                 state.setText("返回的策略版本与当前选择不一致");
                 return;
             }
@@ -230,15 +290,15 @@ final class NativeStrategyScreen {
         query.setSingleLine();
         query.setHint("策略名称或编号");
         query.setText(search);
-        new AlertDialog.Builder(app).setTitle("搜索策略").setView(query).setNegativeButton("取消", null)
+        app.showDialog(new AlertDialog.Builder(app).setTitle("搜索策略").setView(query).setNegativeButton("取消", null)
                 .setPositiveButton("搜索", (dialog, which) -> {
                     search = query.getText().toString().strip();
-                    tab = 1;
+                    tab = 2;
                     renderAgain();
-                }).show();
+                }));
     }
 
-    private void renderAgain() { app.touchSession(); app.open(NativeActivity.Tab.STRATEGY); }
+    void renderAgain() { app.touchSession(); app.open(NativeActivity.Tab.STRATEGY); }
     private static boolean same(JSONObject left, JSONObject right) {
         return left.optString("strategy_id").equals(right.optString("strategy_id")) && version(left).equals(version(right));
     }

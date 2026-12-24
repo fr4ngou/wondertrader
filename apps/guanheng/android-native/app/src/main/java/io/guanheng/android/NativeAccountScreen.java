@@ -6,8 +6,10 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.drawable.ColorDrawable;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.Window;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -16,6 +18,7 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 
 import static io.guanheng.android.NativeAppearance.*;
 import static io.guanheng.android.NativeAccountData.*;
@@ -30,8 +33,22 @@ final class NativeAccountScreen {
     private boolean monthly = true;
     private String environment = "";
     private TextView environmentBadge;
+    private String lastScopeId = "";
+    private String lastTradingDay = "";
+    private String symbolFilter = "";
+    private String orderStatusFilter = "";
+    private String attributionFilter = "";
+    private boolean preserveRequestedFilters;
 
     NativeAccountScreen(NativeActivity app) { this.app = app; }
+
+    void openOrdersFiltered(String orderStatus, String runId) {
+        tab = 2;
+        symbolFilter = "";
+        orderStatusFilter = orderStatus == null ? "" : orderStatus;
+        attributionFilter = runId == null ? "" : runId;
+        preserveRequestedFilters = true;
+    }
 
     void header(LinearLayout root) {
         LinearLayout bar = toolbar(root, "账户", null);
@@ -58,34 +75,74 @@ final class NativeAccountScreen {
         TextView status = app.hint("正在读取账户…");
         content.addView(status);
         String path = tab == 0 && !masked ? ACCOUNT + "?equity_days=" + (monthly ? 30 : 7) : ACCOUNT;
-        app.request(api -> api.get(path), data -> {
+        boolean loadAttr = tab == 2 || tab == 3;
+        app.request(api -> {
+            JSONObject overview = api.get(path);
+            JSONObject ctx = null;
+            try { ctx = api.get("/v1/ui/account/context"); }
+            catch (NativeApi.ResponseError err) { if (err.status == 401) throw err; }
+            JSONObject attr = null;
+            if (loadAttr) {
+                try { attr = api.get("/v1/ui/account/attribution"); }
+                catch (NativeApi.ResponseError err) { if (err.status == 401) throw err; }
+            }
+            return new Object[]{overview, ctx, attr};
+        }, bundle -> {
             content.removeAllViews();
+            JSONObject data = (JSONObject) bundle[0];
+            JSONObject ctx = (JSONObject) bundle[1];
+            JSONObject attr = (JSONObject) bundle[2];
+
             JSONObject groups = at(data, "groups");
             JSONObject group = at(groups, switch (tab) {
                 case 1 -> "position"; case 2 -> "order"; case 3 -> "deal"; default -> "account";
             });
+            String scopeId = ctx != null && !ctx.isNull("scope_id") ? ctx.optString("scope_id", "") : message(group, "scope_id", "");
+            String tradingDay = ctx != null && !ctx.isNull("trading_day") ? ctx.optString("trading_day", "") : message(group, "trading_day", "");
+            boolean contextChanged = (!lastScopeId.isEmpty() && !scopeId.equals(lastScopeId))
+                    || (!lastTradingDay.isEmpty() && !tradingDay.equals(lastTradingDay));
+            if (contextChanged && !preserveRequestedFilters) {
+                symbolFilter = "";
+                orderStatusFilter = "";
+                attributionFilter = "";
+            }
+            preserveRequestedFilters = false;
+            lastScopeId = scopeId;
+            lastTradingDay = tradingDay;
+
             JSONObject source = at(group, "source");
-            environment = switch (source.optString("environment")) {
+            String ctxLabel = ctx != null ? message(ctx, "label", "") : "";
+            environment = !ctxLabel.isBlank() ? ctxLabel : switch (source.optString("environment")) {
                 case "simulation" -> "仿真"; case "live" -> "实盘"; default -> "";
             };
             environmentBadge.setText(environment);
             environmentBadge.setVisibility(environment.isEmpty() ? android.view.View.GONE : android.view.View.VISIBLE);
+
+            String srcStrip = sourceLabel(group, at(data, "publication")) + (tradingDay.isBlank() ? "" : " · " + tradingDay);
+            content.addView(caption(app, srcStrip));
+
             if (!group.optString("status").equals("complete")) {
-                content.addView(app.hint(message(group, "reason", message(data, "reason", "当前账户数据暂不可用"))));
+                warningBanner(content, "数据暂不可用",
+                        message(group, "reason", message(data, "reason", "当前账户数据暂不可用")), AMBER);
             } else if ("stale".equals(group.optString("freshness"))) {
-                content.addView(app.hint("上次账户快照 · " + group.optString("observed_at") + " · 未更新"));
+                warningBanner(content, "上次账户快照 · 未更新",
+                        message(group, "observed_at", ""), AMBER);
             }
             List<JSONObject> values = rows(group, "rows");
+            JSONObject names = at(data, "security_names");
             switch (tab) {
                 case 0 -> overview(content, group, values, at(groups, "position"), at(data, "equity_history"));
-                case 1 -> holdings(content, values);
-                case 2, 3 -> records(content, values, tab == 3);
+                case 1 -> holdings(content, values, names);
+                case 2, 3 -> records(content, group, values, tab == 3, attr, names);
                 default -> { }
             }
         }, failure -> status.setText(NativeActivity.error(failure)));
     }
 
     private void overview(LinearLayout body, JSONObject account, List<JSONObject> values, JSONObject positions, JSONObject history) {
+        if (values.isEmpty() && "complete".equals(account.optString("status"))) {
+            body.addView(app.hint("本轮资金返回为空，未作为零资产处理。"));
+        }
         JSONObject current = values.size() == 1 ? values.get(0) : new JSONObject();
         LinearLayout balance = panel(body);
         balance.addView(caption(app, "总资产（元）"));
@@ -108,10 +165,10 @@ final class NativeAccountScreen {
         section(body, "资产分布");
         double market = field(current, "market_value");
         double cash = field(current, "available");
-        String scope = account.optString("scope_id", "");
-        String day = account.optString("trading_day", "");
-        boolean comparable = !scope.isBlank() && scope.equals(positions.optString("scope_id", ""))
-                && !day.isBlank() && day.equals(positions.optString("trading_day", ""))
+        String scope = message(account, "scope_id", "");
+        String day = message(account, "trading_day", "");
+        boolean comparable = !scope.isBlank() && scope.equals(message(positions, "scope_id", ""))
+                && !day.isBlank() && day.equals(message(positions, "trading_day", ""))
                 && "fresh".equals(account.optString("freshness")) && "fresh".equals(positions.optString("freshness"));
         LinearLayout assets = panel(body);
         if (!Double.isFinite(market) && comparable) market = aggregate(rows(positions, "rows"), "market_value");
@@ -142,7 +199,7 @@ final class NativeAccountScreen {
         else trend(panel, "账户资产走势", values, dates.get(0), dates.get(dates.size() - 1), UP, 121);
     }
 
-    private void holdings(LinearLayout body, List<JSONObject> values) {
+    private void holdings(LinearLayout body, List<JSONObject> values, JSONObject securityNames) {
         LinearLayout strip = panel(body);
         LinearLayout metrics = row(app);
         double profit = aggregate(values, "float_profit");
@@ -150,12 +207,12 @@ final class NativeAccountScreen {
         metric(metrics, "浮动盈亏", signedAmount(profit), masked ? INK : movement(profit), 19);
         strip.addView(metrics);
         String[] sorts = {"来源顺序", "市值降序", "浮动盈亏降序"};
-        entry(body, "全部持仓（" + values.size() + "）", sorts[sort], () -> new AlertDialog.Builder(app)
+        entry(body, "全部持仓（" + values.size() + "）", sorts[sort], () -> app.showDialog(new AlertDialog.Builder(app)
                 .setTitle("持仓排序").setSingleChoiceItems(sorts, sort, (dialog, index) -> {
                     sort = index;
                     dialog.dismiss();
                     app.open(NativeActivity.Tab.ACCOUNT);
-                }).setNegativeButton("取消", null).show());
+                }).setNegativeButton("取消", null)));
         if (values.isEmpty()) body.addView(app.hint("没有可显示的持仓"));
         if (sort != 0) values.sort(Comparator.comparingDouble(item -> {
             double value = field(item, sort == 1 ? "market_value" : "float_profit");
@@ -179,8 +236,13 @@ final class NativeAccountScreen {
             body.addView(summary);
             divider(body);
             if (symbol.matches(SYMBOL)) {
+                String cachedName = securityNames == null || securityNames.isNull(symbol) ? "" : securityNames.optString(symbol, "");
+                if (!cachedName.isBlank()) {
+                    identity.setText(cachedName + "  " + symbol);
+                } else {
+                    app.request(api -> identify(api, symbol), security -> identity.setText(security.label() + "  " + symbol), ignored -> { });
+                }
                 action(summary, "查看 " + symbol + " 持仓", view -> showPosition(item, identity.getText().toString(), symbol));
-                app.request(api -> identify(api, symbol), security -> identity.setText(security.label() + "  " + symbol), ignored -> { });
             }
         }
     }
@@ -207,7 +269,7 @@ final class NativeAccountScreen {
         content.addView(valuation);
         content.addView(button(app, "查看行情", true, view -> {
             sheet.dismiss();
-            app.openMarket(new Security(code, name));
+            app.openMarket(new Security(code, name), NativeActivity.Tab.ACCOUNT);
         }));
         sheet.setContentView(content);
         Window window = sheet.getWindow();
@@ -215,22 +277,162 @@ final class NativeAccountScreen {
             window.setBackgroundDrawable(new ColorDrawable(0x00000000));
             window.setGravity(Gravity.BOTTOM);
         }
+        app.trackDialog(sheet);
         sheet.show();
         if (window != null) window.setLayout(-1, -2);
     }
 
-    private void records(LinearLayout body, List<JSONObject> values, boolean deals) {
-        section(body, deals ? "成交记录" : "委托记录");
-        if (values.isEmpty()) body.addView(app.hint("没有可显示的记录"));
-        for (JSONObject item : values) {
-            String symbol = symbol(item);
-            String time = fieldText(item, "time");
-            String state = deals ? "成交" : fieldText(item, "state");
-            entry(body, symbol, state + "  ·  " + time, () -> show(app, deals ? "成交详情" : "委托详情",
-                    symbol + "\n时间  " + time + "\n状态  " + state
-                            + "\n数量  " + (masked ? "••••" : number(field(item, "quantity"), 0))
-                            + "\n价格  " + amount(field(item, "price"))));
+    private void records(LinearLayout body, JSONObject group, List<JSONObject> values, boolean deals,
+                         JSONObject attr, JSONObject securityNames) {
+        ParityLogic.AttributionIndex attrIndex = buildAttribution(attr);
+        section(body, deals ? "成交记录（柜台账本）" : "委托记录");
+
+        // Compact filter bar
+        LinearLayout filterCard = panel(body);
+        EditText symInput = app.field(filterCard, "筛选证券代码或名称", InputType.TYPE_CLASS_TEXT);
+        symInput.setText(symbolFilter);
+        String[] orderLabels = {"全部状态", "在挂", "部分成交", "撤单中", "已拒单", "已成交", "已撤单"};
+        String[] orderCodes = {"", "working", "partially_filled", "cancel_pending", "rejected", "filled", "canceled"};
+        String[] attrLabels = {"全部归属", "已归属策略", "柜台/未匹配"};
+        String[] attrCodes = {"", "__strategy__", "__unmatched__"};
+        if (!deals) {
+            int sel = Math.max(0, java.util.Arrays.asList(orderCodes).indexOf(orderStatusFilter));
+            entry(filterCard, "委托状态", orderLabels[sel], () -> app.showDialog(new AlertDialog.Builder(app)
+                    .setTitle("筛选委托状态").setSingleChoiceItems(orderLabels, sel, (d, i) -> {
+                        orderStatusFilter = orderCodes[i];
+                        d.dismiss();
+                        app.open(NativeActivity.Tab.ACCOUNT);
+                    })));
         }
+        String attrText = switch (attributionFilter) {
+            case "" -> "全部归属";
+            case "__strategy__" -> "已归属策略";
+            case "__unmatched__" -> "柜台/未匹配";
+            default -> "运行 " + (attributionFilter.length() >= 8 ? attributionFilter.substring(0, 8) : attributionFilter);
+        };
+        entry(filterCard, "策略归属", attrText, () -> app.showDialog(new AlertDialog.Builder(app)
+                .setTitle("筛选策略归属").setItems(attrLabels, (d, i) -> {
+                    attributionFilter = attrCodes[i];
+                    app.open(NativeActivity.Tab.ACCOUNT);
+                })));
+        buttonRow(filterCard,
+                button(app, "应用筛选", true, v -> {
+                    symbolFilter = symInput.getText().toString().strip();
+                    app.hideKeyboard();
+                    app.open(NativeActivity.Tab.ACCOUNT);
+                }),
+                button(app, "重置", false, v -> {
+                    symbolFilter = "";
+                    orderStatusFilter = "";
+                    attributionFilter = "";
+                    app.open(NativeActivity.Tab.ACCOUNT);
+                }));
+
+        if (deals && at(at(app.capabilities(), "features"), "native_wt_monitor").optBoolean("available")) {
+            entry(body, "查看策略侧成交", "WT", this::openStrategyTradesPrompt);
+        }
+
+        String q = symbolFilter.toLowerCase(Locale.ROOT);
+        boolean unknownWorking = false;
+        List<JSONObject> filtered = new ArrayList<>();
+        for (JSONObject item : values) {
+            String sym = symbol(item);
+            String secName = securityNames.optString(sym, "");
+            if (!q.isEmpty() && !sym.toLowerCase(Locale.ROOT).contains(q) && !secName.toLowerCase(Locale.ROOT).contains(q)) {
+                continue;
+            }
+            if (!deals && !orderStatusFilter.isEmpty()) {
+                if ("working".equals(orderStatusFilter)) {
+                    double workingQty = field(item, "working_quantity");
+                    if (!Double.isFinite(workingQty)) { unknownWorking = true; continue; }
+                    if (workingQty <= 0) continue;
+                } else if (!orderStatusFilter.equals(fieldRawValue(item, "normalized_status"))) {
+                    continue;
+                }
+            }
+            String runId = attrIndex.match(sym, brokerOrderId(item), executionId(item), deals);
+            if ("__strategy__".equals(attributionFilter) && runId == null) continue;
+            if ("__unmatched__".equals(attributionFilter) && runId != null) continue;
+            if (!attributionFilter.isEmpty() && !attributionFilter.startsWith("__") && !attributionFilter.equals(runId)) continue;
+            filtered.add(item);
+        }
+
+        if (filtered.isEmpty()) {
+            String emptyMsg;
+            if ("stale".equals(group.optString("freshness")) && values.isEmpty()) {
+                emptyMsg = "上次核验的记录为 0 条。";
+            } else if ("working".equals(orderStatusFilter) && unknownWorking) {
+                emptyMsg = "未确认在挂委托，部分记录的在挂数量待核实。";
+            } else if (values.isEmpty() && "complete".equals(group.optString("status"))) {
+                emptyMsg = "本轮查询完整，返回 0 条记录。";
+            } else {
+                emptyMsg = "没有符合筛选条件的记录。";
+            }
+            body.addView(app.hint(emptyMsg));
+            return;
+        }
+
+        for (JSONObject item : filtered) {
+            String sym = symbol(item);
+            String time = fieldText(item, "time");
+            String state = deals ? "成交" : normalizedOrderStatusLabel(fieldRawValue(item, "normalized_status"));
+            String runId = attrIndex.match(sym, brokerOrderId(item), executionId(item), deals);
+            String owner = runId == null ? "柜台/未匹配" : "策略 " + runId.substring(0, Math.min(8, runId.length()));
+            entry(body, sym, state + " · " + owner + " · " + time, () -> {
+                AlertDialog.Builder builder = new AlertDialog.Builder(app)
+                        .setTitle(deals ? "成交详情" : "委托详情")
+                        .setMessage(sym + "\n时间：" + time + "\n状态：" + state
+                                + "\n归属：" + (runId == null ? "柜台/未匹配" : runId)
+                                + "\n数量：" + (masked ? "••••" : number(field(item, "quantity"), 0))
+                                + "\n价格：" + amount(field(item, "price")))
+                        .setPositiveButton("关闭", null);
+                if (sym.matches(SYMBOL)) {
+                    String name = securityNames.optString(sym, sym);
+                    builder.setNeutralButton("查看行情", (d, w) -> app.openMarket(new Security(sym, name), NativeActivity.Tab.ACCOUNT));
+                }
+                app.showDialog(builder);
+            });
+        }
+    }
+
+    private void openStrategyTradesPrompt() {
+        EditText input = new EditText(app);
+        input.setSingleLine();
+        input.setHint("输入策略 ID（如 cta_etf）");
+        app.showDialog(new AlertDialog.Builder(app).setTitle("查看策略侧成交").setView(input)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("查询", (d, w) -> {
+                    String sid = input.getText().toString().strip();
+                    if (sid.isEmpty()) return;
+                    app.request(api -> api.get("/v1/ui/native-wt/strategy-trades?strategy_id=" + android.net.Uri.encode(sid)),
+                            res -> {
+                                List<JSONObject> trades = rows(res, "trades");
+                                StringBuilder sb = new StringBuilder();
+                                for (int i = 0; i < Math.min(trades.size(), 30); i++) {
+                                    JSONObject t = trades.get(i);
+                                    sb.append(t.optString("code")).append(" · ")
+                                            .append(t.optString("direction")).append(' ')
+                                            .append(number(t.optDouble("price"), 3)).append(" × ")
+                                            .append(number(t.optDouble("volume"), 0)).append('\n');
+                                }
+                                show(app, "策略侧成交 (" + sid + ")", trades.isEmpty() ? "暂无成交记录" : sb.toString().trim());
+                            },
+                            err -> show(app, "查询失败", NativeActivity.error(err)));
+                }));
+    }
+
+    private static ParityLogic.AttributionIndex buildAttribution(JSONObject attr) {
+        List<ParityLogic.AttributionRecord> records = new ArrayList<>();
+        if (attr != null) {
+            for (JSONObject r : rows(attr, "records")) {
+                records.add(new ParityLogic.AttributionRecord(
+                        r.optString("run_id", ""),
+                        r.optString("symbol", ""),
+                        r.optString("broker_order_id", ""),
+                        r.isNull("execution_id") ? null : r.optString("execution_id", null)));
+            }
+        }
+        return ParityLogic.buildAttributionIndex(records);
     }
 
     private String amount(double value) { return masked ? "••••" : money(value); }

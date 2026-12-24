@@ -1,5 +1,4 @@
 import { consoleFetch } from '../../sessionApi'
-import { downloadInAndroid } from '../../nativeDownload'
 
 export const services = { wt_monitor: 'WtMonSvr', observation: '市场观察', collection: '采集服务' }
 export const roles = { business: '业务只读', fullpush: '全推只读', strategy: '策略交易' }
@@ -71,7 +70,6 @@ export async function change<T = unknown>(path: string, body: unknown = {}): Pro
 }
 
 export async function download(kind: 'config/export' | 'diagnostics') {
-  if (downloadInAndroid('/admin/api/' + kind)) return
   const result = await request(kind, 'GET')
   const url = URL.createObjectURL(await result.blob())
   const link = document.createElement('a')

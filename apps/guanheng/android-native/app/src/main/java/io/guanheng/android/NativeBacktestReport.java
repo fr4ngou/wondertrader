@@ -194,7 +194,7 @@ final class NativeBacktestReport {
             other.removeIf(item -> item.optString("run_id").equals(runId) || !new NativeBacktestReport(app, item).ready());
             if (other.isEmpty()) { show(app, "对比报告", "当前只有一份可用报告"); return; }
             String[] names = other.stream().map(item -> title(item) + " · " + window(item)).toArray(String[]::new);
-            new AlertDialog.Builder(app).setTitle("选择对比报告").setItems(names, (dialog, index) -> {
+            app.showDialog(new AlertDialog.Builder(app).setTitle("选择对比报告").setItems(names, (dialog, index) -> {
                 JSONObject right = other.get(index);
                 if (isWtpy() || new NativeBacktestReport(app, right).isWtpy()) {
                     show(app, "报告对比", metrics(row) + "\n\n" + metrics(right)
@@ -210,7 +210,7 @@ final class NativeBacktestReport {
                             + "\n" + title(right) + "   " + percent(rightMetrics.optDouble("total_return_pct"))
                             + "\n\n" + message(comparison, "reason", "以各报告实际记录的口径为准。"));
                 }, failure -> show(app, "报告对比", NativeActivity.error(failure)));
-            }).setNegativeButton("取消", null).show();
+            }).setNegativeButton("取消", null));
         }, failure -> show(app, "报告对比", NativeActivity.error(failure)));
     }
 

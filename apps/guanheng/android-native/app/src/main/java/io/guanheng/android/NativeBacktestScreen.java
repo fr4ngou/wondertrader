@@ -33,7 +33,9 @@ import static io.guanheng.android.NativePanels.*;
 final class NativeBacktestScreen {
     private static final String JOBS = "/v1/ui/backtest-jobs";
     private static final String ARCHIVE = "/v1/ui/backtest/archive-summaries";
+    private static final String SHELF = "/v1/ui/backtest-shelf";
     private final NativeActivity app;
+    private final Map<String, JSONObject> activeShelfByRun = new LinkedHashMap<>();
     private JSONObject strategy;
     private JSONObject report;
     private LocalDate end;
@@ -137,18 +139,37 @@ final class NativeBacktestScreen {
         });
         String last = app.getPreferences(Context.MODE_PRIVATE).getString(storageKey(), null);
         if (listPage == 1) { jobs(body, last); return; }
-        if (last != null && listPage == 0) entry(body, "上次提交", "核对任务", () -> showTask(last));
-        section(body, listPage == 0 ? "历史报告" : "已归档报告");
+        if (listPage == 2) { shelvedList(body); return; }
+        if (last != null) entry(body, "上次提交", "核对任务", () -> showTask(last));
+        section(body, "正式报告");
         TextView state = app.hint("正在读取报告目录…");
         body.addView(state);
-        app.request(api -> api.get(ARCHIVE), index -> {
+        app.request(api -> {
+            JSONObject index = api.get(ARCHIVE);
+            JSONObject shelf = null;
+            try { shelf = api.get(SHELF); }
+            catch (NativeApi.ResponseError err) { if (err.status == 401) throw err; }
+            return new Object[]{index, shelf};
+        }, bundle -> {
+            JSONObject index = (JSONObject) bundle[0];
+            JSONObject shelf = (JSONObject) bundle[1];
+            activeShelfByRun.clear();
+            if (shelf != null) {
+                for (JSONObject item : rows(shelf, "items")) {
+                    if (!item.optBoolean("archived")) {
+                        String rid = item.optString("run_id", "");
+                        if (!rid.isBlank()) activeShelfByRun.put(rid, item);
+                    }
+                }
+            }
             List<JSONObject> reports = rows(index, "runs");
-            state.setText(reports.isEmpty() ? "还没有归档报告" : reports.size() + " 份报告");
+            state.setText(reports.isEmpty() ? "还没有正式回测报告" : reports.size() + " 份正式报告");
             for (JSONObject row : reports) {
                 JSONObject summary = at(row, "summary");
                 JSONObject performance = at(summary, "performance");
                 double rate = performance.optDouble("total_return_pct");
                 double pnl = summary.optDouble("net_pnl_cny");
+                String runId = row.optString("run_id", "");
                 LinearLayout card = panel(body);
                 LinearLayout heading = row(app);
                 heading.addView(label(app, NativeBacktestReport.title(row), 16, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
@@ -157,25 +178,108 @@ final class NativeBacktestScreen {
                 card.addView(heading);
                 card.addView(caption(app, NativeBacktestReport.window(row)));
                 String version = message(at(summary, "strategy"), "version", "版本未记录");
-                card.addView(caption(app, version));
+                String shortRun = runId.length() >= 8 ? " · #" + runId.substring(0, 8) : "";
+                card.addView(caption(app, version + shortRun
+                        + (activeShelfByRun.containsKey(runId) ? " · 可归档" : "")));
                 action(card, "打开报告 " + NativeBacktestReport.title(row), view -> openReport(row));
             }
         }, failure -> state.setText(NativeActivity.error(failure)));
     }
 
+    private void shelvedList(LinearLayout body) {
+        section(body, "已归档管理记录");
+        TextView state = app.hint("正在读取已归档报告…");
+        body.addView(state);
+        app.request(api -> api.get(SHELF), data -> {
+            List<JSONObject> items = rows(data, "items");
+            items.removeIf(item -> !item.optBoolean("archived"));
+            int skipped = data.optInt("skipped", 0);
+            state.setText(items.isEmpty()
+                    ? "暂无已归档报告" + (skipped > 0 ? "（跳过 " + skipped + " 条非受管记录）" : "")
+                    : "已归档 " + items.size() + " 份" + (skipped > 0 ? " · 跳过 " + skipped + " 条" : ""));
+            for (JSONObject item : items) {
+                String key = item.optString("key", "");
+                String runId = item.optString("run_id", "");
+                String receipt = item.optString("receipt_sha256", "");
+                String revision = item.optString("revision", "");
+                LinearLayout card = panel(body);
+                card.addView(label(app, message(item, "strategy", "回测报告"), 16, INK, true));
+                if (!runId.isBlank()) card.addView(caption(app, "报告编号：" + runId));
+                if (!item.isNull("started_at")) card.addView(caption(app, "运行时间：" + item.optString("started_at").replace('T', ' ')));
+                if (!item.isNull("archived_at")) card.addView(caption(app, "归档时间：" + item.optString("archived_at").replace('T', ' ')));
+                boolean canRestore = ParityLogic.isValidHex(key, 32) && ParityLogic.isValidHex(runId, 32)
+                        && ParityLogic.isValidHex(receipt, 64) && ParityLogic.isValidHex(revision, 32);
+                Button restoreBtn = button(app, "恢复到正式列表", true, v -> app.showDialog(new AlertDialog.Builder(app)
+                        .setTitle("恢复报告到正式列表？")
+                        .setMessage("报告编号：" + runId + "\n恢复后可在「记录」及 Web 正式列表中查看。")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("确认恢复", (d, w) -> shelfMove(key, "restore", runId, receipt, revision, v))));
+                restoreBtn.setEnabled(canRestore);
+                buttonRow(card, restoreBtn);
+            }
+        }, failure -> {
+            if (failure instanceof NativeApi.ResponseError missing && (missing.status == 404 || missing.status == 501)) {
+                state.setText("当前服务器版本暂不支持独立报告归档管理");
+            } else {
+                state.setText(NativeActivity.error(failure));
+            }
+        });
+    }
+
+    private void shelfMove(String key, String action, String runId, String receipt, String revision, View btn) {
+        if (!ParityLogic.isValidHex(key, 32)) {
+            show(app, "无法操作", "归档任务编号格式无效");
+            return;
+        }
+        btn.setEnabled(false);
+        app.request(api -> api.write("POST", SHELF + "/" + key,
+                        NativeApi.object("action", action, "run_id", runId,
+                                "receipt_sha256", receipt, "revision", revision)),
+                res -> {
+                    boolean isArchived = res.optBoolean("archived");
+                    android.widget.Toast.makeText(app,
+                            isArchived ? "已归档，可在「已归档」中恢复" : "报告已恢复，可在「记录」查看",
+                            android.widget.Toast.LENGTH_LONG).show();
+                    report = null;
+                    listPage = isArchived ? 2 : 0;
+                    reopen();
+                },
+                err -> {
+                    btn.setEnabled(true);
+                    show(app, "archive".equals(action) ? "归档失败" : "恢复失败", NativeActivity.error(err));
+                });
+    }
+
     private void jobs(LinearLayout body, String last) {
         if (last != null) entry(body, "核对上次提交", "", () -> showTask(last));
-        TextView state = app.hint("正在读取运行中的任务…");
+        TextView state = app.hint("正在读取任务列表…");
         body.addView(state);
         app.request(api -> api.array("/v1/ui/backtest-tasks"), jobs -> {
-            int count = 0;
+            List<JSONObject> active = new ArrayList<>();
+            List<JSONObject> recent = new ArrayList<>();
             for (int i = 0; i < jobs.length(); i++) {
                 JSONObject job = jobs.optJSONObject(i);
-                if (job == null || !List.of("accepted", "running", "publishing", "cancelling").contains(job.optString("state"))) continue;
-                count++;
-                entry(body, message(job, "strategy", "回测任务"), taskLabel(job.optString("state")), () -> showTask(job.optString("key")));
+                if (job == null) continue;
+                if (List.of("accepted", "running", "publishing", "cancelling").contains(job.optString("state"))) {
+                    active.add(job);
+                } else if (recent.size() < 10) {
+                    recent.add(job);
+                }
             }
-            state.setText(count == 0 ? "暂无运行中的回测" : "运行中任务  " + count);
+            state.setText(active.isEmpty() ? "暂无运行中的回测" : "运行中任务  " + active.size());
+            for (JSONObject job : active) {
+                String prog = job.isNull("progress") ? "" : " · " + job.optString("progress");
+                entry(body, message(job, "strategy", "回测任务"), taskLabel(job.optString("state")) + prog,
+                        () -> showTask(job.optString("key")));
+            }
+            if (!recent.isEmpty()) {
+                section(body, "最近已结束任务");
+                for (JSONObject job : recent) {
+                    String extra = job.optBoolean("archived") ? " · 已归档" : "";
+                    entry(body, message(job, "strategy", "回测任务"),
+                            taskLabel(job.optString("state")) + extra, () -> showTask(job.optString("key")));
+                }
+            }
         }, failure -> state.setText(NativeActivity.error(failure)));
     }
 
@@ -191,7 +295,11 @@ final class NativeBacktestScreen {
         JSONObject visible = report;
         NativeBacktestReport content = new NativeBacktestReport(app, visible);
         section(body, NativeBacktestReport.title(visible));
-        body.addView(caption(app, NativeBacktestReport.window(visible)));
+        String runId = visible.optString("run_id", "");
+        String receipt = visible.optString("receipt_sha256", "");
+        body.addView(caption(app, NativeBacktestReport.window(visible)
+                + (runId.length() >= 8 ? " · 编号 " + runId.substring(0, 8) : "")
+                + (receipt.length() >= 8 ? " · 收据 " + receipt.substring(0, 8) : "")));
         tabs(body, new String[]{"收益分析", "逐日回放", "成交记录"}, reportPage, index -> {
             reportPage = index;
             reopen();
@@ -214,6 +322,18 @@ final class NativeBacktestScreen {
                 else reuse(visible, new JSONObject());
             }), new LinearLayout.LayoutParams(0, -2, 1));
             body.addView(options);
+            JSONObject shelfEntry = activeShelfByRun.get(runId);
+            if (content.ready() && shelfEntry != null && !shelfEntry.optBoolean("archived")) {
+                String shelfKey = shelfEntry.optString("key", "");
+                String shelfRev = shelfEntry.optString("revision", "");
+                if (ParityLogic.isValidHex(shelfKey, 32) && ParityLogic.isValidHex(shelfRev, 32)) {
+                    buttonRow(body, button(app, "归档报告", false, view -> app.showDialog(new AlertDialog.Builder(app)
+                            .setTitle("归档此回测报告？")
+                            .setMessage("报告编号：" + runId + "\n归档后将移入「已归档」，可在两端随时恢复。")
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton("确认归档", (d, w) -> shelfMove(shelfKey, "archive", runId, receipt, shelfRev, view)))));
+                }
+            }
         }
     }
 
@@ -252,13 +372,13 @@ final class NativeBacktestScreen {
             LinearLayout scope = panel(form);
             entry(scope, "策略", strategy == null ? "请选择" : choiceLabel(strategy), () -> {
                 String[] labels = available.stream().map(NativeBacktestScreen::choiceLabel).toArray(String[]::new);
-                new AlertDialog.Builder(app).setTitle("选择回测策略").setItems(labels, (dialog, index) -> {
+                app.showDialog(new AlertDialog.Builder(app).setTitle("选择回测策略").setItems(labels, (dialog, index) -> {
                     replayConfig = null;
                     replayOptions = null;
                     replayApplied = false;
                     applyChoice(available.get(index));
                     reopen();
-                }).show();
+                }));
             });
             boolean configurable = strategy != null && strategy.has("parameters");
             if (configurable) {
@@ -338,11 +458,13 @@ final class NativeBacktestScreen {
     }
     private void chooseDate(boolean from) {
         LocalDate date = from ? start : end;
-        new DatePickerDialog(app, (picker, year, month, day) -> {
+        DatePickerDialog picker = new DatePickerDialog(app, (pickerView, year, month, day) -> {
             if (from) start = LocalDate.of(year, month + 1, day);
             else end = LocalDate.of(year, month + 1, day);
             reopen();
-        }, date.getYear(), date.getMonthValue() - 1, date.getDayOfMonth()).show();
+        }, date.getYear(), date.getMonthValue() - 1, date.getDayOfMonth());
+        app.trackDialog(picker);
+        picker.show();
     }
 
     private void symbols(String title, boolean instrument) {
@@ -350,12 +472,12 @@ final class NativeBacktestScreen {
         input.setSingleLine();
         input.setHint("多个证券使用逗号分隔");
         input.setText(instrument ? instruments : benchmark);
-        new AlertDialog.Builder(app).setTitle(title).setView(input).setNegativeButton("取消", null)
+        app.showDialog(new AlertDialog.Builder(app).setTitle(title).setView(input).setNegativeButton("取消", null)
                 .setPositiveButton("确定", (dialog, which) -> {
                     if (instrument) instruments = input.getText().toString();
                     else benchmark = input.getText().toString();
                     reopen();
-                }).show();
+                }));
     }
 
     private boolean supportsSlippage() { return strategy != null && "cta".equals(strategy.optString("engine")); }
@@ -377,6 +499,7 @@ final class NativeBacktestScreen {
             dialog.dismiss();
             reopen();
         }));
+        app.trackDialog(dialog);
         dialog.show();
     }
 
@@ -388,9 +511,10 @@ final class NativeBacktestScreen {
         for (String key : keys(fields)) {
             JSONObject spec = at(fields, key);
             boolean editable = spec.optBoolean("editable", true);
-            Object value = edited.getOrDefault(key, spec.opt("default"));
+            Object rawValue = edited.getOrDefault(key, spec.opt("default"));
+            Object value = rawValue == JSONObject.NULL ? null : rawValue;
             String title = message(spec, "label", key);
-            if (!editable) { entry(pane, title, String.valueOf(value), null); continue; }
+            if (!editable) { entry(pane, title, value == null ? "—" : String.valueOf(value), null); continue; }
             if ("boolean".equals(spec.optString("type"))) {
                 CheckBox check = new CheckBox(app);
                 check.setText(title);
@@ -425,13 +549,21 @@ final class NativeBacktestScreen {
             dialog.dismiss();
             reopen();
         }));
+        app.trackDialog(dialog);
         dialog.show();
     }
 
     private static Object parameter(String value, JSONObject spec) {
-        if (value.isBlank()) throw new IllegalArgumentException();
         String type = spec.optString("type");
-        if (type.equals("string")) return value;
+        if (type.equals("string")) {
+            if (value.isBlank()) {
+                Object def = spec.opt("default");
+                if (def != null && def != JSONObject.NULL && "".equals(String.valueOf(def))) return "";
+                throw new IllegalArgumentException();
+            }
+            return value;
+        }
+        if (value.isBlank()) throw new IllegalArgumentException();
         double number = Double.parseDouble(value);
         if (!Double.isFinite(number) || number < spec.optDouble("min", Double.NEGATIVE_INFINITY)
                 || number > spec.optDouble("max", Double.POSITIVE_INFINITY)) throw new IllegalArgumentException();
@@ -473,8 +605,8 @@ final class NativeBacktestScreen {
             }
             String confirmation = choiceLabel(strategy) + "\n" + start + " 至 " + end + "\n"
                     + (instruments.isBlank() ? "" : "标的  " + instruments + "\n") + "仅运行历史回测";
-            new AlertDialog.Builder(app).setTitle("确认开始回测").setMessage(confirmation).setNegativeButton("取消", null)
-                    .setPositiveButton("确认运行回测", (dialog, which) -> submit(state, button, body)).show();
+            app.showDialog(new AlertDialog.Builder(app).setTitle("确认开始回测").setMessage(confirmation).setNegativeButton("取消", null)
+                    .setPositiveButton("确认运行回测", (dialog, which) -> submit(state, button, body)));
         } catch (JSONException invalid) { state.setText("本次回测参数不完整"); }
     }
 
@@ -549,13 +681,13 @@ final class NativeBacktestScreen {
         card.addView(caption(app, "任务编号  " + id));
         TextView state = app.hint(id.equals(sending) ? "正在提交并核对本次任务…" : "正在核对回测任务…");
         card.addView(state);
-        Button stop = button(app, "取消回测", false, ignored -> new AlertDialog.Builder(app)
+        Button stop = button(app, "取消回测", false, ignored -> app.showDialog(new AlertDialog.Builder(app)
                 .setTitle("取消此回测？").setNegativeButton("返回", null)
                 .setPositiveButton("确认取消", (dialog, which) -> {
                     JSONObject empty = new JSONObject();
                     app.request(api -> api.write("POST", "/v1/ui/backtest-tasks/" + id + "/cancel", empty),
                             result -> showTask(id), failure -> state.setText(NativeActivity.error(failure)));
-                }).show());
+                })));
         stop.setEnabled(false);
         card.addView(button(app, "刷新任务", false, ignored -> showTask(id)));
         card.addView(stop);
@@ -567,11 +699,38 @@ final class NativeBacktestScreen {
             state.setText(taskLabel(value) + (data.isNull("message") ? "" : "\n" + data.optString("message")));
             stop.setEnabled("accepted".equals(value) || "running".equals(value));
             String run = data.optString("run_id", "");
-            if ("completed".equals(value) && run.matches("[a-f0-9]{32}")) card.addView(button(app, "查看本次报告", true,
-                    view -> app.request(api -> api.get(ARCHIVE), index -> {
-                        for (JSONObject row : rows(index, "runs")) if (run.equals(row.optString("run_id"))) { openReport(row); return; }
-                        state.setText("任务已完成，报告目录暂未收录本次结果");
-                    }, failure -> state.setText(NativeActivity.error(failure)))));
+            if (data.optBoolean("archived")) {
+                warningBanner(card, "报告已归档", "该任务结果已移入归档管理，可在「已归档」中恢复。", AMBER);
+                buttonRow(card, button(app, "前往已归档", true, view -> {
+                    task = null;
+                    listPage = 2;
+                    reopen();
+                }));
+            } else if ("completed".equals(value) && run.matches("[a-f0-9]{32}")) {
+                card.addView(caption(app, "报告编号：" + run));
+                card.addView(button(app, "查看本次报告", true,
+                        view -> app.request(api -> {
+                            JSONObject index = api.get(ARCHIVE);
+                            JSONObject shelf = null;
+                            try { shelf = api.get(SHELF); }
+                            catch (NativeApi.ResponseError err) { if (err.status == 401) throw err; }
+                            return new Object[]{index, shelf};
+                        }, bundle -> {
+                            JSONObject index = (JSONObject) bundle[0];
+                            JSONObject shelf = (JSONObject) bundle[1];
+                            activeShelfByRun.clear();
+                            if (shelf != null) {
+                                for (JSONObject item : rows(shelf, "items")) {
+                                    if (!item.optBoolean("archived")) {
+                                        String rid = item.optString("run_id", "");
+                                        if (!rid.isBlank()) activeShelfByRun.put(rid, item);
+                                    }
+                                }
+                            }
+                            for (JSONObject row : rows(index, "runs")) if (run.equals(row.optString("run_id"))) { openReport(row); return; }
+                            state.setText("任务已完成，报告目录暂未收录本次结果");
+                        }, failure -> state.setText(NativeActivity.error(failure)))));
+            }
         }, failure -> {
             Pending pending = pending();
             if (pending == null || !pending.id().equals(id)) {

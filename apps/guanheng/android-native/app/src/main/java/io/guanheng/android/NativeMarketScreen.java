@@ -45,6 +45,11 @@ final class NativeMarketScreen {
     private String queryText = "";
     private String period = "1d";
     private String observationId;
+    private String observationQuery = "";
+    private String observationGroup = "全部";
+    private String compareMetricId;
+    private List<JSONObject> observationCatalog = List.of();
+    private int favoriteSort;
     private int visibleFavorites = 8;
     private int searchRequest;
     private int homePosition;
@@ -59,11 +64,12 @@ final class NativeMarketScreen {
             selected = null;
             activeQuote = null;
             searching = fromSearch;
-            if (app.returnToAccount()) return true;
+            if (app.returnFromMarket()) return true;
         } else if (searching) {
             searching = false;
         } else if (observationId != null) {
             observationId = null;
+            compareMetricId = null;
         } else return false;
         app.open(NativeActivity.Tab.MARKET);
         return true;
@@ -144,12 +150,28 @@ final class NativeMarketScreen {
         LinearLayout list = column(app);
         list.setPadding(dp(app, 14), dp(app, 5), dp(app, 14), dp(app, 8));
         body.addView(list);
+        LinearLayout controls = row(app);
+        String[] sortLabels = {"自选顺序", "涨跌幅降序", "涨跌幅升序"};
+        TextView sortBtn = caption("排序：" + sortLabels[favoriteSort] + " ▾", 12, MUTED, true);
+        sortBtn.setPadding(0, dp(app, 6), dp(app, 12), dp(app, 6));
+        action(sortBtn, "自选排序", v -> app.showDialog(new android.app.AlertDialog.Builder(app)
+                .setTitle("自选视图排序").setSingleChoiceItems(sortLabels, favoriteSort, (d, i) -> {
+                    favoriteSort = i;
+                    d.dismiss();
+                    app.open(NativeActivity.Tab.MARKET);
+                })));
+        controls.addView(sortBtn, new LinearLayout.LayoutParams(0, dp(app, 40), 1));
+        TextView reorderBtn = caption("编辑排序", 12, ACCENT, true);
+        reorderBtn.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        action(reorderBtn, "编辑自选排序", v -> openReorderDialog());
+        controls.addView(reorderBtn, -2, dp(app, 40));
+        list.addView(controls);
         tableHeader(list);
         LinearLayout rows = column(app);
         list.addView(rows);
         rows.addView(app.hint("正在读取自选…"));
         if (watchlist != null) fillFavorites(rows, watchlist);
-        app.request(api -> api.get(LIST), data -> {
+        app.requestMarket(api -> api.get(LIST), data -> {
             if (watchlist == null || watchlist.optLong("version", -1) != data.optLong("version", -1)
                     || !watchlist.optString("watchlist_id").equals(data.optString("watchlist_id"))) fillFavorites(rows, data);
             watchlist = data;
@@ -174,11 +196,26 @@ final class NativeMarketScreen {
         JSONArray codes = data.optJSONArray("symbols");
         if (codes == null || codes.length() == 0) rows.addView(app.hint("自选为空。搜索证券后可加入自选。"));
         else {
-            for (int i = 0; i < Math.min(codes.length(), visibleFavorites); i++) {
+            List<String> ordered = new ArrayList<>();
+            for (int i = 0; i < codes.length(); i++) {
                 String code = codes.optString(i);
-                if (code.matches(SYMBOL)) summaryRow(rows, new Security(code, ""));
+                if (code.matches(SYMBOL)) ordered.add(code);
             }
-            if (codes.length() > visibleFavorites) {
+            if (favoriteSort != 0) {
+                ordered.sort((a, b) -> {
+                    Summary sa = summaries.get(a), sb = summaries.get(b);
+                    double ca = sa != null && sa.quote() != null ? sa.quote().change() : Double.NaN;
+                    double cb = sb != null && sb.quote() != null ? sb.quote().change() : Double.NaN;
+                    if (!Double.isFinite(ca) && !Double.isFinite(cb)) return 0;
+                    if (!Double.isFinite(ca)) return 1;
+                    if (!Double.isFinite(cb)) return -1;
+                    return favoriteSort == 1 ? Double.compare(cb, ca) : Double.compare(ca, cb);
+                });
+            }
+            for (int i = 0; i < Math.min(ordered.size(), visibleFavorites); i++) {
+                summaryRow(rows, new Security(ordered.get(i), ""));
+            }
+            if (ordered.size() > visibleFavorites) {
                 TextView more = caption("查看更多自选", 14, ACCENT, false);
                 more.setGravity(Gravity.CENTER);
                 action(more, null, view -> {
@@ -192,6 +229,93 @@ final class NativeMarketScreen {
         ScrollView current = scroller;
         int position = homePosition;
         if (position > 0) current.post(() -> current.scrollTo(0, position));
+    }
+
+    private void openReorderDialog() {
+        JSONObject data = watchlist;
+        if (data == null || !data.optBoolean("editable")) {
+            NativePanels.show(app, "编辑排序", "当前自选列表为只读或尚未加载完成。");
+            return;
+        }
+        JSONArray arr = data.optJSONArray("symbols");
+        List<String> working = new ArrayList<>();
+        if (arr != null) for (int i = 0; i < arr.length(); i++) {
+            String code = arr.optString(i);
+            if (code.matches(SYMBOL)) working.add(code);
+        }
+        if (working.isEmpty()) { NativePanels.show(app, "编辑排序", "自选列表为空。"); return; }
+        LinearLayout container = column(app);
+        container.setPadding(dp(app, 14), dp(app, 8), dp(app, 14), dp(app, 8));
+        ScrollView scroll = new ScrollView(app);
+        scroll.addView(container);
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(app)
+                .setTitle("调整自选顺序（保存同步至服务端）")
+                .setView(scroll)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存顺序", (d, w) -> saveReorderedWatchlist(data, working))
+                .create();
+        Runnable[] rebuild = new Runnable[1];
+        rebuild[0] = () -> {
+            container.removeAllViews();
+            for (int i = 0; i < working.size(); i++) {
+                int idx = i;
+                String code = working.get(i);
+                LinearLayout line = row(app);
+                Summary s = summaries.get(code);
+                String labelText = s != null && !s.security().label().isBlank() ? s.security().label() + " " + code : code;
+                line.addView(caption(labelText, 13, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
+                if (idx > 0) {
+                    TextView up = caption("上移", 12, ACCENT, true);
+                    up.setPadding(dp(app, 8), dp(app, 8), dp(app, 8), dp(app, 8));
+                    action(up, "上移", v -> {
+                        List<String> moved = ParityLogic.moveSymbol(working, idx, idx - 1);
+                        working.clear(); working.addAll(moved);
+                        rebuild[0].run();
+                    });
+                    line.addView(up);
+                }
+                if (idx < working.size() - 1) {
+                    TextView down = caption("下移", 12, ACCENT, true);
+                    down.setPadding(dp(app, 8), dp(app, 8), dp(app, 8), dp(app, 8));
+                    action(down, "下移", v -> {
+                        List<String> moved = ParityLogic.moveSymbol(working, idx, idx + 1);
+                        working.clear(); working.addAll(moved);
+                        rebuild[0].run();
+                    });
+                    line.addView(down);
+                }
+                TextView del = caption("移除", 12, MUTED, false);
+                del.setPadding(dp(app, 8), dp(app, 8), dp(app, 4), dp(app, 8));
+                action(del, "移除", v -> { working.remove(idx); rebuild[0].run(); });
+                line.addView(del);
+                container.addView(line, -1, dp(app, 46));
+                divider(container);
+            }
+        };
+        rebuild[0].run();
+        app.trackDialog(dialog);
+        dialog.show();
+    }
+
+    private void saveReorderedWatchlist(JSONObject current, List<String> updated) {
+        try {
+            JSONObject payload = NativeApi.object(
+                    "schema_version", current.getString("schema_version"),
+                    "watchlist_id", current.getString("watchlist_id"),
+                    "expected_version", current.getLong("version"),
+                    "symbols", new JSONArray(updated));
+            app.request(api -> api.write("PUT", LIST, payload), res -> {
+                watchlist = null;
+                favoriteSort = 0;
+                android.widget.Toast.makeText(app, "自选顺序已保存", android.widget.Toast.LENGTH_SHORT).show();
+                app.open(NativeActivity.Tab.MARKET);
+            }, failure -> {
+                watchlist = null;
+                NativePanels.show(app, "保存失败", NativeActivity.error(failure) + "\n已清除本地缓存，请刷新后重试。");
+            });
+        } catch (Exception err) {
+            NativePanels.show(app, "保存失败", NativeActivity.error(err));
+        }
     }
 
     private void indexTile(LinearLayout group, Security index) {
@@ -289,9 +413,13 @@ final class NativeMarketScreen {
             done.accept(cached);
             if (!cached.needsRefresh()) return;
         }
-        app.request(api -> {
+        long gen = app.currentGeneration();
+        app.requestMarket(api -> {
+            if (app.currentGeneration() != gen) return null;
             Security resolved = security.label().isEmpty() ? identify(api, security.code()) : security;
+            if (app.currentGeneration() != gen) return null;
             Quote latest = quote(api, security.code());
+            if (app.currentGeneration() != gen) return null;
             List<Double> trace;
             try {
                 trace = intraday(series(api, security.code(), "1m", 240));
@@ -301,6 +429,7 @@ final class NativeMarketScreen {
             }
             return new Summary(resolved, latest, trace, SystemClock.elapsedRealtime());
         }, result -> {
+            if (result == null) return;
             summaries.put(security.code(), result);
             done.accept(result);
         }, failure -> { });
@@ -333,7 +462,7 @@ final class NativeMarketScreen {
             results.removeAllViews();
             results.addView(app.hint("正在搜索…"));
             int issued = ++searchRequest;
-            app.request(api -> search(api, term), matches -> {
+            app.requestMarket(api -> search(api, term), matches -> {
                 if (issued != searchRequest) return;
                 results.removeAllViews();
                 if (matches.isEmpty()) results.addView(app.hint("没有匹配的证券"));
@@ -373,16 +502,19 @@ final class NativeMarketScreen {
         heading.setPadding(dp(app, 16), dp(app, 14), dp(app, 16), 0);
         body.addView(heading);
         showQuote(heading, security, activeQuote);
-        if (activeQuote == null || activeQuote.expired()) app.request(api -> quote(api, security.code()), data -> {
+        if (activeQuote == null || activeQuote.expired()) app.requestMarket(api -> quote(api, security.code()), data -> {
             if (data != null) activeQuote = data;
             showQuote(heading, security, activeQuote);
         }, failure -> showQuote(heading, security, activeQuote));
+        List<String> allowed = supportedPeriods(app.capabilities());
+        if (!allowed.contains(period)) period = allowed.get(0);
         LinearLayout periods = row(app);
         periods.setPadding(dp(app, 9), 0, dp(app, 9), 0);
-        for (String[] item : new String[][]{{"trace", "分时"}, {"1m", "1分"}, {"5m", "5分"}, {"1d", "日K"}, {"1w", "周K"}}) {
-            addTab(periods, item[1], period.equals(item[0]), () -> {
-                if (period.equals(item[0])) return;
-                period = item[0];
+        for (String code : allowed) {
+            String title = periodTitle(code);
+            addTab(periods, title, period.equals(code), () -> {
+                if (period.equals(code)) return;
+                period = code;
                 app.touchSession();
                 app.open(NativeActivity.Tab.MARKET);
             });
@@ -394,7 +526,12 @@ final class NativeMarketScreen {
         body.addView(plot);
         plot.addView(app.hint("正在读取图表…"));
         String chosen = period;
-        app.request(api -> series(api, security.code(), chosen.equals("trace") ? "1m" : chosen, chosen.equals("trace") ? 240 : 120), data -> {
+        boolean qmtSource = "qmt_proxy".equals(
+                app.capabilities().optJSONObject("features") == null ? ""
+                        : NativePanels.at(NativePanels.at(app.capabilities(), "features"), "minute_chart").optString("source", ""));
+        int td = chosen.equals("trace") && qmtSource ? 1 : 0;
+        app.requestMarket(api -> series(api, security.code(), chosen.equals("trace") ? "1m" : chosen,
+                chosen.equals("trace") ? 240 : 120, td), data -> {
             plot.removeAllViews();
             if (data.bars().isEmpty()) {
                 plot.addView(app.hint(data.reason()));
@@ -409,7 +546,7 @@ final class NativeMarketScreen {
                 plot.addView(chart, -1, dp(app, 312));
             }
             Bar last = data.bars().get(data.bars().size() - 1);
-            plot.addView(app.hint((data.kind().equals("qmt_proxy") ? "QMT" : "WonderTrader") + " · "
+            plot.addView(app.hint((data.kind().equals("qmt_proxy") ? "QMT" : "WonderTrader") + " · 不复权 · "
                     + last.when().replace('T', ' ')));
         }, failure -> {
             plot.removeAllViews();
@@ -468,7 +605,7 @@ final class NativeMarketScreen {
     private void renderStar(LinearLayout toolbar, String code) {
         FrameLayout slot = new FrameLayout(app);
         toolbar.addView(slot, dp(app, 48), dp(app, 52));
-        app.request(api -> api.get(LIST), data -> {
+        app.requestMarket(api -> api.get(LIST), data -> {
             watchlist = data;
             JSONArray symbols = data.optJSONArray("symbols");
             if (symbols == null || !data.optBoolean("editable")) return;
@@ -501,7 +638,7 @@ final class NativeMarketScreen {
         panel.addView(caption("持仓", 17, INK, true));
         TextView status = app.hint("正在读取持仓…");
         panel.addView(status);
-        app.request(api -> api.get(ACCOUNT), report -> {
+        app.requestMarket(api -> api.get(ACCOUNT), report -> {
             JSONObject positions = group(report, "position");
             if (!completePositions(report, positions, status)) return;
             List<JSONObject> items = rows(positions, "rows");
@@ -521,7 +658,7 @@ final class NativeMarketScreen {
         panel.addView(caption("持仓概览", 16, INK, true));
         TextView status = app.hint("正在读取持仓…");
         panel.addView(status);
-        app.request(api -> api.get(ACCOUNT), report -> {
+        app.requestMarket(api -> api.get(ACCOUNT), report -> {
             JSONObject positions = group(report, "position");
             if (!completePositions(report, positions, status)) return;
             List<JSONObject> owned = rows(positions, "rows");
@@ -562,39 +699,189 @@ final class NativeMarketScreen {
         panel.addView(status);
         String current = observationId;
         if (current == null) {
-            app.request(api -> api.get(OBSERVATION + "catalog"), data -> {
+            LinearLayout filterBar = row(app);
+            EditText searchEdit = new EditText(app);
+            searchEdit.setSingleLine();
+            searchEdit.setTextColor(INK);
+            searchEdit.setHint("筛选指标名称或 ID");
+            searchEdit.setText(observationQuery);
+            filterBar.addView(searchEdit, new LinearLayout.LayoutParams(0, dp(app, 46), 1));
+            TextView apply = caption("筛选", 13, ACCENT, true);
+            apply.setPadding(dp(app, 10), 0, dp(app, 6), 0);
+            action(apply, "筛选指标", v -> {
+                observationQuery = searchEdit.getText().toString().strip();
+                app.hideKeyboard();
+                app.open(NativeActivity.Tab.MARKET);
+            });
+            filterBar.addView(apply);
+            panel.addView(filterBar);
+
+            app.requestMarket(api -> api.get(OBSERVATION + "catalog"), data -> {
                 status.setText("更新于 " + date(data.optString("published_at")));
-                JSONArray rows = data.optJSONArray("datasets");
-                if (rows == null || rows.length() == 0) status.setText("暂无观察指标");
-                else for (int i = 0; i < rows.length(); i++) {
-                    JSONObject metric = rows.optJSONObject(i);
+                JSONArray rawRows = data.optJSONArray("datasets");
+                JSONArray rawBoards = data.optJSONArray("boards");
+                Map<String, String> boardLabels = new java.util.LinkedHashMap<>();
+                if (rawBoards != null) for (int i = 0; i < rawBoards.length(); i++) {
+                    JSONObject b = rawBoards.optJSONObject(i);
+                    if (b == null) continue;
+                    String bid = message(b, "id", "");
+                    if (!bid.isBlank()) boardLabels.put(bid, message(b, "label", bid));
+                }
+                List<JSONObject> datasets = new ArrayList<>();
+                List<String> groups = new ArrayList<>();
+                groups.add("全部");
+                if (rawRows != null) for (int i = 0; i < rawRows.length(); i++) {
+                    JSONObject metric = rawRows.optJSONObject(i);
                     if (metric == null || !metric.optString("id").matches("[a-zA-Z0-9_.-]+")) continue;
-                    TextView link = caption(metric.optString("label") + "   ›", 15, INK, true);
-                    action(link, null, view -> {
-                        observationId = metric.optString("id");
+                    datasets.add(metric);
+                    String bid = message(metric, "board", message(metric, "group", message(metric, "category", "")));
+                    String gLabel = bid.isBlank() ? "" : boardLabels.getOrDefault(bid, bid);
+                    if (!gLabel.isBlank() && !groups.contains(gLabel)) groups.add(gLabel);
+                }
+                observationCatalog = datasets;
+                if (groups.size() > 1) {
+                    LinearLayout chips = row(app);
+                    android.widget.HorizontalScrollView hScroll = new android.widget.HorizontalScrollView(app);
+                    hScroll.setHorizontalScrollBarEnabled(false);
+                    for (String g : groups) {
+                        TextView chip = NativePanels.badge(app, g, g.equals(observationGroup) ? ACCENT : MUTED);
+                        action(chip, g, v -> { observationGroup = g; app.open(NativeActivity.Tab.MARKET); });
+                        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+                        lp.rightMargin = dp(app, 6);
+                        chips.addView(chip, lp);
+                    }
+                    hScroll.addView(chips);
+                    panel.addView(hScroll);
+                }
+                String q = observationQuery.toLowerCase(Locale.ROOT);
+                int shown = 0;
+                for (JSONObject metric : datasets) {
+                    String id = metric.optString("id");
+                    String lbl = message(metric, "label", id);
+                    String bid = message(metric, "board", message(metric, "group", message(metric, "category", "")));
+                    String grp = bid.isBlank() ? "" : boardLabels.getOrDefault(bid, bid);
+                    if (!"全部".equals(observationGroup) && !observationGroup.equals(grp)) continue;
+                    if (!q.isEmpty() && !lbl.toLowerCase(Locale.ROOT).contains(q) && !id.toLowerCase(Locale.ROOT).contains(q)) continue;
+                    shown++;
+                    TextView link = caption(lbl + (grp.isBlank() ? "" : " · " + grp) + "   ›", 15, INK, true);
+                    action(link, lbl, view -> {
+                        observationId = id;
+                        compareMetricId = null;
                         app.open(NativeActivity.Tab.MARKET);
                     });
                     link.setGravity(Gravity.CENTER_VERTICAL);
                     panel.addView(link, -1, dp(app, 50));
                     divider(panel);
                 }
+                if (shown == 0) panel.addView(app.hint("没有符合筛选条件的观察指标"));
             }, failure -> status.setText(NativeActivity.error(failure)));
         } else {
             TextView back = caption("‹  全部指标", 13, ACCENT, true);
             action(back, null, view -> back());
             back.setGravity(Gravity.CENTER_VERTICAL);
             panel.addView(back, 0, new LinearLayout.LayoutParams(-1, dp(app, 48)));
-            app.request(api -> api.get(OBSERVATION + "history/" + Uri.encode(current)), data -> {
+            NativePanels.buttonRow(panel,
+                    button(app, compareMetricId == null ? "对比指标" : "更换对比", false, v -> pickCompareMetric(current)),
+                    button(app, "导出 CSV", false, v -> exportObservation(current, "csv")),
+                    button(app, "导出 JSON", false, v -> exportObservation(current, "json")));
+            app.requestMarket(api -> {
+                JSONObject history = api.get(OBSERVATION + "history/" + Uri.encode(current));
+                JSONObject def = null;
+                try { def = api.get(OBSERVATION + "definitions/" + Uri.encode(current)); }
+                catch (NativeApi.ResponseError ignored) { }
+                return new Object[]{history, def};
+            }, bundle -> {
+                JSONObject data = (JSONObject) bundle[0];
+                JSONObject def = (JSONObject) bundle[1];
+                if (def != null) {
+                    JSONObject definition = NativePanels.at(def, "definition");
+                    String desc = message(definition, "description", message(definition, "label", ""));
+                    if (!desc.isBlank()) panel.addView(app.hint(desc));
+                }
                 JSONArray rows = data.optJSONArray("points");
                 List<Double> points = new ArrayList<>();
+                String first = "", last = "";
                 if (rows != null) for (int i = 0; i < rows.length(); i++) {
                     JSONObject point = rows.optJSONObject(i);
-                    if (point != null && Double.isFinite(point.optDouble("value"))) points.add(point.optDouble("value"));
+                    if (point != null && Double.isFinite(point.optDouble("value"))) {
+                        points.add(point.optDouble("value"));
+                        String d = date(point.optString("date", point.optString("occurred_at", "")));
+                        if (first.isEmpty()) first = d;
+                        last = d;
+                    }
                 }
-                status.setText(points.isEmpty() ? "此指标暂无数据" : "最近有效值  " + number(points.get(points.size() - 1), 2));
-                if (!points.isEmpty()) panel.addView(new NativeMarketChart.Trace(app, points, ACCENT, true), -1, dp(app, 185));
+                status.setText(points.isEmpty() ? "此指标暂无数据"
+                        : current + " · 最近有效值 " + number(points.get(points.size() - 1), 2));
+                if (points.size() >= 2) NativePanels.trend(panel, "观察指标走势", points, first, last, ACCENT, 185);
             }, failure -> status.setText(NativeActivity.error(failure)));
+
+            if (compareMetricId != null) {
+                NativePanels.section(panel, "指标对比：" + compareMetricId);
+                TextView cmpNote = app.hint("正在读取对比指标…");
+                panel.addView(cmpNote);
+                String cmpId = compareMetricId;
+                app.requestMarket(api -> api.get(OBSERVATION + "history/" + Uri.encode(cmpId)), data -> {
+                    JSONArray rows = data.optJSONArray("points");
+                    List<Double> points = new ArrayList<>();
+                    String first = "", last = "";
+                    if (rows != null) for (int i = 0; i < rows.length(); i++) {
+                        JSONObject point = rows.optJSONObject(i);
+                        if (point != null && Double.isFinite(point.optDouble("value"))) {
+                            points.add(point.optDouble("value"));
+                            String d = date(point.optString("date", point.optString("occurred_at", "")));
+                            if (first.isEmpty()) first = d;
+                            last = d;
+                        }
+                    }
+                    cmpNote.setText(points.isEmpty() ? "对比指标暂无数据"
+                            : cmpId + " · 最近有效值 " + number(points.get(points.size() - 1), 2));
+                    if (points.size() >= 2) NativePanels.trend(panel, "对比指标走势", points, first, last, NativePanels.BLUE, 150);
+                }, failure -> cmpNote.setText(NativeActivity.error(failure)));
+            }
         }
+    }
+
+    private void pickCompareMetric(String currentId) {
+        List<JSONObject> options = new ArrayList<>(observationCatalog);
+        options.removeIf(o -> currentId.equals(o.optString("id")));
+        if (options.isEmpty()) {
+            NativePanels.show(app, "对比指标", "暂无其他可对比的指标。");
+            return;
+        }
+        options.sort((a, b) -> {
+            boolean aBench = "market.sh000001".equals(a.optString("id"));
+            boolean bBench = "market.sh000001".equals(b.optString("id"));
+            return Boolean.compare(bBench, aBench);
+        });
+        String[] labels = options.stream().map(o -> o.optString("label", o.optString("id"))).toArray(String[]::new);
+        app.showDialog(new android.app.AlertDialog.Builder(app).setTitle("选择对比指标").setItems(labels, (d, i) -> {
+            compareMetricId = options.get(i).optString("id");
+            app.open(NativeActivity.Tab.MARKET);
+        }).setNegativeButton("清除对比", (d, w) -> {
+            compareMetricId = null;
+            app.open(NativeActivity.Tab.MARKET);
+        }));
+    }
+
+    private void exportObservation(String metricId, String format) {
+        String mime = "csv".equals(format) ? "text/csv" : "application/json";
+        String fallback = metricId.replaceAll("[^a-zA-Z0-9_.-]", "_") + "." + format;
+        String url = OBSERVATION + "exports?metric_id=" + Uri.encode(metricId) + "&format=" + format;
+        app.request(api -> api.downloadBytes(url, mime, 16 * 1024 * 1024, fallback),
+                res -> app.saveBytes(res.bytes(), mime, res.filename(), "观察指标已导出"),
+                err -> NativePanels.show(app, "导出失败", NativeActivity.error(err)));
+    }
+
+    private static String periodTitle(String code) {
+        return switch (code) {
+            case "trace" -> "分时";
+            case "1m" -> "1分";
+            case "5m" -> "5分";
+            case "1d" -> "日K";
+            case "1w" -> "周K";
+            case "1mo" -> "月K";
+            default -> code;
+        };
     }
 
     private void securityLink(LinearLayout parent, Security match, String detail) {

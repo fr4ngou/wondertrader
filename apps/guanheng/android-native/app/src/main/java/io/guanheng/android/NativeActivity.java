@@ -2,6 +2,7 @@ package io.guanheng.android;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Intent;
 import android.graphics.Insets;
 import android.os.Build;
@@ -23,8 +24,15 @@ import android.window.OnBackInvokedDispatcher;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
@@ -46,29 +54,41 @@ public final class NativeActivity extends Activity {
         T run(NativeApi api) throws Exception;
     }
 
-    private final ExecutorService requests = Executors.newFixedThreadPool(3);
+    private static final int EXPORT_FILE = 901;
+    private static final int IMPORT_CONFIG = 902;
+    private static final int MAX_IMPORT_BYTES = 120 * 1024;
+
+    private final ExecutorService requests = Executors.newFixedThreadPool(4);
+    private final ExecutorService marketRequests = Executors.newFixedThreadPool(3);
+    private final Set<Dialog> activeDialogs = new LinkedHashSet<>();
     private final Handler timer = new Handler(Looper.getMainLooper());
     private final Runnable expiry = () -> verifySession(false, () -> { });
     private LinearLayout root;
+    private NativeSessionStore sessionStore;
     private NativeApi api;
     private Tab tab = Tab.MARKET;
-    private long generation;
+    private volatile long generation;
     private long lastActivity;
     private boolean resumed;
     private boolean signedIn;
     private boolean loginInterrupted;
     private boolean loginPending;
+    private boolean restoringSession;
+    private boolean restoreInterrupted;
+    private ServerOrigin pendingRestoreOrigin;
     private boolean needsRecheck;
     private String username;
+    private JSONObject capabilities;
     private NativeMarketScreen market;
     private NativeBacktestScreen backtest;
     private NativeStrategyScreen strategy;
     private NativeAccountScreen account;
     private NativeSettingsScreen settings;
-    private boolean returningToAccount;
-    private String exportJson;
+    private Tab returnTab;
+    private byte[] exportBytes;
+    private String exportSuccessMessage;
     private NativeApi exportSession;
-    private static final int EXPORT_CONFIG = 901;
+    private NativeApi importSession;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -90,10 +110,11 @@ public final class NativeActivity extends Activity {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::back);
         }
+        sessionStore = new NativeSessionStore(this);
         try {
             ServerOrigin origin = ServerOrigin.fromAddress(
                     getPreferences(MODE_PRIVATE).getString("server", ""), BuildConfig.DEBUG);
-            signIn(origin, "");
+            pendingRestoreOrigin = origin;
         } catch (IllegalArgumentException invalidAddress) {
             serverForm();
         }
@@ -103,17 +124,26 @@ public final class NativeActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
-        if (loginInterrupted && api != null) {
+        if (pendingRestoreOrigin != null) {
+            ServerOrigin target = pendingRestoreOrigin;
+            pendingRestoreOrigin = null;
+            restoreOrSignIn(target);
+        } else if (loginInterrupted && api != null) {
             loginInterrupted = false;
             signIn(api.origin, "请重新提交登录");
+        } else if (restoreInterrupted && api != null) {
+            restoreInterrupted = false;
+            restoreOrSignIn(api.origin);
         } else if (signedIn && needsRecheck) verifySession(true, () -> open(tab));
     }
 
     @Override
     protected void onPause() {
         resumed = false;
+        dismissDialogs();
         timer.removeCallbacks(expiry);
         if (loginPending) loginInterrupted = true;
+        if (restoringSession) restoreInterrupted = true;
         if (signedIn) {
             needsRecheck = true;
             generation++;
@@ -125,17 +155,42 @@ public final class NativeActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        timer.removeCallbacks(expiry);
+        dismissDialogs();
+        timer.removeCallbacksAndMessages(null);
+        clearFileState();
         if (api != null) api.close();
         requests.shutdownNow();
+        marketRequests.shutdownNow();
         super.onDestroy();
     }
 
+    private void clearFileState() {
+        exportBytes = null;
+        exportSuccessMessage = null;
+        exportSession = null;
+        importSession = null;
+    }
+
     private void serverForm() {
+        String prefill = api == null ? "" : api.origin.toString();
+        if (api != null) {
+            api.close();
+            api = null;
+        }
+        signedIn = false;
+        loginPending = false;
+        loginInterrupted = false;
+        restoringSession = false;
+        restoreInterrupted = false;
+        pendingRestoreOrigin = null;
+        needsRecheck = false;
+        capabilities = null;
+        clearFileState();
+        timer.removeCallbacksAndMessages(null);
         LinearLayout form = form("连接观衡", "输入观衡服务器的访问地址");
         EditText address = field(form, "服务器地址", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         address.setHint(BuildConfig.DEBUG ? "http://127.0.0.1:19120" : "https://gh.example.com");
-        if (api != null) address.setText(api.origin.toString());
+        if (!prefill.isEmpty()) address.setText(prefill);
         form.addView(button(this, "连接", true, view -> {
             try {
                 ServerOrigin origin = ServerOrigin.fromAddress(address.getText().toString(), BuildConfig.DEBUG);
@@ -149,16 +204,90 @@ public final class NativeActivity extends Activity {
         if (BuildConfig.DEBUG) form.addView(hint("模拟器可通过 adb reverse 连接本机测试服务。"));
     }
 
+    private void restoreOrSignIn(ServerOrigin origin) {
+        String savedToken = sessionStore.load(origin);
+        if (savedToken == null || savedToken.isEmpty()) {
+            signIn(origin, "");
+            return;
+        }
+        if (api != null) api.close();
+        api = new NativeApi(origin);
+        api.restoreSessionCookie(savedToken);
+        signedIn = false;
+        loginPending = false;
+        restoringSession = true;
+        restoreInterrupted = false;
+        needsRecheck = false;
+        capabilities = null;
+        clearFileState();
+        timer.removeCallbacksAndMessages(null);
+        LinearLayout box = form("恢复登录会话", origin.toString());
+        box.addView(hint("正在与服务器核对有效会话…"));
+        request(client -> client.session(false), result -> {
+            restoringSession = false;
+            enterSignedIn(result, false);
+        }, failure -> {
+            restoringSession = false;
+            if (isExpired(failure)) {
+                sessionStore.clear(origin);
+                signIn(origin, "会话已失效，请重新登录");
+            } else {
+                LinearLayout issue = form("无法核对登录状态", error(failure));
+                issue.addView(button(this, "重试恢复", true, view -> restoreOrSignIn(origin)));
+                issue.addView(button(this, "重新登录", false, view -> {
+                    sessionStore.clear(origin);
+                    signIn(origin, "");
+                }));
+                issue.addView(button(this, "更换服务器", false, view -> {
+                    sessionStore.clear(origin);
+                    if (api != null) { api.close(); api = null; }
+                    getPreferences(MODE_PRIVATE).edit().remove("server").apply();
+                    serverForm();
+                }));
+            }
+        });
+    }
+
+    private void enterSignedIn(JSONObject result, boolean persistCookie) {
+        signedIn = true;
+        onSession(result);
+        if (persistCookie && api != null) {
+            String token = api.sessionCookie();
+            if (token != null) sessionStore.save(api.origin, token);
+        }
+        market = new NativeMarketScreen(this);
+        backtest = new NativeBacktestScreen(this);
+        strategy = new NativeStrategyScreen(this);
+        account = new NativeAccountScreen(this);
+        settings = new NativeSettingsScreen(this);
+        returnTab = null;
+        requestForSession(NativeApi::capabilities, caps -> {
+            if (caps != null) {
+                capabilities = caps;
+                if (tab == Tab.MARKET || tab == Tab.STRATEGY || tab == Tab.ACCOUNT || tab == Tab.SETTINGS) open(tab);
+            }
+        }, ignored -> { });
+        open(defaultTab());
+    }
+
     private void signIn(ServerOrigin origin, String message) {
         if (api != null) api.close();
         api = new NativeApi(origin);
         signedIn = false;
         loginPending = false;
+        restoringSession = false;
+        restoreInterrupted = false;
         needsRecheck = false;
-        timer.removeCallbacks(expiry);
+        capabilities = null;
+        clearFileState();
+        timer.removeCallbacksAndMessages(null);
         LinearLayout fields = form("登录观衡", origin.toString());
         EditText user = field(fields, "用户名", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        user.setAutofillHints(View.AUTOFILL_HINT_USERNAME);
+        user.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_YES);
         EditText password = field(fields, "密码", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        password.setAutofillHints(View.AUTOFILL_HINT_PASSWORD);
+        password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_YES);
         TextView status = hint(message);
         fields.addView(status);
         fields.addView(button(this, "登录", true, view -> {
@@ -175,15 +304,7 @@ public final class NativeActivity extends Activity {
             request(client -> client.login(name, credential), result -> {
                 loginPending = false;
                 password.setText("");
-                signedIn = true;
-                onSession(result);
-                market = new NativeMarketScreen(this);
-                backtest = new NativeBacktestScreen(this);
-                strategy = new NativeStrategyScreen(this);
-                account = new NativeAccountScreen(this);
-                settings = new NativeSettingsScreen(this);
-                returningToAccount = false;
-                open(defaultTab());
+                enterSignedIn(result, true);
             }, failure -> {
                 loginPending = false;
                 view.setEnabled(true);
@@ -215,7 +336,21 @@ public final class NativeActivity extends Activity {
                 }
                 LinearLayout issue = form("无法核对登录状态", error(failure));
                 issue.addView(button(this, "重试", true, view -> verifySession(true, () -> open(tab))));
-                issue.addView(button(this, "重新登录", false, view -> signIn(api.origin, "")));
+                issue.addView(button(this, "重新登录", false, view -> {
+                    ServerOrigin target = api == null ? null : api.origin;
+                    if (target != null) {
+                        sessionStore.clear(target);
+                        signIn(target, "");
+                    } else {
+                        serverForm();
+                    }
+                }));
+                issue.addView(button(this, "更换服务器", false, view -> {
+                    ServerOrigin target = api == null ? null : api.origin;
+                    if (target != null) sessionStore.clear(target);
+                    getPreferences(MODE_PRIVATE).edit().remove("server").apply();
+                    serverForm();
+                }));
             }
         });
     }
@@ -270,27 +405,75 @@ public final class NativeActivity extends Activity {
     }
 
     void changeServer() {
-        new AlertDialog.Builder(this).setTitle("切换服务器")
-                .setMessage("切换前会清除当前 App 会话，行情和回测查询会重新读取。")
+        showDialog(new AlertDialog.Builder(this).setTitle("切换服务器")
+                .setMessage("切换前会清除当前 App 会话、已保存的登录令牌、页面状态及未完成的导出，行情和策略查询将按新服务器重新读取。")
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton("继续", (dialog, which) -> {
-                    api.close();
+                    if (api != null) {
+                        sessionStore.clear(api.origin);
+                        api.close();
+                    }
                     api = null;
                     signedIn = false;
-                    timer.removeCallbacks(expiry);
+                    capabilities = null;
+                    market = null;
+                    strategy = null;
+                    backtest = null;
+                    account = null;
+                    settings = null;
+                    returnTab = null;
+                    clearFileState();
+                    timer.removeCallbacksAndMessages(null);
                     getPreferences(MODE_PRIVATE).edit().remove("server").apply();
                     serverForm();
-                }).show();
+                }));
     }
 
     void logout() {
-        request(client -> client.write("POST", "/v1/auth/logout", null),
-                result -> signIn(api.origin, "已退出当前设备"),
-                failure -> signIn(api.origin, "已清除本机会话。服务端未确认退出。"));
+        ServerOrigin currentOrigin = api == null ? null : api.origin;
+        if (currentOrigin != null) sessionStore.clear(currentOrigin);
+        requestForSession(client -> client.write("POST", "/v1/auth/logout", new JSONObject()),
+                result -> { if (currentOrigin != null) signIn(currentOrigin, "已退出当前设备"); else serverForm(); },
+                failure -> { if (currentOrigin != null) signIn(currentOrigin, "已清除本机会话。服务端未确认退出。"); else serverForm(); });
     }
 
-    String username() { return username; }
+    void logoutAll() {
+        ServerOrigin currentOrigin = api == null ? null : api.origin;
+        if (currentOrigin != null) sessionStore.clear(currentOrigin);
+        requestForSession(client -> client.write("POST", "/v1/auth/logout-all", new JSONObject()),
+                result -> { if (currentOrigin != null) signIn(currentOrigin, "已退出全部设备，请重新登录"); else serverForm(); },
+                failure -> { if (currentOrigin != null) signIn(currentOrigin, "已清除本机会话。服务端未确认全部退出：" + error(failure)); else serverForm(); });
+    }
+
+    void changePassword(String currentPassword, String newPassword, Consumer<String> onError) {
+        ServerOrigin currentOrigin = api == null ? null : api.origin;
+        requestForSession(client -> client.write("POST", "/v1/auth/password",
+                        NativeApi.object("current_password", currentPassword, "new_password", newPassword)),
+                result -> {
+                    if (currentOrigin != null) {
+                        sessionStore.clear(currentOrigin);
+                        signIn(currentOrigin, "密码已修改，全部设备需重新登录");
+                    } else {
+                        serverForm();
+                    }
+                },
+                failure -> onError.accept(error(failure)));
+    }
+
+    String username() { return username == null ? "" : username; }
     ServerOrigin origin() { return api.origin; }
+    boolean managementAvailable() { return api != null && api.managementAvailable(); }
+    JSONObject capabilities() { return capabilities == null ? new JSONObject() : capabilities; }
+    long currentGeneration() { return generation; }
+
+    void scheduleForScreen(long issuedGeneration, long delayMs, Runnable task) {
+        NativeApi current = api;
+        timer.postDelayed(() -> {
+            if (api == current && !isDestroyed() && resumed && signedIn && generation == issuedGeneration) {
+                task.run();
+            }
+        }, delayMs);
+    }
 
     Tab defaultTab() {
         try { return Tab.valueOf(getPreferences(MODE_PRIVATE).getString("default-tab", Tab.MARKET.name())); }
@@ -306,50 +489,119 @@ public final class NativeActivity extends Activity {
     }
 
     void openMarket(NativeMarketData.Security security) {
-        returningToAccount = true;
+        openMarket(security, Tab.ACCOUNT);
+    }
+
+    void openMarket(NativeMarketData.Security security, Tab fromTab) {
+        returnTab = fromTab;
         market.select(security);
     }
 
-    boolean returnToAccount() {
-        if (!returningToAccount) return false;
-        returningToAccount = false;
-        open(Tab.ACCOUNT);
+    boolean returnFromMarket() {
+        if (returnTab == null) return false;
+        Tab target = returnTab;
+        returnTab = null;
+        open(target);
         return true;
     }
 
-    @SuppressWarnings("deprecation")
+    void openAccountOrders(String orderStatusFilter, String runIdFilter) {
+        if (account == null) return;
+        account.openOrdersFiltered(orderStatusFilter, runIdFilter);
+        touchSession();
+        open(Tab.ACCOUNT);
+    }
+
     void saveConfig(String json) {
-        exportJson = json;
+        saveBytes(json.getBytes(StandardCharsets.UTF_8), "application/json", "guanheng.json", "配置文件已保存");
+    }
+
+    @SuppressWarnings("deprecation")
+    void saveBytes(byte[] bytes, String mimeType, String filename, String successMessage) {
+        exportBytes = bytes;
+        exportSuccessMessage = successMessage;
         exportSession = api;
         Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                .setType("application/json").putExtra(Intent.EXTRA_TITLE, "guanheng.json");
-        try { startActivityForResult(save, EXPORT_CONFIG); }
+                .setType(mimeType == null || mimeType.isBlank() ? "application/octet-stream" : mimeType)
+                .putExtra(Intent.EXTRA_TITLE, filename);
+        try { startActivityForResult(save, EXPORT_FILE); }
         catch (android.content.ActivityNotFoundException missingPicker) {
-            exportJson = null;
+            exportBytes = null;
+            exportSuccessMessage = null;
             exportSession = null;
             Toast.makeText(this, "此设备无法选择保存位置", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    void pickJsonFile() {
+        importSession = api;
+        Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("*/*")
+                .putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/json", "text/plain"});
+        try { startActivityForResult(pick, IMPORT_CONFIG); }
+        catch (android.content.ActivityNotFoundException missingPicker) {
+            importSession = null;
+            Toast.makeText(this, "此设备无法打开文件选择器", Toast.LENGTH_LONG).show();
         }
     }
 
     @Override @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != EXPORT_CONFIG) return;
-        String payload = exportJson;
-        boolean sameSession = signedIn && exportSession == api;
-        exportJson = null;
-        exportSession = null;
-        if (!sameSession || payload == null || resultCode != RESULT_OK || data == null || data.getData() == null) return;
-        android.net.Uri target = data.getData();
-        requests.execute(() -> {
-            String message = "配置文件已保存";
-            try (OutputStream file = getContentResolver().openOutputStream(target, "wt")) {
-                if (file == null) throw new java.io.IOException();
-                file.write(payload.getBytes(StandardCharsets.UTF_8));
-            } catch (java.io.IOException | SecurityException failure) { message = "配置保存失败，请重新选择位置"; }
-            String result = message;
-            runOnUiThread(() -> Toast.makeText(this, result, Toast.LENGTH_LONG).show());
-        });
+        if (requestCode == EXPORT_FILE) {
+            byte[] payload = exportBytes;
+            String okMessage = exportSuccessMessage == null ? "文件已保存" : exportSuccessMessage;
+            boolean sameSession = signedIn && exportSession == api;
+            exportBytes = null;
+            exportSuccessMessage = null;
+            exportSession = null;
+            if (!sameSession || payload == null || resultCode != RESULT_OK || data == null || data.getData() == null) return;
+            android.net.Uri target = data.getData();
+            requests.execute(() -> {
+                String message = okMessage;
+                try (OutputStream file = getContentResolver().openOutputStream(target, "wt")) {
+                    if (file == null) throw new IOException();
+                    file.write(payload);
+                } catch (IOException | SecurityException failure) { message = "文件保存失败，请重新选择位置"; }
+                String result = message;
+                runOnUiThread(() -> {
+                    if (!isDestroyed()) Toast.makeText(this, result, Toast.LENGTH_LONG).show();
+                });
+            });
+        } else if (requestCode == IMPORT_CONFIG) {
+            NativeApi sessionAtPick = importSession;
+            importSession = null;
+            boolean sameSession = signedIn && sessionAtPick == api;
+            if (!sameSession || resultCode != RESULT_OK || data == null || data.getData() == null) return;
+            android.net.Uri source = data.getData();
+            requests.execute(() -> {
+                String text = null;
+                String err = null;
+                try (InputStream stream = getContentResolver().openInputStream(source)) {
+                    if (stream == null) throw new IOException("无法读取所选文件");
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    byte[] buf = new byte[4096];
+                    for (int n; (n = stream.read(buf)) != -1; ) {
+                        if (out.size() + n > MAX_IMPORT_BYTES) {
+                            throw new IOException("配置文件超出 120 KiB 大小限制（服务端请求体上限 128 KiB）");
+                        }
+                        out.write(buf, 0, n);
+                    }
+                    text = out.toString(StandardCharsets.UTF_8.name());
+                } catch (IOException | SecurityException failure) {
+                    err = failure.getMessage() == null ? "读取配置文件失败" : failure.getMessage();
+                }
+                String finalText = text;
+                String finalErr = err;
+                runOnUiThread(() -> {
+                    if (!isDestroyed() && signedIn && api == sessionAtPick && settings != null) {
+                        settings.onConfigFilePicked(finalText, finalErr);
+                        if (tab == Tab.SETTINGS && resumed && !needsRecheck) open(Tab.SETTINGS);
+                    }
+                });
+            });
+        }
     }
 
     void touchSession() {
@@ -357,6 +609,7 @@ public final class NativeActivity extends Activity {
         if (now - lastActivity < 30_000 && lastActivity != 0) return;
         lastActivity = now;
         NativeApi client = api;
+        if (client == null) return;
         requests.execute(() -> {
             try {
                 JSONObject state = client.session(true);
@@ -367,22 +620,60 @@ public final class NativeActivity extends Activity {
         });
     }
 
+    AlertDialog showDialog(AlertDialog.Builder builder) {
+        if (isFinishing() || isDestroyed()) return null;
+        AlertDialog dialog = builder.create();
+        trackDialog(dialog);
+        dialog.show();
+        return dialog;
+    }
+
+    void trackDialog(Dialog dialog) {
+        if (dialog == null) return;
+        activeDialogs.add(dialog);
+        dialog.setOnDismissListener(d -> activeDialogs.remove(dialog));
+    }
+
+    void dismissDialogs() {
+        List<Dialog> copy = new ArrayList<>(activeDialogs);
+        activeDialogs.clear();
+        for (Dialog dialog : copy) {
+            try {
+                if (dialog.isShowing()) dialog.dismiss();
+            } catch (IllegalArgumentException ignored) { }
+        }
+    }
+
     <T> void request(Work<T> action, Consumer<T> success, Consumer<Exception> failed) {
-        request(action, success, failed, true);
+        requestOn(requests, action, success, failed, true);
+    }
+
+    <T> void requestMarket(Work<T> action, Consumer<T> success, Consumer<Exception> failed) {
+        requestOn(marketRequests, action, success, failed, true);
     }
 
     <T> void requestForSession(Work<T> action, Consumer<T> success, Consumer<Exception> failed) {
-        request(action, success, failed, false);
+        requestOn(requests, action, success, failed, false);
     }
 
     void refreshBacktest() {
         if (tab == Tab.BACKTEST && resumed && signedIn) open(Tab.BACKTEST);
     }
 
-    private <T> void request(Work<T> action, Consumer<T> success, Consumer<Exception> failed, boolean screenBound) {
+    void refreshStrategy() {
+        if (tab == Tab.STRATEGY && resumed && signedIn) open(Tab.STRATEGY);
+    }
+
+    void refreshSettings() {
+        if (tab == Tab.SETTINGS && resumed && signedIn) open(Tab.SETTINGS);
+    }
+
+    private <T> void requestOn(ExecutorService executor, Work<T> action, Consumer<T> success,
+                               Consumer<Exception> failed, boolean screenBound) {
         NativeApi current = api;
+        if (current == null) return;
         long issued = generation;
-        requests.execute(() -> {
+        executor.execute(() -> {
             try {
                 T result = action.run(current);
                 runOnUiThread(() -> {
@@ -408,7 +699,14 @@ public final class NativeActivity extends Activity {
     }
 
     private void expired() {
-        signIn(api.origin, "会话已失效，请重新登录");
+        dismissDialogs();
+        ServerOrigin target = api == null ? null : api.origin;
+        if (target != null) {
+            sessionStore.clear(target);
+            signIn(target, "会话已失效，请重新登录");
+        } else {
+            serverForm();
+        }
     }
 
     static String error(Exception failure) {
@@ -420,6 +718,7 @@ public final class NativeActivity extends Activity {
     }
 
     private LinearLayout form(String title, String description) {
+        dismissDialogs();
         generation++;
         root.removeAllViews();
         ScrollView scroll = new ScrollView(this);

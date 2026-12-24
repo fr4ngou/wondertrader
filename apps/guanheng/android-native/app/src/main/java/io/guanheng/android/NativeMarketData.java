@@ -64,7 +64,13 @@ final class NativeMarketData {
     }
 
     static Series series(NativeApi api, String symbol, String period, int limit) throws Exception {
-        JSONObject data = api.get("/v1/ui/market/chart/" + Uri.encode(symbol) + "?limit=" + limit + "&period=" + period);
+        return series(api, symbol, period, limit, 0);
+    }
+
+    static Series series(NativeApi api, String symbol, String period, int limit, int tradingDays) throws Exception {
+        String query = "/v1/ui/market/chart/" + Uri.encode(symbol) + "?limit=" + limit + "&period=" + period
+                + (tradingDays > 0 ? "&trading_days=" + tradingDays : "");
+        JSONObject data = api.get(query);
         JSONArray rows = data.optJSONArray("candles");
         List<Bar> bars = new ArrayList<>();
         if (data.optBoolean("data_available") && symbol.equals(data.optString("symbol"))
@@ -78,6 +84,24 @@ final class NativeMarketData {
             }
         }
         return new Series(List.copyOf(bars), message(data, "missing_reason", "所选周期暂无行情"), data.optString("source_kind"));
+    }
+
+    static List<String> supportedPeriods(JSONObject capabilities) {
+        if (capabilities == null) return ParityLogic.supportedChartPeriods(null, null);
+        JSONObject features = capabilities.optJSONObject("features");
+        if (features == null) return ParityLogic.supportedChartPeriods(null, null);
+        List<String> min = toStringList(features.optJSONObject("minute_chart"));
+        List<String> day = toStringList(features.optJSONObject("daily_chart"));
+        return ParityLogic.supportedChartPeriods(min, day);
+    }
+
+    private static List<String> toStringList(JSONObject feature) {
+        if (feature == null || !feature.optBoolean("available", true)) return List.of();
+        JSONArray arr = feature.optJSONArray("periods");
+        if (arr == null) return List.of();
+        List<String> list = new ArrayList<>();
+        for (int i = 0; i < arr.length(); i++) list.add(arr.optString(i));
+        return list;
     }
 
     static Quote quote(NativeApi api, String symbol) throws Exception {
