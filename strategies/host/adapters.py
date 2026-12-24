@@ -275,6 +275,10 @@ class GuardedCtaContext:
     def __getattr__(self, name: str):
         return getattr(self._raw, name)
 
+    @property
+    def indicators(self):
+        return self._adapter._ensure_indicators(self._raw)
+
     def stra_sub_ticks(self, stdCode: str):
         self._adapter._record_user_tick_sub(stdCode)
         return self._raw.stra_sub_ticks(stdCode)
@@ -586,6 +590,9 @@ def build_managed_cta_adapter(
     member_id: str | None = None,
     replay_trace=None,
     order_port=None,
+    session_config: dict | None = None,
+    calendar: dict | None = None,
+    align_by_section: bool = False,
 ):
     """创建继承自当前环境 `wtpy.BaseCtaStrategy` 的透明 CTA 宿主适配器实例。"""
     from wtpy import BaseCtaStrategy
@@ -606,6 +613,11 @@ def build_managed_cta_adapter(
             self._replay = replay_trace
             self._backtest_context = None
             self._order_port = order_port
+            self._session_config = session_config
+            self._calendar = calendar
+            self._align_by_section = bool(align_by_section)
+            self._indicators = None
+            self._ind_raw_ctx = None
             if order_port is not None:
                 user_strategy.bind_host(order_port)
 
@@ -629,6 +641,198 @@ def build_managed_cta_adapter(
 
         def _wrap_ctx(self, raw_ctx) -> GuardedCtaContext:
             return GuardedCtaContext(self, raw_ctx)
+
+        def _ensure_indicators(self, raw_ctx):
+            self._ind_raw_ctx = raw_ctx
+            if self._indicators is None:
+                from .indicators import IndicatorChain, SessionCloseResolver
+
+                resolver = SessionCloseResolver(
+                    self._session_config,
+                    calendar=self._calendar,
+                    align_by_section=self._align_by_section,
+                )
+
+                def _resolve_session_id(key) -> str | None:
+                    if self._ind_raw_ctx is None or not self._session_config:
+                        return None
+                    get_comm = getattr(self._ind_raw_ctx, 'stra_get_comminfo', None)
+                    if callable(get_comm):
+                        comm = get_comm(key.symbol)
+                        sid = getattr(comm, 'session', None) if comm is not None else None
+                        if isinstance(sid, str) and sid in self._session_config:
+                            return sid
+                    return None
+
+                def _on_register_main(key, warmup_bars: int) -> None:
+                    if self.mode == 'online' and self._online_bars_fn is not None:
+                        if key.period not in ('m1', 'm5', 'd1'):
+                            raise ValueError(
+                                f'online_bars 仅支持 m1/m5/d1 主周期，收到 {key.period!r}'
+                            )
+                    if self._ind_raw_ctx is not None:
+                        self._handle_prepare_bars(
+                            self._ind_raw_ctx,
+                            key.wt_code,
+                            key.period,
+                            warmup_bars,
+                            True,
+                        )
+
+                def _on_register_series(key, warmup_bars: int, is_main: bool) -> None:
+                    if self._ind_raw_ctx is None:
+                        return
+                    if not is_main:
+                        prep = getattr(self._ind_raw_ctx, 'stra_prepare_bars', None)
+                        if callable(prep):
+                            prep(key.wt_code, key.period, warmup_bars, False)
+                    sub_ev = getattr(self._ind_raw_ctx, 'stra_sub_bar_events', None)
+                    if callable(sub_ev):
+                        # Positional call (wtpy CtaContext parameter has typo 'perriod').
+                        sub_ev(key.wt_code, key.period)
+
+                self._indicators = IndicatorChain(
+                    resolver=resolver,
+                    on_register_main=_on_register_main,
+                    on_register_series=_on_register_series,
+                    resolve_session_id=_resolve_session_id,
+                    dedup_failed_backfill=(self.mode == 'backtest'),
+                    verify_qfq_across_sessions=(self.mode == 'online'),
+                )
+            return self._indicators
+
+        def _internal_get_bars(self, raw_ctx, std_code: str, period: str, bar_cnt: int, is_main: bool):
+            """Internal indicator bar read: never records ReplayTrace or mutates _turn_bar_label."""
+            if self.mode == 'online' and is_main and self._online_bars_fn is not None:
+                try:
+                    bars = self._online_bars_fn(raw_ctx, std_code, period, bar_cnt)
+                except Exception as exc:
+                    self._turn_window_failed = True
+                    log_fn = getattr(raw_ctx, 'stra_log_text', None)
+                    if callable(log_fn):
+                        detail = exc if isinstance(exc, ValueError) else type(exc).__name__
+                        log_fn(f'暂停本轮计算，历史数据不完整 {detail}')
+                    return None
+                if bars is not None and len(bars.closes) and not self.main_bars_ready:
+                    self.main_bars_ready = True
+                return bars
+            self._clear_bar_cache(raw_ctx, std_code, period, bar_cnt)
+            return raw_ctx.stra_get_bars(std_code, period, bar_cnt, is_main)
+
+        def close_indicators(self) -> None:
+            with self._turn_lock:
+                if self._indicators is not None:
+                    self._indicators.release()
+
+        def _warmup_indicators_if_ready(self, raw_ctx, *, from_tick: bool = False) -> None:
+            if self._indicators is None:
+                return
+            self._indicators.freeze()
+            get_date = getattr(raw_ctx, 'stra_get_date', None)
+            get_time = getattr(raw_ctx, 'stra_get_time', None)
+            cur_date = int(get_date()) if callable(get_date) else 0
+            cur_time = int(get_time()) if callable(get_time) else 0
+            if cur_date <= 0:
+                return
+            if from_tick and cur_time > 0:
+                # During an intraday tick, WT stra_get_time() already reports the forming
+                # minute's close label (e.g. 0935 at 09:34:30); clamp back 1 minute so
+                # unclosed bars are never admitted into warmup.
+                hh, mm = cur_time // 100, cur_time % 100
+                total_m = hh * 60 + mm - 1
+                if total_m >= 0:
+                    cur_time = (total_m // 60) * 100 + (total_m % 60)
+                else:
+                    cur_time = 0
+            try:
+                for key in self._indicators.series_keys():
+                    st = self._indicators._series.get(key)
+                    if st is None or st.has_last:
+                        continue
+                    cutoff = self._indicators._resolver.expected_closed_for_turn(
+                        key.period, cur_date, cur_time, session_id=st.session_id
+                    )
+                    try:
+                        bars = self._internal_get_bars(raw_ctx, key.wt_code, key.period, st.warmup_bars, st.is_main)
+                    except ValueError:
+                        continue
+                    if bars is not None:
+                        self._indicators.warmup(key, bars, cutoff=cutoff)
+            finally:
+                # Never leak warmup turn state into subsequent callbacks.
+                self._turn_bar_label = None
+                self._turn_window_failed = False
+
+        def _on_bar_indicators(self, raw_ctx, std_code: str, period: str, new_bar) -> None:
+            if self._indicators is None:
+                return
+            from .indicators import NonMonotonicBarError, SeriesKey, _coerce_bar_value, extract_bars
+
+            try:
+                key = SeriesKey.make(std_code, period)
+            except ValueError:
+                return
+            st = self._indicators._series.get(key)
+            if st is None:
+                return
+            get_date = getattr(raw_ctx, 'stra_get_date', None)
+            get_time = getattr(raw_ctx, 'stra_get_time', None)
+            cur_date = int(get_date()) if callable(get_date) else 0
+            cur_time = int(get_time()) if callable(get_time) else 0
+            incoming = _coerce_bar_value(key.period, new_bar)
+            cutoff = None
+            if cur_date > 0:
+                cutoff = self._indicators._resolver.expected_closed_for_turn(
+                    key.period, cur_date, cur_time, session_id=st.session_id
+                )
+                if key.period != 'd1' and self._indicators._resolver._offset_minutes(st.session_id) == 0:
+                    close_hhmm = self._indicators._resolver.session_close_hhmm(st.session_id)
+                    if cur_time < close_hhmm and incoming.close_time == cur_date * 10000 + close_hhmm:
+                        cutoff = incoming.close_time
+                        self._forced_close_lift = (cur_date, close_hhmm)
+            if not st.has_last and (cutoff is None or incoming.close_time <= cutoff):
+                if (
+                    self.mode == 'online'
+                    and st.is_main
+                    and self._online_bars_fn is not None
+                    and not self.main_bars_ready
+                ):
+                    return
+                failed = False
+                bars = None
+                try:
+                    bars = self._internal_get_bars(
+                        raw_ctx, key.wt_code, key.period, st.warmup_bars, st.is_main
+                    )
+                except ValueError:
+                    bars = None
+                finally:
+                    failed = self._turn_window_failed
+                    self._turn_bar_label = None
+                    self._turn_window_failed = False
+                if failed:
+                    return
+                if bars is not None:
+                    extracted = extract_bars(key.period, bars)
+                    prior = [b for b in extracted if b.close_time < incoming.close_time]
+                    if prior:
+                        if not st.allow_sparse_bars and len(prior) > 1:
+                            for a, b in zip(prior, prior[1:]):
+                                if b.close_time <= a.close_time:
+                                    raise NonMonotonicBarError(
+                                        f'non-monotonic warmup bars in {key}: {a.close_time} >= {b.close_time}'
+                                    )
+                            want_prior = self._indicators._resolver.expected_slots_between(
+                                prior[0].close_time,
+                                prior[-1].close_time,
+                                key.period,
+                                session_id=st.session_id,
+                                max_slots=max(len(prior), self._indicators._max_backfill_bars) + 1,
+                            )
+                            if [b.close_time for b in prior[1:]] != want_prior:
+                                return
+                        self._indicators.warmup(key, prior, cutoff=cutoff)
+            self._indicators.on_bar(std_code, key.period, incoming, cutoff=cutoff)
 
         def _record_user_tick_sub(self, std_code: str) -> None:
             self._user_tick_subs.add(std_code)
@@ -825,16 +1029,27 @@ def build_managed_cta_adapter(
 
         def on_init(self, raw_ctx):
             if self.mode == 'backtest':
+                self._ind_raw_ctx = raw_ctx
                 self._run_backtest_hook('on_init', raw_ctx)
+                if self.captured_error is None and self._indicators is not None:
+                    try:
+                        self._indicators.freeze()
+                    except BaseException as exc:
+                        self.captured_error = exc
                 return
 
             def _do_init():
+                self._ind_raw_ctx = raw_ctx
                 fn = getattr(self.user_strategy, 'on_init', None)
                 if callable(fn):
                     fn(self._wrap_ctx(raw_ctx))
                 # 若策略未调用 stra_prepare_bars(..., isMain=True) 注册主周期预热器，则视为不依赖 MainBars 门控
                 if self._main_bars is None:
                     self.main_bars_ready = True
+                if self._indicators is not None:
+                    self._indicators.freeze()
+                    if self.main_bars_ready:
+                        self._warmup_indicators_if_ready(raw_ctx)
                 if self.heartbeat is not None and self.main_bars_ready:
                     if self._allocation is None or self._allocation.all_members_ready():
                         self.heartbeat.update(initialization='ready')
@@ -843,11 +1058,20 @@ def build_managed_cta_adapter(
 
         def on_session_begin(self, raw_ctx, curTDate: int):
             if self.mode == 'backtest':
+                if self.captured_error is not None:
+                    return
                 self._run_backtest_hook('on_session_begin', raw_ctx, curTDate)
                 return
-            fn = getattr(self.user_strategy, 'on_session_begin', None)
-            if callable(fn):
-                self._invoke_online(fn, self._wrap_ctx(raw_ctx), curTDate, phase='on_session_begin')
+
+            def _do_session_begin():
+                if self._indicators is not None:
+                    self._indicators.mark_session_begin()
+                fn = getattr(self.user_strategy, 'on_session_begin', None)
+                if callable(fn):
+                    fn(self._wrap_ctx(raw_ctx), curTDate)
+
+            if self._indicators is not None or callable(getattr(self.user_strategy, 'on_session_begin', None)):
+                self._invoke_online(_do_session_begin, phase='on_session_begin')
 
         def on_session_end(self, raw_ctx, curTDate: int):
             if self.mode == 'backtest':
@@ -874,6 +1098,8 @@ def build_managed_cta_adapter(
                         )
                         if self._main_bars.prepare(raw_ctx):
                             self.main_bars_ready = True
+                            if self._indicators is not None:
+                                self._warmup_indicators_if_ready(raw_ctx, from_tick=True)
                             if self.heartbeat is not None and (
                                 self._allocation is None or self._allocation.all_members_ready()
                             ):
@@ -889,11 +1115,26 @@ def build_managed_cta_adapter(
 
         def on_bar(self, raw_ctx, stdCode: str, period: str, newBar: dict):
             if self.mode == 'backtest':
+                if self.captured_error is not None:
+                    return
+                if self._indicators is not None:
+                    try:
+                        self._on_bar_indicators(raw_ctx, stdCode, period, newBar)
+                    except BaseException as exc:
+                        self.captured_error = exc
+                        return
                 self._run_backtest_hook('on_bar', raw_ctx, stdCode, period, newBar)
                 return
-            fn = getattr(self.user_strategy, 'on_bar', None)
-            if callable(fn):
-                self._invoke_online(fn, self._wrap_ctx(raw_ctx), stdCode, period, newBar, phase='on_bar')
+
+            def _do_bar():
+                if self._indicators is not None:
+                    self._on_bar_indicators(raw_ctx, stdCode, period, newBar)
+                fn = getattr(self.user_strategy, 'on_bar', None)
+                if callable(fn):
+                    fn(self._wrap_ctx(raw_ctx), stdCode, period, newBar)
+
+            if self._indicators is not None or callable(getattr(self.user_strategy, 'on_bar', None)):
+                self._invoke_online(_do_bar, phase='on_bar')
 
         def on_condition_triggered(self, raw_ctx, stdCode: str, target: float, price: float, usertag: str):
             if self.mode == 'backtest':
@@ -907,7 +1148,36 @@ def build_managed_cta_adapter(
 
         def on_calculate(self, raw_ctx):
             if self.mode == 'backtest':
-                self._run_backtest_hook('on_calculate', raw_ctx)
+                if self.captured_error is not None:
+                    return
+                if self._indicators is not None:
+                    self._turn_bar_label = None
+                    try:
+                        cur_date = int(raw_ctx.stra_get_date())
+                        cur_time = int(raw_ctx.stra_get_time())
+                        aligned, view = self._indicators.sync_before_calculate(
+                            cur_date,
+                            cur_time,
+                            lambda code, period, count, is_main: self._internal_get_bars(
+                                raw_ctx, code, period, count, is_main
+                            ),
+                        )
+                    except BaseException as exc:
+                        self._indicators.clear_turn_view()
+                        self.captured_error = exc
+                        return
+                    if not aligned:
+                        self._indicators.clear_turn_view()
+                        return
+                    main_key = self._indicators.main_key
+                    if main_key is not None and main_key in view:
+                        self._turn_bar_label = int(view[main_key].close_time)
+                    try:
+                        self._run_backtest_hook('on_calculate', raw_ctx)
+                    finally:
+                        self._indicators.clear_turn_view()
+                else:
+                    self._run_backtest_hook('on_calculate', raw_ctx)
                 if self.captured_error is None and self._replay is not None and hasattr(self._replay, 'sample_progress'):
                     self._replay.sample_progress(raw_ctx)
                 return
@@ -937,8 +1207,42 @@ def build_managed_cta_adapter(
                 self._turn_bar_label = None
                 self._turn_target_shares = None
                 self._turn_window_failed = False
+
+                if self._indicators is not None:
+                    cur_date = int(raw_ctx.stra_get_date())
+                    cur_time = int(raw_ctx.stra_get_time())
+                    lifted = getattr(self, '_forced_close_lift', None)
+                    if lifted is not None and lifted[0] == cur_date and cur_time < lifted[1]:
+                        cur_time = lifted[1]
+                    self._forced_close_lift = None
+                    try:
+                        aligned, view = self._indicators.sync_before_calculate(
+                            cur_date,
+                            cur_time,
+                            lambda code, period, count, is_main: self._internal_get_bars(
+                                raw_ctx, code, period, count, is_main
+                            ),
+                        )
+                    except BaseException:
+                        self._indicators.clear_turn_view()
+                        raise
+                    if self._turn_window_failed or not aligned:
+                        self._indicators.clear_turn_view()
+                        if self.heartbeat is not None:
+                            self.heartbeat.decision('skipped')
+                        if self._allocation is not None:
+                            self._allocation.report_skipped(
+                                self.member_id, cur_date, cur_time, self._turn_bar_label
+                            )
+                        return
+                    main_key = self._indicators.main_key
+                    if main_key is not None and main_key in view:
+                        self._turn_bar_label = int(view[main_key].close_time)
+
                 fn = getattr(self.user_strategy, 'on_calculate', None)
                 if not callable(fn):
+                    if self._indicators is not None:
+                        self._indicators.clear_turn_view()
                     return
                 self._in_calculate = True
                 try:
@@ -954,6 +1258,8 @@ def build_managed_cta_adapter(
                     raise
                 finally:
                     self._in_calculate = False
+                    if self._indicators is not None:
+                        self._indicators.clear_turn_view()
 
                 if self._turn_window_failed:
                     if self.heartbeat is not None:
@@ -994,7 +1300,10 @@ def build_managed_cta_adapter(
 
         def on_backtest_end(self, raw_ctx):
             if self.mode == 'backtest':
-                self._run_backtest_hook('on_backtest_end', raw_ctx)
+                try:
+                    self._run_backtest_hook('on_backtest_end', raw_ctx)
+                finally:
+                    self.close_indicators()
 
         def on_idle(self):
             poll = getattr(self.user_strategy, "on_idle", None)

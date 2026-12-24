@@ -8,6 +8,19 @@ from .adapters import (
     build_managed_hft_adapter,
 )
 from .drivers import ChannelDriver, DriverSession, QmtProxyDriver, resolve_deployment_path
+from .indicators import (
+    BarConflictError,
+    BarStatus,
+    BarValue,
+    IndicatorChain,
+    IndicatorChainFrozenError,
+    IndicatorSnapshot,
+    MACDResult,
+    MultiValueSnapshot,
+    SeriesKey,
+    SessionCloseResolver,
+    ValueSnapshot,
+)
 from .manifest import StrategyManifest, discover_strategies, load_params_argument, resolve_saved_group
 from .runner import BacktestRunner, HostHeartbeat, OnlineRunner
 
@@ -16,14 +29,25 @@ __all__ = [
     'AccountWriteLock',
     'AllocationBatchCoordinator',
     'BacktestRunner',
+    'BarConflictError',
+    'BarStatus',
+    'BarValue',
     'ChannelDriver',
     'DriverSession',
     'GuardedCtaContext',
     'GuardedHftContext',
     'HostHeartbeat',
+    'IndicatorChain',
+    'IndicatorChainFrozenError',
+    'IndicatorSnapshot',
+    'MACDResult',
+    'MultiValueSnapshot',
     'OnlineRunner',
     'QmtProxyDriver',
+    'SeriesKey',
+    'SessionCloseResolver',
     'StrategyManifest',
+    'ValueSnapshot',
     'build_managed_cta_adapter',
     'build_managed_hft_adapter',
     'canonical_account_key',

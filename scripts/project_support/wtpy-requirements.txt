@@ -11,7 +11,8 @@ fastapi
 uvicorn
 deap
 websockets>=10.4
-numpy==1.26.4
+numpy==2.2.6
+TA-Lib==0.8.4
 tzdata
 itsdangerous
 python-multipart

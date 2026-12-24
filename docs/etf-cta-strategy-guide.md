@@ -2,7 +2,7 @@
 
 本指南以沪深 300 ETF `SSE.ETF.510300` 为例。策略每根 5 分钟 K 线闭合后做一次判断。收盘价高于前 5 根收盘价的均值时，目标持仓为一手，否则为零。回测、在线观察、Proxy 本地仿真和 QMT 柜台执行共用一个策略类。
 
-盘口与逐笔策略见 [HFT 策略配置与观衡接入](hft-strategy-guide.md)。
+盘口与逐笔策略见 [HFT 策略配置与观衡接入](hft-strategy-guide.md)。有状态流式指标库（Python 与 Go 同源 `TA-Lib 0.8.4`）见 [CTA 有状态指标链指南](cta-indicator-guide.md)，Go 语言策略开发见 [Go 策略开发与 CLI 运行指南](go-strategy-guide.md)。
 
 示例使用 Windows 上的工程版 wtpy。首次安装与构建见 [QMT 接入和观衡部署](qmt-setup.md) 和 [WT 原生构建](wt-native-build.md)。以下盘符和目录是示例，按本机路径替换。
 
@@ -149,6 +149,63 @@ class EtfMovingAverage(BaseCtaStrategy):
 - `market_data` 将在线与回测的取数口径分别声明。这里使用原价。本例回测日期是默认值，替换成已有本地归档的交易日。
 - `strict` 让一个可写策略组使用账户执行通道。本例单实例、单标的。永久只做观察的策略可以在 `execution` 设置 `"read_only": true`，该属性也会阻止仿真和实盘写入。本例通过部署配置逐步启用执行。
 
+### 使用宿主有状态指标链（`context.indicators`）
+
+策略需要增量指标（`SMA`、`EMA`、`MACD` 或任意单序列 `TA-Lib 0.8.4` `talib.stream` 指标如 `RSI`、`ATR`、`BBANDS`、`STOCH`）时，不需要手写 `deque` 或 `statistics.fmean`，可直接使用宿主挂载的 `context.indicators`。完整 API、多标的/多周期用法与 Go 对照见 [CTA 有状态指标链指南](cta-indicator-guide.md)。
+
+将上面的 `strategy.py` 改写为指标链版本：
+
+```python
+from wtpy import BaseCtaStrategy
+
+
+class EtfMovingAverage(BaseCtaStrategy):
+    def __init__(
+        self, name: str, code: str, period: str = "m5",
+        bar_count: int = 60, window: int = 5, lot: int = 100,
+    ):
+        super().__init__(name)
+        self.code = code
+        self.period = period
+        self.bar_count = bar_count
+        self.window = window
+        self.lot = lot
+
+    def on_init(self, context):
+        # is_main=True 会自动完成 stra_prepare_bars / MainBars 登记与收线事件订阅，勿再重复调用 stra_prepare_bars
+        h = context.indicators.register_series(
+            self.code, self.period, warmup_bars=self.bar_count, is_main=True,
+        )
+        h.bind_sma("ma", self.window)
+        h.bind_talib("rsi14", "RSI", timeperiod=14)
+        context.stra_log_text(
+            f"{self.name()} ready: {self.code} {self.period}, window={self.window}"
+        )
+
+    def on_calculate(self, context):
+        snap = context.indicators.snapshot(self.code, self.period)
+        if snap is None or not snap.aligned or not snap.all_ready:
+            return
+
+        current_close = snap.bar.close
+        ma_value = snap.sma["ma"].value          # 亦可通过 snap.values["ma"].value 读取
+        rsi_value = snap.values["rsi14"].value
+        target = self.lot if (current_close > ma_value and rsi_value < 70) else 0
+        position = context.stra_get_position(self.code)
+        context.stra_log_text(
+            f"{self.code} close={current_close:.4f} ma={ma_value:.4f} "
+            f"rsi={rsi_value:.2f} position={position:g} target={target}"
+        )
+        if target != position:
+            context.stra_set_position(self.code, target, "etf_ma_ind")
+```
+
+使用要点：
+- **同步清单预热根数**：将 `strategy.json` 中的 `parameters.bar_count.default` 同步改为 `60`（与上方构造参数默认值一致），以满足 `RSI(14)` 至少 15 根的预热要求。
+- **严格按序列绑定**：多标的共用同一套指标时，用 `for` 循环分别 `register_series` 后绑定；冻结后禁止再绑定。
+- **不重复登记主周期**：`register_series(..., is_main=True)` 内部已接管 `stra_prepare_bars` / `MainBars`；在线 `online_bars` 当前仅支持 `m1`、`m5`、`d1` 主周期。
+- **多输出指标**：如 `h.bind_talib("boll", "BBANDS", timeperiod=20, nbdevup=2.0, nbdevdn=2.0)`，在 `snap.multi["boll"]["upperband"]` 读取。
+
 ## 2. 在观衡发现并登记策略
 
 1. 在工程根目录执行 `.\scripts\start-guanheng.cmd`，从观衡启动器打开 Web。
@@ -255,6 +312,7 @@ $stateRoot = Join-Path $repo 'build\guanheng-manager'
 | --- | --- |
 | 策略列表没有新策略 | 生效的策略根目录、两份文件的相对位置、唯一 ID、`entrypoint` 类名和清单约束 |
 | 有 Tick、主周期没有信号 | QuoteFactory 是否已为该标的更新 `.dmb`，主周期是否已闭合，历史与盘中数据是否满足预热根数 |
+| 使用 `context.indicators` 后 `on_calculate` 被跳过或 `all_ready` 长期为 `False` | `warmup_bars` 是否大于最长指标所需根数（`lookback + 1`）、是否重复调用了 `stra_prepare_bars`、历史数据是否存在缺口（停牌日线可显式设 `allow_sparse_bars=True`）或在线主周期是否为 `m1`/`m5`/`d1` |
 | 回测缺线或报告为空 | 选定的周期、交易日历覆盖、正式 DSB 及起始日期前的预热。用 `run-settings.json` 核对生效参数 |
 | Proxy 身份或执行条件不符 | 当前生效路由、业务实例来源、账户绑定、证书写权限、Agent 就绪状态和时钟 |
 | 启动后看不到仿真委托 | `enable_execution`、当前路由、策略日志里的目标与已有持仓是否不同，以及交易时段 |

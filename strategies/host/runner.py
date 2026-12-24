@@ -998,6 +998,9 @@ class OnlineRunner:
                 paper_channel=paper_channel,
                 online_bars_fn=online_bars,
             )
+            for adapter in adapters:
+                if hasattr(adapter, 'close_indicators'):
+                    stack.callback(adapter.close_indicators)
 
             # 停机先排空回调和通道，再释放分账库及账户排他锁。
             heartbeat.start_background()
@@ -1154,6 +1157,8 @@ class OnlineRunner:
         )
         wt_config['bspolicy'] = str((demos_dir / 'cta/actpolicy.yaml') if cta else (assets_dir / 'actpolicy.yaml'))
         wt_config['data']['store'] = online_store(market, wt_config['data']['store'])
+        if 'align_by_section' in market:
+            wt_config['data']['align_by_section'] = bool(market['align_by_section'])
         if cta:
             wt_config['env']['filters'] = cta_filters(private_dir)
             executors = yaml.safe_load((demos_dir / 'cta/executers.yaml').read_text(encoding='utf-8'))['executers']
@@ -1216,6 +1221,31 @@ class OnlineRunner:
             for key, ids in batches.items()
         }
         adapters = []
+        session_cfg = None
+        if session.session_file is not None and Path(session.session_file).is_file():
+            try:
+                raw_sess = Path(session.session_file).read_bytes()
+                try:
+                    session_cfg = json.loads(raw_sess.decode('utf-8-sig'))
+                except UnicodeDecodeError:
+                    session_cfg = json.loads(raw_sess.decode('gbk'))
+            except Exception as exc:
+                import warnings
+                warnings.warn(f'无法读取在线交易时段配置 {session.session_file}: {exc}', stacklevel=2)
+                session_cfg = None
+        if session_cfg is None:
+            fallback_sess = self.repo_root / 'strategies/wtpy_demos/common/sessions.json'
+            if fallback_sess.is_file():
+                try:
+                    raw_fb = fallback_sess.read_bytes()
+                    try:
+                        session_cfg = json.loads(raw_fb.decode('utf-8-sig'))
+                    except UnicodeDecodeError:
+                        session_cfg = json.loads(raw_fb.decode('gbk'))
+                except Exception as exc:
+                    import warnings
+                    warnings.warn(f'无法读取默认交易时段配置 {fallback_sess}: {exc}', stacklevel=2)
+        engine_align = bool(markets[prepared[0][0].id].get('align_by_section', False)) if prepared else False
         for spec, user, member_id, port, batch in prepared:
             if spec.engine == 'cta':
                 def bars(ctx, code, period, count, cfg=markets[spec.id]):
@@ -1226,6 +1256,9 @@ class OnlineRunner:
                     allow_write_fn=heartbeat.allow_write, online_bars_fn=bars,
                     commodity_rules=comm_rules, default_lot=lot,
                     allocation=coordinators.get(batch), member_id=member_id, order_port=port,
+                    session_config=session_cfg,
+                    calendar=markets[spec.id].get('calendar'),
+                    align_by_section=engine_align,
                 )
                 engine.add_cta_strategy(adapter)
             else:
@@ -1529,7 +1562,77 @@ class BacktestRunner:
                 assets=effective_assets,
             )
 
+            def _load_json_encoding(p: Path):
+                raw_b = p.read_bytes()
+                try:
+                    return json.loads(raw_b.decode('utf-8-sig'))
+                except UnicodeDecodeError:
+                    return json.loads(raw_b.decode('gbk'))
+
+            def _resolve_rel(raw_p, base_dir: Path) -> Path | None:
+                if not raw_p:
+                    return None
+                cand = Path(raw_p)
+                return cand if cand.is_absolute() else (base_dir / cand).resolve()
+
             trace = ReplayTrace(out_dir, period) if record_trace else None
+            bt_session_cfg = None
+            bt_calendar_cfg = None
+            bt_align_by_section = False
+            if md_cfg_path and md_cfg_path.is_file():
+                try:
+                    loaded_md = _load_json_encoding(md_cfg_path)
+                    sess_path = _resolve_rel(loaded_md.get('session_file'), md_cfg_path.parent)
+                    cal_path = _resolve_rel(loaded_md.get('calendar_file'), md_cfg_path.parent)
+                    if sess_path and sess_path.is_file():
+                        bt_session_cfg = _load_json_encoding(sess_path)
+                    if cal_path and cal_path.is_file():
+                        bt_calendar_cfg = _load_json_encoding(cal_path)
+                    if 'align_by_section' in loaded_md:
+                        bt_align_by_section = bool(loaded_md['align_by_section'])
+                except Exception as exc:
+                    import warnings
+                    warnings.warn(f'无法读取回测交易时段/日历配置 {md_cfg_path}: {exc}', stacklevel=2)
+            bt_cfg_path = effective_assets / 'configbt.yaml'
+            if bt_cfg_path.is_file():
+                try:
+                    import yaml
+                    bt_yaml = yaml.safe_load(bt_cfg_path.read_text(encoding='utf-8')) or {}
+                    replayer_cfg = bt_yaml.get('replayer') or {}
+                    basefiles = replayer_cfg.get('basefiles') or {}
+                    if bt_session_cfg is None:
+                        sess_from_yaml = _resolve_rel(basefiles.get('session'), bt_cfg_path.parent)
+                        if sess_from_yaml and sess_from_yaml.is_file():
+                            bt_session_cfg = _load_json_encoding(sess_from_yaml)
+                    if bt_calendar_cfg is None:
+                        hol_from_yaml = _resolve_rel(basefiles.get('holiday'), bt_cfg_path.parent)
+                        if hol_from_yaml and hol_from_yaml.is_file():
+                            loaded_hol = _load_json_encoding(hol_from_yaml)
+                            if isinstance(loaded_hol, dict) and loaded_hol:
+                                bt_calendar_cfg = loaded_hol
+                    wt_align = bool(replayer_cfg.get('align_by_section', False))
+                    if bt_align_by_section != wt_align and 'align_by_section' in replayer_cfg:
+                        bt_align_by_section = wt_align
+                    elif bt_align_by_section and not wt_align:
+                        import warnings
+                        warnings.warn(
+                            f'align_by_section=True 未在原生 {bt_cfg_path} 启用，按原生口径回退 False',
+                            stacklevel=2,
+                        )
+                        bt_align_by_section = False
+                    else:
+                        bt_align_by_section = wt_align
+                except Exception as exc:
+                    import warnings
+                    warnings.warn(f'无法解析 {bt_cfg_path} 的时段/对齐配置: {exc}', stacklevel=2)
+            if bt_session_cfg is None:
+                fallback_sess = demos_dir / 'common/sessions.json'
+                if fallback_sess.is_file():
+                    try:
+                        bt_session_cfg = _load_json_encoding(fallback_sess)
+                    except Exception as exc:
+                        import warnings
+                        warnings.warn(f'无法读取默认交易时段配置 {fallback_sess}: {exc}', stacklevel=2)
             if manifest.engine == 'cta':
                 adapter = build_managed_cta_adapter(
                     user_stra,
@@ -1537,6 +1640,9 @@ class BacktestRunner:
                     commodity_rules=comm_rules,
                     default_lot=lot,
                     replay_trace=trace,
+                    session_config=bt_session_cfg,
+                    calendar=bt_calendar_cfg,
+                    align_by_section=bt_align_by_section,
                 )
                 slp = resolved.get('slippage') or dict(value=0, unit='ticks')
                 engine.set_cta_strategy(
