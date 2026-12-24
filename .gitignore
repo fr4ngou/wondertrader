@@ -23,3 +23,6 @@ guanheng.local.json
 
 # Local research notes and experiments
 /research/
+
+# Go workspace auto-generated checksum cache
+/go.work.sum
