@@ -2,6 +2,7 @@
 from datetime import date
 from hashlib import sha256
 from importlib.util import find_spec
+from math import isfinite
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,18 @@ from .strategy_manifest import GROUP_PATTERN, STRATEGY_ID, CtaSlippage, Manifest
 
 BacktestState = Literal['accepted', 'running', 'publishing', 'completed', 'failed', 'cancelling', 'cancelled', 'unknown']
 TERMINAL = {'completed', 'failed', 'cancelled'}
+
+
+def member_budget(parameters):
+    """只读取成员本金，在线策略的其他参数由各模式独立解析。"""
+    for key in ('initial_cash', 'allocation_cash'):
+        try:
+            amount = float(parameters.get(key, 0))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if isfinite(amount) and amount > 0:
+            return amount
+    return None
 
 
 def demo_manifest(strategy_root, strategy, mode):
@@ -194,8 +207,8 @@ class BacktestJobs:
                 sources[name] = {**child['parameters'], **overrides.get(name, RunOptions()).parameters}
             if body.weights and body.weights.keys() != sources.keys():
                 raise ValueError('模拟权重须覆盖所有成员')
-            defaults = {key: next((float(params[k]) for k in ('initial_cash', 'allocation_cash')
-                                   if params.get(k) and float(params[k]) > 0), 0) for key, params in sources.items()}
+            defaults = {key: member_budget(params) for key, params in sources.items()}
+            defaults[strategy] = defaults[strategy] or member_budget(row.get('primary_settings', {}).get('parameters', {}))
             weights = body.weights or (defaults if all(defaults.values()) else dict.fromkeys(sources, 1.0))
             if any(not 0 < weight <= 10**12 for weight in weights.values()):
                 raise ValueError('模拟权重须为正数')

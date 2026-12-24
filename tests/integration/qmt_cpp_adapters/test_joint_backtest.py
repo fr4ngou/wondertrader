@@ -57,6 +57,31 @@ def test_weights_and_shadow_advance():
     assert account.report()['cash_delta'] == -book.initial
 
 
+@pytest.mark.skipif(not find_spec('wtpy'), reason='需要 WT 上下文')
+@pytest.mark.parametrize('advance', [False, True])
+def test_member_fund_flags_exclude_initial_and_advance(advance):
+    from types import SimpleNamespace
+    from strategies.host.joint_backtest import MemberBacktestContext
+
+    portfolio = Portfolio(dict(settings(), slippage=dict(unit='ticks', value=0)),
+                          {CODE: dict(minlots=100, pricetick=.001)})
+    member = MemberBacktestContext(SimpleNamespace(portfolio=portfolio), dict(strategy='first', instruments=[CODE]))
+    if advance:
+        member.book.initial = member.book.cash = 0
+    assert member.get_fund_data() == 0
+    portfolio.decide(202401091000, {('first', CODE): 100})
+    portfolio.match(202401091001, {CODE: 10})
+    portfolio.mark(202401091001, {CODE: 11})
+    if advance:
+        assert member.book.initial == 1001000
+    assert [member.stra_get_fund_data(i) for i in range(4)] == [99, 1, 99, 1]
+    portfolio.decide(202401101000, {('first', CODE): 0})
+    portfolio.match(202401101001, {CODE: 12})
+    assert [member.get_fund_data(i) for i in range(4)] == [198, 200, 0, 2]
+    for invalid in (-1, 4, True, 1.0, '1', None):
+        assert member.stra_get_fund_data(invalid) == 0.0
+
+
 def test_replaced_target_after_invalid_open():
     account = Portfolio(settings(), {CODE: dict(minlots=100, pricetick=0.001)})
     account.decide(202401091000, {('first', CODE): 100})

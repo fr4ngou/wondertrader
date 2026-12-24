@@ -17,6 +17,7 @@ export type Definition = {
   /** 主策略编号。 */ strategy: string
   /** 乐观锁版本。 */ revision: string
   /** 主策略以外的实例。 */ members: Member[]
+  /** 主策略在线分账本金，元，仅供回测权重初始化。 */ primary_budget?: number | null
   /** 首次独立启动时登记。 */ auto_created?: boolean
   /** 异常重启开关。 */ guard: boolean
   /** 星期日到星期六的执行掩码。 */ weekdays: string

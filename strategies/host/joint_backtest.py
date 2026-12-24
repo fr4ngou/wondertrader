@@ -108,10 +108,13 @@ class MemberBacktestContext:
         return sum(mark * lot.quantity - lot.cost for lot in self.book.positions.get(code, ())) / 1000
 
     def stra_get_fund_data(self, flag=0):
+        """与 WT 同口径，动态盈亏排除影子账本金和垫款。"""
+        if type(flag) is not int or not 0 <= flag < 4:
+            return 0.0
         portfolio = self.clock.portfolio
         value = self.book.valuation(portfolio.marks)
         fees = portfolio.members[self.name]['fees']
-        return (value['equity'], value['realized'] + fees, value['unrealized'], fees)[flag] / 1000
+        return (value['pnl'], value['realized'] + fees, value['unrealized'], fees)[flag] / 1000
 
     def _latest(self, code, side, field, index=1):
         # 每次买入产生一个 FIFO 批次，剩余批次数定位最早尚未平仓的成交。

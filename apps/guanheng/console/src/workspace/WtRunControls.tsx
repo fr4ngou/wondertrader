@@ -1,3 +1,4 @@
+import { AllocationPreviewSection, collectInventoryQuantities, type AllocationPreview } from './AllocationPreviewSection'
 import { consoleFetch } from '../sessionApi'
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -146,6 +147,7 @@ type Operation = {
 
 /** 已选组的本地输入及服务端预览凭证。 */
 type LocalStartDraft = {
+  /** 预览时核对的资金和持仓基线。 */ allocation_preview?: AllocationPreview | null
   /** 新控制端签发的一次性预览编号。 */ preview_id?: string
   /** 目标组合。 */ group_id: string
   /** 策略编号。 */ strategy: string
@@ -499,6 +501,7 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
   const environment = formatEnvironment(staticTarget?.account_environment)
 
   function setWorking(next: boolean) { inFlight.current = next; setBusy(next) }
+  const inventory = useRef<HTMLFormElement>(null)
   const [tabId] = useState(() => crypto.randomUUID())
   async function previewStart(next: NonNullable<typeof pending>) {
     if (!access.data?.preview_supported) {
@@ -508,12 +511,13 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
     setWorking(true)
     const input = next.draft
     try {
-      const result = await request<DeploymentTarget & { /** 服务端一次性编号。 */ preview_id: string }>(
+      const result = await request<DeploymentTarget & Pick<LocalStartDraft, 'preview_id' | 'allocation_preview'>>(
         'strategy-control/preview', 'POST', { action: 'start', group_id: input.group_id, tab_id: tabId,
           expected_execution_mode: input.deployment_target?.execution_mode,
           expected_deployment_digest: input.deployment_target?.deployment_digest, ...input.requestPayload })
       if (!result.preview_id) throw Error('未取得启动预览，请重试')
-      setPending({ ...next, draft: { ...input, deployment_target: result, preview_id: result.preview_id } })
+      setPending({ ...next, draft: { ...input, deployment_target: result, preview_id: result.preview_id,
+        allocation_preview: result.allocation_preview } })
     } catch (error) {
       setMessage(error instanceof Error ? error.message : '预览失败，请重试')
     } finally { setWorking(false) }
@@ -594,6 +598,13 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
     if (action === 'start' && (!canStart || !draft || draft.group_id !== bound)) return
     if (action === 'stop' && (!canStop || !runId || stoppingRun !== runId)) return
     if (action === 'stop' && forceRequest && forceRequest !== timedOut) return
+    let takeover
+    try {
+      if (action === 'start') takeover = collectInventoryQuantities(draft?.allocation_preview, inventory.current)
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : '请核对接管股数')
+      return
+    }
     const operation_id = crypto.randomUUID()
     const body = action === 'start'
       ? {
@@ -608,6 +619,7 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
           : {}),
         ...(draft!.preview_id ? { preview_id: draft!.preview_id, tab_id: tabId } : {}),
         ...draft!.requestPayload,
+        ...takeover,
       }
       : { operation_id, action, group_id: bound, run_id: runId, ...(forceRequest ? { force_after: forceRequest } : {}) }
     setWorking(true)
@@ -693,7 +705,8 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
       {Object.keys(draft.parameter_differences).length ? <details><summary>参数差异</summary>
         <ParameterList values={Object.fromEntries(Object.entries(draft.parameter_differences).map(([key, change]) =>
           [draftChoice?.parameters?.[key]?.label ?? key, `原值 ${backtestValue(key, change.previous)} → 本次 ${backtestValue(key, change.value)}`]))} /></details> : null}
-      <div className="run-actions"><button disabled={busy || !canStart} onClick={() => void submit('start')}>确认启动策略组</button>
+      <AllocationPreviewSection key={draft.preview_id} preview={draft.allocation_preview} formRef={inventory} />
+      <div className="run-actions"><button disabled={busy || !canStart || draft.allocation_preview?.status === 'error'} onClick={() => void submit('start')}>确认启动策略组</button>
         <button disabled={busy} onClick={clearPreview}>取消预览</button></div>
     </section> : stoppingRun && stoppingRun === runId ? <section className="run-confirmation" aria-label="确认停止策略组">
       <h3>停止本次运行</h3><p>{runId}</p><p>进程退出后请核对账户未完成委托。 <Link to="/orders?status=working">查看在挂委托</Link></p>

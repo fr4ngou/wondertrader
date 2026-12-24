@@ -11,7 +11,7 @@
 | 收盘、补数和次日恢复 | [日内调度](qmt-market-collection.md#收盘归档) |
 | 从编写 ETF 策略到观衡回测、仿真和实盘 | [ETF CTA 策略开发与观衡接入](etf-cta-strategy-guide.md) |
 | 盘口策略登记、HFT 回报与 Tick DSB 回测 | [HFT 策略配置与观衡接入](hft-strategy-guide.md) |
-| 单策略自动建组、统一参数入口和 CTA 联合回测规划 | [观衡策略工作区设计](guanheng-web-design.md#策略管理在线运行与回测) |
+| 单策略自动建组、统一参数入口和 CTA 联合回测 | [观衡策略工作区设计](guanheng-web-design.md#策略管理在线运行与回测) |
 | 开发、发布顺序与代码评审 10 项必查原则 | [开发、发布与代码评审规范](development-and-review.md) |
 | CTA 和 HFT 的启动入口、分账与回测 | [通用策略宿主](specs/strategy-standalone-launch-v2.md) |
 

@@ -1,3 +1,4 @@
+import { AllocationPreviewSection, collectInventoryQuantities, type AllocationPreview } from './AllocationPreviewSection'
 import { useRef, useState } from 'react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -79,19 +80,7 @@ type Preview = DeploymentTarget & {
   /** 已发现进程。 */ live_groups?: string[]
   /** 解析后的精确版本。 */ strategy_version: string
   /** 有效设置，版本由预览外层提供。 */ effective: Omit<Snapshot, 'strategy_version'>
-  /** 分账账户只读快照，首次建账时可指定归属。 */ allocation_preview?: {
-    /** 新建、已有账本或查询失败。 */ status: 'ready' | 'existing' | 'error'
-    /** 查询失败提示。 */ error?: string
-    /** 可用资金，元。 */ available_cash?: number
-    /** 首次接管时固定账户快照。 */ inventory_baseline?: string
-    /** 是否有可划入的存量。 */ requires_inventory?: boolean
-    /** 柜台证券和允许接管的成员。 */ holdings?: {
-      /** QMT 证券代码。 */ symbol: string
-      /** 当前持仓股数。 */ quantity: number
-      /** 当前可卖股数。 */ sellable: number
-      /** 分账成员标识。 */ parts: { /** 账本内完整成员编号。 */ member: string }[]
-    }[]
-  }
+  /** 分账账户快照和接管条件。 */ allocation_preview?: AllocationPreview | null
   /** 执行条件。 */ conditions: Record<string, boolean>
 }
 /** 三个入口共享清单和校验；回测与在线各自确认运行条件。 */
@@ -99,7 +88,7 @@ type Mode = 'manage' | 'online' | 'backtest'
 
 export default function StrategyLaunch({ mode }: { /** 当前工作区。 */ mode: Mode }) {
   const location = useLocation()
-  if (mode === 'manage') return <section className="workspace-page"><h1>策略管理</h1><Editor mode={mode} /></section>
+  if (mode === 'manage') return <section className="workspace-page"><h1>策略管理</h1><Editor key={location.key} mode={mode} /></section>
   return <LaunchDetails key={location.key} mode={mode} />
 }
 
@@ -204,8 +193,9 @@ function Editor({ mode }: { /** 目标模式。 */ mode: Mode }) {
     { name: item.id, parameters: draft?.parameters },
     ...members.map(({ member }) => ({ name: member.name, parameters: { ...member.parameters, ...draft?.overrides?.[member.name]?.parameters } })),
   ] : []
-  const budgets = allocations.map(({ parameters }) =>
-    [parameters?.initial_cash, parameters?.allocation_cash].map(Number).find(value => value > 0))
+  const budgets = allocations.map(({ parameters }, index) =>
+    [parameters?.initial_cash, parameters?.allocation_cash, index === 0 ? group?.primary_budget : null]
+      .map(Number).find(value => Number.isFinite(value) && value > 0))
   const hasBudgets = budgets.length > 0 && budgets.every(Boolean)
   const unavailable = item?.unavailable || members.find(row => row.choice?.unavailable)?.choice?.unavailable
   const blocker = !testing && (control.data?.start_blocker || (control.data?.start_enabled === false || control.data?.enabled === false ? '当前未开放新启动' : null))
@@ -213,6 +203,7 @@ function Editor({ mode }: { /** 目标模式。 */ mode: Mode }) {
   const onlineDenied = permissions?.strategy.enabled === false
   const backtestDenied = permissions?.backtest.enabled === false
   async function act(action: Mode | 'confirm') {
+    if (action === 'manage' && drafts.isError) return
     if (disabled || (action === 'backtest' ? backtestDenied : onlineDenied || (action !== 'manage' && blocker))) return
     if (!item || stale || !primary.current?.reportValidity()) return
     const overrides: Record<string, Inputs> = Object.create(null)
@@ -230,23 +221,9 @@ function Editor({ mode }: { /** 目标模式。 */ mode: Mode }) {
       if (action === 'confirm' && preview) {
         const { group_revision, ...input } = preview.body
         const { result } = preview
-        const allocation = result.allocation_preview
-        const quantities: Record<string, Record<string, number>> = Object.create(null)
-        if (inventory.current) {
-          if (!inventory.current.reportValidity()) return
-          const inputs = new FormData(inventory.current)
-          for (const row of allocation?.holdings ?? []) {
-            let total = 0
-            for (const { member } of row.parts) {
-              const qty = Number(inputs.get(member + ':' + row.symbol))
-              if (qty > 0) (quantities[member] ??= {})[row.symbol] = qty
-              total += qty
-            }
-            if (total > row.quantity) throw Error(row.symbol + ' 接管合计超过账户持仓')
-          }
-        }
+        const takeover = collectInventoryQuantities(result.allocation_preview, inventory.current)
         await request('strategy-control', 'POST', { ...input, tab_id: tab, action: 'start', operation_id: preview.id,
-          ...(allocation?.requires_inventory ? { inventory_baseline: allocation.inventory_baseline, inventory_quantities: quantities } : {}),
+          ...takeover,
           expected_deployment_digest: result.deployment_digest, expected_execution_mode: result.execution_mode, preview_digest: result.preview_digest })
         keepOperation(result.group_id, preview.id)
         await Promise.all(['strategy-control', 'strategy-groups', 'operations-status'].map(key =>
@@ -288,6 +265,10 @@ function Editor({ mode }: { /** 目标模式。 */ mode: Mode }) {
     finally { setBusy(false) }
   }
   if (!target && restore && !incoming) return <p role="status">{source.isError ? '来源记录无法恢复，请返回原详情重新选择。' : '正在恢复来源参数…'}</p>
+  const targetQuery = testing ? catalogue : control
+  const targetFailed = targetQuery.isError || (requested && directory.isError)
+  const targetMissing = stale || missing || (testing && group && !selectable && !catalogue.isPending)
+    || (!item && !targetQuery.isPending)
   const result = preview?.result
   const differences = draft && item ? Object.keys(draft.parameters).filter(field => !Object.hasOwn(item.parameters ?? {}, field)) : []
   for (const { member, choice } of members) {
@@ -298,6 +279,10 @@ function Editor({ mode }: { /** 目标模式。 */ mode: Mode }) {
   }
   if (requested && directory.isPending) return <p role="status">正在读取组合定义…</p>
   return <>
+    {drafts.isError && <p role="alert">策略草稿读取失败，暂停保存。<button onClick={() => void drafts.refetch()}>重试</button></p>}
+    {mode !== 'manage' && directory.isError && <p role="alert">组合目录读取失败。<button onClick={() => void directory.refetch()}>重试</button></p>}
+    {!testing && control.isError && <p role="alert">策略控制信息读取失败。<button onClick={() => void control.refetch()}>重试</button></p>}
+    {testing && catalogue.isError && <p role="alert">回测策略列表读取失败。<button onClick={() => void catalogue.refetch()}>重试</button></p>}
     {mode === 'manage' && <StrategyGroups directory={directory} selected={groupId} choose={chooseGroup} strategies={choices} enabled={!onlineDenied && !!control.data?.enabled} primary={control.data?.group_id} />}
     <section className="surface-card run-summary"><div className="run-actions"><label>运行目标<select value={selection} disabled={busy} onChange={event => choose(event.target.value)}>
       {!selectable && <option value={selection} disabled>（当前目标不可用，请重新选择）</option>}
@@ -310,7 +295,7 @@ function Editor({ mode }: { /** 目标模式。 */ mode: Mode }) {
     {blocker && <p role="alert">{blocker}</p>}
     {!testing && onlineDenied && <p>{permissions.strategy.reason || '缺少策略操作权限'}</p>}
     {mode !== 'online' && backtestDenied && <p>{permissions.backtest.reason || '缺少回测权限'}</p>}
-    {stale || missing || (testing && group && !selectable && !catalogue.isPending) || (!item && !(testing ? catalogue.isPending : control.isPending)) ? <p role="alert">本机缺少对应可执行版本或组合定义已变化，请重新选择。</p> :
+    {targetFailed ? null : targetMissing ? <p role="alert">本机缺少对应可执行版本或组合定义已变化，请重新选择。</p> :
       item && !drafts.isPending && <div key={key + group?.revision + item.strategy_version} onChange={() => { setPreview(undefined); backtestJobKey.current = undefined }}>
         <form ref={primary} className="bt-run-form" onSubmit={event => event.preventDefault()}><RunFields item={item} backtest={testing} draft={draft && { ...draft, values: draft.parameters }} />
           {testing && group && <><strong>正式行情 · 本地 DSB</strong>
@@ -330,7 +315,7 @@ function Editor({ mode }: { /** 目标模式。 */ mode: Mode }) {
             {choice ? <RunFields item={choice} draft={{ ...saved, values: saved.parameters ?? {} }} /> : '缺少成员版本'}</form>
         })}
         <div className="run-actions">
-          {mode === 'manage' && <button disabled={disabled || onlineDenied} onClick={() => void act('manage')}>保存草稿</button>}
+          {mode === 'manage' && <button disabled={disabled || onlineDenied || drafts.isError} onClick={() => void act('manage')}>保存草稿</button>}
           {mode !== 'online' && <button disabled={disabled || backtestDenied} onClick={() => void act('backtest')}>{testing ? '提交回测任务' : '发起回测'}</button>}
           {!testing && <button disabled={disabled || onlineDenied || !!blocker} onClick={() => void act('online')}>{mode === 'manage' ? '启动在线' : '预览在线启动'}</button>}
         </div>
@@ -354,16 +339,7 @@ function Editor({ mode }: { /** 目标模式。 */ mode: Mode }) {
             <div key={field}><dt>{choices.find(choice => choice.id === member.strategy)?.parameters?.[field]?.label ?? field}</dt><dd>{String(value)}</dd></div>)}</dl>
         </section>
       })}
-      {result.allocation_preview && <form key={result.preview_digest} ref={inventory} onSubmit={event => event.preventDefault()}>
-        {result.allocation_preview.error && <p role="alert">{result.allocation_preview.error}</p>}
-        {result.allocation_preview.available_cash != null && <p>账户可用资金 {result.allocation_preview.available_cash} 元</p>}
-        {result.allocation_preview.status === 'existing' && <p>沿用已有分账持仓</p>}
-        {result.allocation_preview.holdings?.map(row => <fieldset key={row.symbol}>
-          <legend>{row.symbol} 持仓 {row.quantity} 股 · 可卖 {row.sellable} 股</legend>
-          {row.parts.map(({ member }) => <label key={member}>{member.split('/').at(-1)} 接管股数
-            <input type="number" name={member + ':' + row.symbol} min={0} max={row.quantity} step={1} defaultValue={0} /></label>)}
-        </fieldset>)}
-      </form>}
+      <AllocationPreviewSection key={result.preview_digest} preview={result.allocation_preview} formRef={inventory} />
       <p>同策略在线组：{result.live_groups?.join('、') || '无'}</p>
       {result.existing_groups?.map(row => <button key={row.group_id} onClick={() => switchGroup(row.group_id)}>改用 {row.name}</button>)}
       <details><summary>技术详情</summary><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify({ ...result.effective, conditions: result.conditions }, null, 2)}</pre></details>

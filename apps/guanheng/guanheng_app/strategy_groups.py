@@ -12,7 +12,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .backtest_jobs import STRATEGY_ID, demo_manifest, strategy_version
+from .backtest_jobs import STRATEGY_ID, demo_manifest, member_budget, strategy_version
 from .job_publication import atomic, read
 from .native_wt_monitor import NativeWtMonitor
 from . import process_evidence
@@ -180,7 +180,9 @@ class Groups:
         return dict(
             slots=self.slots(),
             groups={
-                k: dict(v['definition'], auto_created=bool(v.get('auto_created')), revision=v['revision'], alert=v.get('alert'), armed=bool(v.get('arm')))
+                k: dict(v['definition'], auto_created=bool(v.get('auto_created')),
+                        primary_budget=member_budget(v.get('primary_settings', {}).get('parameters', {})),
+                        revision=v['revision'], alert=v.get('alert'), armed=bool(v.get('arm')))
                 for k, v in rows.items()
             },
         )
@@ -472,9 +474,18 @@ class Groups:
             self.daily_path.parent.mkdir(parents=True, exist_ok=True)
             atomic(self.daily_path, {body.group_id: dict(row, arm=arm)})
             return
+        previous = rows.copy() if candidate and self.path.exists() else None
         rows[body.group_id] = dict(row, arm=arm, alert=None, primary_settings=primary_settings)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         atomic(self.path, rows)
+        return previous
+
+    def restore(self, previous):
+        """自动建组后回执写入失败，在同一准入锁内还原原文件。"""
+        if previous is None:
+            self.path.unlink(missing_ok=True)
+        else:
+            atomic(self.path, previous)
 
     def drain(self, marker, now, stopping):
         # The Writer is a separate process. Only a fresh stopped observation,

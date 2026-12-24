@@ -11,7 +11,10 @@ test('旧组合入口在支持预检的服务端沿用同一标签页确认凭�
   vi.stubGlobal('fetch', vi.fn(async (path, options) => {
     if (options.method === 'POST') {
       calls(path, JSON.parse(options.body))
-      if (path.endsWith('/preview')) return Response.json({ ...runner.deployment_target, preview_id: 'issued' })
+      if (path.endsWith('/preview')) return Response.json({ ...runner.deployment_target, preview_id: 'issued',
+        allocation_preview: { status: 'ready', available_cash: 500, required_cash: 600, cash_shortfall: 100,
+          requires_inventory: true, inventory_baseline: 'baseline',
+          holdings: [{ symbol: '510300.SH', quantity: 200, sellable: 100, parts: [{ member: 'uid/sample' }] }] } })
       return Response.json({ group_id, action: 'start', state: 'accepted' })
     }
     if (path.includes('/operations/')) return Response.json({ group_id, action: 'start', state: 'succeeded' })
@@ -21,11 +24,14 @@ test('旧组合入口在支持预检的服务端沿用同一标签页确认凭�
   const button = await screen.findByRole('button', { name: '预览启动' })
   await waitFor(() => expect(button).toBeEnabled())
   fireEvent.click(button)
+  fireEvent.change(await screen.findByLabelText('sample 接管股数'), { target: { value: '100' } })
+  expect(screen.getByText(/本金缺口 100 元/)).toBeVisible()
   fireEvent.click(await screen.findByRole('button', { name: '确认启动策略组' }))
   await waitFor(() => expect(calls).toHaveBeenCalledTimes(2))
   expect(calls.mock.calls[0][0]).toMatch(/preview$/)
   expect(calls.mock.calls[0][1].tab_id).toBeTruthy()
-  expect(calls.mock.calls[1][1]).toMatchObject({ tab_id: calls.mock.calls[0][1].tab_id, preview_id: 'issued' })
+  expect(calls.mock.calls[1][1]).toMatchObject({ tab_id: calls.mock.calls[0][1].tab_id, preview_id: 'issued',
+    inventory_baseline: 'baseline', inventory_quantities: { 'uid/sample': { '510300.SH': 100 } } })
   cache.clear()
 })
 
@@ -454,4 +460,17 @@ test('任务默认限于当前策略版本，切换全部后按任务所属策�
   fireEvent.change(screen.getByLabelText('范围'), { target: { value: 'all' } })
   expect(screen.getByRole('link', { name: /dual_thrust_etf/ })).toHaveAttribute('href', '/backtests?job=other&strategy=dual_thrust_etf%402.0')
   client.clear()
+})
+
+test('组合分账预览失败时禁止确认', async () => {
+  vi.stubGlobal('fetch', vi.fn(async path => Response.json(path.endsWith('/preview')
+    ? { ...runner.deployment_target, preview_id: 'failed', allocation_preview: { status: 'error', error: '账户查询失败' } }
+    : { ...baseControl, preview_supported: true })))
+  const cache = show(<GroupControl selectedStrategy={hft} refresh={vi.fn()} />)
+  const button = await screen.findByRole('button', { name: '预览启动' })
+  await waitFor(() => expect(button).toBeEnabled())
+  fireEvent.click(button)
+  expect(await screen.findByText('账户查询失败')).toBeVisible()
+  expect(screen.getByRole('button', { name: '确认启动策略组' })).toBeDisabled()
+  cache.clear()
 })

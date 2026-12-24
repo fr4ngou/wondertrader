@@ -254,22 +254,28 @@ class StrategyControl:
         from strategies.runtime_paths import has_allocation
         _ensure_strategies_on_path(_REPO_ROOT)
         from paper_allocation import snapshot, Allocation
+        from account_ledger import initial_mills
 
+        if self.runs_root is None:
+            raise ValueError('未配置策略运行目录 runs_root')
         obs = snapshot(sdk, expected, generation)
         if obs['available'] is None:
             raise ValueError('账户可用资金未知')
         live = expected['active_trade_route'] == 'qmt_counter'
+        required = sum(initial_mills(amount) for _, amount in seeds)
+        cash = dict(available_cash=obs['available'] / 1000, required_cash=required / 1000,
+                    cash_shortfall=max(0, required - obs['available']) / 1000)
         existing = has_allocation(self.runs_root.parent, expected)
         universe = {wt_code_to_qmt_symbol(code) for code in group_instruments(values)}
         if existing:
             rows = [dict(symbol=symbol, quantity=qty, sellable=obs['sellable'][symbol], parts=[])
                     for symbol, qty in obs['positions'].items()]
-            return dict(status='existing', available_cash=obs['available'] / 1000, holdings=rows,
+            return dict(status='existing', **cash, holdings=rows,
                         requires_inventory=False)
-        t0 = config['live_allocation_rules']['t0_etfs'] if live else info.account.paper_rules.t0_etfs
+        t0 = ((config.get('live_allocation_rules') or {}).get('t0_etfs') or ()) if live else info.account.paper_rules.t0_etfs
         plan = Allocation.opening_inventory(obs, dict(seeds), {}, universe, t0, live)
         rows = [row for row in plan['holdings'] if row['quantity']]
-        return dict(status='ready', available_cash=obs['available'] / 1000, holdings=rows,
+        return dict(status='ready', **cash, holdings=rows,
                     inventory_baseline=plan['baseline'], requires_inventory=any(row['parts'] for row in rows))
 
     def probe_deployment_target(
@@ -967,16 +973,16 @@ class StrategyControl:
         key = body.operation_id.hex
         request = original or body
         request_data = request.model_dump(mode='json', exclude_none=False)
-        if (self.groups and not automatic and request.group_id and body.action == 'start'
-                and body.group_id not in self.groups.slots()):
-            raise problem(403, 'group_denied', '请使用 WT 监控已授权的组合编号')
-        if not self.authorized(body.group_id):
-            raise problem(403, 'strategy_control_denied', '此实例未授权该组合启停')
         if not preview:
             with self.admission.lock:
                 previous = self.replay(request)
                 if previous:
                     return previous
+        if (self.groups and not automatic and request.group_id and body.action == 'start'
+                and body.group_id not in self.groups.slots()):
+            raise problem(403, 'group_denied', '请使用 WT 监控已授权的组合编号')
+        if not self.authorized(body.group_id):
+            raise problem(403, 'strategy_control_denied', '此实例未授权该组合启停')
         launch_plan = None
         if body.action == 'start':
             current = self.current_run(monotonic() + 3)
@@ -1037,7 +1043,8 @@ class StrategyControl:
                     raise problem(409, 'allocation_route_mismatch', '分账需要可写交易通道，仿真专用策略仅支持本地仿真')
             live = [item.get('group_id') or '命令行独立进程' for item in self.discover_all_live_cli_runs()
                     if item['strategy_id'] == values['strategy']]
-            if not preview and any(group != body.group_id for group in live):
+            if (not preview and request.group_id is None and not automatic
+                    and any(group != body.group_id for group in live)):
                 raise problem(409, 'cli_running', '同策略已有命令行进程，请先停止或选择原组合')
             launch_plan = dict(
                 manifest=manifest,
@@ -1136,21 +1143,25 @@ class StrategyControl:
                                 'cli_force_stop_unsupported',
                                 'CLI 直跑进程不支持远程强制结束，请在终端核实进程与在挂委托后手工处理',
                             )
-            if self.groups:
-                self.groups.submitted(body, launch_plan, run, automatic, candidate=candidate)
-            item = self._record(
-                dict(
-                    operation_id=key,
-                    group_id=body.group_id,
-                    action=body.action,
-                    run_id=run,
-                    state='accepted',
-                    request=request_data,
-                    accepted_at=now(),
-                    submitted=False,
-                    execution_mode=launch_plan['target_info']['execution_mode'] if launch_plan else None,
-                )
+            operation = dict(
+                operation_id=key,
+                group_id=body.group_id,
+                action=body.action,
+                run_id=run,
+                state='accepted',
+                request=request_data,
+                accepted_at=now(),
+                submitted=False,
+                execution_mode=launch_plan['target_info']['execution_mode'] if launch_plan else None,
             )
+            if self.groups:
+                previous_groups = self.groups.submitted(body, launch_plan, run, automatic, candidate=candidate)
+            try:
+                item = self._record(operation)
+            except Exception:
+                if self.groups and candidate:
+                    self.groups.restore(previous_groups)
+                raise
             if body.preview_digest:
                 self.previews.pop(body.preview_digest, None)
             self.dispatching.add(key)

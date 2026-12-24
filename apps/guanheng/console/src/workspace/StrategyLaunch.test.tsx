@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { MemoryRouter, useLocation } from 'react-router-dom'
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom'
 import { afterEach, expect, test, vi } from 'vitest'
 import StrategyLaunch, { carry, type Draft } from './StrategyLaunch'
 import { WorkspaceAccess } from './workspaceAccess'
@@ -10,7 +10,13 @@ import { PortfolioSummary } from './WtpyArchiveReport'
 const runner = { id: 'sample', name: '例子', strategy_version: 'v1', engine: 'cta', instruments: ['SSE.ETF.510300'],
   parameters: { days: { label: '周期窗口', type: 'integer', default: 10 } }, start: '2024-01-09', end: '2024-01-10' }
 const snapshot = { strategy: runner.id, strategy_version: 'v1', parameters: { days: 12, onlineOnly: 1 } }
-function Address() { return <output aria-label="地址">{useLocation().pathname}</output> }
+function Address() {
+  const navigate = useNavigate()
+  return <><output aria-label="地址">{useLocation().pathname}</output>
+    {[12, 20].map(days => <button key={days} onClick={() => navigate('/strategy-management', {
+      state: { draft: carry({ ...snapshot, parameters: { days } }) },
+    })}>报告 {days}</button>)}</>
+}
 function setup(mode: 'manage' | 'online' | 'backtest', draft?: Draft, search = '?launch=1', environment?: string, options = {
   denied: false, unavailable: '', blocker: '', old: false, retry: false,
 }) {
@@ -20,11 +26,17 @@ function setup(mode: 'manage' | 'online' | 'backtest', draft?: Draft, search = '
     { ...runner, name: '样本', id: 'dual_thrust_etf', market_data: { mode: 'sample_csv' } }]
   const permission = { enabled: !options.denied, reason: '权限受限' }
   const permissions = { strategy: permission, backtest: permission, watchlist: permission, account: permission }
+  let failure = environment?.startsWith('/') ? environment : undefined
   let retry = options.retry
   vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+    if (failure && url.endsWith(failure)) {
+      failure = undefined
+      return Response.json({ detail: { message: '读取失败' } }, { status: 503 })
+    }
     if (url.endsWith('/groups')) return Response.json({ slots: ['manual'], groups: {
       auto: { name: '自动组', strategy: 'dual_thrust_etf', revision: 'rev', auto_created: true, members: [] },
       hft: { name: '高频组', strategy: 'hft_if', revision: 'rev', auto_created: true, members: [] },
+      funded: { name: '本金组', strategy: 'sample', revision: 'rev', primary_budget: 20000, members: [{ name: 'child', parameters: { initial_cash: 50000 } }] },
       mixed: { name: '等权组', strategy: 'sample', revision: 'rev', members: [{ name: 'child', parameters: { initial_cash: 50000 } }] },
       manual: { name: '手工组', strategy: 'sample', revision: 'rev', members: [] } } })
     if (url.endsWith('/drafts')) return Response.json(options.old ? { 'strategy:sample': { ...carry(snapshot), version: 'v0' } } : {})
@@ -208,4 +220,42 @@ test('回测超时重试沿用作业编号', async () => {
   const jobs = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'PUT').map(([url]) => url)
   expect(jobs).toHaveLength(2)
   expect(jobs[0]).toBe(jobs[1])
+})
+
+test('连续从两份报告进入管理页会载入各自的参数', async () => {
+  setup('manage')
+  await screen.findByLabelText('周期窗口')
+  for (const days of [12, 20]) {
+    fireEvent.click(screen.getByText('报告 ' + days))
+    await waitFor(() => expect(screen.getByLabelText('周期窗口')).toHaveValue(days))
+  }
+})
+
+test('草稿读取失败暂停保存，重试成功后恢复', async () => {
+  setup('manage', undefined, '', '/drafts')
+  expect(await screen.findByRole('alert')).toHaveTextContent('策略草稿读取失败')
+  const save = await screen.findByRole('button', { name: '保存草稿' })
+  expect(save).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: '重试' }))
+  await waitFor(() => expect(screen.getByRole('button', { name: '保存草稿' })).toBeEnabled())
+})
+
+test('主策略在线本金与成员本金齐备时自动按比例分配', async () => {
+  setup('backtest', undefined, '?launch=1&monitor_group=funded')
+  expect(await screen.findByLabelText(/指定成员模拟本金比例/)).toBeChecked()
+  expect(screen.getByLabelText('sample · 模拟权重')).toHaveValue(20000)
+  expect(screen.getByLabelText('child · 模拟权重')).toHaveValue(50000)
+})
+
+test.each([
+  ['manage', '/groups', '无法核对组合授权'],
+  ['online', '/groups', '组合目录读取失败'],
+  ['online', '/strategy-control', '策略控制信息读取失败'],
+  ['backtest', '/backtest-jobs', '回测策略列表读取失败'],
+] as const)('%s 查询 %s 失败时提供重试入口', async (mode, path, message) => {
+  setup(mode, undefined, '?launch=1', path)
+  expect(await screen.findByRole('alert')).toHaveTextContent(message)
+  fireEvent.click(screen.getByRole('button', { name: '重试' }))
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+  expect(await screen.findByLabelText('周期窗口')).toBeVisible()
 })

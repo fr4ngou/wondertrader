@@ -1317,6 +1317,15 @@ def test_group_job_snapshot_survives_edit(tmp_path, monkeypatch):
         assert snapshot['members'][0]['parameters']['days'] == 2
         assert snapshot['weights'] == {BODY['strategy']: 1, 'second': 1}
         assert snapshot['t0_etfs'] == ['SSE.ETF.510300']
+        assert client.get(CONTROL+'/groups').json()['groups'][GROUP]['primary_budget'] is None
+        online = dict(parameters=dict(initial_cash=20000, days=7, unknown=2))
+        atomic(path, {GROUP: dict(read(path)[GROUP], primary_settings=online)})
+        assert client.get(CONTROL+'/groups').json()['groups'][GROUP]['primary_budget'] == 20000
+        funded = client.put(UI+'/backtest-jobs/'+str(uuid4()), headers=ORIGIN,
+                            json=dict(BODY, group_id=GROUP, group_revision=revision, initial_capital=5000))
+        assert funded.status_code == 200, funded.text
+        assert funded.json()['snapshot']['weights'] == {BODY['strategy']: 20000, 'second': 50000}
+        assert funded.json()['snapshot']['parameters'] == snapshot['parameters']
         draft = dict(strategy=BODY['strategy'], version='v1', group_id=GROUP, group_revision=revision)
         for overrides in ({}, {'second': dict(parameters=dict(initial_cash=300))}):
             resolved = client.post(CONTROL+'/resolve?mode=backtest', json=dict(draft, overrides=overrides), headers=ORIGIN)
@@ -1440,9 +1449,12 @@ def test_proxy_inventory_preview_matches_first_opening(tmp_path, monkeypatch):
     obs = dict(working=False, frozen=0, available=1234000, positions={'510300.SH': 200}, sellable={'510300.SH': 100})
     monkeypatch.setattr(paper_allocation, 'snapshot', lambda *args: obs)
     values = dict(instruments=['SSE.ETF.510300'])
-    seeds = [['uid/first', '500']]
+    seeds = [['uid/first', '500'], ['uid/second', '800.25']]
+    with pytest.raises(ValueError, match='runs_root'):
+        StrategyControl._allocation_preview(SimpleNamespace(runs_root=None), None, expected, 'mock', values, seeds, {}, None)
     preview = StrategyControl._allocation_preview(SimpleNamespace(runs_root=tmp_path/'runs'), None, expected,
-        'mock', values, seeds, dict(live_allocation_rules=dict(t0_etfs=[])), None)
+        'mock', values, seeds, {}, None)
+    assert preview['required_cash'] == 1300.25 and preview['cash_shortfall'] == 66.25
     assert preview['requires_inventory'] and preview['available_cash'] == 1234
     assert preview['holdings'][0]['parts'][0]['member'] == 'uid/first'
     assert not (tmp_path/'allocation').exists()
@@ -1461,8 +1473,67 @@ def test_explicit_preview_identifies_independent_cli(tmp_path, monkeypatch):
                         lambda self: [dict(strategy_id=BODY['strategy'], group_id=None, execution_mode='read_only')])
     with browser(workspace(tmp_path), tmp_path, WatchDog()) as client:
         client.get(CONTROL)
-        body = dict(strategy=BODY['strategy'], group_id=GROUP)
-        preview = client.post(CONTROL+'/preview', json=body, headers=ORIGIN)
-        assert preview.json()['live_groups'] == ['命令行独立进程']
-        confirm = dict(body, action='start', operation_id=uuid4().hex, preview_digest=preview.json()['preview_id'])
-        assert 'cli_running' in client.post(CONTROL, json=confirm, headers=ORIGIN).text
+        body = dict(strategy=BODY['strategy'])
+        preview = client.post(CONTROL+'/preview', json=body, headers=ORIGIN).json()
+        assert preview['live_groups'] == ['命令行独立进程']
+        confirm = dict(body, action='start', operation_id=uuid4().hex, preview_digest=preview['preview_id'])
+        blocked = client.post(CONTROL, json=confirm, headers=ORIGIN)
+        assert blocked.status_code == 409 and 'cli_running' in blocked.text
+
+        assert client.put(CONTROL+'/groups/'+GROUP, json=dict(body, name='manual'), headers=ORIGIN).is_success
+        body['group_id'] = GROUP
+        preview = client.post(CONTROL+'/preview', json=body, headers=ORIGIN).json()
+        assert preview['live_groups'] == ['命令行独立进程']
+        confirm = dict(body, action='start', operation_id=uuid4().hex, preview_digest=preview['preview_id'])
+        result = client.post(CONTROL, json=confirm, headers=ORIGIN)
+        assert result.status_code == 200, result.text
+        eventually(client, CONTROL+'/operations/'+confirm['operation_id'], {'succeeded'})
+
+
+def test_automatic_start_with_cli_and_direct_retry_without_monitor(tmp_path, monkeypatch):
+    from guanheng_app.run_admission import Admission
+    from guanheng_app.strategy_control import OperationRequest, StrategyControl
+    from guanheng_app.strategy_groups import Groups
+
+    monitor = WatchDog()
+    control = StrategyControl(workspace(tmp_path), monitor, Admission(tmp_path/'.web-control'),
+                              runs_root=tmp_path/'runs', config_version=2)
+    groups = Groups(control)
+    monkeypatch.setattr(control, 'discover_all_live_cli_runs',
+                        lambda: [dict(strategy_id=BODY['strategy'], group_id=None, execution_mode='read_only')])
+    body = OperationRequest(group_id=GROUP, action='start', operation_id=uuid4(), strategy=BODY['strategy'])
+    accepted = control.submit(body, 'scheduler', automatic=True)
+    deadline = monotonic() + 8
+    while monotonic() < deadline and control.operation(body.operation_id)['state'] != 'succeeded':
+        sleep(.05)
+    assert control.operation(body.operation_id)['state'] == 'succeeded'
+    monkeypatch.setattr(groups, 'slots', lambda: pytest.fail('重复请求查询了授权槽'))
+    monkeypatch.setattr(control, 'authorized', lambda group: pytest.fail('重复请求查询了监控权限'))
+    assert control.submit(body)['run_id'] == accepted['run_id']
+    assert len(monitor.commands) == 1
+
+
+@pytest.mark.parametrize('present', [False, True])
+def test_failed_operation_record_restores_auto_group_file(tmp_path, monkeypatch, present):
+    from guanheng_app.strategy_control import StrategyControl
+
+    monitor = WatchDog()
+    path = tmp_path/'.web-control/groups.json'
+    with browser(workspace(tmp_path), tmp_path, monitor) as client:
+        client.get(CONTROL)
+        if present:
+            path.parent.mkdir(exist_ok=True)
+            atomic(path, {})
+        body = dict(strategy=BODY['strategy'])
+        preview = client.post(CONTROL+'/preview', json=body, headers=ORIGIN).json()
+        confirm = dict(body, action='start', operation_id=uuid4().hex, preview_digest=preview['preview_id'])
+
+        def fail(self, value):
+            assert path.is_file()
+            raise OSError('receipt failed')
+
+        monkeypatch.setattr(StrategyControl, '_record', fail)
+        with pytest.raises(OSError, match='receipt failed'):
+            client.post(CONTROL, json=confirm, headers=ORIGIN)
+        assert not monitor.commands
+        assert path.read_text().strip() == '{}' if present else not path.exists()
