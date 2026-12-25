@@ -175,12 +175,38 @@ class Groups:
         except (OSError, ValueError):
             raise problem(503, 'drafts_unavailable', '无法读取策略草稿，请检查草稿文件') from None
 
+    def _group_runtime(self, row: dict) -> str:
+        primary = row.get('strategy_id')
+        strategy_ids: list[str] = []
+        if isinstance(primary, str) and primary:
+            strategy_ids.append(primary)
+        for member in (row.get('definition') or {}).get('members') or []:
+            if isinstance(member, dict):
+                sid = member.get('strategy') or primary
+                if isinstance(sid, str) and sid and sid not in strategy_ids:
+                    strategy_ids.append(sid)
+        if not strategy_ids:
+            return 'unknown'
+        runtimes: set[str] = set()
+        for sid in strategy_ids:
+            try:
+                manifest = demo_manifest(self.base.strategy_root, sid, 'online')
+            except (OSError, ValueError, KeyError, TypeError):
+                return 'unknown'
+            runtimes.add('wtgo' if getattr(manifest, 'runtime', 'python') == 'wtgo' else 'wtpy')
+        if runtimes == {'wtgo'}:
+            return 'wtgo'
+        if runtimes == {'wtpy'}:
+            return 'wtpy'
+        return 'unknown'
+
     def public(self):
         rows = self.rows()
         return dict(
             slots=self.slots(),
             groups={
-                k: dict(v['definition'], auto_created=bool(v.get('auto_created')),
+                k: dict(v['definition'], runtime=self._group_runtime(v),
+                        auto_created=bool(v.get('auto_created')),
                         primary_budget=member_budget(v.get('primary_settings', {}).get('parameters', {})),
                         revision=v['revision'], alert=v.get('alert'), armed=bool(v.get('arm')))
                 for k, v in rows.items()

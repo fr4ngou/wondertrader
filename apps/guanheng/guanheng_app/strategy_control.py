@@ -221,6 +221,23 @@ class StrategyControl:
         raw_writable = bool(dep_cfg.get('enable_execution', False))
         if getattr(manifest, 'read_only', False) and raw_writable:
             return None, '此示例只用于观察，请关闭 online.local.json 中的 enable_execution'
+        if getattr(manifest, 'runtime', 'python') == 'wtgo':
+            from strategies.host.wtgo_runtime import resolve_wt_runtime_dir, resolve_wtgo_binary
+
+            try:
+                resolve_wtgo_binary(_REPO_ROOT)
+            except FileNotFoundError:
+                return None, '未找到已编译的 wtgo 策略宿主，请先运行 python scripts/project_support/wtgo_build.py 或 scripts\\build.cmd wtgo'
+            try:
+                resolve_wt_runtime_dir(
+                    _REPO_ROOT,
+                    deployment_path=dep_path,
+                    deployment_cfg=dep_cfg,
+                    kind='online',
+                    prefer_deployment=True,
+                )
+            except FileNotFoundError as exc:
+                return None, f'未找到包含在线 WtPorter 的 ABI-12 原生运行包：{exc}'
         writable = raw_writable and not getattr(manifest, 'read_only', False)
         masked_binding = _mask_binding(dep_cfg.get('binding_id'))
         declared_route = dep_cfg.get('trade_route') if dep_cfg.get('trade_route') in ('local_paper', 'qmt_counter') else None
@@ -997,6 +1014,33 @@ class StrategyControl:
                 python = self._python()
             except ValueError as exc:
                 raise problem(409, 'python_unavailable', str(exc)) from exc
+            if any(getattr(m, 'runtime', 'python') == 'wtgo' for m in manifest.member_manifests.values()):
+                from strategies.host.wtgo_runtime import resolve_wt_runtime_dir, resolve_wtgo_binary
+
+                try:
+                    resolve_wtgo_binary(_REPO_ROOT)
+                except FileNotFoundError as exc:
+                    raise problem(409, 'wtgo_unavailable', str(exc)) from exc
+                dep_p = None
+                dep_c = None
+                try:
+                    dep_p = resolve_deployment_path(
+                        strategy_folder=manifest.folder,
+                        strategy_root=self.strategy_root,
+                    )
+                    dep_c = load_deployment_config(dep_p)
+                except (FileNotFoundError, OSError, ValueError):
+                    dep_p = dep_c = None
+                try:
+                    resolve_wt_runtime_dir(
+                        _REPO_ROOT,
+                        deployment_path=dep_p,
+                        deployment_cfg=dep_c,
+                        kind='online',
+                        prefer_deployment=(dep_p is not None and dep_c is not None),
+                    )
+                except FileNotFoundError as exc:
+                    raise problem(409, 'wtgo_unavailable', str(exc)) from exc
             scope_prefix = values.get('portfolio_uid') or body.group_id
             try:
                 allocation_seeds = extract_allocation_seeds(manifest, values, scope_prefix)

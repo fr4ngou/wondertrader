@@ -66,7 +66,7 @@ type runSpec struct {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintf(os.Stderr, "usage: wtgo <abi-check|backtest|compare|online|stop|hft-backtest|hft-online|sel-backtest|sel-online|report|data|mq|servo|exec|dt-porter|trader-dump|optimize|hotpick|fetch> [flags]\n")
+		fmt.Fprintf(os.Stderr, "usage: wtgo <abi-check|backtest|compare|online|stop|hft-backtest|hft-online|sel-backtest|sel-online|report|data|mq|servo|exec|dt-porter|trader-dump|optimize|hotpick|fetch|list-strategies|gh-backtest|gh-online> [flags]\n")
 		os.Exit(2)
 	}
 	var err error
@@ -109,6 +109,12 @@ func main() {
 		err = cmdHotPick(os.Args[2:])
 	case "fetch":
 		err = cmdFetch(os.Args[2:])
+	case "list-strategies":
+		err = cmdListStrategies(os.Args[2:])
+	case "gh-backtest":
+		err = cmdGHBacktest(os.Args[2:])
+	case "gh-online":
+		err = cmdGHOnline(os.Args[2:])
 	default:
 		err = fmt.Errorf("unknown subcommand %q", os.Args[1])
 	}

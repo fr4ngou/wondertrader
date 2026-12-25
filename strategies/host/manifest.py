@@ -20,6 +20,8 @@ from .process_identity import read_json
 STRATEGY_ID_RE = re.compile(r'^[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,63}$')
 GROUP_ID_RE = re.compile(r'^[A-Za-z0-9_.+@-]{1,64}$')
 ENTRYPOINT_RE = re.compile(r'^([A-Za-z_][A-Za-z0-9_.]*):([A-Za-z_][A-Za-z0-9_]*)$')
+WTGO_ENTRYPOINT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_.-]{0,63}$')
+VALID_RUNTIMES = frozenset({'python', 'wtgo'})
 ENVELOPE_KEYS = frozenset({
     'strategy',
     'version',
@@ -158,6 +160,7 @@ class StrategyManifest:
         self.version = str(spec.get('version', 'v1'))
         self.fixed_instruments = bool(spec.get('fixed_instruments', False))
         self.benchmarks = list(spec.get('benchmarks', []))
+        self.runtime = 'python'
 
         if schema == 2:
             self._init_v2(spec)
@@ -200,29 +203,43 @@ class StrategyManifest:
             raise ValueError('清单 market_data 配置无效')
         self.market_data = dict(section_market)
 
+        runtime = spec.get('runtime', 'python')
+        if not isinstance(runtime, str) or runtime not in VALID_RUNTIMES:
+            raise ValueError(f'策略清单 runtime 仅支持 python 或 wtgo，收到: {runtime!r}')
+        self.runtime = runtime
+
         raw_ep = spec.get('entrypoint')
         if isinstance(raw_ep, dict):
             entrypoint = raw_ep.get(self.mode)
         else:
             entrypoint = raw_ep
-        if not isinstance(entrypoint, str):
-            raise ValueError('V2 策略清单须声明 entrypoint ("module:ClassOrFactory" 或按模式映射对象)')
-        self.entrypoint_module, self.entrypoint_attr = self._validate_entrypoint(entrypoint)
-        self.entrypoint = entrypoint
-
-        default_script = 'runBT.py' if self.mode == 'backtest' else 'run.py'
-        custom_entry = section_market.get('entry')
-        if isinstance(custom_entry, str):
-            self.entry = self._validate_entry_script(custom_entry)
-            self.uses_host_module = False
+        if self.runtime == 'wtgo':
+            if not isinstance(entrypoint, str) or not WTGO_ENTRYPOINT_RE.fullmatch(entrypoint.strip()):
+                raise ValueError(f'wtgo 策略清单须声明有效的注册名 entrypoint: {entrypoint!r}')
+            self.entrypoint = entrypoint.strip()
+            self.entrypoint_module = None
+            self.entrypoint_attr = None
+            self.entry = Path('strategies.host')
+            self.uses_host_module = True
         else:
-            script_candidate = self.folder / default_script
-            if script_candidate.is_file():
-                self.entry = self._validate_entry_script(default_script)
+            if not isinstance(entrypoint, str):
+                raise ValueError('V2 策略清单须声明 entrypoint ("module:ClassOrFactory" 或按模式映射对象)')
+            self.entrypoint_module, self.entrypoint_attr = self._validate_entrypoint(entrypoint)
+            self.entrypoint = entrypoint
+
+            default_script = 'runBT.py' if self.mode == 'backtest' else 'run.py'
+            custom_entry = section_market.get('entry')
+            if isinstance(custom_entry, str):
+                self.entry = self._validate_entry_script(custom_entry)
                 self.uses_host_module = False
             else:
-                self.entry = Path('strategies.host')
-                self.uses_host_module = True
+                script_candidate = self.folder / default_script
+                if script_candidate.is_file():
+                    self.entry = self._validate_entry_script(default_script)
+                    self.uses_host_module = False
+                else:
+                    self.entry = Path('strategies.host')
+                    self.uses_host_module = True
 
         self.instruments = list(section_market.get('instruments', spec.get('instruments', [])))
         if not self.instruments:
@@ -251,6 +268,8 @@ class StrategyManifest:
         self._parse_fields(spec.get('parameters', {}))
 
     def _init_v1(self, spec: dict) -> None:
+        if spec.get('runtime', 'python') != 'python':
+            raise ValueError('V1 策略清单仅支持 python 运行时，wtgo 须使用 schema_version 2')
         if self.mode not in spec or not isinstance(spec[self.mode], dict):
             raise ValueError('该策略未提供此运行模式')
         section = spec[self.mode]
@@ -334,6 +353,7 @@ class StrategyManifest:
             id=self.id,
             name=self.name,
             engine=self.engine,
+            **({'runtime': self.runtime} if self.runtime != 'python' else {}),
             **({'multi_instance': True} if self.mode == 'online' and self.multi_instance else {}),
             **({'read_only': True} if self.mode == 'online' and self.read_only else {}),
             entry=self.entry.as_posix(),
@@ -467,6 +487,8 @@ class StrategyManifest:
             child = manifests[key]
             if self.engine != 'cta' or child.engine != self.engine:
                 raise ValueError('多成员策略组仅支持 CTA')
+            if child.runtime != self.runtime:
+                raise ValueError('同一策略组暂不支持混编 Python 与 Go (wtgo) 策略')
             for field in ('version', 'strategy_version'):
                 if item.get(field) is not None and item[field] != child.version:
                     raise ValueError(f'成员策略 {key} 版本不一致')
@@ -739,6 +761,8 @@ def instantiate_user_strategy(
     extra_kwargs: dict | None = None,
 ):
     """按策略类构造函数或工厂函数签名零侵入实例化用户原生 wtpy 策略。"""
+    if manifest.runtime == 'wtgo':
+        raise ValueError(f'wtgo 策略 {manifest.id} 由原生 Go 宿主进程执行，不支持在 Python 进程内实例化')
     target = load_entrypoint_object(manifest)
     instance_name = member_settings.get('instance_name') or manifest.id
     instruments = list(member_settings['instruments'])

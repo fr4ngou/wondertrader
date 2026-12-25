@@ -12,7 +12,7 @@ import shutil
 import signal
 import sqlite3
 import sys
-from threading import Condition, Event, Lock, Thread, current_thread, main_thread
+from threading import Condition, Event, Lock, Thread, Timer, current_thread, main_thread
 from time import monotonic, sleep
 import traceback
 from types import SimpleNamespace
@@ -971,6 +971,32 @@ class OnlineRunner:
                         engine=manifest.engine,
                     )
 
+            if manifest.runtime == 'wtgo':
+                return self._run_wtgo_online(
+                    manifest=manifest,
+                    manifests=manifests,
+                    members=members,
+                    member_names=member_names,
+                    dep_path=dep_path,
+                    dep_cfg=dep_cfg,
+                    session=session,
+                    market=market,
+                    commodities_path=commodities_path,
+                    contracts_path=contracts_path,
+                    private_dir=private_dir,
+                    generated_dir=generated_dir,
+                    lot=lot,
+                    writable=writable,
+                    paper_channel=paper_channel,
+                    allocation_seeds=allocation_seeds,
+                    heartbeat=heartbeat,
+                    reader_session=reader_session,
+                    run_id=run_id,
+                    run_descriptor=run_descriptor,
+                    stack=stack,
+                    max_run_seconds=max_run_seconds,
+                )
+
             wt_config, engine = self._assemble_wt_engine(
                 manifest=manifest,
                 session=session,
@@ -1107,6 +1133,437 @@ class OnlineRunner:
         trader_lib = self.driver.locate(dep_path, dep_cfg, 'trader_library')
         copied = private_dir / 'traders' / trader_lib.name
         return TraderChannel(copied if copied.is_file() else trader_lib, run_id)
+
+    def _run_wtgo_online(
+        self,
+        *,
+        manifest: StrategyManifest,
+        manifests: dict[str, StrategyManifest],
+        members: list[dict],
+        member_names: list[str],
+        dep_path: Path,
+        dep_cfg: dict,
+        session: DriverSession,
+        market: dict,
+        commodities_path: Path,
+        contracts_path: Path,
+        private_dir: Path,
+        generated_dir: Path,
+        lot: int,
+        writable: bool,
+        paper_channel,
+        allocation_seeds,
+        heartbeat: HostHeartbeat,
+        reader_session,
+        run_id: str,
+        run_descriptor: dict,
+        stack: ExitStack,
+        max_run_seconds: float | None,
+    ) -> dict:
+        import subprocess
+        import yaml
+        from market_data import online_store
+        from online_runtime import cta_filters
+        from .wtgo_ipc import GoMemberAllocationStub, GoOnlineIPCServer, GoRemoteTraderChannel, write_wtgo_online_holidays
+        from .wtgo_runtime import (
+            porter_library_path,
+            resolve_wt_runtime_dir,
+            resolve_wtgo_binary,
+            verify_wtgo_binary,
+            wtgo_subprocess_env,
+        )
+
+        wtgo_bin = resolve_wtgo_binary(self.repo_root)
+        runtime_dir = resolve_wt_runtime_dir(
+            self.repo_root,
+            deployment_path=dep_path,
+            deployment_cfg=dep_cfg,
+            kind='online',
+            prefer_deployment=True,
+        )
+        if writable and paper_channel is None:
+            verify_wtgo_binary(
+                wtgo_bin,
+                required_entrypoints=[
+                    m.entrypoint
+                    for m in manifests.values()
+                    if getattr(m, 'runtime', 'python') == 'wtgo' and getattr(m, 'entrypoint', None)
+                ],
+                require_manifest=True,
+            )
+        porter_lib = porter_library_path(runtime_dir, 'online')
+        extra_dirs: list[Path] = []
+        if dep_cfg.get('dependency_dir'):
+            try:
+                extra_dirs.append(self.driver.locate(dep_path, dep_cfg, 'dependency_dir'))
+            except (OSError, ValueError):
+                pass
+        if dep_cfg.get('sdk_library'):
+            try:
+                extra_dirs.append(self.driver.locate(dep_path, dep_cfg, 'sdk_library').parent)
+            except (OSError, ValueError):
+                pass
+
+        copied_parser: Path | None = None
+        copied_trader: Path | None = None
+        for key, sub in (('parser_library', 'parsers'), ('trader_library', 'traders')):
+            if dep_cfg.get(key):
+                try:
+                    lib = self.driver.locate(dep_path, dep_cfg, key)
+                    (private_dir / sub).mkdir(exist_ok=True)
+                    dst = (private_dir / sub / lib.name).resolve()
+                    shutil.copy2(lib, dst)
+                    if key == 'parser_library':
+                        copied_parser = dst
+                    else:
+                        copied_trader = dst
+                except (OSError, ValueError):
+                    if key == 'parser_library' or (writable and paper_channel is None):
+                        raise
+        if writable and paper_channel is None and copied_trader is None and self._trader_channel_factory is None:
+            raise ValueError('可写严格模式缺少 trader_library 配置')
+
+        cta = manifest.engine == 'cta'
+        demos_dir = self.strategy_root / 'wtpy_demos'
+        if not demos_dir.is_dir():
+            demos_dir = self.repo_root / 'strategies/wtpy_demos'
+        assets_dir = demos_dir / ('cta' if cta else 'hft')
+        common_dir = demos_dir / 'common'
+        log_tpl = assets_dir / 'logcfg.yaml'
+        if not log_tpl.is_file():
+            log_tpl = common_dir / 'logcfg.yaml'
+        log_cfg_path = private_dir / 'logcfg.yaml'
+        if log_tpl.is_file():
+            shutil.copy2(log_tpl, log_cfg_path)
+        else:
+            log_cfg_path.write_text('root:\n  level: warn\n  async: false\n  sinks:\n    - type: console\n', encoding='utf-8')
+
+        if session.session_file is None:
+            raise ValueError('在线运行缺少交易时段配置文件 cta_session_file')
+
+        wt_config = yaml.safe_load((assets_dir / 'config.yaml').read_text(encoding='utf-8'))
+        wt_config['basefiles'] = dict(
+            commodity=str(commodities_path),
+            contract=str(contracts_path),
+            session=str(session.session_file),
+        )
+        wt_config['bspolicy'] = str((demos_dir / 'cta/actpolicy.yaml') if cta else (assets_dir / 'actpolicy.yaml'))
+        wt_config['data']['store'] = online_store(market, wt_config['data']['store'])
+        if 'align_by_section' in market:
+            wt_config['data']['align_by_section'] = bool(market['align_by_section'])
+        if cta:
+            wt_config['env']['filters'] = cta_filters(private_dir)
+            wt_config['env'].setdefault('fees', str(common_dir / 'fees_etf.json'))
+            executors = yaml.safe_load((demos_dir / 'cta/executers.yaml').read_text(encoding='utf-8'))['executers']
+            executors[0]['policy']['default']['lots'] = lot
+            wt_config['executers'] = executors if (writable and paper_channel is None) else []
+
+        if copied_parser is not None:
+            wt_config['parsers'] = [
+                dict(active=True, id='qmt', module='ParserQmtProxy', proxy=session.proxy_config)
+            ]
+        else:
+            wt_config['parsers'] = []
+        if paper_channel is not None or copied_trader is None:
+            wt_config['traders'] = []
+            wt_config['executers'] = []
+        else:
+            wt_config['traders'] = [{
+                'active': True,
+                'id': 'qmt',
+                'module': 'TraderQmtProxy',
+                **self.driver.trader_config_dict(session),
+                'writes_enabled': bool(writable),
+            }]
+        if market.get('calendar'):
+            hol_path = write_wtgo_online_holidays(market['calendar'], private_dir / 'wt-range-holidays.json')
+            wt_config['basefiles']['holiday'] = str(hol_path)
+            wt_config['data']['store']['module'] = 'WtDataStorage'
+
+        wt_json_path = private_dir / 'wt.json'
+        wt_json_path.write_text(json.dumps(wt_config), encoding='ascii')
+
+        def _skip(reason: str) -> None:
+            print('分账策略跳过', reason, flush=True)
+            heartbeat.decision('skipped')
+
+        member_specs = []
+        coordinators_by_member: dict[str, AllocationBatchCoordinator] = {}
+        batches: dict[tuple[str, str | None], list[str]] = {}
+        for idx, member in enumerate(members):
+            spec = manifests[member['strategy']]
+            member_id = allocation_seeds[idx][0] if allocation_seeds else member.get('instance_name') or spec.id
+            if paper_channel is not None:
+                if len(member['instruments']) != 1:
+                    raise ValueError('目标仓位合单成员须指定单个交易标的')
+                batch_key = (member['instruments'][0], member['parameters'].get('period'))
+                batches.setdefault(batch_key, []).append(member_id)
+            member_specs.append(dict(
+                instance_name=member_names[idx],
+                member_id=member_id,
+                strategy_id=spec.id,
+                entrypoint=spec.entrypoint,
+                engine=spec.engine,
+                instruments=list(member['instruments']),
+                lot=lot,
+                slippage=int((member.get('slippage') or {}).get('value', 0)),
+                ratio_slippage=(member.get('slippage') or {}).get('unit') == 'bps',
+                observe_only=not writable,
+                parameters=dict(member.get('parameters') or {}),
+            ))
+
+        batch_coordinators = {
+            key: AllocationBatchCoordinator(
+                channel=paper_channel,
+                member_ids=ids,
+                std_code=key[0],
+                lot=lot,
+                allow_write_fn=heartbeat.allow_write,
+                on_skip_fn=_skip,
+            )
+            for key, ids in batches.items()
+        }
+        member_stubs: dict[str, GoMemberAllocationStub] = {}
+        member_expected_codes = {
+            spec['member_id']: spec['instruments'][0]
+            for spec in member_specs
+            if spec.get('instruments')
+        }
+        for key, coord in batch_coordinators.items():
+            for m_id in batches[key]:
+                coordinators_by_member[m_id] = coord
+                stub = GoMemberAllocationStub(expected_code=member_expected_codes.get(m_id))
+                coord.register_adapter(m_id, stub)
+                member_stubs[m_id] = stub
+
+        remote_tc: GoRemoteTraderChannel | None = None
+        trader_check_lib = ''
+        if paper_channel is None:
+            if self._trader_channel_factory is not None:
+                session.trader_channel = self._trader_channel_factory(private_dir, run_id)
+                if copied_trader is not None:
+                    trader_check_lib = str(copied_trader.resolve())
+            elif copied_trader is not None:
+                trader_check_lib = str(copied_trader.resolve())
+                remote_tc = GoRemoteTraderChannel()
+                session.trader_channel = remote_tc
+
+        def _ensure_not_stopping() -> None:
+            heartbeat.check_stop_request()
+            if heartbeat.stop.is_set():
+                raise RuntimeError('启动已取消')
+            self.driver.check_runtime_alive(session)
+            if reader_session.closing(starting=True):
+                raise RuntimeError('启动已取消')
+
+        def _on_before_run(trader_state: int) -> None:
+            before_run_budget = 20.0
+            started = monotonic()
+            if remote_tc is not None:
+                remote_tc.update_state(trader_state)
+            if trader_state < 0:
+                raise RuntimeError('未加载本次运行的交易插件')
+            _ensure_not_stopping()
+            if writable and paper_channel is None:
+                baseline = self.driver.query_positions(session)
+                self.driver.verify_strict_baseline(
+                    baseline=baseline,
+                    generated_dir=generated_dir,
+                    member_names=member_names,
+                    engine=manifest.engine,
+                )
+                _ensure_not_stopping()
+                if monotonic() - started >= before_run_budget:
+                    raise TimeoutError('启动前核账超时，已取消账户锁登记')
+                if not ipc.has_active_client():
+                    raise RuntimeError('wtgo 进程已断开，已取消账户锁登记')
+                session.account_lock.commit_last_writer(
+                    writer_mode='strict',
+                    db_path=private_dir / 'commands.sqlite',
+                    client_id=session.client_id,
+                    expected=session.expected,
+                )
+
+        go_running_box = [False]
+
+        def _on_go_event(evt: str, detail: str) -> None:
+            if evt == 'init_ready':
+                heartbeat.update(initialization='ready')
+            elif evt == 'running':
+                if heartbeat.fatal_error is None and not heartbeat.stop.is_set():
+                    go_running_box[0] = True
+                    heartbeat.update(runtime_state='running')
+                    heartbeat.write_status()
+            elif evt == 'market':
+                heartbeat.market()
+            elif evt == 'decision_submitted':
+                heartbeat.decision('submitted')
+            elif evt == 'decision_skipped':
+                heartbeat.decision('skipped')
+            elif evt == 'decision_blocked':
+                heartbeat.decision('blocked')
+            elif evt == 'trader_state' and remote_tc is not None:
+                try:
+                    remote_tc.update_state(int(detail))
+                except ValueError:
+                    pass
+            elif evt == 'trader_drained' and remote_tc is not None:
+                remote_tc.mark_drained(detail.strip().lower() == 'true')
+            elif evt == 'error' and detail:
+                phase = 'wtgo_startup' if not go_running_box[0] else 'wtgo'
+                heartbeat.fail_fast(RuntimeError(detail), phase=phase)
+
+        ipc = GoOnlineIPCServer(
+            on_event=_on_go_event,
+            allow_write=heartbeat.allow_write,
+            coordinators=coordinators_by_member,
+            on_before_run=_on_before_run,
+            on_trader_state=(remote_tc.update_state if remote_tc is not None else None),
+            on_evaluated=lambda: heartbeat.decision('evaluated'),
+        )
+        for m_id, stub in member_stubs.items():
+            ipc.register_member_stub(m_id, stub, expected_code=member_expected_codes.get(m_id))
+        stack.callback(ipc.close)
+
+        wtgo_stop_path = private_dir / 'wtgo-stop.json'
+        if wtgo_stop_path.exists():
+            wtgo_stop_path.unlink(missing_ok=True)
+        gh_spec = dict(
+            runtime_dir=str(runtime_dir),
+            library_path=str(porter_lib),
+            private_dir=str(private_dir),
+            generated_dir=str(generated_dir),
+            wt_config_path=str(wt_json_path),
+            log_config_path=str(log_cfg_path),
+            commodity_file=str(commodities_path),
+            stop_request_file=str(wtgo_stop_path),
+            writable=bool(writable),
+            use_allocation=paper_channel is not None,
+            ipc_addr=ipc.addr,
+            run_id=run_id,
+            trader_check_lib=trader_check_lib,
+            trader_id='qmt',
+            members=member_specs,
+        )
+        spec_path = private_dir / 'gh-wtgo-online.json'
+        atomic_write_json(spec_path, gh_spec)
+        if os.name != 'nt':
+            os.chmod(spec_path, 0o600)
+
+        heartbeat.start_background()
+        stack.push(lambda exc_t, exc_v, _tb: (heartbeat.shutdown_and_drain(exc_t, exc_v), False)[1])
+
+        heartbeat.check_stop_request()
+        if not heartbeat.stop.is_set():
+            self.driver.check_runtime_alive(session)
+            if paper_channel is None and session.trader_channel is not None and remote_tc is None and session.trader_channel.state() < 0:
+                raise RuntimeError('未加载本次运行的交易插件')
+            heartbeat.check_stop_request()
+            if not heartbeat.stop.is_set():
+                if current_thread() is main_thread() and hasattr(signal, 'SIGTERM'):
+                    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+                    def _on_sigterm(_signum, _frame):
+                        heartbeat.stop.set()
+
+                    signal.signal(signal.SIGTERM, _on_sigterm)
+                    stack.callback(signal.signal, signal.SIGTERM, prev_sigterm)
+
+                if reader_session.closing(starting=True):
+                    raise ValueError('盘中缓存即将清理，取消本次启动')
+
+                log_file = (private_dir / 'wtgo.log').open('wb')
+                stack.callback(log_file.close)
+                proc_env = wtgo_subprocess_env(runtime_dir, extra_dirs)
+                proc_env['GUANHENG_WTGO_IPC_TOKEN'] = ipc.token
+                proc = subprocess.Popen(
+                    [str(wtgo_bin), 'gh-online', '--spec', str(spec_path)],
+                    cwd=str(private_dir),
+                    env=proc_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    **({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {}),
+                )
+                heartbeat.native_started = True
+
+                def _stop_proc():
+                    try:
+                        if proc.poll() is None:
+                            try:
+                                atomic_write_json(wtgo_stop_path, dict(requested_at=utc_now_iso()))
+                            except OSError:
+                                pass
+                            try:
+                                proc.wait(timeout=35.0)
+                            except subprocess.TimeoutExpired:
+                                if os.name == 'nt' and proc.poll() is None:
+                                    try:
+                                        proc.send_signal(signal.CTRL_BREAK_EVENT)
+                                    except (OSError, ValueError):
+                                        pass
+                                    try:
+                                        proc.wait(timeout=5.0)
+                                    except subprocess.TimeoutExpired:
+                                        pass
+                                if proc.poll() is None:
+                                    proc.terminate()
+                                    try:
+                                        proc.wait(timeout=5.0)
+                                    except subprocess.TimeoutExpired:
+                                        proc.kill()
+                                        try:
+                                            proc.wait(timeout=2.0)
+                                        except subprocess.TimeoutExpired:
+                                            pass
+                    finally:
+                        if remote_tc is not None and not remote_tc._drain_event.is_set():
+                            remote_tc.mark_drained(False)
+                        if proc.poll() is not None and proc.returncode != 0 and heartbeat.fatal_error is None:
+                            heartbeat.fatal_error = RuntimeError(
+                                ipc.last_error or f'wtgo 在线进程异常退出 (exit={proc.returncode})'
+                            )
+
+                stack.callback(_stop_proc)
+                deadline = monotonic() + max_run_seconds if max_run_seconds is not None else None
+                try:
+                    while not heartbeat.stop.wait(0.1):
+                        heartbeat.check_stop_request()
+                        if session.changed is not None and session.changed.is_set():
+                            heartbeat.stop.set()
+                        heartbeat.poll_channel_health()
+                        if not heartbeat.stop.is_set() and reader_session.closing():
+                            heartbeat.daily_stop = True
+                            heartbeat.stop.set()
+                        if proc.poll() is not None:
+                            if proc.returncode != 0:
+                                err = RuntimeError(
+                                    ipc.last_error or f'wtgo 在线进程异常退出 (exit={proc.returncode})'
+                                )
+                                if heartbeat.fatal_error is None:
+                                    heartbeat.fatal_error = err
+                                if not heartbeat.stop.is_set():
+                                    raise err
+                            elif not heartbeat.stop.is_set():
+                                raise RuntimeError(
+                                    ipc.last_error or 'wtgo 在线进程在未收到停机请求时意外退出'
+                                )
+                            break
+                        if deadline is not None and monotonic() >= deadline:
+                            heartbeat.stop.set()
+                except KeyboardInterrupt:
+                    heartbeat.stop.set()
+
+                if heartbeat.fatal_error is not None and (not go_running_box[0] or not self._exit_process):
+                    raise heartbeat.fatal_error
+
+        return dict(
+            run_id=run_id,
+            runtime_dir=str(private_dir),
+            recovery_id=session.recovery_id,
+            wt_config=wt_config,
+            run_descriptor=run_descriptor,
+        )
 
     def _assemble_wt_engine(
         self,
@@ -1307,6 +1764,20 @@ class BacktestRunner:
         start_num = int(start_dt.strftime('%Y%m%d')) if start_dt else 0
         end_num = int(end_dt.strftime('%Y%m%d')) if end_dt else 99991231
 
+        def _append_bar(code_key: str, stamp_str: str, prices_val: list[float]) -> None:
+            key = stamp_str[:8] if trace.daily else stamp_str
+            series = trace.bars.setdefault(code_key, {})
+            if key not in series:
+                trace.count += 1
+            trace._aggregate(series, key, prices_val)
+            if not trace.daily and trace.count > trace.MAX_ROWS:
+                trace.daily = True
+                for name, rows in trace.bars.items():
+                    daily = {}
+                    for minute, values in rows.items():
+                        trace._aggregate(daily, minute[:8], values)
+                    trace.bars[name] = daily
+
         if mode == 'sample_csv':
             storage_csv = strategy_folder.parent / 'storage/csv'
             for code in missing:
@@ -1315,14 +1786,35 @@ class BacktestRunner:
                     continue
                 with csv_file.open(encoding='utf-8-sig') as handle:
                     reader = csv.DictReader(handle)
-                    for row in reader:
-                        raw_d = int(str(row.get('date', '0')).replace('-', ''))
+                    for raw_row in reader:
+                        row = {
+                            (k or '').strip().strip('<>').lower(): (v or '').strip()
+                            for k, v in raw_row.items()
+                        }
+                        raw_d_str = row.get('date', '')
+                        if '-' in raw_d_str or '/' in raw_d_str:
+                            d_parts = re.split(r'[-/]', raw_d_str)
+                            if len(d_parts) != 3 or not all(p.isdigit() for p in d_parts):
+                                continue
+                            raw_d = int(d_parts[0]) * 10000 + int(d_parts[1]) * 100 + int(d_parts[2])
+                        elif raw_d_str.isdigit():
+                            raw_d = int(raw_d_str)
+                        else:
+                            continue
                         if not (start_num <= raw_d <= end_num):
                             continue
-                        raw_t = str(row.get('time', '')).replace(':', '').strip()
-                        stamp = f'{raw_d:08d}{raw_t[:4].zfill(4)}' if raw_t and period != 'd1' else f'{raw_d:08d}'
+                        raw_t_str = row.get('time', '')
+                        if raw_t_str and period != 'd1':
+                            if ':' in raw_t_str:
+                                t_parts = raw_t_str.split(':')
+                                hm = int(t_parts[0]) * 100 + int(t_parts[1])
+                            else:
+                                hm = int(raw_t_str[:4])
+                            stamp = f'{raw_d:08d}{hm:04d}'
+                        else:
+                            stamp = f'{raw_d:08d}'
                         prices = [float(row[k]) for k in ('open', 'high', 'low', 'close')]
-                        trace._aggregate(trace.bars.setdefault(code, {}), stamp[:8] if trace.daily else stamp, prices)
+                        _append_bar(code, stamp, prices)
             return
 
         storage_root = (market_cfg or {}).get('storage_root')
@@ -1338,20 +1830,6 @@ class BacktestRunner:
             helper = WtDataHelper()
         except Exception:
             return
-
-        def _append_bar(code_key: str, stamp_str: str, prices_val: list[float]) -> None:
-            key = stamp_str[:8] if trace.daily else stamp_str
-            series = trace.bars.setdefault(code_key, {})
-            if key not in series:
-                trace.count += 1
-            trace._aggregate(series, key, prices_val)
-            if not trace.daily and trace.count > trace.MAX_ROWS:
-                trace.daily = True
-                for name, rows in trace.bars.items():
-                    daily = {}
-                    for minute, values in rows.items():
-                        trace._aggregate(daily, minute[:8], values)
-                    trace.bars[name] = daily
 
         for code in missing:
             parts = code.split('.')
@@ -1382,6 +1860,354 @@ class BacktestRunner:
                         continue
                 prices = [float(item['open']), float(item['high']), float(item['low']), float(item['close'])]
                 _append_bar(code, stamp, prices)
+
+    def _run_wtgo_backtest(
+        self,
+        *,
+        manifest: StrategyManifest,
+        resolved: dict,
+        is_sample: bool,
+        start_dt: date | None,
+        end_dt: date | None,
+        parsed_overrides,
+        slippage: dict | None,
+        deployment_path: str | Path | None,
+        market_data_config: str | Path | None,
+        record_trace: bool,
+    ) -> dict:
+        from collections import deque
+        import math
+        import subprocess
+        from backtest_paths import ReplayTrace, backtest_run
+        from market_data import configure_backtest, market_config
+        from .wtgo_ipc import ConfigCaptureEngine, build_wtgo_bt_config
+        from .wtgo_runtime import porter_library_path, resolve_wt_runtime_dir, resolve_wtgo_binary, wtgo_subprocess_env
+
+        wtgo_bin = resolve_wtgo_binary(self.repo_root)
+        runtime_dir = resolve_wt_runtime_dir(self.repo_root, kind='backtest')
+        bt_lib = porter_library_path(runtime_dir, 'backtest')
+
+        if is_sample:
+            comm_rel = 'wtpy_demos/common/etf_comms.json' if manifest.engine == 'cta' else 'wtpy_demos/common/commodities.json'
+            comm_path = self.strategy_root / comm_rel
+            if not comm_path.is_file():
+                comm_path = self.repo_root / 'strategies' / comm_rel
+            comm_rules, spot_lots = load_commodity_rules(comm_path) if comm_path.is_file() else ({}, {1})
+            lot = next(iter(spot_lots)) if len(spot_lots) == 1 else 1
+        else:
+            comm_path = self.strategy_root / 'wtpy_demos/common/qmt_commodities.json'
+            if not comm_path.is_file():
+                comm_path = self.repo_root / 'strategies/wtpy_demos/common/qmt_commodities.json'
+            comm_rules, spot_lots = load_commodity_rules(comm_path) if comm_path.is_file() else ({}, {100})
+            lot = next(iter(spot_lots)) if len(spot_lots) == 1 else 100
+        _ = comm_rules
+
+        period = (
+            'tick'
+            if manifest.engine == 'hft'
+            else resolved['parameters'].get('period', manifest.fields.get('period', {}).get('default', 'd1'))
+        )
+        demos_dir = self.strategy_root / 'wtpy_demos'
+        if not demos_dir.is_dir():
+            demos_dir = self.repo_root / 'strategies/wtpy_demos'
+        assets_dir = manifest.folder if (manifest.folder / 'configbt.yaml').is_file() else (demos_dir / ('hft' if manifest.engine == 'hft' else 'cta'))
+        log_cfg_src = demos_dir / 'common/logcfgbt.yaml'
+
+        instance_name = resolved.get('instance_name') or manifest.id
+        resolved_for_settings = dict(resolved, engine=manifest.engine.upper(), strategy_version=manifest.version)
+        for cap_key in ('initial_capital_cny', 'capital', 'initial_cash', 'allocation_cash'):
+            raw_cap = (resolved.get('parameters') or {}).get(cap_key)
+            if raw_cap is None or isinstance(raw_cap, bool):
+                continue
+            try:
+                parsed_cap = float(raw_cap)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(parsed_cap) and parsed_cap > 0:
+                resolved_for_settings.setdefault('initial_capital_cny', str(raw_cap))
+                break
+
+        previous_cwd = Path.cwd()
+        with backtest_run(instance_name) as out_dir, ExitStack() as stack:
+            if is_sample:
+                sample_work = out_dir / '.sample-work'
+                stack.callback(lambda p=sample_work: shutil.rmtree(p, ignore_errors=True))
+            stack.callback(lambda: os.chdir(previous_cwd))
+            log_cfg_dst = out_dir / 'logcfgbt.yaml'
+            if log_cfg_src.is_file():
+                shutil.copy2(log_cfg_src, log_cfg_dst)
+            else:
+                log_cfg_dst.write_text('root:\n  level: warn\n  async: false\n  sinks:\n    - type: console\n', encoding='utf-8')
+
+            run_cwd = out_dir
+            effective_assets = assets_dir
+            if is_sample:
+                sample_work = out_dir / '.sample-work'
+                sample_strat_dir = sample_work / 'strategy'
+                sample_storage = sample_work / 'storage'
+                sample_strat_dir.mkdir(parents=True, exist_ok=True)
+                (sample_storage / 'his').mkdir(parents=True, exist_ok=True)
+                cfg_src = assets_dir / 'configbt.yaml'
+                if cfg_src.is_file():
+                    shutil.copy2(cfg_src, sample_strat_dir / 'configbt.yaml')
+
+                def _link_or_copy_dir(src: Path, dst: Path) -> None:
+                    if not src.is_dir() or dst.exists():
+                        return
+                    try:
+                        os.symlink(src.resolve(), dst, target_is_directory=True)
+                    except OSError:
+                        shutil.copytree(src, dst)
+
+                _link_or_copy_dir(demos_dir / 'common', sample_work / 'common')
+                _link_or_copy_dir(demos_dir / 'storage/csv', sample_storage / 'csv')
+                _link_or_copy_dir(demos_dir / 'storage/bin', sample_storage / 'bin')
+                run_cwd = sample_strat_dir
+                effective_assets = sample_strat_dir
+
+            md_cfg_path = Path(market_data_config).resolve(strict=True) if market_data_config else None
+            if deployment_path is not None:
+                deployment_path = Path(deployment_path).expanduser().resolve()
+            os.chdir(run_cwd)
+
+            if md_cfg_path is None and manifest.market_data.get('mode') == 'wt_local':
+                try:
+                    dep_p = resolve_deployment_path(
+                        strategy_folder=manifest.folder,
+                        strategy_root=self.strategy_root,
+                        explicit_deployment=deployment_path,
+                    )
+                    dep_c = load_deployment_config(dep_p)
+                    _, st_root, cal_f, sess_f, _ = QmtProxyDriver._resolve_market_and_state_paths(
+                        dep_p, dep_c, None, self.repo_root
+                    )
+                    synth_md = out_dir / '.market-data-bt.json'
+                    atomic_write_json(
+                        synth_md,
+                        dict(
+                            storage_root=str(st_root),
+                            calendar_file=str(cal_f),
+                            **({'session_file': str(sess_f)} if sess_f else {}),
+                        ),
+                    )
+                    md_cfg_path = synth_md
+                except Exception:
+                    pass
+
+            args_ns = SimpleNamespace(start=start_dt, end=end_dt, market_data_config=md_cfg_path)
+            compat_manifest = dict(
+                manifest.data,
+                backtest=dict(
+                    instruments=resolved['instruments'],
+                    start=(start_dt.isoformat() if start_dt else (manifest.start or '')),
+                    end=(end_dt.isoformat() if end_dt else (manifest.end or '')),
+                    market_data=manifest.market_data,
+                ),
+            )
+            capture = ConfigCaptureEngine()
+            bt_info = configure_backtest(
+                capture,
+                compat_manifest,
+                resolved_for_settings,
+                args_ns,
+                out_dir,
+                assets=effective_assets,
+            )
+            # Ensure run-settings.json carries engine/version even if configure_backtest received overrides.
+            settings_path = out_dir / 'run-settings.json'
+            if settings_path.is_file():
+                saved_settings = read_json(settings_path) or {}
+                saved_settings.setdefault('engine', manifest.engine.upper())
+                saved_settings.setdefault('strategy_version', manifest.version)
+                if 'initial_capital_cny' in resolved_for_settings:
+                    saved_settings.setdefault('initial_capital_cny', resolved_for_settings['initial_capital_cny'])
+                settings_path.write_text(json.dumps(saved_settings, ensure_ascii=False, indent=2), encoding='utf8')
+
+            if capture.config_data is None:
+                raise RuntimeError('configure_backtest 未生成有效回测配置')
+            wt_bt_cfg = build_wtgo_bt_config(
+                capture.config_data,
+                effective_assets,
+                engine_kind=manifest.engine,
+                stime=capture.stime,
+                etime=capture.etime,
+                enable_tick=manifest.engine == 'hft',
+            )
+            wt_bt_path = out_dir / 'configbt_gh.json'
+            wt_bt_path.write_text(json.dumps(wt_bt_cfg, indent=2), encoding='utf-8')
+
+            effective_comm = Path(wt_bt_cfg.get('replayer', {}).get('basefiles', {}).get('commodity') or comm_path)
+            slp = resolved.get('slippage') or dict(value=0, unit='ticks')
+            replayer_cfg = wt_bt_cfg.get('replayer') or {}
+            job_meta_path = out_dir / '.guanheng-job.json'
+            job_meta = read_json(job_meta_path) if job_meta_path.is_file() else None
+            job_id = (job_meta or {}).get('key', '') or os.environ.get('GUANHENG_BACKTEST_JOB_ID', '')
+            initial_capital: float | None = None
+            raw_initial_cap = resolved_for_settings.get('initial_capital_cny')
+            if raw_initial_cap is not None and not isinstance(raw_initial_cap, bool):
+                try:
+                    parsed_cap = float(raw_initial_cap)
+                    if math.isfinite(parsed_cap) and parsed_cap > 0:
+                        initial_capital = parsed_cap
+                except (TypeError, ValueError):
+                    pass
+            gh_spec = dict(
+                runtime_dir=str(runtime_dir),
+                library_path=str(bt_lib),
+                work_dir=str(run_cwd),
+                out_dir=str(out_dir),
+                wt_config_path=str(wt_bt_path),
+                log_config_path=str(log_cfg_dst),
+                commodity_file=str(effective_comm),
+                stime=int(replayer_cfg.get('stime') or 0),
+                etime=int(replayer_cfg.get('etime') or 0),
+                enable_tick=bool(replayer_cfg.get('tick', False)),
+                replay_progress_path=str(out_dir / 'replay-progress.json') if record_trace else '',
+                job_id=job_id,
+                **({'initial_capital': initial_capital} if initial_capital is not None else {}),
+                member=dict(
+                    instance_name=instance_name,
+                    strategy_id=manifest.id,
+                    entrypoint=manifest.entrypoint,
+                    engine=manifest.engine,
+                    instruments=list(resolved['instruments']),
+                    lot=lot,
+                    slippage=int(slp.get('value', 0)),
+                    ratio_slippage=slp.get('unit') == 'bps',
+                    parameters=dict(resolved.get('parameters') or {}),
+                ),
+            )
+            spec_path = out_dir / 'gh-wtgo-bt.json'
+            atomic_write_json(spec_path, gh_spec)
+
+            tail_lines: deque[str] = deque(maxlen=200)
+            import math
+            raw_idle = (
+                os.environ.get('GUANHENG_WTGO_BACKTEST_IDLE_TIMEOUT_SEC')
+                or os.environ.get('GUANHENG_WTGO_BACKTEST_TIMEOUT_SEC')
+                or '600'
+            )
+            try:
+                idle_timeout = float(raw_idle)
+                if not math.isfinite(idle_timeout):
+                    idle_timeout = 600.0
+            except (TypeError, ValueError):
+                idle_timeout = 600.0
+            proc = subprocess.Popen(
+                [str(wtgo_bin), 'gh-backtest', '--spec', str(spec_path)],
+                cwd=str(run_cwd),
+                env=wtgo_subprocess_env(runtime_dir),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                **({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {}),
+            )
+
+            term_lock = Lock()
+
+            def _terminate_bt_proc() -> None:
+                with term_lock:
+                    if proc.poll() is not None:
+                        return
+                    if os.name == 'nt':
+                        try:
+                            proc.send_signal(signal.CTRL_BREAK_EVENT)
+                        except (OSError, ValueError):
+                            pass
+                        try:
+                            proc.wait(timeout=5.0)
+                        except (subprocess.TimeoutExpired, OSError):
+                            pass
+                    if proc.poll() is None:
+                        try:
+                            proc.terminate()
+                        except (OSError, ValueError):
+                            pass
+                        try:
+                            proc.wait(timeout=5.0)
+                        except (subprocess.TimeoutExpired, OSError):
+                            try:
+                                proc.kill()
+                            except (OSError, ValueError):
+                                pass
+                            try:
+                                proc.wait(timeout=2.0)
+                            except (subprocess.TimeoutExpired, OSError):
+                                pass
+
+            timed_out = [False]
+            last_output = [monotonic()]
+            done_event = Event()
+            watchdog: Thread | None = None
+            if idle_timeout > 0:
+                poll_interval = min(0.5, max(0.05, idle_timeout / 4.0))
+
+                def _watch_idle() -> None:
+                    while not done_event.wait(poll_interval):
+                        if proc.poll() is not None:
+                            return
+                        if monotonic() - last_output[0] >= idle_timeout:
+                            timed_out[0] = True
+                            _terminate_bt_proc()
+                            return
+
+                watchdog = Thread(target=_watch_idle, daemon=True)
+                watchdog.start()
+            try:
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        last_output[0] = monotonic()
+                        tail_lines.append(line)
+                        sys.stdout.write(line)
+                        sys.stdout.flush()
+                returncode = proc.wait()
+            except BaseException:
+                _terminate_bt_proc()
+                raise
+            finally:
+                done_event.set()
+                if watchdog is not None:
+                    watchdog.join(timeout=1.0)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            if timed_out[0]:
+                raise TimeoutError(f'wtgo 回测无输出超时 ({idle_timeout:g}s)')
+            if returncode != 0:
+                err_tail = ''.join(tail_lines).strip()[-2000:]
+                raise RuntimeError(f'wtgo 回测失败 (exit={returncode}): {err_tail}')
+
+            if record_trace:
+                trace = ReplayTrace(out_dir, period)
+                shared_loaded = read_json(md_cfg_path) if md_cfg_path and md_cfg_path.is_file() else None
+                resolved_mcfg = market_config(compat_manifest, 'backtest', resolved, shared_loaded)
+
+                def _date_from_wt_stamp(val) -> date | None:
+                    if not val:
+                        return None
+                    text = str(int(val))
+                    if len(text) < 8 or not text[:8].isdigit():
+                        return None
+                    try:
+                        return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+                    except ValueError:
+                        return None
+
+                eff_start_dt = start_dt or _date_from_wt_stamp(replayer_cfg.get('stime'))
+                eff_end_dt = end_dt or _date_from_wt_stamp(replayer_cfg.get('etime'))
+                self._populate_post_backtest_raw_bars(
+                    trace=trace,
+                    instruments=resolved['instruments'],
+                    period=period,
+                    start_dt=eff_start_dt,
+                    end_dt=eff_end_dt,
+                    market_cfg=resolved_mcfg,
+                    strategy_folder=run_cwd,
+                )
+                trace.finish()
+
+            return dict(output_dir=str(out_dir), replay=bt_info, settings=resolved)
 
     def run(
         self,
@@ -1426,6 +2252,20 @@ class BacktestRunner:
         )
         if bool(start_dt) != bool(end_dt) or (start_dt and end_dt and start_dt > end_dt):
             raise ValueError('请同时提供有效的回测起止日期，且开始日期不得晚于结束日期')
+
+        if manifest.runtime == 'wtgo':
+            return self._run_wtgo_backtest(
+                manifest=manifest,
+                resolved=resolved,
+                is_sample=is_sample,
+                start_dt=start_dt,
+                end_dt=end_dt,
+                parsed_overrides=parsed_overrides,
+                slippage=slippage,
+                deployment_path=deployment_path,
+                market_data_config=market_data_config,
+                record_trace=record_trace,
+            )
 
         from backtest_paths import ReplayTrace, backtest_run, check_backtest
         from market_data import configure_backtest
@@ -1561,6 +2401,22 @@ class BacktestRunner:
                 out_dir,
                 assets=effective_assets,
             )
+            settings_path = out_dir / 'run-settings.json'
+            if settings_path.is_file():
+                saved_settings = read_json(settings_path)
+                if isinstance(saved_settings, dict):
+                    changed = False
+                    if saved_settings.get('engine') is None:
+                        saved_settings['engine'] = manifest.engine.upper()
+                        changed = True
+                    if saved_settings.get('strategy_version') is None:
+                        saved_settings['strategy_version'] = manifest.version
+                        changed = True
+                    if changed:
+                        settings_path.write_text(
+                            json.dumps(saved_settings, ensure_ascii=False, indent=2),
+                            encoding='utf8',
+                        )
 
             def _load_json_encoding(p: Path):
                 raw_b = p.read_bytes()

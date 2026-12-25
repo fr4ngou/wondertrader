@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom'
 import { afterEach, expect, test, vi } from 'vitest'
@@ -23,7 +23,8 @@ function setup(mode: 'manage' | 'online' | 'backtest', draft?: Draft, search = '
   const submit = vi.fn()
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const runners = [{ ...runner, unavailable: options.unavailable }, { ...runner, name: '高频', engine: 'hft', id: 'hft_if' },
-    { ...runner, name: '样本', id: 'dual_thrust_etf', market_data: { mode: 'sample_csv' } }]
+    { ...runner, name: '样本', id: 'dual_thrust_etf', market_data: { mode: 'sample_csv' } },
+    { ...runner, name: 'Go趋势', id: 'go_cta', runtime: 'wtgo' }]
   const permission = { enabled: !options.denied, reason: '权限受限' }
   const permissions = { strategy: permission, backtest: permission, watchlist: permission, account: permission }
   let failure = environment?.startsWith('/') ? environment : undefined
@@ -38,6 +39,8 @@ function setup(mode: 'manage' | 'online' | 'backtest', draft?: Draft, search = '
       hft: { name: '高频组', strategy: 'hft_if', revision: 'rev', auto_created: true, members: [] },
       funded: { name: '本金组', strategy: 'sample', revision: 'rev', primary_budget: 20000, members: [{ name: 'child', parameters: { initial_cash: 50000 } }] },
       mixed: { name: '等权组', strategy: 'sample', revision: 'rev', members: [{ name: 'child', parameters: { initial_cash: 50000 } }] },
+      go_group: { name: 'Go组合', strategy: 'go_cta', runtime: 'wtgo', revision: 'rev', members: [{ name: 'child', strategy: 'go_cta' }] },
+      unknown_group: { name: '未知组', strategy: 'sample', runtime: 'unknown', revision: 'rev', members: [{ name: 'child', strategy: 'sample' }] },
       manual: { name: '手工组', strategy: 'sample', revision: 'rev', members: [] } } })
     if (url.endsWith('/drafts')) return Response.json(options.old ? { 'strategy:sample': { ...carry(snapshot), version: 'v0' } } : {})
     if (url.endsWith('/backtest-jobs')) return Response.json(runners)
@@ -151,7 +154,7 @@ test.each([['auto', 'dual_thrust_etf'], ['hft', 'hft_if']])('在线自动组 %s 
   const submit = setup('backtest', carry({ ...snapshot, strategy, portfolio_id: group, group_revision: 'rev' }),
     '?launch=1&monitor_group=' + group)
   const button = await screen.findByText('提交回测任务')
-  expect(screen.queryByText(/组合 · 高频组/)).toBeNull()
+  expect(screen.queryByText(/组合 \[wtpy\] · 高频组/)).toBeNull()
   expect(screen.queryByLabelText('模拟本金（元）')).toBeNull()
   fireEvent.click(button)
   await waitFor(() => expect(submit).toHaveBeenCalledOnce())
@@ -258,4 +261,57 @@ test.each([
   fireEvent.click(screen.getByRole('button', { name: '重试' }))
   await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
   expect(await screen.findByLabelText('周期窗口')).toBeVisible()
+})
+
+test('运行目标与在线预览展示 wtpy/wtgo，回测排除 wtgo 组合且管理页拦截联合回测', async () => {
+  render(<RunFields item={{ ...runner, parameters: { days: { label: '周期窗口', type: 'integer', default: 10 } }, runtime: 'wtgo', entry: 'ignored.py', entrypoint: 'go_cta_main', unavailable: null }} />)
+  expect(screen.getByText('wtgo')).toBeVisible()
+  expect(screen.getByText('注册入口')).toBeVisible()
+  expect(screen.getByText('go_cta_main')).toBeVisible()
+  expect(screen.queryByText('ignored.py')).toBeNull()
+  cleanup()
+
+  setup('online', carry(snapshot))
+  const target = await screen.findByLabelText('运行目标')
+  expect(await within(target).findByRole('option', { name: '[wtpy] 例子 · v1' })).toBeInTheDocument()
+  expect(within(target).getByRole('option', { name: '[wtgo] Go趋势 · v1' })).toBeInTheDocument()
+  expect(await within(target).findByRole('option', { name: '组合 [wtgo] · Go组合 · go_group' })).toBeInTheDocument()
+  fireEvent.click(screen.getByText('预览在线启动'))
+  expect(await screen.findByText(/\[wtpy\] sample @ v1/)).toBeVisible()
+
+  cleanup()
+  setup('backtest')
+  const btTarget = await screen.findByLabelText('运行目标')
+  expect(await within(btTarget).findByRole('option', { name: '组合 [wtpy] · 等权组 · mixed' })).toBeInTheDocument()
+  expect(within(btTarget).queryByRole('option', { name: /Go组合/ })).toBeNull()
+
+  cleanup()
+  setup('manage', undefined, '?launch=1&monitor_group=go_group')
+  expect(await screen.findByText('wtgo 策略组暂不支持联合回测，请按单策略分别回测')).toBeVisible()
+  expect(screen.getByRole('button', { name: '发起回测' })).toBeDisabled()
+
+  cleanup()
+  setup('backtest', undefined, '?launch=1&monitor_group=go_group')
+  expect(await screen.findByRole('alert')).toHaveTextContent('wtgo 策略组暂不支持联合回测，请按单策略分别回测')
+  expect(screen.queryByText(/本机缺少对应可执行版本/)).toBeNull()
+  expect(screen.queryByRole('button', { name: '提交回测任务' })).toBeNull()
+  fireEvent.change(screen.getByLabelText('运行目标'), { target: { value: 'strategy:sample' } })
+  expect(await screen.findByRole('button', { name: '提交回测任务' })).toBeEnabled()
+})
+
+test('运行时为 unknown 的策略组被阻止联合回测并显示提示', async () => {
+  setup('backtest')
+  const btTarget = await screen.findByLabelText('运行目标')
+  expect(await within(btTarget).findByRole('option', { name: '组合 [wtpy] · 等权组 · mixed' })).toBeInTheDocument()
+  expect(within(btTarget).queryByRole('option', { name: /未知组/ })).toBeNull()
+
+  cleanup()
+  setup('backtest', undefined, '?launch=1&monitor_group=unknown_group')
+  expect(await screen.findByRole('alert')).toHaveTextContent('策略组运行时无法确认，请检查策略清单后再试')
+  expect(screen.queryByRole('button', { name: '提交回测任务' })).toBeNull()
+
+  cleanup()
+  setup('manage', undefined, '?launch=1&monitor_group=unknown_group')
+  expect(await screen.findByText('策略组运行时无法确认，请检查策略清单后再试')).toBeVisible()
+  expect(screen.getByRole('button', { name: '发起回测' })).toBeDisabled()
 })

@@ -209,11 +209,24 @@ def build(target):
         options = ['--index-url', index] if index else []
         run(sys.executable, '-B', script, 'qmt-proxy', '--no-zip', *options)
         run(sys.executable, '-I', '-B', MANAGER, '--check')
-    if target != 'qmt-proxy' and not WT.is_file():
+    if target not in ('qmt-proxy', 'wtgo') and not WT.is_file():
         raise ValueError('请先运行 scripts/setup.cmd')
     if target in ('all', 'native', 'native-core', 'adapters'):
         opts = ['--core'] if target == 'native-core' else []
         run(sys.executable, '-B', SUPPORT / 'wt_native_build.py', '--python', WT, *opts)
+    runtime_opts = ['--runtime', str(RUNTIME)] if (RUNTIME / 'manifest.json').is_file() else []
+    if target == 'wtgo':
+        run(sys.executable, '-B', SUPPORT / 'wtgo_build.py', *runtime_opts)
+    elif target == 'all':
+        if __package__:
+            from . import wtgo_build
+        else:
+            sys.path.insert(0, str(SUPPORT))
+            import wtgo_build
+        if wtgo_build.find_go() and wtgo_build.find_c_compiler()[0]:
+            run(sys.executable, '-B', SUPPORT / 'wtgo_build.py', *runtime_opts)
+        else:
+            print('提示: 未检测到 Go 或 C 编译器工具链，跳过 wtgo.exe 构建。如需启用 Go 策略，请安装 Go 与 MinGW-w64 后运行 scripts\\build.cmd wtgo', flush=True)
     if target in ('all', 'guanheng'):
         run(WT, '-I', '-B', ROOT / 'src/QmtAdapters/proxy/generate.py', '--output', BUILD / 'qmt-stubs')
         if not GH.is_file():
@@ -224,7 +237,7 @@ def build(target):
             sync_server(uv, pip_environment())
         npm('run', 'build')
         publish_console()
-    if target != 'qmt-proxy':
+    if target not in ('qmt-proxy', 'wtgo'):
         initialize_services()
     print('Build complete:', target)
 
@@ -243,6 +256,12 @@ def check():
     run(WT, '-B', ROOT / 'tests/integration/qmt_cpp_adapters/wtpy_cta_trader.py',
         '--library', RUNTIME / 'TraderQmtProxy.dll', '--parser-library', RUNTIME / 'ParserQmtProxy.dll',
         '--sdk-library', RUNTIME / 'QmtProxySdk.dll')
+    wtgo_exe = BUILD / 'wtgo/wtgo.exe'
+    if wtgo_exe.is_file():
+        wtgo_env = dict(os.environ, PATH=f'{RUNTIME}{os.pathsep}{os.environ.get("PATH", "")}')
+        run(wtgo_exe, 'abi-check', '--runtime', str(RUNTIME), env=wtgo_env)
+    else:
+        print('NOTE: 未检测到 build\\wtgo\\wtgo.exe，跳过 wtgo abi-check；如需 Go 策略请运行 scripts\\build.cmd wtgo', flush=True)
     print('PASS: Manager, Guanheng config, CTA/HFT backtests, mock Parser/Trader/history')
 
 
@@ -271,7 +290,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('setup')
     commands.add_parser('build').add_argument('target', nargs='?', default='all',
-        choices=['all', 'guanheng', 'qmt-proxy', 'native', 'native-core', 'adapters', 'check'])
+        choices=['all', 'guanheng', 'qmt-proxy', 'native', 'native-core', 'adapters', 'wtgo', 'check'])
     commands.add_parser('start-qmt-proxy').add_argument('--check', action='store_true')
     guanheng_manager = commands.add_parser('start-guanheng-manager')
     guanheng_manager.add_argument('--headless', action='store_true')

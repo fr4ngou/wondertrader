@@ -305,11 +305,15 @@ func WriteWTOnlineConfig(cfg OnlineCTAConfig, path string, mode cta.RunMode) err
 	return os.WriteFile(path, raw, 0o644)
 }
 
+var jsonlMu sync.Mutex
+
 func appendJSONL(path string, v interface{}) {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return
 	}
+	jsonlMu.Lock()
+	defer jsonlMu.Unlock()
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return

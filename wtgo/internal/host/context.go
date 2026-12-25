@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 
 	"wondertrader/wtgo/internal/porter"
@@ -48,9 +49,23 @@ type contextImpl struct {
 	curTime       uint32
 	pendingWrites []writeIntent
 
+	lastMainBar   cta.Bar
+	mainBarsReady bool
+	mainReadySent bool
+
 	onError   func(error)
 	hasFailed func() bool
 	onAudit   auditWriterFunc
+
+	allowWriteFn      func() bool
+	allocMode         bool
+	allocCode         string
+	allocPosFn        func(stdCode string) float64
+	onMainBarsReady   func()
+	onCalcEndFn       func(curDate, curTime uint32, skipped bool, err error, targetShares *int, lastClose float64, lastBarLabel uint64, mainReady bool)
+	onDecisionBlocked func(op, stdCode string, qty float64, reason string)
+	onMarket          func()
+	onCalcTick        func(curDate, curTime uint32, lastClose float64)
 }
 
 func newContextImpl(
@@ -112,11 +127,27 @@ func (c *contextImpl) RegisterMainBars(stdCode, period string, warmupCount uint3
 	if err := validateMonotonic(key, bars); err != nil {
 		return nil, err
 	}
+	var readyFn func()
 	if len(bars) > 0 {
-		c.dedup.Seed(key, bars[len(bars)-1].CloseTime)
+		lastBar := bars[len(bars)-1]
+		if lastBar.CloseTime == 0 {
+			lastBar.CloseTime = cta.BarCloseTime(key.Period, lastBar.Date, lastBar.RawTime)
+		}
+		c.dedup.Seed(key, lastBar.CloseTime)
+		c.mu.Lock()
+		c.lastMainBar = lastBar
+		c.mainBarsReady = true
+		if !c.mainReadySent {
+			c.mainReadySent = true
+			readyFn = c.onMainBarsReady
+		}
+		c.mu.Unlock()
 	}
 	if err := c.backend.SubBarEvents(c.handle, key.WTCode(), key.Period); err != nil {
 		return nil, err
+	}
+	if readyFn != nil {
+		readyFn()
 	}
 	return cloneBars(bars), nil
 }
@@ -170,40 +201,109 @@ func (c *contextImpl) SubTicks(stdCode string) error {
 }
 
 func (c *contextImpl) GetPosition(stdCode string, onlyValid bool, openTag string) float64 {
+	if c.allocMode {
+		if openTag != "" {
+			c.recordError(fmt.Errorf("openTag not supported in allocation mode: %s", openTag))
+			return 0
+		}
+		if strings.TrimSpace(c.allocCode) == "" {
+			c.recordError(errors.New("allocation mode requires non-empty allocCode"))
+			return 0
+		}
+		if c.allocPosFn != nil {
+			if !c.matchesAllocCode(stdCode) {
+				return 0
+			}
+			pos := c.allocPosFn(stdCode)
+			return pos
+		}
+	}
 	return c.backend.GetPosition(c.handle, stdCode, onlyValid, openTag)
 }
-func (c *contextImpl) GetAllPositions() map[string]float64 { return c.backend.GetAllPositions(c.handle) }
+func (c *contextImpl) GetAllPositions() map[string]float64 {
+	if c.allocMode {
+		c.recordError(fmt.Errorf("GetAllPositions not supported in allocation mode"))
+		return nil
+	}
+	return c.backend.GetAllPositions(c.handle)
+}
 func (c *contextImpl) GetPositionAvgPx(stdCode string) float64 {
+	if c.allocMode {
+		c.recordError(fmt.Errorf("GetPositionAvgPx not supported in allocation mode"))
+		return 0
+	}
 	return c.backend.GetPositionAvgPx(c.handle, stdCode)
 }
 func (c *contextImpl) GetPositionProfit(stdCode string) float64 {
+	if c.allocMode {
+		c.recordError(fmt.Errorf("GetPositionProfit not supported in allocation mode"))
+		return 0
+	}
 	return c.backend.GetPositionProfit(c.handle, stdCode)
 }
 func (c *contextImpl) GetDetailEnterTime(stdCode, openTag string) uint64 {
+	if c.allocMode {
+		c.recordError(fmt.Errorf("GetDetailEnterTime not supported in allocation mode"))
+		return 0
+	}
 	return c.backend.GetDetailEnterTime(c.handle, stdCode, openTag)
 }
 func (c *contextImpl) GetDetailCost(stdCode, openTag string) float64 {
+	if c.allocMode {
+		c.recordError(fmt.Errorf("GetDetailCost not supported in allocation mode"))
+		return 0
+	}
 	return c.backend.GetDetailCost(c.handle, stdCode, openTag)
 }
 func (c *contextImpl) GetDetailProfit(stdCode, openTag string, flag int) float64 {
+	if c.allocMode {
+		c.recordError(fmt.Errorf("GetDetailProfit not supported in allocation mode"))
+		return 0
+	}
 	return c.backend.GetDetailProfit(c.handle, stdCode, openTag, flag)
 }
 func (c *contextImpl) GetFirstEnterTime(stdCode string) uint64 {
+	if c.allocMode {
+		c.recordError(fmt.Errorf("GetFirstEnterTime not supported in allocation mode"))
+		return 0
+	}
 	return c.backend.GetFirstEnterTime(c.handle, stdCode)
 }
 func (c *contextImpl) GetLastEnterTime(stdCode string) uint64 {
+	if c.allocMode {
+		c.recordError(fmt.Errorf("GetLastEnterTime not supported in allocation mode"))
+		return 0
+	}
 	return c.backend.GetLastEnterTime(c.handle, stdCode)
 }
 func (c *contextImpl) GetLastExitTime(stdCode string) uint64 {
+	if c.allocMode {
+		c.recordError(fmt.Errorf("GetLastExitTime not supported in allocation mode"))
+		return 0
+	}
 	return c.backend.GetLastExitTime(c.handle, stdCode)
 }
 func (c *contextImpl) GetLastEnterPrice(stdCode string) float64 {
+	if c.allocMode {
+		c.recordError(fmt.Errorf("GetLastEnterPrice not supported in allocation mode"))
+		return 0
+	}
 	return c.backend.GetLastEnterPrice(c.handle, stdCode)
 }
 func (c *contextImpl) GetLastEnterTag(stdCode string) string {
+	if c.allocMode {
+		c.recordError(fmt.Errorf("GetLastEnterTag not supported in allocation mode"))
+		return ""
+	}
 	return c.backend.GetLastEnterTag(c.handle, stdCode)
 }
-func (c *contextImpl) GetFundData(flag int) float64              { return c.backend.GetFundData(c.handle, flag) }
+func (c *contextImpl) GetFundData(flag int) float64 {
+	if c.allocMode {
+		c.recordError(fmt.Errorf("GetFundData not supported in allocation mode"))
+		return 0
+	}
+	return c.backend.GetFundData(c.handle, flag)
+}
 func (c *contextImpl) GetPrice(stdCode string) float64           { return c.backend.GetPrice(stdCode) }
 func (c *contextImpl) GetDayPrice(stdCode string, flag int) float64 { return c.backend.GetDayPrice(stdCode, flag) }
 func (c *contextImpl) GetRawStdCode(stdCode string) string       { return c.backend.GetRawStdCode(stdCode) }
@@ -229,6 +329,18 @@ func (c *contextImpl) SetTargetPosition(stdCode string, targetQty float64, userT
 		return fmt.Errorf("%w: %s -> %v", ErrWriteOutsideCalculate, stdCode, targetQty)
 	}
 
+	if c.allocMode {
+		if targetQty < 0 {
+			return fmt.Errorf("short position %v disallowed in allocation mode for %s", targetQty, stdCode)
+		}
+		if strings.TrimSpace(c.allocCode) == "" {
+			return errors.New("allocation mode requires non-empty allocCode")
+		}
+		if !c.matchesAllocCode(stdCode) {
+			return fmt.Errorf("set_position symbol %s disallowed (allocated=%s)", sym, c.allocCode)
+		}
+	}
+
 	if rule, ok := lookupRule(c.rules, sym); ok {
 		if rule.LongOnly && targetQty < 0 {
 			return fmt.Errorf("short position %v disallowed on long-only symbol %s", targetQty, stdCode)
@@ -241,7 +353,10 @@ func (c *contextImpl) SetTargetPosition(stdCode string, targetQty float64, userT
 			if int64(math.Abs(rounded))%int64(rule.MinLots) != 0 {
 				return fmt.Errorf("targetQty %v not aligned to minLots=%d for %s", targetQty, rule.MinLots, stdCode)
 			}
-			curPos := c.backend.GetPosition(c.handle, stdCode, false, "")
+			curPos := c.GetPosition(stdCode, false, "")
+			if c.aborted() {
+				return ErrHostAborted
+			}
 			if curPos > 0 && targetQty < curPos {
 				delta := curPos - targetQty
 				roundedDelta := math.Round(delta)
@@ -277,6 +392,20 @@ func (c *contextImpl) queueOp(op, stdCode string, qty float64, userTag string, l
 	if c.aborted() {
 		return ErrHostAborted
 	}
+	if c.allocMode {
+		if op == "enter_short" || op == "exit_short" {
+			return fmt.Errorf("%s disallowed in allocation mode for %s", op, stdCode)
+		}
+		if lp != 0 || sp != 0 {
+			return fmt.Errorf("conditional limit/stop prices are not supported in allocation mode (op=%s stdCode=%s lp=%v sp=%v)", op, stdCode, lp, sp)
+		}
+		if strings.TrimSpace(c.allocCode) == "" {
+			return errors.New("allocation mode requires non-empty allocCode")
+		}
+		if !c.matchesAllocCode(stdCode) {
+			return fmt.Errorf("%s symbol %s disallowed (allocated=%s)", op, sym, c.allocCode)
+		}
+	}
 	if rule, ok := lookupRule(c.rules, sym); ok {
 		if rule.LongOnly && (op == "enter_short" || op == "exit_short") {
 			return fmt.Errorf("%s disallowed on long-only symbol %s", op, stdCode)
@@ -284,7 +413,10 @@ func (c *contextImpl) queueOp(op, stdCode string, qty float64, userTag string, l
 		if rule.MinLots > 0 {
 			isFullLongExit := false
 			if op == "exit_long" {
-				curPos := c.backend.GetPosition(c.handle, stdCode, false, "")
+				curPos := c.GetPosition(stdCode, false, "")
+				if c.aborted() {
+					return ErrHostAborted
+				}
 				if curPos > 0 && math.Abs(qty-curPos) <= 1e-9 {
 					isFullLongExit = true
 				}
@@ -364,6 +496,12 @@ func (c *contextImpl) handleTickEvent(strategy cta.Strategy, stdCode string, tic
 		return
 	}
 	c.withStats(func(s *cta.HostStats) { s.TickEvents++ })
+	c.mu.Lock()
+	onMkt := c.onMarket
+	c.mu.Unlock()
+	if onMkt != nil {
+		onMkt()
+	}
 	if ts, ok := strategy.(cta.TickAwareStrategy); ok {
 		if err := ts.OnTick(c, stdCode, tick); err != nil {
 			c.recordError(err)
@@ -405,6 +543,24 @@ func (c *contextImpl) handleBarEvent(strategy cta.Strategy, stdCode, period stri
 		return
 	case BarAccept:
 		c.withStats(func(s *cta.HostStats) { s.BarEventsAccepted++ })
+		var readyFn func()
+		c.mu.Lock()
+		if c.mainRegistered && c.mainKey != nil && *c.mainKey == key {
+			c.lastMainBar = bar
+			c.mainBarsReady = true
+			if !c.mainReadySent {
+				c.mainReadySent = true
+				readyFn = c.onMainBarsReady
+			}
+		}
+		onMkt := c.onMarket
+		c.mu.Unlock()
+		if readyFn != nil {
+			readyFn()
+		}
+		if onMkt != nil {
+			onMkt()
+		}
 		if err := strategy.OnBar(c, key, bar); err != nil {
 			c.recordError(err)
 		}
@@ -443,6 +599,7 @@ func (c *contextImpl) handleCalculate(strategy cta.Strategy, curDate, curTime ui
 			if !recovered {
 				c.withStats(func(s *cta.HostStats) { s.MissingTurnsSkipped++ })
 				c.backend.LogText(c.handle, cta.LogWarn, fmt.Sprintf("missing bar %s @ %d after 1 local backfill, skipping turn", *mainKey, expected))
+				c.invokeCalcEnd(curDate, curTime, true, nil, nil)
 				return
 			}
 			if c.aborted() {
@@ -476,20 +633,97 @@ func (c *contextImpl) handleCalculate(strategy cta.Strategy, curDate, curTime ui
 
 	if calcErr != nil {
 		c.recordError(calcErr)
+		c.invokeCalcEnd(curDate, curTime, false, calcErr, nil)
 		return
 	}
 	if c.aborted() {
 		return
 	}
 
+	if c.allocMode {
+		var targetShares *int
+		if len(intents) > 0 {
+			blocked := false
+			reason := ""
+			if c.mode == cta.ModeOnlineReadOnly {
+				blocked = true
+				reason = "readonly"
+			} else if c.allowWriteFn != nil && !c.allowWriteFn() {
+				if c.aborted() {
+					return
+				}
+				blocked = true
+				reason = "allow_write_denied"
+			}
+			if blocked {
+				for _, it := range intents {
+					c.withStats(func(s *cta.HostStats) { s.ReadOnlyBlockedWrites++ })
+					if c.onAudit != nil {
+						c.onAudit(c.mode, curDate, curTime, it.op, it.stdCode, it.qty, it.userTag, it.limitPrice, it.stopPrice, true)
+					}
+					if c.onDecisionBlocked != nil {
+						c.onDecisionBlocked(it.op, it.stdCode, it.qty, reason)
+					}
+				}
+			} else {
+				var curPos float64
+				if intents[0].op != "set_position" {
+					curPos = c.GetPosition(intents[0].stdCode, false, "")
+					if c.aborted() {
+						return
+					}
+				}
+				for _, it := range intents {
+					switch it.op {
+					case "set_position":
+						curPos = it.qty
+					case "enter_long":
+						curPos += it.qty
+					case "exit_long":
+						curPos = math.Max(0, curPos-it.qty)
+					}
+					if c.onAudit != nil {
+						c.onAudit(c.mode, curDate, curTime, it.op, it.stdCode, it.qty, it.userTag, it.limitPrice, it.stopPrice, false)
+					}
+					c.withStats(func(s *cta.HostStats) { s.TargetSubmissions++ })
+				}
+				rounded := int(math.Round(curPos))
+				if rounded < 0 {
+					rounded = 0
+				}
+				targetShares = &rounded
+			}
+		}
+		c.invokeCalcEnd(curDate, curTime, false, nil, targetShares)
+		c.invokeCalcTick(curDate, curTime)
+		return
+	}
+
+	writeBlocked := false
+	blockReason := ""
+	if len(intents) > 0 && c.mode != cta.ModeOnlineReadOnly && c.allowWriteFn != nil {
+		if !c.allowWriteFn() {
+			writeBlocked = true
+			blockReason = "allow_write_denied"
+		}
+	}
+
+	var writeErr error
 	for _, it := range intents {
 		if c.aborted() {
 			break
 		}
-		if c.mode == cta.ModeOnlineReadOnly {
+		if c.mode == cta.ModeOnlineReadOnly || writeBlocked {
 			c.withStats(func(s *cta.HostStats) { s.ReadOnlyBlockedWrites++ })
 			if c.onAudit != nil {
 				c.onAudit(c.mode, curDate, curTime, it.op, it.stdCode, it.qty, it.userTag, it.limitPrice, it.stopPrice, true)
+			}
+			if c.onDecisionBlocked != nil {
+				reason := blockReason
+				if reason == "" {
+					reason = "readonly"
+				}
+				c.onDecisionBlocked(it.op, it.stdCode, it.qty, reason)
 			}
 			c.backend.LogText(c.handle, cta.LogInfo, fmt.Sprintf("[readonly] blocked %s %s qty=%v tag=%s", it.op, it.stdCode, it.qty, it.userTag))
 			continue
@@ -508,6 +742,7 @@ func (c *contextImpl) handleCalculate(strategy cta.Strategy, curDate, curTime ui
 			err = c.backend.ExitShort(c.handle, it.stdCode, it.qty, it.userTag, it.limitPrice, it.stopPrice)
 		}
 		if err != nil {
+			writeErr = err
 			c.recordError(err)
 			break
 		}
@@ -515,6 +750,51 @@ func (c *contextImpl) handleCalculate(strategy cta.Strategy, curDate, curTime ui
 			c.onAudit(c.mode, curDate, curTime, it.op, it.stdCode, it.qty, it.userTag, it.limitPrice, it.stopPrice, false)
 		}
 		c.withStats(func(s *cta.HostStats) { s.TargetSubmissions++ })
+	}
+	if writeErr != nil {
+		c.invokeCalcEnd(curDate, curTime, false, writeErr, nil)
+		return
+	}
+	if !c.aborted() {
+		c.invokeCalcEnd(curDate, curTime, false, nil, nil)
+		c.invokeCalcTick(curDate, curTime)
+	}
+}
+
+func (c *contextImpl) matchesAllocCode(stdCode string) bool {
+	if strings.TrimSpace(c.allocCode) == "" {
+		return false
+	}
+	sym, _, err := cta.ParseStdCode(stdCode)
+	if err != nil {
+		sym = stdCode
+	}
+	allocSym, _, err := cta.ParseStdCode(c.allocCode)
+	if err != nil {
+		allocSym = c.allocCode
+	}
+	return sym == allocSym
+}
+
+func (c *contextImpl) invokeCalcEnd(curDate, curTime uint32, skipped bool, err error, targetShares *int) {
+	c.mu.Lock()
+	fn := c.onCalcEndFn
+	lastClose := c.lastMainBar.Close
+	lastBarLabel := c.lastMainBar.CloseTime
+	mainReady := c.mainBarsReady
+	c.mu.Unlock()
+	if fn != nil {
+		fn(curDate, curTime, skipped, err, targetShares, lastClose, lastBarLabel, mainReady)
+	}
+}
+
+func (c *contextImpl) invokeCalcTick(curDate, curTime uint32) {
+	c.mu.Lock()
+	fn := c.onCalcTick
+	lastClose := c.lastMainBar.Close
+	c.mu.Unlock()
+	if fn != nil {
+		fn(curDate, curTime, lastClose)
 	}
 }
 

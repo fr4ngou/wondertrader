@@ -461,15 +461,16 @@ final class NativeBacktestScreen {
             JSONObject groupsMap = groupsResp == null ? new JSONObject() : at(groupsResp, "groups");
             for (String gid : keys(groupsMap)) {
                 JSONObject gDef = at(groupsMap, gid);
-                String primaryId = gDef.optString("strategy", "");
+                if (!"wtpy".equals(NativeStrategyControlView.runtimeTag(gDef))) continue;
+                String primaryId = message(gDef, "strategy", "");
                 JSONObject pChoice = byId.get(primaryId);
-                if (pChoice == null || !"cta".equals(pChoice.optString("engine"))) continue;
+                if (pChoice == null || !"cta".equals(message(pChoice, "engine", "")) || !"wtpy".equals(NativeStrategyControlView.runtimeTag(pChoice))) continue;
                 boolean allCta = true;
                 for (JSONObject m : rows(gDef, "members")) {
-                    String mStrat = m.optString("strategy", primaryId);
+                    String mStrat = message(m, "strategy", primaryId);
                     if (mStrat.isBlank()) mStrat = primaryId;
                     JSONObject mc = byId.get(mStrat);
-                    if (mc == null || !"cta".equals(mc.optString("engine"))) { allCta = false; break; }
+                    if (mc == null || !"cta".equals(message(mc, "engine", "")) || !"wtpy".equals(NativeStrategyControlView.runtimeTag(mc))) { allCta = false; break; }
                 }
                 if (allCta) ctaGroups.add(Map.entry(gid, gDef));
             }
@@ -484,13 +485,13 @@ final class NativeBacktestScreen {
             section(form, "策略与标的");
             LinearLayout scope = panel(form);
             String targetText = selectedGroupDef != null
-                    ? "组合 · " + message(selectedGroupDef, "name", selectedGroupId) + " · " + selectedGroupId
+                    ? "组合 [wtpy] · " + message(selectedGroupDef, "name", selectedGroupId) + " · " + selectedGroupId
                     : (strategy == null ? "请选择" : choiceLabel(strategy));
             entry(scope, "回测目标", targetText, () -> {
                 List<String> labels = new ArrayList<>();
                 for (JSONObject c : available) labels.add(choiceLabel(c));
                 for (Map.Entry<String, JSONObject> g : ctaGroups) {
-                    labels.add("组合 · " + message(g.getValue(), "name", g.getKey()) + " · " + g.getKey());
+                    labels.add("组合 [wtpy] · " + message(g.getValue(), "name", g.getKey()) + " · " + g.getKey());
                 }
                 app.showDialog(new AlertDialog.Builder(app).setTitle("选择回测目标").setItems(labels.toArray(new String[0]), (dialog, index) -> {
                     replayConfig = null;
@@ -574,7 +575,7 @@ final class NativeBacktestScreen {
                     LinearLayout mCard = panel(form);
                     for (JSONObject m : memDefs) {
                         String mn = m.optString("name", "");
-                        String mStrat = m.optString("strategy", strategy.optString("id"));
+                        String mStrat = message(m, "strategy", strategy.optString("id"));
                         if (mStrat.isBlank()) mStrat = strategy.optString("id");
                         JSONObject mc = byId.get(mStrat);
                         if (mc == null) continue;
@@ -639,7 +640,8 @@ final class NativeBacktestScreen {
 
     private static String choiceLabel(JSONObject row) {
         String version = message(row, "strategy_version", "");
-        return row.optString("name", row.optString("id")) + (version.isBlank() ? "" : "  " + version);
+        return "[" + NativeStrategyControlView.runtimeTag(row) + "] " + row.optString("name", row.optString("id"))
+                + (version.isBlank() ? "" : "  " + version);
     }
 
     private void applyChoice(JSONObject choice) {
@@ -900,7 +902,7 @@ final class NativeBacktestScreen {
                 if (ovObj.length() > 0) body.put("overrides", ovObj);
             }
             String targetLabel = selectedGroupDef != null
-                    ? "组合 · " + message(selectedGroupDef, "name", selectedGroupId)
+                    ? "组合 [wtpy] · " + message(selectedGroupDef, "name", selectedGroupId)
                     : choiceLabel(strategy);
             String confirmation = targetLabel + "\n" + start + " 至 " + end + "\n"
                     + (instruments.isBlank() ? "" : "标的  " + instruments + "\n")

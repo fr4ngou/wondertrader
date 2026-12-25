@@ -81,7 +81,7 @@ def market_config(manifest, purpose, deployment=None, shared=None, *, shared_cal
         if purpose == 'online' and shared.get('collection_enabled'):
             cfg['storage_root'] = paths['storage_root']
     mode = cfg.get('mode')
-    demo = manifest.get('id') in ('dual_thrust_etf', 'etf_signal_lab', 'cta_signal_lab', 'hft_if')
+    demo = manifest.get('id') in ('dual_thrust_etf', 'go_dual_thrust_demo', 'etf_signal_lab', 'cta_signal_lab', 'hft_if')
     if mode == 'sample_csv':
         if purpose != 'backtest' or not demo or cfg.get('allow_sample_data') is not True:
             raise ValueError('示例数据仅可用于显式选择的演示回测')

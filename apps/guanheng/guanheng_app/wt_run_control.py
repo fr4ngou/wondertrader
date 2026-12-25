@@ -137,7 +137,8 @@ def router(
                 target_summary, reason = active_ctrl.inspect_static_deployment(manifest)
                 if target_summary is not None:
                     extra['deployment_target'] = target_summary
-            result.append(dict(item, strategy_version=strategy_version(manifest), unavailable=reason, **extra))
+            runtime = 'wtgo' if getattr(manifest, 'runtime', 'python') == 'wtgo' else 'wtpy'
+            result.append(dict(item, runtime=runtime, strategy_version=strategy_version(manifest), unavailable=reason, **extra))
         return result
 
     @ui.get('/backtest-jobs')

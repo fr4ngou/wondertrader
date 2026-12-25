@@ -196,7 +196,10 @@ class BacktestArchive:
             for directory in native.locations(self.root, check):
                 if native.identity(self.root, directory) != run_id:
                     continue
-                item, detail, page = native.read(self.root, directory, run_id, check, dataset=dataset, offset=offset, limit=limit)
+                try:
+                    item, detail, page = native.read(self.root, directory, run_id, check, dataset=dataset, offset=offset, limit=limit)
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise ArchiveError(str(exc) or '回测归档元数据无效', 422) from exc
                 if item['receipt_sha256'] != receipt_sha:
                     raise ArchiveError('原生结果已变化，请重新选择回测', 409)
                 if dataset is None:

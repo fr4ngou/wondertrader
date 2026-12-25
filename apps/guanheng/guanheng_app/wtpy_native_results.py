@@ -56,27 +56,62 @@ def _replay_inputs(settings, engine):
 
 def _demo_metadata(settings, strategy, engine):
     """仅公开本次运行记录的字段，旧归档不从当前安装的清单补版本或来源。"""
-    if (not isinstance(settings, dict) or settings.get('strategy', strategy) != strategy
-            or DEMO_ENGINES[strategy] != engine or not isinstance(settings.get('parameters'), dict)):
-        raise ValueError('示例回测设置与 WT 原件不符')
-    meta = dict(parameters=settings['parameters'])
-    if 'strategy_version' in settings:
+    if not isinstance(settings, dict):
+        raise ValueError('回测设置与 WT 原件不符')
+    if strategy in DEMO_ENGINES:
+        expected_engine = DEMO_ENGINES[strategy]
+    elif settings.get('engine') is not None:
+        expected_engine = settings.get('engine')
+    else:
+        expected_engine = engine
+    if strategy in DEMO_ENGINES:
+        strategy_ok = settings.get('strategy', strategy) == strategy
+    else:
+        strategy_ok = (
+            settings.get('strategy', strategy) == strategy
+            or settings.get('instance_name') == strategy
+        )
+    if strategy in DEMO_ENGINES:
+        params_ok = 'parameters' in settings and isinstance(settings['parameters'], dict)
+        params_val = settings.get('parameters')
+    elif 'parameters' not in settings:
+        params_ok = True
+        params_val = {}
+    else:
+        params_ok = isinstance(settings['parameters'], dict)
+        params_val = settings.get('parameters')
+    if (not strategy_ok
+            or not isinstance(expected_engine, str) or expected_engine.upper() != engine
+            or not params_ok):
+        raise ValueError('回测设置与 WT 原件不符')
+    meta = dict(parameters=params_val)
+    if 'strategy' in settings and archive._readable(str(settings['strategy'])):
+        meta['strategy_id'] = str(settings['strategy'])
+    if 'strategy_version' in settings and settings['strategy_version'] is not None:
         if not archive._readable(settings['strategy_version']):
-            raise ValueError('示例回测版本无效')
+            raise ValueError('回测版本无效')
         meta['strategy_version'] = settings['strategy_version']
+    if 'initial_capital_cny' in settings and settings['initial_capital_cny'] is not None:
+        initial = str(settings['initial_capital_cny'])
+        cap = _fraction(initial)
+        if cap <= 0:
+            raise ValueError('初始本金无效')
+        meta['initial_capital_cny'] = initial
     if 'replay' in settings:
         replay = settings['replay']
         if not isinstance(replay, dict) or replay.get('source') not in DEMO_SOURCES:
-            raise ValueError('示例回测读取通道无效')
+            raise ValueError('回测读取通道无效')
         meta['kind'], meta['source'] = DEMO_SOURCES[replay['source']]
+        if replay.get('source') == 'wt_local':
+            meta['adjustment'] = 'none'
         if 'start' in replay or 'end' in replay:
             for key in ('start', 'end'):
                 if type(replay.get(key)) is not int:
-                    raise ValueError('示例回测时间无效')
+                    raise ValueError('回测时间无效')
                 archive._stamp(str(replay[key]), '%Y%m%d%H%M')
                 meta[key] = replay[key]
             if meta['end'] <= meta['start']:
-                raise ValueError('示例回测时间范围无效')
+                raise ValueError('回测时间范围无效')
     return meta
 
 
@@ -295,6 +330,9 @@ def read(root, directory, run_id, check, *, dataset=None, offset=0, limit=0, sum
                 if dataset == 'decisions':
                     selected = [dict(trading_date=r['trading_date'], minute=r['minute'], status=r['status'],
                                      reason=r['reason'], **(r['result'] or {})) for r in decisions[offset:offset+limit]]
+    elif run.is_relative_to(root.resolve()) and (run/'run-settings.json').is_file():
+        settings = supplementary(run, 'run-settings.json')
+        meta = _demo_metadata(settings, strategy_name, engine)
 
     check()
     digest = sha256(json.dumps(evidence,sort_keys=True).encode()).hexdigest()

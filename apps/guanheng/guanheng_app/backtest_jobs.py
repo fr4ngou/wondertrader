@@ -122,12 +122,50 @@ class BacktestJobs:
         python = Path(self.python)
         if not python.is_absolute() or not python.is_file() or not os.access(python, os.X_OK):
             return '回测解释器路径无效，请检查 backtest_python'
-        if not self.settings.backtest_python and find_spec('wtpy') is None:
-            return '观衡当前 Python 环境未安装 wtpy。可安装 wtpy，或在观衡配置文件中指定 backtest_python'
         try:
             manifest = demo_manifest(self.strategy_root, name, 'backtest')
         except (ValueError, OSError, KeyError, TypeError):
             return '请检查 strategy_root 下的策略清单和回测入口'
+        is_wtgo_sample = (
+            getattr(manifest, 'runtime', 'python') == 'wtgo'
+            and manifest.market_data.get('mode') == 'sample_csv'
+        )
+        if not is_wtgo_sample and not self.settings.backtest_python and find_spec('wtpy') is None:
+            return '观衡当前 Python 环境未安装 wtpy。可安装 wtpy，或在观衡配置文件中指定 backtest_python'
+        if getattr(manifest, 'runtime', 'python') == 'wtgo':
+            from strategies.host.wtgo_runtime import (
+                porter_library_path,
+                resolve_wt_runtime_dir,
+                resolve_wtgo_binary,
+            )
+
+            repo_root = Path(__file__).resolve().parents[3]
+            try:
+                resolve_wtgo_binary(repo_root)
+            except FileNotFoundError:
+                return '未找到已编译的 wtgo 策略宿主，请先运行 python scripts/project_support/wtgo_build.py 或 scripts\\build.cmd wtgo'
+            extra_candidates: list[Path] = []
+            if self.settings.backtest_python:
+                try:
+                    bt_py = Path(self.settings.backtest_python).resolve()
+                    for env_root in dict.fromkeys((bt_py.parent, bt_py.parents[1])):
+                        win_dir = env_root / 'Lib' / 'site-packages' / 'wtpy' / 'wrapper' / 'x64'
+                        if win_dir.is_dir():
+                            extra_candidates.append(win_dir)
+                        lib_dir = env_root / 'lib'
+                        if lib_dir.is_dir():
+                            for py_dir in sorted(lib_dir.glob('python*')):
+                                for sub in ('linux', 'x64'):
+                                    cand = py_dir / 'site-packages' / 'wtpy' / 'wrapper' / sub
+                                    if cand.is_dir():
+                                        extra_candidates.append(cand)
+                except (OSError, IndexError, ValueError):
+                    pass
+            try:
+                rt = resolve_wt_runtime_dir(repo_root, kind='backtest', extra_candidates=extra_candidates)
+                porter_library_path(rt, 'backtest')
+            except FileNotFoundError as exc:
+                return f'未找到 WT 原生运行包或回测动态库：{exc}'
         if manifest.market_data.get('mode') == 'wt_local' and (
                 not self.settings.market_data_config or not Path(self.settings.market_data_config).is_file()):
             return '请配置策略的 WT 本地行情目录和交易日历'
@@ -182,12 +220,37 @@ class BacktestJobs:
         strategy = row['strategy_id']
         if body.strategy and body.strategy != strategy:
             raise problem(409, 'wrong_group', '主策略已更改')
+        member_ids: list[str] = []
+        if strategy:
+            member_ids.append(strategy)
+        for member in (row.get('definition') or {}).get('members') or []:
+            if isinstance(member, dict):
+                sid = member.get('strategy') or strategy
+                if sid and sid not in member_ids:
+                    member_ids.append(sid)
+        for sid in member_ids:
+            m_check = None
+            for mode in ('backtest', 'online'):
+                try:
+                    m_check = demo_manifest(self.strategy_root, sid, mode)
+                    break
+                except (ValueError, OSError, KeyError, TypeError):
+                    continue
+            if m_check is None:
+                raise problem(422, 'member_manifest_invalid', f'策略成员 {sid} 清单缺失或无效，无法启动联合回测')
+            if getattr(m_check, 'runtime', 'python') == 'wtgo':
+                raise problem(422, 'wtgo_joint_unsupported', 'Go (wtgo) 策略暂不支持组合联合回测，请按单策略分别运行回测；在线运行支持纯 Go 多成员策略组')
         if not self.settings.market_data_config or not Path(self.settings.market_data_config).is_file():
             raise problem(503, 'market_unconfigured', '联合回测需要本地正式 DSB 与交易日历配置')
+        try:
+            manifest = demo_manifest(self.strategy_root, strategy, 'backtest')
+        except (ValueError, OSError, KeyError, TypeError):
+            manifest = None
         reason = self.availability(strategy)
         if reason:
             raise problem(503, 'backtest_unavailable', reason)
-        manifest = demo_manifest(self.strategy_root, strategy, 'backtest')
+        if manifest is None:
+            manifest = demo_manifest(self.strategy_root, strategy, 'backtest')
         if manifest.engine != 'cta':
             raise problem(422, 'cta_required', '联合回测仅支持 CTA')
         if body.strategy_version and body.strategy_version != manifest.version:
@@ -198,6 +261,8 @@ class BacktestJobs:
             self.groups.attach(body.group_id, manifest, values, row=row, overrides=overrides)
             members = [dict(values, instance_name=strategy, strategy_version=manifest.version), *values['members']]
             members[0].pop('members')
+            if any(getattr(item, 'runtime', 'python') == 'wtgo' for item in manifest.member_manifests.values()):
+                raise problem(422, 'wtgo_joint_unsupported', 'Go (wtgo) 策略暂不支持组合联合回测，请按单策略分别运行回测；在线运行支持纯 Go 多成员策略组')
             period = values['parameters'].get('period')
             if not period or any(item['parameters'].get('period') != period for item in members):
                 raise ValueError('所有 CTA 成员须使用相同主周期')

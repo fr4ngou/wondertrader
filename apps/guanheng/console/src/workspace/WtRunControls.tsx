@@ -34,6 +34,7 @@ export type DeploymentTarget = {
 }
 
 export type Choice = {
+  runtime?: 'wtpy' | 'wtgo' | 'python' | 'unknown'
   multi_instance?: boolean
   read_only?: boolean
   position_policy?: string
@@ -73,6 +74,12 @@ function backtestValue(key: string, value: unknown) {
   return String(value)
 }
 
+export function runtimeTag(runtime?: string | null): 'wtgo' | 'wtpy' | 'unknown' {
+  if (runtime === 'wtgo') return 'wtgo'
+  if (runtime === 'unknown') return 'unknown'
+  return 'wtpy'
+}
+
 /** 清单字段在配置、在线和回测间共用；回测条件仅用于主表单。 */
 export function RunFields({ item, backtest = false, research, draft }: {
   /** 当前模式清单。 */ item: Choice
@@ -91,7 +98,10 @@ export function RunFields({ item, backtest = false, research, draft }: {
   return <>
     {research ? <p>参数取自所选报告。{missing.length ? `请核对当前版本的默认值：${missing.join('、')}。` : ''}
       {replay ? item.fixed_instruments ? '固定标的沿用当前清单。' : '请核对本次标的、基准和回测条件。' : '标的与业绩基准请按本次配置核对。'}</p> : null}
-    {item.entry && <p>启动脚本 <code>{item.entry}</code></p>}
+    <p>运行时 <code>{runtimeTag(item.runtime)}</code></p>
+    {runtimeTag(item.runtime) === 'wtgo' && item.entrypoint
+      ? <p>注册入口 <code>{item.entrypoint}</code></p>
+      : item.entry && <p>启动脚本 <code>{item.entry}</code></p>}
     {backtest && <>
       <label>开始日期<input type="date" name="start" required defaultValue={research?.start ?? item.start} /></label>
       <label>结束日期<input type="date" name="end" required defaultValue={research?.end ?? item.end} /></label>
@@ -152,7 +162,9 @@ type LocalStartDraft = {
   /** 目标组合。 */ group_id: string
   /** 策略编号。 */ strategy: string
   /** 精确版本。 */ version: string | null
+  /** 运行时。 */ runtime?: Choice['runtime']
   /** 入口。 */ entry?: string
+  /** wtgo 注册入口。 */ entrypoint?: string
   /** 交易标的。 */ instruments: string[]
   /** 业绩基准。 */ benchmarks: string[]
   /** 参数摘要。 */ parameters: Record<string, unknown>
@@ -361,8 +373,14 @@ export function BacktestLauncher({ selectedStrategy, research, onClearResearch }
   return <>
     {visiblePreview ? <section className="surface-card run-summary" aria-label="回测参数预览">
       <h2>确认回测参数</h2><p>{selectedStrategy?.display_name} · {selectedStrategy?.strategy_version ?? '版本未提供'}</p>
+      <p>运行时 <code>{runtimeTag(visiblePreview.item.runtime)}</code></p>
+      {runtimeTag(visiblePreview.item.runtime) === 'wtgo' && visiblePreview.item.entrypoint
+        ? <p>注册入口 <code>{visiblePreview.item.entrypoint}</code></p>
+        : null}
       <ParameterList values={{ 开始日期: visiblePreview.body.start, 结束日期: visiblePreview.body.end,
-        ...(visiblePreview.item.entry ? { 启动脚本: visiblePreview.item.entry } : {}),
+        ...(runtimeTag(visiblePreview.item.runtime) === 'wtgo' && visiblePreview.item.entrypoint
+          ? {}
+          : visiblePreview.item.entry ? { 启动脚本: visiblePreview.item.entry } : {}),
         ...(marketMode && Object.hasOwn(backtestSources, marketMode) ? { 行情来源: backtestSources[marketMode] } : {}),
         ...(visiblePreview.body.instruments ? { 交易标的: visiblePreview.body.instruments.join('、') } : {}),
         ...(visiblePreview.body.benchmarks ? { 业绩基准: visiblePreview.body.benchmarks.join('、') || '无' } : {}),
@@ -547,7 +565,9 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
           group_id: bound,
           strategy: startChoice.id,
           version: startChoice.strategy_version ?? null,
+          runtime: startChoice.runtime,
           entry: startChoice.entry,
+          entrypoint: startChoice.entrypoint,
           instruments: parsed.instruments,
           benchmarks: parsed.benchmarks,
           parameters: parsed.parameters,
@@ -580,7 +600,9 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
           group_id: bound,
           strategy: run.strategy_id ?? '',
           version: run.strategy_version ?? null,
+          runtime: reuseChoice?.runtime,
           entry: run.settings.entry,
+          entrypoint: reuseChoice?.entrypoint,
           instruments: run.settings.instruments,
           benchmarks: run.settings.benchmarks,
           parameters: run.settings.parameters,
@@ -689,10 +711,16 @@ export function GroupControl({ group, groupId, currentRun, selectedStrategy, ref
     {draft && !watching ? <section className="run-confirmation" aria-label="策略启动预览">
       <h3>确认启动参数</h3>
       {mode === 'qmt_counter' && <p role="alert">当前部署路由为券商柜台执行，策略启动对账通过后可能发送真实委托。启用托管采集时，正常收盘后策略将在下一交易日重新核验并自动启动。手动停止可取消自动恢复。</p>}
+      <p>运行时 <code>{runtimeTag(draft.runtime ?? draftChoice?.runtime)}</code></p>
+      {runtimeTag(draft.runtime ?? draftChoice?.runtime) === 'wtgo' && (draft.entrypoint ?? draftChoice?.entrypoint)
+        ? <p>注册入口 <code>{draft.entrypoint ?? draftChoice?.entrypoint}</code></p>
+        : null}
       <ParameterList values={{
         策略: draft.strategy,
         版本: draft.version,
-        启动脚本: draft.entry,
+        ...(runtimeTag(draft.runtime ?? draftChoice?.runtime) === 'wtgo' && (draft.entrypoint ?? draftChoice?.entrypoint)
+          ? {}
+          : { 启动脚本: draft.entry }),
         交易标的: draft.instruments?.join('、'),
         业绩基准: draft.benchmarks?.join('、') || '无',
         执行方式: mode ? executionModeNames[mode] : (draft.deployment_target?.enable_execution ? '按本机部署路由执行' : undefined),

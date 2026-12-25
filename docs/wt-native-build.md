@@ -4,7 +4,7 @@
 
 ## Windows x64
 
-在工程根目录用 PowerShell 运行。需要 Git、Python 3.12 x64 和 Visual Studio 2022 或更新的 Build Tools（含桌面 C++、Windows SDK）。新机完整部署见 [QMT 接入](qmt-setup.md)。第一次构建需要网络，下载包与编译缓存均在工程的 `build/` 下。
+在工程根目录用 PowerShell 运行。需要 Git、Python 3.12 x64 和 Visual Studio 2022 或更新的 Build Tools（含桌面 C++、Windows SDK）。如需编译 Go 策略宿主 `wtgo`，另需 Go 1.25+ 与 MinGW-w64（`gcc`，不支持 MSVC `cl.exe`）。新机完整部署见 [QMT 接入](qmt-setup.md)。第一次构建需要网络，下载包与编译缓存均在工程的 `build/` 下。
 
 ```powershell
 .\scripts\setup.cmd
@@ -20,7 +20,8 @@
 | `.\scripts\build.cmd native-core` | 只发布观衡运行必需的组件和 ABI 探针 |
 | `.\scripts\build.cmd adapters` | 兼容原有命令，等同于 native |
 | `.\scripts\build.cmd guanheng` | 已安装匹配的原生包后单独更新观衡 |
-| `.\scripts\build.cmd check` | 复查安装、服务配置、示例回测和模拟 QMT 通道 |
+| `.\scripts\build.cmd wtgo` | 编译统一 Go 策略宿主 `build/wtgo/wtgo.exe`、生成 `manifest.json` 并执行 `abi-check`（见[Go 策略开发指南](go-strategy-guide.md)） |
+| `.\scripts\build.cmd check` | 复查安装、服务配置、示例回测和模拟 QMT 通道（若已构建 `wtgo.exe` 则同时执行 `wtgo abi-check`） |
 
 只更新策略 Python 文件时重启对应进程即可。切换构建类型会替换整个运行目录，未选组件不会残留。
 

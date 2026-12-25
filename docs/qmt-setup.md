@@ -4,7 +4,7 @@
 
 ## Windows 快速部署
 
-准备 Git、CPython 3.12 x64（含 pip 和 venv）。编译原生插件还要装 Visual Studio 2022 或更新的 Build Tools，勾选「使用 C++ 的桌面开发」。首次部署时在工程根目录运行以下命令。
+准备 Git、CPython 3.12 x64（含 pip 和 venv）。编译原生插件还要装 Visual Studio 2022 或更新的 Build Tools，勾选「使用 C++ 的桌面开发」。如需启用 Go（`wtgo`）策略，还需安装 Go 1.25+ 与 MinGW-w64（`gcc`，不支持 MSVC `cl.exe`）。首次部署时在工程根目录运行以下命令。
 
 ```powershell
 .\scripts\init.cmd
@@ -22,8 +22,8 @@
 需要分步安装、更新或验证时可使用下面的命令。
 
 - `setup.cmd` 自动找 Python 3.12，安装工程专用 uv 及策略、观衡与前端依赖，生成协议桩和首次运行配置。本机 Node.js 不满足前端依赖时，自动从官网获取 Node.js 22.22.2 Windows x64 并核对 SHA-256。工具放在 `build/deploy-tools`，不用切换系统默认 Python，也不用提前安装 py 或 uv。策略和观衡安装 Python 依赖时优先使用显式设置的 uv 源，其次沿用 pip 的公开 HTTPS 源（如阿里云）。观衡仍核对锁文件中的版本和哈希。QMT Proxy 首次构建优先用本机 pip 的公开 HTTPS 源，下载失败后重试 PyPI。Proxy 的 wheel 仍按锁文件校验，后续构建优先复用已验证的本地文件。
-- `build.cmd` 构建 QMT Proxy、[WT 原生运行包和工程版 wtpy](wt-native-build.md)，发布观衡前端，初始化监控和服务配置。单独更新可用 `build.cmd qmt-proxy`、`build.cmd native`、`build.cmd guanheng`。更新前先停止相关进程，退出托盘启动器。拉取代码后如果依赖或协议有变动，先重跑 setup。
-- `build.cmd check` 可选。检查管理器、观衡配置、两个样本回测和原生插件 mock。无需登录 QMT，不连接柜台，不启动在线策略。样本结果用临时目录。
+- `build.cmd` 构建 QMT Proxy、[WT 原生运行包和工程版 wtpy](wt-native-build.md)，发布观衡前端，初始化监控和服务配置；本机已安装 Go 和 MinGW-w64 时会自动构建 `wtgo`（`build/wtgo/wtgo.exe` 与 `manifest.json`，缺少工具链则提示跳过）。单独更新可用 `build.cmd qmt-proxy`、`build.cmd native`、`build.cmd guanheng`、`build.cmd wtgo`（见[Go 策略开发与观衡接入](go-strategy-guide.md)）。更新前先停止相关进程，退出托盘启动器。拉取代码后如果依赖或协议有变动，先重跑 setup。
+- `build.cmd check` 可选。检查管理器、观衡配置、两个样本回测和原生插件 mock；如已生成 `build/wtgo/wtgo.exe`，还会执行 `wtgo abi-check`。无需登录 QMT，不连接柜台，不启动在线策略。样本结果用临时目录。
 
 日常使用分别启动 Proxy 管理器和观衡启动器。分机部署在各自宿主执行对应命令。
 

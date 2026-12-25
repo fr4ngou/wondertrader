@@ -86,6 +86,7 @@ type Stats struct {
 	SellCalls             int  `json:"sell_calls"`
 	CancelCalls           int  `json:"cancel_calls"`
 	ReadOnlyBlockedWrites int  `json:"readonly_blocked_writes"`
+	DisallowedCancelAlls  int  `json:"disallowed_cancel_alls,omitempty"`
 	SuppressedAfterError  int  `json:"suppressed_after_error"`
 	BacktestEndReceived   bool `json:"backtest_end_received"`
 }

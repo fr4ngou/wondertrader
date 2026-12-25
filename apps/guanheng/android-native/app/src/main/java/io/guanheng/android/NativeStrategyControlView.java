@@ -5,10 +5,12 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.net.Uri;
 import android.text.InputType;
+import android.view.View;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -40,9 +42,10 @@ final class NativeStrategyControlView {
     private record PendingOp(String operationId, String groupId, String action, String runId,
                              String summary, boolean stopTimeout, String fallbackTimeoutOpId) { }
 
-    private record StartDraft(String groupId, String strategyId, String version, String entry,
-                              List<String> instruments, List<String> benchmarks, JSONObject parameters,
-                              JSONObject target, String groupRevision, Map<String, String> diffs,
+    private record StartDraft(String groupId, String strategyId, String version, String runtime,
+                              String entry, String entrypoint, List<String> instruments,
+                              List<String> benchmarks, JSONObject parameters, JSONObject target,
+                              String groupRevision, Map<String, String> diffs,
                               boolean reuseRegistration) { }
 
     private final NativeActivity app;
@@ -252,7 +255,7 @@ final class NativeStrategyControlView {
         boolean groupStopped = "stopped".equals(runState) || "unregistered".equals(runState);
 
         Button switchBtn = button(app, allGroups.size() > 1 ? "切换组 (" + allGroups.size() + ")" : "切换组",
-                false, v -> chooseGroup(allGroups, groupsMap));
+                false, v -> chooseGroup(allGroups, groupsMap, rows(controlData, "strategies")));
         switchBtn.setEnabled(allGroups.size() > 1);
         Button createBtn = button(app, "新建组合", false, v -> startCreateGroup(freeSlots));
         createBtn.setEnabled(enabled && !freeSlots.isEmpty());
@@ -404,15 +407,15 @@ final class NativeStrategyControlView {
 
         JSONObject groupsMap = at(groupsData, "groups");
         entry(form, "运行目标", standaloneLaunch
-                ? "单策略（自动建组）· " + choice.optString("name", choice.optString("id")) + "  " + message(choice, "strategy_version", "")
-                : (groupDef.length() > 0 ? "组合 · " + message(groupDef, "name", groupId) + " · " + groupId
-                   : choice.optString("name", choice.optString("id")) + "  " + message(choice, "strategy_version", "")), () -> {
+                ? "单策略 [" + runtimeTag(choice) + "] · " + choice.optString("name", choice.optString("id")) + "  " + message(choice, "strategy_version", "")
+                : (groupDef.length() > 0 ? "组合 [" + groupRuntimeTag(groupDef, choices) + "] · " + message(groupDef, "name", groupId) + " · " + groupId
+                   : "[" + runtimeTag(choice) + "] " + choice.optString("name", choice.optString("id")) + "  " + message(choice, "strategy_version", "")), () -> {
             List<String> labels = new ArrayList<>();
-            for (JSONObject c : choices) labels.add("单策略 · " + c.optString("name", c.optString("id")) + "  " + message(c, "strategy_version", ""));
+            for (JSONObject c : choices) labels.add("单策略 [" + runtimeTag(c) + "] · " + c.optString("name", c.optString("id")) + "  " + message(c, "strategy_version", ""));
             List<String> gIds = collectGroupIds(groupsMap, "");
             for (String gid : gIds) {
                 JSONObject gd = at(groupsMap, gid);
-                labels.add("组合 · " + message(gd, "name", gid) + " · " + gid);
+                labels.add("组合 [" + groupRuntimeTag(gd, choices) + "] · " + message(gd, "name", gid) + " · " + gid);
             }
             app.showDialog(new AlertDialog.Builder(app).setTitle("选择启动目标").setItems(labels.toArray(new String[0]), (d, idx) -> {
                 if (idx < choices.size()) {
@@ -641,7 +644,8 @@ final class NativeStrategyControlView {
                     }
                 }
                 startDraft = new StartDraft(effectiveGroupId, choice.optString("id"), message(choice, "strategy_version", ""),
-                        message(choice, "entry", ""), instList, benchList, params, target,
+                        runtimeTag(choice), message(choice, "entry", ""), message(choice, "entrypoint", ""),
+                        instList, benchList, params, target,
                         effectiveGroupDef.optString("revision", ""), diffs, reuseRegistration);
                 liveConfirmed = false;
                 parent.renderAgain();
@@ -695,7 +699,11 @@ final class NativeStrategyControlView {
 
         LinearLayout info = panel(body);
         JSONObject eff = at(result, "effective");
-        entry(info, "策略", eff.optString("strategy", launchStrategyId) + " @ " + result.optString("strategy_version", ""), null);
+        String effStrategyId = message(eff, "strategy", launchStrategyId);
+        JSONObject previewChoice = findChoice(rows(controlData, "strategies"), effStrategyId);
+        String previewRuntime = previewChoice != null ? runtimeTag(previewChoice)
+                : ("wtgo".equals(message(eff, "runtime", "")) || "wtgo".equals(message(result, "runtime", "")) ? "wtgo" : "wtpy");
+        entry(info, "策略", "[" + previewRuntime + "] " + effStrategyId + " @ " + result.optString("strategy_version", ""), null);
         entry(info, "执行路由", executionModeLabel(execMode), null);
         entry(info, "脱敏账户", message(result, "binding_id", "未绑定账户"), null);
         String env = message(result, "account_environment", "");
@@ -895,9 +903,13 @@ final class NativeStrategyControlView {
         }
         LinearLayout info = panel(body);
         entry(info, "策略组", draft.groupId(), null);
-        entry(info, "策略", draft.strategyId(), null);
+        entry(info, "策略", "[" + draft.runtime() + "] " + draft.strategyId(), null);
         entry(info, "策略版本", draft.version().isBlank() ? "—" : draft.version(), null);
-        if (!draft.entry().isBlank()) entry(info, "入口", draft.entry(), null);
+        if ("wtgo".equals(draft.runtime()) && !draft.entrypoint().isBlank()) {
+            entry(info, "注册入口", draft.entrypoint(), null);
+        } else if (!draft.entry().isBlank()) {
+            entry(info, "入口", draft.entry(), null);
+        }
         entry(info, "交易标的", draft.instruments().isEmpty() ? "默认" : String.join(", ", draft.instruments()), null);
         entry(info, "业绩基准", draft.benchmarks().isEmpty() ? "未设置" : String.join(", ", draft.benchmarks()), null);
         entry(info, "执行路由", executionModeLabel(execMode), null);
@@ -1203,9 +1215,9 @@ final class NativeStrategyControlView {
         } else {
             entry(form, "组合槽位", editSlot, null);
         }
-        entry(form, "模板策略", activeChoice == null ? editStrategyId : activeChoice.optString("name", editStrategyId), () -> {
+        entry(form, "模板策略", activeChoice == null ? editStrategyId : "[" + runtimeTag(activeChoice) + "] " + activeChoice.optString("name", editStrategyId), () -> {
             snapshotEditor.run();
-            String[] labels = choices.stream().map(c -> c.optString("name", c.optString("id"))).toArray(String[]::new);
+            String[] labels = choices.stream().map(c -> "[" + runtimeTag(c) + "] " + c.optString("name", c.optString("id"))).toArray(String[]::new);
             app.showDialog(new AlertDialog.Builder(app).setTitle("选择模板策略").setItems(labels, (d, i) -> {
                 String nextStrat = choices.get(i).optString("id");
                 if (!nextStrat.equals(editStrategyId)) {
@@ -1216,23 +1228,34 @@ final class NativeStrategyControlView {
             }));
         });
 
-        // Members editor (for multi-instance strategies)
-        boolean multi = activeChoice != null && activeChoice.optBoolean("multi_instance");
-        if (multi || !editMembers.isEmpty()) {
+        // Members editor (for CTA templates with eligible member choices)
+        List<JSONObject> addableChoices = activeChoice != null && isCta(activeChoice)
+                ? eligibleMemberChoices(-1, activeChoice, choices)
+                : java.util.Collections.emptyList();
+        boolean canAddMember = activeChoice != null && isCta(activeChoice) && !addableChoices.isEmpty();
+        if (canAddMember || !editMembers.isEmpty()) {
             section(body, "附加成员（最多 15 个）");
             LinearLayout memCard = panel(body);
             for (int i = 0; i < editMembers.size(); i++) {
                 int idx = i;
                 JSONObject m = editMembers.get(i);
-                entry(memCard, m.optString("name"), joinArray(m.optJSONArray("instruments")), () -> {
+                String memStratId = message(m, "strategy", editStrategyId);
+                if (memStratId.isBlank()) memStratId = editStrategyId;
+                JSONObject memChoice = findChoice(choices, memStratId);
+                String memRuntime = memChoice != null ? runtimeTag(memChoice)
+                        : (!message(m, "runtime", "").isBlank() ? runtimeTag(m) : runtimeTag(activeChoice));
+                String memInst = joinArray(m.optJSONArray("instruments"));
+                String memDetail = (memStratId.isBlank() ? "" : memStratId)
+                        + (!memStratId.isBlank() && !memInst.isBlank() ? " · " : "") + memInst;
+                entry(memCard, m.optString("name") + " [" + memRuntime + "]", memDetail, () -> {
                     snapshotEditor.run();
-                    openMemberEditor(idx, activeChoice);
+                    openMemberEditor(idx, activeChoice, choices);
                 });
             }
-            if (editMembers.size() < 15 && multi) {
+            if (editMembers.size() < 15 && canAddMember) {
                 buttonRow(memCard, button(app, "＋ 添加成员", false, v -> {
                     snapshotEditor.run();
-                    openMemberEditor(-1, activeChoice);
+                    openMemberEditor(-1, activeChoice, choices);
                 }));
             }
         }
@@ -1310,37 +1333,144 @@ final class NativeStrategyControlView {
                 }));
     }
 
-    private void openMemberEditor(int index, JSONObject template) {
+    private static boolean isCta(JSONObject c) {
+        if (c == null) return false;
+        String e = message(c, "engine", "");
+        return e.isEmpty() || "cta".equals(e);
+    }
+
+    private List<JSONObject> eligibleMemberChoices(int editingIndex, JSONObject template, List<JSONObject> choices) {
+        List<JSONObject> eligible = new ArrayList<>();
+        if (choices == null) return eligible;
+        java.util.Set<String> usedIds = new java.util.HashSet<>();
+        usedIds.add(editStrategyId);
+        for (int i = 0; i < editMembers.size(); i++) {
+            if (i == editingIndex) continue;
+            String sid = message(editMembers.get(i), "strategy", editStrategyId);
+            usedIds.add(sid.isBlank() ? editStrategyId : sid);
+        }
+        String templateRuntime = runtimeTag(template);
+        for (JSONObject c : choices) {
+            if (c != null && isCta(c) && templateRuntime.equals(runtimeTag(c))
+                    && (c.optBoolean("multi_instance") || !usedIds.contains(c.optString("id")))) {
+                eligible.add(c);
+            }
+        }
+        return eligible;
+    }
+
+    private void openMemberEditor(int index, JSONObject template, List<JSONObject> choices) {
         JSONObject existing = index >= 0 ? editMembers.get(index) : new JSONObject();
+        String templateRuntime = runtimeTag(template);
+        List<JSONObject> eligible = eligibleMemberChoices(index, template, choices);
+        String existingStrategy = index >= 0 ? message(existing, "strategy", editStrategyId) : "";
+        String defaultNewStrategy = (template != null && template.optBoolean("multi_instance"))
+                ? editStrategyId
+                : (!eligible.isEmpty() ? eligible.get(0).optString("id") : editStrategyId);
+        String initialStrat = index >= 0
+                ? (existingStrategy.isBlank() ? editStrategyId : existingStrategy)
+                : defaultNewStrategy;
+        String[] selectedStrategy = { initialStrat };
+        JSONObject initialChoice = findChoice(eligible, selectedStrategy[0]);
+        if (initialChoice == null) initialChoice = findChoice(choices, selectedStrategy[0]);
+        if (initialChoice == null) initialChoice = template;
+        JSONObject[] currentChoice = { initialChoice };
+
         LinearLayout form = column(app);
         form.setPadding(dp(app, 18), dp(app, 8), dp(app, 18), 0);
         EditText nameInput = app.field(form, "成员标识（字母开头）", InputType.TYPE_CLASS_TEXT);
         nameInput.setText(existing.optString("name", ""));
-        EditText codeInput = app.field(form, "证券代码（如 510300.SH）", InputType.TYPE_CLASS_TEXT);
-        codeInput.setText(joinArray(existing.optJSONArray("instruments")));
+
         JSONObject params = copyJson(at(existing, "parameters"));
-        boolean hasCash = template != null && at(template, "parameters").has("initial_cash");
+        boolean[] hasCash = { initialChoice != null && at(initialChoice, "parameters").has("initial_cash") };
+        boolean anyCash = hasCash[0];
+        for (JSONObject c : eligible) {
+            if (at(c, "parameters").has("initial_cash")) { anyCash = true; break; }
+        }
+        LinearLayout cashBox = column(app);
         EditText cashInput = null;
-        if (hasCash) {
-            cashInput = app.field(form, "初始资金 initial_cash（元）", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        if (anyCash) {
+            cashInput = app.field(cashBox, "初始资金 initial_cash（元）", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
             Object c = params.opt("initial_cash");
-            Object fallback = at(at(template, "parameters"), "initial_cash").opt("default");
+            Object fallback = initialChoice != null ? at(at(initialChoice, "parameters"), "initial_cash").opt("default") : null;
             Object displayCash = (c == null || c == JSONObject.NULL) ? fallback : c;
             cashInput.setText(displayCash == null || displayCash == JSONObject.NULL ? "" : String.valueOf(displayCash));
             params.remove("initial_cash");
+            cashBox.setVisibility(hasCash[0] ? View.VISIBLE : View.GONE);
         }
-        EditText paramsInput = multilineField(form, "其他参数（JSON 对象）", params.length() == 0 ? "{}" : params.toString(), 4);
         EditText finalCash = cashInput;
+        EditText[] codeRef = new EditText[1];
+        EditText[] paramsRef = new EditText[1];
+
+        boolean currentAvailable = findChoice(eligible, selectedStrategy[0]) != null;
+        if (eligible.size() > 1 || (!eligible.isEmpty() && !currentAvailable)) {
+            String initialLabel = currentAvailable && initialChoice != null
+                    ? "[" + runtimeTag(initialChoice) + "] " + initialChoice.optString("name", initialChoice.optString("id"))
+                    : (findChoice(choices, selectedStrategy[0]) != null
+                        ? "[" + runtimeTag(initialChoice) + "] " + selectedStrategy[0] + "（当前不可用）"
+                        : "[" + templateRuntime + "] " + selectedStrategy[0] + "（当前不可用）");
+            LinearLayout pickRow = row(app);
+            pickRow.setMinimumHeight(dp(app, 48));
+            pickRow.addView(label(app, "成员策略", 14, MUTED, false), new LinearLayout.LayoutParams(0, -2, 1));
+            TextView stratVal = label(app, initialLabel, 14, INK, true);
+            pickRow.addView(stratVal);
+            TextView chevron = caption(app, "  ›");
+            chevron.setTextSize(20);
+            pickRow.addView(chevron);
+            action(pickRow, "成员策略", v -> {
+                String[] optLabels = eligible.stream()
+                        .map(c -> "[" + runtimeTag(c) + "] " + c.optString("name", c.optString("id")))
+                        .toArray(String[]::new);
+                app.showDialog(new AlertDialog.Builder(app).setTitle("选择成员策略").setItems(optLabels, (d, idx) -> {
+                    JSONObject picked = eligible.get(idx);
+                    String oldStrategyId = selectedStrategy[0];
+                    JSONObject oldChoice = currentChoice[0];
+                    selectedStrategy[0] = picked.optString("id");
+                    currentChoice[0] = picked;
+                    stratVal.setText("[" + runtimeTag(picked) + "] " + picked.optString("name", picked.optString("id")));
+                    if (!selectedStrategy[0].equals(oldStrategyId)) {
+                        String curCode = codeRef[0].getText().toString().strip();
+                        String oldDefaultCode = joinArray(oldChoice != null ? oldChoice.optJSONArray("instruments") : null);
+                        if (curCode.isEmpty() || splitCodes(curCode).equals(splitCodes(oldDefaultCode))) {
+                            codeRef[0].setText(joinArray(picked.optJSONArray("instruments")));
+                        }
+                        paramsRef[0].setText("{}");
+                        hasCash[0] = at(picked, "parameters").has("initial_cash");
+                        if (finalCash != null) {
+                            cashBox.setVisibility(hasCash[0] ? View.VISIBLE : View.GONE);
+                            if (hasCash[0]) {
+                                Object fallback = at(at(picked, "parameters"), "initial_cash").opt("default");
+                                finalCash.setText(fallback == null || fallback == JSONObject.NULL ? "0" : String.valueOf(fallback));
+                            } else {
+                                finalCash.setText("");
+                            }
+                        }
+                    }
+                }));
+            });
+            form.addView(pickRow);
+        }
+
+        EditText codeInput = app.field(form, "证券代码（如 510300.SH）", InputType.TYPE_CLASS_TEXT);
+        codeInput.setText(index >= 0
+                ? joinArray(existing.optJSONArray("instruments"))
+                : joinArray(initialChoice != null ? initialChoice.optJSONArray("instruments") : null));
+        codeRef[0] = codeInput;
+        if (anyCash) form.addView(cashBox);
+        EditText paramsInput = multilineField(form, "其他参数（JSON 对象）", params.length() == 0 ? "{}" : params.toString(), 4);
+        paramsRef[0] = paramsInput;
+        ScrollView scroll = new ScrollView(app);
+        scroll.addView(form);
         AlertDialog.Builder builder = new AlertDialog.Builder(app)
                 .setTitle(index >= 0 ? "编辑成员" : "添加成员")
-                .setView(form)
+                .setView(scroll)
                 .setNegativeButton("取消", null)
                 .setPositiveButton("确定", (d, w) -> {
                     String mName = nameInput.getText().toString().strip();
                     if (!ParityLogic.isValidMemberName(mName)) { show(app, "成员名无效", "需以字母开头，仅含字母/数字/下划线"); return; }
                     try {
                         JSONObject pObj = new JSONObject(paramsInput.getText().toString().strip());
-                        if (finalCash != null) {
+                        if (hasCash[0] && finalCash != null) {
                             String rawCash = finalCash.getText().toString().strip();
                             double cash = Double.parseDouble(rawCash);
                             if (!Double.isFinite(cash) || cash < 0) throw new IllegalArgumentException("初始资金须 >= 0");
@@ -1348,7 +1478,7 @@ final class NativeStrategyControlView {
                         }
                         JSONObject mem = new JSONObject();
                         mem.put("name", mName);
-                        mem.put("strategy", editStrategyId);
+                        mem.put("strategy", selectedStrategy[0]);
                         mem.put("instruments", new JSONArray(splitCodes(codeInput.getText().toString())));
                         if (existing.has("benchmarks")) {
                             JSONArray benches = existing.optJSONArray("benchmarks");
@@ -1381,10 +1511,12 @@ final class NativeStrategyControlView {
                         err -> show(app, "删除失败", NativeActivity.error(err)))));
     }
 
-    private void chooseGroup(List<String> ids, JSONObject groupsMap) {
+    private void chooseGroup(List<String> ids, JSONObject groupsMap, List<JSONObject> choices) {
         String[] labels = ids.stream().map(id -> {
             JSONObject d = at(groupsMap, id);
-            return d.length() > 0 ? message(d, "name", id) + " (" + id + ")" : id;
+            return d.length() > 0
+                    ? "[" + groupRuntimeTag(d, choices) + "] " + message(d, "name", id) + " (" + id + ")"
+                    : id;
         }).toArray(String[]::new);
         app.showDialog(new AlertDialog.Builder(app).setTitle("选择策略组").setItems(labels, (d, i) -> {
             selectedGroup = ids.get(i);
@@ -1489,7 +1621,32 @@ final class NativeStrategyControlView {
         return free;
     }
 
+    static String runtimeTag(JSONObject obj) {
+        if (obj == null) return "wtpy";
+        String rt = message(obj, "runtime", "");
+        if ("wtgo".equals(rt)) return "wtgo";
+        if ("unknown".equals(rt)) return "unknown";
+        return "wtpy";
+    }
+
+    private static String groupRuntimeTag(JSONObject groupDef, List<JSONObject> choices) {
+        if (groupDef != null) {
+            String rt = message(groupDef, "runtime", "");
+            if (!rt.isBlank()) {
+                return runtimeTag(groupDef);
+            }
+            String sid = message(groupDef, "strategy", "");
+            if (!sid.isBlank() && choices != null) {
+                for (JSONObject c : choices) {
+                    if (sid.equals(c.optString("id"))) return runtimeTag(c);
+                }
+            }
+        }
+        return "wtpy";
+    }
+
     private static JSONObject findChoice(List<JSONObject> choices, String id) {
+        if (choices == null) return null;
         for (JSONObject c : choices) if (id.equals(c.optString("id"))) return c;
         return null;
     }
@@ -1573,7 +1730,7 @@ final class NativeStrategyControlView {
     private static boolean isDeterministicRejection(NativeApi.ResponseError err) {
         if (err.status == 400 || err.status == 403 || err.status == 422) return true;
         if (err.status != 409) return false;
-        return List.of("group_running", "python_unavailable", "strategy_required", "strategy_unavailable",
+        return List.of("group_running", "python_unavailable", "wtgo_unavailable", "strategy_required", "strategy_unavailable",
                 "strategy_version_unavailable", "deployment_missing", "execution_target_changed",
                 "automation_pin_changed", "allocation_route_mismatch", "admission_paused",
                 "web_restart_required", "operation_pending", "stop_not_timed_out",

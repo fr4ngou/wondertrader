@@ -13,8 +13,8 @@
 
 - **共用策略代码**：策略实现 `cta.Strategy`（或 `hft.Strategy`、`sel.Strategy`），同一份 Go 代码通过 CGO 薄动态桥运行在原生 `WtBtPorter`（回测）与 `WtPorter`（在线）上。
 - **平台支持**：已实测运行环境为 **Linux x86_64**（ABI 12 全量运行包）与 **macOS `darwin/arm64`**（纯 Go 单元测试）；Windows x64 仅完成 `.dll` 桥接代码的交叉编译与 C 语法检查，尚未在 Windows 实机上认证或运行（与 [wtgo/README.md](../wtgo/README.md) 及 [wtgo/FEATURE_PARITY.md](../wtgo/FEATURE_PARITY.md) 口径一致）。
-- **实盘写入禁用**：在线宿主、`exec` 与 `trader-dump` 仅允许只读观察（`readonly`）或本地仿真（`TraderMocker` / `ExtExecuter`），会显式拒绝 `TraderQMT`、`TraderCTP`、`TraderXTP`、`QmtProxy` 等实盘写柜台模块。
-- **不包含观衡 UI**：Go 宿主定位为 CLI 运行与离线验证，不接观衡 Web/Mobile 界面。
+- **实盘写入禁用（独立 CLI）**：独立 CLI 子命令（`wtgo online`、`exec`、`trader-dump`）仅允许只读观察（`readonly`）或本地仿真（`TraderMocker` / `ExtExecuter`），会显式拒绝 `TraderQMT`、`TraderCTP`、`TraderXTP`、`QmtProxy` 等实盘写柜台模块；由观衡（Guanheng）统一托管调度的 `wtgo gh-online` 则支持 `qmt_counter` `strict` 实盘/柜台模式。
+- **观衡 UI 集成**：Go 策略可通过 `strategy.json`（`"runtime": "wtgo"`）挂载至观衡 Web 与 Android，支持独立 CTA 回测及在线只读、本地分账仿真与 `qmt_counter` `strict` 模式运行。
 
 ---
 
@@ -257,3 +257,63 @@ CGO_ENABLED=1 go build -buildvcs=false -o /tmp/wtgo ./cmd/wtgo
 ```
 
 完整离线验证脚本见 [tests/integration/go_cta/verify_go_cta_m1.py](../tests/integration/go_cta/verify_go_cta_m1.py) 与 [tests/integration/go_cta/verify_go_full.py](../tests/integration/go_cta/verify_go_full.py)。
+
+---
+
+## 5. 接入观衡（Guanheng Web / Android）回测与在线运行
+
+观衡通过统一的 `wtgo`（Windows 下为 `wtgo.exe`）二进制与内置策略注册表 `wtgo/pkg/registry` 调度 Go 策略，无需为每条策略单独编译可执行文件。
+
+### 5.1 新增并注册 Go 策略
+
+1. **编写策略包**：在 `wtgo/strategies/<your_strategy>/strategy.go` 实现 `cta.Strategy` 接口，并导出构造函数。
+2. **注册到内置注册表**：在 `wtgo/pkg/registry/builtins.go` 中登记策略标识 `<name>` 与参数解析/工厂函数。
+3. **编写策略清单**：在 `strategies/<id>/strategy.json` 中创建 Schema v2 清单，声明 `"runtime": "wtgo"` 与 `"entrypoint": "<name>"`（示例见 [strategies/go_macd_etf/strategy.json](../strategies/go_macd_etf/strategy.json) 与 [strategies/go_dual_thrust_demo/strategy.json](../strategies/go_dual_thrust_demo/strategy.json)）：
+
+```json
+{
+  "schema_version": 2,
+  "id": "go_macd_etf",
+  "name": "Go ETF 流式 MACD 趋势策略",
+  "version": "1.0.0",
+  "engine": "cta",
+  "runtime": "wtgo",
+  "entrypoint": "macdcross",
+  "execution": {
+    "multi_instance": true,
+    "position_policy": "strict",
+    "required_capabilities": ["quote_tick", "history_kline"]
+  }
+}
+```
+
+### 5.2 重新构建二进制与服务启停
+
+Windows 上修改或新增 Go 策略后，按如下顺序重启与构建：
+
+1. 先停止正在运行的观衡与策略实例（避免 `wtgo.exe` 文件占用）。
+2. 执行 `scripts\build.cmd wtgo`（需已安装 Go 与 MinGW-w64，输出至 `build/wtgo/wtgo.exe` 并自动生成 `manifest.json` 与执行 `abi-check`）。
+3. 重新启动观衡服务（`scripts\start-guanheng-manager.cmd`）。
+
+Linux / macOS 环境可直接运行构建脚本：
+
+```sh
+python scripts/project_support/wtgo_build.py
+```
+
+### 5.3 回测与在线运行支持范围
+
+- **回测（Backtest）**：
+  - `go_dual_thrust_demo` 回测使用内置演示 CSV 数据（`mode: "sample_csv"`），无需本地 DSB 或 `wtpy`；其在线运行模式则使用本地原价 DSB（`mode: "wt_local"`）。
+  - `go_macd_etf` 回测与在线运行均使用本地原价 DSB 历史（`mode: "wt_local"`）；`wtgo` 的 `wt_local` 回测仍依赖 `wtpy`（或配置指向已安装 `wtpy` 的 `backtest_python`），因为 `strategies/market_data.py` 使用 `WtDataHelper` 读取 DSB K 线以校验本地数据并生成 `replay-bars.json`。
+  - 回测产物统一输出为观衡标准 `guanheng.wtpy-backtest-view.v2` 报告，可在 Web 与 Android 直接查看净值、成交明细与指标曲线。
+- **在线运行（Online）**：
+  - 支持 `read_only`（只读审计）、`local_paper` / `allocation`（本地分账仿真，含纯 Go 多成员策略组）以及 `qmt_counter` 的 `strict` 模式。
+
+### 5.4 当前版本限制（v1）与运行说明
+
+- **Linux 异步抢占信号兼容**：观衡宿主（`strategies/host/wtgo_runtime.py`）在启动 `wtgo` 子进程时会自动注入 `GODEBUG=asyncpreemptoff=1`，避免 WonderTrader C++ Porter 的信号处理器与 Go 运行时 `SIGURG` 抢占信号冲突。在 Linux 上直接手动运行 `wtgo` CLI 时也建议加上 `GODEBUG=asyncpreemptoff=1`。
+- **Windows 优雅停机（`wtgo-stop.json`）**：由于 Windows 不支持 POSIX `SIGTERM`，观衡宿主以 `CREATE_NEW_PROCESS_GROUP` 启动 `wtgo` 子进程，停机时会向运行私有目录写入 `wtgo-stop.json` 停止请求文件并最多等待 35 秒让 `wtgo` 进程完成排空与释放；超时后先发送 `CTRL_BREAK_EVENT`（等待 5 秒），再依次回退到 `terminate`（5 秒）与 `kill`（2 秒）。
+- **可写 QMT 在线模式清单校验（`build/wtgo/manifest.json`）**：在 `qmt_counter` / `strict` 可写在线模式下，宿主启动 `wtgo` 前会强制校验 `build/wtgo/manifest.json`（`schema == 1`、`wtpy_abi_revision == 12`、`sha256` 与实际二进制摘要一致，且所有策略 `entrypoint` 已登记）；缺失或不匹配将阻断启动。此外，IPC 令牌通过子进程环境变量 `GUANHENG_WTGO_IPC_TOKEN` 传递，不会写入 `gh-wtgo-online.json`（POSIX 下该文件权限设为 `0o600`）。
+- **不支持混合策略组**：同一策略组内不允许混合 Python（`wtpy`）与 Go（`wtgo`）成员，须为纯 Go 多成员组。
+- **不支持 Go 联合回测**：多成员联合回测（`joint_cta`）暂不接受 Go 策略，请使用单策略 CTA 回测。

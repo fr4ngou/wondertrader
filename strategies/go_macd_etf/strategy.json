@@ -1,0 +1,106 @@
+{
+  "schema_version": 2,
+  "id": "go_macd_etf",
+  "name": "Go ETF 流式 MACD 趋势策略",
+  "version": "1.0.0",
+  "engine": "cta",
+  "runtime": "wtgo",
+  "entrypoint": "macdcross",
+  "instruments": [
+    "SSE.ETF.510300"
+  ],
+  "fixed_instruments": false,
+  "benchmarks": [
+    "SSE.ETF.510300"
+  ],
+  "execution": {
+    "multi_instance": true,
+    "position_policy": "strict",
+    "required_capabilities": [
+      "quote_tick",
+      "history_kline"
+    ]
+  },
+  "market_data": {
+    "online": {
+      "mode": "wt_local",
+      "adjustment": "none",
+      "allow_sample_data": false,
+      "require_complete": true
+    },
+    "backtest": {
+      "mode": "wt_local",
+      "adjustment": "none",
+      "allow_sample_data": false,
+      "require_complete": true,
+      "start": "2024-01-02",
+      "end": "2024-01-31"
+    }
+  },
+  "parameters": {
+    "period": {
+      "label": "K 线周期",
+      "type": "string",
+      "default": "m5",
+      "options": [
+        "m1",
+        "m5",
+        "d1"
+      ]
+    },
+    "barCnt": {
+      "label": "每次读取 K 线数",
+      "type": "integer",
+      "default": 60,
+      "min": 20
+    },
+    "fast": {
+      "label": "MACD 快线周期",
+      "type": "integer",
+      "default": 12,
+      "min": 2
+    },
+    "slow": {
+      "label": "MACD 慢线周期",
+      "type": "integer",
+      "default": 26,
+      "min": 3
+    },
+    "signal": {
+      "label": "MACD 信号线周期",
+      "type": "integer",
+      "default": 9,
+      "min": 2
+    },
+    "sma_win": {
+      "label": "SMA 均线周期",
+      "type": "integer",
+      "default": 5,
+      "min": 2
+    },
+    "ema_win": {
+      "label": "EMA 均线周期",
+      "type": "integer",
+      "default": 5,
+      "min": 2
+    },
+    "initial_cash": {
+      "label": "本地仿真分账初始资金（元，0 沿用原生执行）",
+      "type": "number",
+      "default": 0,
+      "min": 0,
+      "max": 1000000000000,
+      "modes": [
+        "online"
+      ]
+    }
+  },
+  "constraints": [
+    {
+      "rule": "gt",
+      "left": "slow",
+      "right": "fast",
+      "message": "MACD 慢线周期须大于快线周期"
+    }
+  ]
+}

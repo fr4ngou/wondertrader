@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { request, type Choice } from './WtRunControls'
+import { request, runtimeTag, type Choice } from './WtRunControls'
 
 /** 目录中的成员输入，未指定策略时继承主策略。 */
 type Member = {
@@ -15,6 +15,7 @@ type Member = {
 export type Definition = {
   /** 组合显示名。 */ name: string
   /** 主策略编号。 */ strategy: string
+  /** 运行时。 */ runtime?: 'wtpy' | 'wtgo' | 'unknown'
   /** 乐观锁版本。 */ revision: string
   /** 主策略以外的实例。 */ members: Member[]
   /** 主策略在线分账本金，元，仅供回测权重初始化。 */ primary_budget?: number | null
@@ -57,6 +58,19 @@ export function StrategyGroups({ directory, selected, primary, choose, strategie
   const free = slots.filter(g => !Object.hasOwn(groups, g))
   const original = draft?.original
   const item = strategies.find(s => s.id === template)
+  const groupRuntime = (row?: Definition) => row?.runtime ? runtimeTag(row.runtime) : runtimeTag(strategies.find(s => s.id === row?.strategy)?.runtime)
+  const templateIsCta = !!item && (!item.engine || item.engine === 'cta')
+  const eligibleForRow = (rowIndex: number | null) => {
+    const used = new Set<string>([
+      template,
+      ...members.filter((_, idx) => idx !== rowIndex).map(m => m.strategy || template),
+    ])
+    return strategies.filter(
+      s => (!s.engine || s.engine === 'cta')
+        && runtimeTag(s.runtime) === runtimeTag(item?.runtime)
+        && (Boolean(s.multi_instance) || !used.has(s.id)),
+    )
+  }
   function edit(group: string, row?: Definition) {
     setDraft({ group, original: row })
     setTemplate(row?.strategy ?? strategies[0]?.id ?? '')
@@ -80,7 +94,10 @@ export function StrategyGroups({ directory, selected, primary, choose, strategie
             if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) throw new SyntaxError()
             if (data.has('cash' + i)) parameters.initial_cash = Number(data.get('cash' + i))
             const { version, ...member } = members[i]
-            return { ...member, name: data.get('id' + i), instruments: [data.get('code' + i)], parameters }
+            const memberStrategyId = (data.has('strategy' + i) && String(data.get('strategy' + i)))
+              ? String(data.get('strategy' + i))
+              : (member.strategy || template)
+            return { ...member, ...(memberStrategyId ? { strategy: memberStrategyId } : {}), name: data.get('id' + i), instruments: [data.get('code' + i)], parameters }
           }) })
       } else await request(path + '?revision=' + encodeURIComponent(original!.revision), 'DELETE')
       onDefinitionChange?.()
@@ -98,9 +115,9 @@ export function StrategyGroups({ directory, selected, primary, choose, strategie
       <label>受管组合<select value={id} disabled={busy || !!draft} onChange={e => choose(e.target.value, groups[e.target.value]?.strategy)}>
         {primary && !groups[primary] && <option value={primary}>默认组 · {primary}</option>}
         {selected && selected !== primary && !groups[selected] && <option value={selected}>{selected}</option>}
-        {Object.entries(groups).map(([g, row]) => <option key={g} value={g}>{row.name} · {g}</option>)}
+        {Object.entries(groups).map(([g, row]) => <option key={g} value={g}>{row.name} [{groupRuntime(row)}] · {g}</option>)}
       </select></label>
-      {current && <span>{current.strategy} · {1 + current.members.length} 个成员</span>}
+      {current && <span>{current.strategy} [{groupRuntime(current)}] · {1 + current.members.length} 个成员</span>}
       {!draft && enabled && <><button disabled={!free.length} onClick={() => edit(free[0])}>新建组合</button>
         {current && <button onClick={() => edit(id, current)}>编辑组合</button>}</>}
     </div>
@@ -112,19 +129,57 @@ export function StrategyGroups({ directory, selected, primary, choose, strategie
         <label>授权编号<select name="group" defaultValue={draft.group}>{(original ? [draft.group] : free).map(g => <option key={g}>{g}</option>)}</select></label>
         <label>组合名称<input name="name" required maxLength={48} defaultValue={original?.name} /></label>
         <label>策略模板<select value={template} required onChange={e => { setTemplate(e.target.value); setMembers([]) }}>
-          {strategies.map(s => <option key={s.id} value={s.id}>{s.name} · {s.engine}</option>)}</select></label>
-        {item?.multi_instance && <button type="button" disabled={members.length >= 15}
-          onClick={() => setMembers([...members, { name: '', instruments: item.instruments }])}>添加策略实例</button>}
+          {strategies.map(s => <option key={s.id} value={s.id}>[{runtimeTag(s.runtime)}] {s.name} · {s.engine}</option>)}</select></label>
+        {templateIsCta && eligibleForRow(null).length > 0 && members.length < 15 && <button type="button"
+          onClick={() => {
+            const next = eligibleForRow(null)
+            if (!next.length) return
+            const defaultStrat = item?.multi_instance ? template : next[0].id
+            const nextChoice = strategies.find(s => s.id === defaultStrat) ?? item
+            setMembers([...members, {
+              name: '',
+              strategy: defaultStrat,
+              instruments: nextChoice?.instruments ? [...nextChoice.instruments] : item?.instruments,
+            }])
+          }}>添加策略实例</button>}
       </fieldset>
-      {members.map((m, i) => <fieldset key={i} disabled={busy}><legend>成员 {i+2} · 共用账户，未填参数沿用模板默认值</legend>
-        <label>成员编号<input name={'id'+i} required defaultValue={m.name} pattern="[a-zA-Z][a-zA-Z0-9_]{0,39}" /></label>
-        <label>WT 标的<input name={'code'+i} required defaultValue={m.instruments?.[0]} /></label>
-        {item?.parameters?.initial_cash && <label>本地仿真分账初始资金（元）<input type="number" name={'cash'+i}
-          min="0" step="0.01" required defaultValue={Number(m.parameters?.initial_cash ?? 0)} /></label>}
-        <label>参数覆盖（JSON）<input name={'params'+i} defaultValue={JSON.stringify(item?.parameters?.initial_cash
-          ? { ...m.parameters, initial_cash: undefined } : m.parameters ?? {})} /></label>
-        {i === members.length-1 && <button type="button" onClick={() => setMembers(members.slice(0, -1))}>移除成员</button>}
-      </fieldset>)}
+      {members.map((m, i) => {
+        const memberStrategyId = m.strategy || template
+        const rowEligible = eligibleForRow(i)
+        const isAvailable = rowEligible.some(s => s.id === memberStrategyId)
+        const memberChoice = strategies.find(s => s.id === memberStrategyId) ?? item
+        const fieldKey = `${i}:${memberStrategyId}`
+        return <fieldset key={i} disabled={busy}><legend>成员 {i+2} · 共用账户，未填参数沿用模板默认值</legend>
+          {(rowEligible.length > 1 || !isAvailable) && <label>成员策略<select name={'strategy'+i} value={memberStrategyId}
+            onChange={e => {
+              const nextId = e.target.value
+              const nextChoice = strategies.find(s => s.id === nextId)
+              const prevDefault = memberChoice?.instruments
+              const rawDomCode = (e.currentTarget.form?.elements.namedItem('code' + i) as HTMLInputElement | null)?.value?.trim()
+              setMembers(members.map((row, idx) => {
+                if (idx !== i) return row
+                const cur = rawDomCode && rawDomCode !== row.instruments?.[0] ? [rawDomCode] : row.instruments
+                const matchesDefault = !cur?.length || (!!prevDefault?.length && cur.length === prevDefault.length && cur.every((v, k) => v === prevDefault[k]))
+                return {
+                  ...row,
+                  strategy: nextId,
+                  parameters: undefined,
+                  instruments: matchesDefault ? (nextChoice?.instruments ? [...nextChoice.instruments] : undefined) : cur,
+                }
+              }))
+            }}>
+            {!isAvailable && <option value={memberStrategyId} disabled>{memberStrategyId}（当前不可用）</option>}
+            {rowEligible.map(s => <option key={s.id} value={s.id}>[{runtimeTag(s.runtime)}] {s.name}</option>)}
+          </select></label>}
+          <label>成员编号<input name={'id'+i} required defaultValue={m.name} pattern="[a-zA-Z][a-zA-Z0-9_]{0,39}" /></label>
+          <label>WT 标的<input key={fieldKey} name={'code'+i} required defaultValue={m.instruments?.[0]} /></label>
+          {memberChoice?.parameters?.initial_cash && <label>本地仿真分账初始资金（元）<input key={fieldKey} type="number" name={'cash'+i}
+            min="0" step="0.01" required defaultValue={Number(m.parameters?.initial_cash ?? memberChoice?.parameters?.initial_cash?.default ?? 0)} /></label>}
+          <label>参数覆盖（JSON）<input key={fieldKey} name={'params'+i} defaultValue={JSON.stringify(memberChoice?.parameters?.initial_cash
+            ? { ...m.parameters, initial_cash: undefined } : m.parameters ?? {})} /></label>
+          {i === members.length-1 && <button type="button" onClick={() => setMembers(members.slice(0, -1))}>移除成员</button>}
+        </fieldset>
+      })}
       <fieldset disabled={busy}><legend>定时与守护 · 北京时间</legend>
         {Array.from('日一二三四五六').map((day, i) => <label key={day}>周{day}<input type="checkbox" name={'day'+i} defaultChecked={(original?.weekdays ?? '0111110')[i] === '1'} /></label>)}
         <label>启动时间<input name="start" type="time" defaultValue={original?.start ?? ''} /></label>

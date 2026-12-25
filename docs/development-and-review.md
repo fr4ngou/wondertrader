@@ -34,7 +34,7 @@
 ## 二、部署与发布流程
 
 1. **前置条件**
-   - Windows x64，CPython 3.12 x64（如使用非系统默认解释器，设置环境变量 `QMT_MANAGER_PYTHON`），构建原生组件需安装 Visual Studio 2022 或更新的 C++ Build Tools（桌面 C++ 工作负载）。
+   - Windows x64，CPython 3.12 x64（如使用非系统默认解释器，设置环境变量 `QMT_MANAGER_PYTHON`），构建原生组件需安装 Visual Studio 2022 或更新的 C++ Build Tools（桌面 C++ 工作负载）；如需部署 Go（`wtgo`）策略，另需安装 Go 1.25+ 与 MinGW-w64（`gcc`，不支持 MSVC `cl.exe`）。
    - 升级 ABI 或原生运行包前，保留上一版匹配的 Wheel、`build/wt-native/runtime` 和 `manifest.json` 以便整套回退。
 2. **安全停机顺序（不得跳过）**
    1. **在线策略**：通过观衡或向运行目录原子写入 `stop-request.json` 触发两阶段排空停机，确认 `stop_ready` 与进程退出。
@@ -46,10 +46,11 @@
    ```powershell
    git pull --ff-only origin master
    .\scripts\setup.cmd        # 依赖、前端包或 proto 有变动时必跑
-   .\scripts\build.cmd        # 全量构建 qmt-proxy、native、guanheng 并初始化配置
-   .\scripts\build.cmd check  # 离线核验 ABI、配置、样本回测与 mock 通道
+   .\scripts\build.cmd        # 全量构建 qmt-proxy、native、guanheng 并初始化配置（已装 Go/MinGW 时含 wtgo）
+   .\scripts\build.cmd check  # 离线核验 ABI、配置、样本回测与 mock 通道（已构建 wtgo 时含 abi-check）
    ```
    - 仅更新观衡前后端且 ABI 与原生包未变化时，可执行 `.\scripts\build.cmd guanheng`。
+   - 仅更新 Go 策略时，先停止运行中的 `wtgo` 策略，再执行 `.\scripts\build.cmd wtgo`（原子更新 `build/wtgo/wtgo.exe` 与 `manifest.json` 并通过 `abi-check`），完成后重启对应策略（见[Go 策略开发与观衡接入](go-strategy-guide.md)）。
    - 涉及 `wtpy_abi_revision` 变更时，原生动态库、QMT 插件与工程版 wtpy 必须成套重建并核对 `build/wt-native/runtime/manifest.json`。
 4. **拉起服务与健康检查**
    - 如更新了 QMT Proxy，先启动 `.\scripts\start-qmt-proxy.cmd`，并在涉及 proto/Agent 升级时，按[QMT 接入说明](qmt-setup.md)在管理器中对业务与全推实例执行「原地更新配对 / 安装更新 QMT Agent」，再回到 QMT 终端重新运行对应模型确认握手。
