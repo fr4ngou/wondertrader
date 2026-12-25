@@ -31,6 +31,9 @@ import static io.guanheng.android.NativePanels.*;
 final class NativeStrategyControlView {
     private static final String CONTROL = "/v1/ui/strategy-control";
     private static final String GROUPS = "/v1/ui/strategy-control/groups";
+    private static final String DRAFTS = "/v1/ui/strategy-control/drafts";
+    private static final String RESOLVE = "/v1/ui/strategy-control/resolve";
+    private static final String PREVIEW = "/v1/ui/strategy-control/preview";
     private static final String OPS = "/v1/ui/strategy-control/operations/";
     private static final String[] WEEKDAY_LABELS = {"日", "一", "二", "三", "四", "五", "六"};
 
@@ -44,9 +47,12 @@ final class NativeStrategyControlView {
 
     private final NativeActivity app;
     private final NativeStrategyScreen parent;
+    private final String tabId = UUID.randomUUID().toString();
     private String selectedGroup = "";
+    private boolean standaloneLaunch;
     private JSONObject controlData;
     private JSONObject groupsData;
+    private JSONObject draftsData;
     private String groupsError = "";
     private boolean editingGroup;
     private boolean creatingGroup;
@@ -62,11 +68,22 @@ final class NativeStrategyControlView {
 
     private boolean reuseRegistration;
     private boolean launchDefaultsLoaded;
+    private boolean launchInstrumentsFromDraft;
+    private boolean launchBenchmarksFromDraft;
+    private boolean pendingApplyGroupDraft;
+    private String draftExpectedVersion = "";
+    private String draftExpectedGroupRev = "";
     private String launchStrategyId = "";
     private String launchInstruments = "";
     private String launchBenchmarks = "";
     private final Map<String, Object> launchParams = new LinkedHashMap<>();
+    private final Map<String, JSONObject> memberLaunchOverrides = new LinkedHashMap<>();
     private StartDraft startDraft;
+    private JSONObject serverPreview;
+    private JSONObject serverPreviewBody;
+    private String serverPreviewOpId = "";
+    private String serverPreviewDiffNote = "";
+    private final Map<String, String> takeoverInputs = new LinkedHashMap<>();
     private boolean liveConfirmed;
     private boolean pollStoppedOnError;
     private String sendingOpId;
@@ -83,21 +100,83 @@ final class NativeStrategyControlView {
         return controlData == null ? "" : message(controlData, "group_id", "");
     }
 
-    boolean hasSubpage() { return editingGroup || startDraft != null; }
+    boolean hasSubpage() { return editingGroup || startDraft != null || serverPreview != null; }
 
     String subpageTitle() {
         if (editingGroup) return creatingGroup ? "新建策略组合" : "编辑策略组合";
-        return "预览启动策略组";
+        return "预览启动策略";
     }
 
     boolean back() {
+        if (serverPreview != null) { serverPreview = null; serverPreviewBody = null; serverPreviewOpId = ""; takeoverInputs.clear(); liveConfirmed = false; return true; }
         if (startDraft != null) { startDraft = null; liveConfirmed = false; return true; }
         if (editingGroup) { editingGroup = false; return true; }
         return false;
     }
 
+    void openWithDraft(JSONObject draft) {
+        if (draft == null) return;
+        editingGroup = false;
+        startDraft = null;
+        serverPreview = null;
+        serverPreviewBody = null;
+        serverPreviewOpId = "";
+        takeoverInputs.clear();
+        reuseRegistration = false;
+        String gid = draft.optString("group_id", "");
+        if (!gid.isBlank()) {
+            selectedGroup = gid;
+            standaloneLaunch = false;
+        } else {
+            standaloneLaunch = true;
+        }
+        launchStrategyId = draft.optString("strategy", "");
+        draftExpectedVersion = draft.optString("version", "");
+        draftExpectedGroupRev = draft.optString("group_revision", "");
+        pendingApplyGroupDraft = false;
+        launchInstrumentsFromDraft = draft.has("instruments") && !draft.isNull("instruments");
+        launchBenchmarksFromDraft = draft.has("benchmarks") && !draft.isNull("benchmarks");
+        launchInstruments = launchInstrumentsFromDraft ? joinArray(draft.optJSONArray("instruments")) : "";
+        launchBenchmarks = launchBenchmarksFromDraft ? joinArray(draft.optJSONArray("benchmarks")) : "";
+        launchDefaultsLoaded = launchInstrumentsFromDraft && launchBenchmarksFromDraft;
+        launchParams.clear();
+        JSONObject p = draft.optJSONObject("parameters");
+        if (p != null) for (String k : keys(p)) launchParams.put(k, p.opt(k));
+        loadOverridesFromJson(draft.optJSONObject("overrides"));
+    }
+
+    private void loadOverridesFromJson(JSONObject ovs) {
+        memberLaunchOverrides.clear();
+        if (ovs == null) return;
+        for (String mn : keys(ovs)) {
+            JSONObject src = ovs.optJSONObject(mn);
+            if (src == null) continue;
+            JSONObject clean = new JSONObject();
+            try {
+                if (src.has("instruments") && !src.isNull("instruments")) {
+                    clean.put("instruments", new JSONArray(src.optJSONArray("instruments").toString()));
+                }
+                if (src.has("benchmarks") && !src.isNull("benchmarks")) {
+                    clean.put("benchmarks", new JSONArray(src.optJSONArray("benchmarks").toString()));
+                }
+                JSONObject mp = src.optJSONObject("parameters");
+                if (mp != null) clean.put("parameters", copyJson(mp));
+            } catch (JSONException ignored) { }
+            if (clean.length() > 0) memberLaunchOverrides.put(mn, clean);
+        }
+    }
+
+    private JSONObject buildOverridesJson() throws JSONException {
+        JSONObject out = new JSONObject();
+        for (Map.Entry<String, JSONObject> entry : memberLaunchOverrides.entrySet()) {
+            out.put(entry.getKey(), copyJson(entry.getValue()));
+        }
+        return out;
+    }
+
     void render(LinearLayout body) {
         if (editingGroup) { renderGroupEditor(body); return; }
+        if (serverPreview != null) { renderServerPreview(body); return; }
         if (startDraft != null) { renderStartPreview(body); return; }
 
         TextView status = app.hint("正在读取策略组与运行状态…");
@@ -106,18 +185,24 @@ final class NativeStrategyControlView {
         app.request(api -> {
             JSONObject control = api.get(CONTROL + groupQuery);
             JSONObject groups = null;
+            JSONObject drafts = null;
             String gErr = "";
             try { groups = api.get(GROUPS); }
             catch (NativeApi.ResponseError err) {
                 if (err.status == 401) throw err;
                 gErr = err.getMessage();
             }
-            return new Object[]{control, groups, gErr};
+            try { drafts = api.get(DRAFTS); }
+            catch (NativeApi.ResponseError err) {
+                if (err.status == 401) throw err;
+            }
+            return new Object[]{control, groups, drafts, gErr};
         }, bundle -> {
             body.removeView(status);
             controlData = (JSONObject) bundle[0];
             groupsData = (JSONObject) bundle[1];
-            groupsError = (String) bundle[2];
+            draftsData = (JSONObject) bundle[2];
+            groupsError = (String) bundle[3];
             String activeGroup = message(controlData, "group_id", "");
             if (selectedGroup.isBlank() && !activeGroup.isBlank()) selectedGroup = activeGroup;
             renderLoaded(body);
@@ -229,8 +314,8 @@ final class NativeStrategyControlView {
                 button(app, "分账预览", false, v -> parent.openMonitor(NativeStrategyMonitorView.allocation(app, groupId, activeStratId))),
                 button(app, "过滤器", false, v -> parent.openMonitor(NativeStrategyMonitorView.filters(app, groupId))));
 
-        // Launch configuration panel (when stopped/unregistered)
-        if (groupStopped && startEnabled) {
+        // Launch configuration panel (when stopped/unregistered, or standalone auto-create mode)
+        if ((groupStopped || standaloneLaunch) && startEnabled) {
             renderLaunchForm(body, groupId, groupDef, currentRun, pending != null);
         } else if (groupStopped && !startEnabled && blocker.isBlank()) {
             JSONObject caps = app.capabilities();
@@ -267,6 +352,15 @@ final class NativeStrategyControlView {
             reuseRegistration = false;
         }
 
+        if (!standaloneLaunch && groupDef.length() == 0 && !selectedGroup.isBlank()) {
+            standaloneLaunch = true;
+            selectedGroup = "";
+            memberLaunchOverrides.clear();
+            draftExpectedGroupRev = "";
+            warningBanner(form, "原策略组合不存在", "报告关联的组合已删除，已切换为单策略启动。", AMBER);
+            groupId = "";
+        }
+
         if (launchStrategyId.isBlank()) {
             String pref = message(groupDef, "strategy", message(currentRun, "strategy_id", ""));
             if (!pref.isBlank()) launchStrategyId = pref;
@@ -286,22 +380,73 @@ final class NativeStrategyControlView {
             launchStrategyId = selectedChoice.optString("id");
         }
         JSONObject choice = selectedChoice;
+        if (pendingApplyGroupDraft && groupDef.length() > 0) {
+            pendingApplyGroupDraft = false;
+            applySavedDraftIfMatching(choice, groupDef);
+        }
         if (!launchDefaultsLoaded) {
-            launchInstruments = joinArray(choice.optJSONArray("instruments"));
-            launchBenchmarks = joinArray(choice.optJSONArray("benchmarks"));
+            if (!launchInstrumentsFromDraft) launchInstruments = joinArray(choice.optJSONArray("instruments"));
+            if (!launchBenchmarksFromDraft) launchBenchmarks = joinArray(choice.optJSONArray("benchmarks"));
+            launchInstrumentsFromDraft = false;
+            launchBenchmarksFromDraft = false;
             launchDefaultsLoaded = true;
         }
+        if (!draftExpectedVersion.isBlank() && !draftExpectedVersion.equals(choice.optString("strategy_version"))) {
+            warningBanner(form, "策略版本已变化",
+                    "来源报告版本为 " + draftExpectedVersion + "，当前本机版本为 " + choice.optString("strategy_version") + "，请核对参数。", AMBER);
+        }
+        if (!standaloneLaunch && groupDef.length() > 0 && !draftExpectedGroupRev.isBlank()
+                && !draftExpectedGroupRev.equals(groupDef.optString("revision"))) {
+            warningBanner(form, "组合定义已变化", "当前组合与来源报告时的定义版本不一致，请核对成员与参数。", AMBER);
+        }
+        String effectiveGroupId = groupId;
+        JSONObject effectiveGroupDef = groupDef;
 
-        entry(form, "策略", choice.optString("name", choice.optString("id")) + "  " + message(choice, "strategy_version", ""), () -> {
-            String[] labels = choices.stream().map(c -> c.optString("name", c.optString("id")) + "  " + message(c, "strategy_version", "")).toArray(String[]::new);
-            app.showDialog(new AlertDialog.Builder(app).setTitle("选择启动策略").setItems(labels, (d, idx) -> {
-                JSONObject picked = choices.get(idx);
-                launchStrategyId = picked.optString("id");
-                launchInstruments = joinArray(picked.optJSONArray("instruments"));
-                launchBenchmarks = joinArray(picked.optJSONArray("benchmarks"));
-                launchDefaultsLoaded = true;
-                launchParams.clear();
-                reuseRegistration = false;
+        JSONObject groupsMap = at(groupsData, "groups");
+        entry(form, "运行目标", standaloneLaunch
+                ? "单策略（自动建组）· " + choice.optString("name", choice.optString("id")) + "  " + message(choice, "strategy_version", "")
+                : (groupDef.length() > 0 ? "组合 · " + message(groupDef, "name", groupId) + " · " + groupId
+                   : choice.optString("name", choice.optString("id")) + "  " + message(choice, "strategy_version", "")), () -> {
+            List<String> labels = new ArrayList<>();
+            for (JSONObject c : choices) labels.add("单策略 · " + c.optString("name", c.optString("id")) + "  " + message(c, "strategy_version", ""));
+            List<String> gIds = collectGroupIds(groupsMap, "");
+            for (String gid : gIds) {
+                JSONObject gd = at(groupsMap, gid);
+                labels.add("组合 · " + message(gd, "name", gid) + " · " + gid);
+            }
+            app.showDialog(new AlertDialog.Builder(app).setTitle("选择启动目标").setItems(labels.toArray(new String[0]), (d, idx) -> {
+                if (idx < choices.size()) {
+                    JSONObject picked = choices.get(idx);
+                    standaloneLaunch = true;
+                    draftExpectedVersion = "";
+                    draftExpectedGroupRev = "";
+                    launchInstrumentsFromDraft = false;
+                    launchBenchmarksFromDraft = false;
+                    pendingApplyGroupDraft = false;
+                    launchStrategyId = picked.optString("id");
+                    launchInstruments = joinArray(picked.optJSONArray("instruments"));
+                    launchBenchmarks = joinArray(picked.optJSONArray("benchmarks"));
+                    launchDefaultsLoaded = true;
+                    launchParams.clear();
+                    memberLaunchOverrides.clear();
+                    reuseRegistration = false;
+                    applySavedDraftIfMatching(picked, null);
+                } else {
+                    String gid = gIds.get(idx - choices.size());
+                    JSONObject gd = at(groupsMap, gid);
+                    standaloneLaunch = false;
+                    selectedGroup = gid;
+                    draftExpectedVersion = "";
+                    draftExpectedGroupRev = "";
+                    launchInstrumentsFromDraft = false;
+                    launchBenchmarksFromDraft = false;
+                    pendingApplyGroupDraft = true;
+                    launchStrategyId = gd.optString("strategy", "");
+                    launchDefaultsLoaded = false;
+                    launchParams.clear();
+                    memberLaunchOverrides.clear();
+                    reuseRegistration = false;
+                }
                 parent.renderAgain();
             }));
         });
@@ -329,6 +474,7 @@ final class NativeStrategyControlView {
 
         JSONObject paramDefs = at(choice, "parameters");
         Map<String, Object> editableControls = new LinkedHashMap<>();
+        Map<String, Object> enumSelected = new LinkedHashMap<>();
         if (paramDefs.length() > 0) {
             section(form, "运行参数");
             for (String key : keys(paramDefs)) {
@@ -336,8 +482,21 @@ final class NativeStrategyControlView {
                 String labelText = message(spec, "label", key);
                 Object rawCur = launchParams.containsKey(key) ? launchParams.get(key) : spec.opt("default");
                 Object cur = rawCur == JSONObject.NULL ? null : rawCur;
+                JSONArray opts = spec.optJSONArray("options");
                 if (!spec.optBoolean("editable", true) || reuseRegistration) {
                     entry(form, labelText, cur == null ? "—" : String.valueOf(cur), null);
+                } else if (opts != null && opts.length() > 0) {
+                    enumSelected.put(key, cur);
+                    String[] optLabels = new String[opts.length()];
+                    for (int i = 0; i < opts.length(); i++) optLabels[i] = String.valueOf(opts.opt(i));
+                    entry(form, labelText, cur == null ? "—" : String.valueOf(cur), () ->
+                            app.showDialog(new AlertDialog.Builder(app).setTitle(labelText)
+                                    .setItems(optLabels, (d, idx) -> {
+                                        launchParams.put(key, opts.opt(idx));
+                                        launchInstruments = instEdit.getText().toString();
+                                        launchBenchmarks = benchEdit.getText().toString();
+                                        parent.renderAgain();
+                                    })));
                 } else if ("boolean".equals(spec.optString("type"))) {
                     CheckBox box = new CheckBox(app);
                     box.setText(labelText);
@@ -354,48 +513,372 @@ final class NativeStrategyControlView {
             }
         }
 
+        if (!standaloneLaunch && effectiveGroupDef.length() > 0 && !memberLaunchOverrides.isEmpty() && !reuseRegistration) {
+            entry(form, "成员参数覆盖", "已带入 " + memberLaunchOverrides.size() + " 项（点击清除）", () -> {
+                memberLaunchOverrides.clear();
+                parent.renderAgain();
+            });
+        }
+
+        Runnable collectFormParams = () -> {
+            launchInstruments = instEdit.getText().toString();
+            launchBenchmarks = benchEdit.getText().toString();
+            for (Map.Entry<String, Object> e : enumSelected.entrySet()) {
+                launchParams.put(e.getKey(), e.getValue());
+            }
+            for (String key : keys(paramDefs)) {
+                if (editableControls.containsKey(key)) {
+                    Object ctrl = editableControls.get(key);
+                    if (ctrl instanceof CheckBox cb) launchParams.put(key, cb.isChecked());
+                    else launchParams.put(key, parseTypedParam(((EditText) ctrl).getText().toString().strip(), at(paramDefs, key)));
+                }
+            }
+        };
+
+        Button saveDraftBtn = button(app, "保存草稿", false, v -> {
+            try {
+                collectFormParams.run();
+                JSONObject params = buildParamsJson(paramDefs);
+                List<String> instList = splitCodes(launchInstruments);
+                List<String> benchList = splitCodes(launchBenchmarks);
+                JSONObject draftBody = NativeApi.object(
+                        "strategy", choice.optString("id"),
+                        "version", message(choice, "strategy_version", ""),
+                        "parameters", params,
+                        "benchmarks", new JSONArray(benchList));
+                if (!instList.isEmpty()) draftBody.put("instruments", new JSONArray(instList));
+                if (!standaloneLaunch && effectiveGroupDef.length() > 0 && !effectiveGroupId.isBlank()) {
+                    draftBody.put("group_id", effectiveGroupId);
+                    draftBody.put("group_revision", effectiveGroupDef.optString("revision", ""));
+                    if (!memberLaunchOverrides.isEmpty()) draftBody.put("overrides", buildOverridesJson());
+                }
+                v.setEnabled(false);
+                app.request(api -> api.write("PUT", DRAFTS, draftBody),
+                        res -> {
+                            v.setEnabled(true);
+                            Toast.makeText(app, "已保存策略草稿", Toast.LENGTH_SHORT).show();
+                        },
+                        err -> {
+                            v.setEnabled(true);
+                            show(app, "保存草稿失败", NativeActivity.error(err));
+                        });
+            } catch (Exception err) {
+                show(app, "参数校验失败", NativeActivity.error(err));
+            }
+        });
+
         Button previewBtn = button(app, "预览启动", true, v -> {
             if (!unavail.isBlank()) { show(app, "无法启动", unavail); return; }
             try {
-                JSONObject params = new JSONObject();
+                collectFormParams.run();
+                JSONObject params = buildParamsJson(paramDefs);
+                List<String> instList = splitCodes(launchInstruments);
+                List<String> benchList = splitCodes(launchBenchmarks);
+                boolean useServerPreview = controlData.optBoolean("preview_supported", true) && !reuseRegistration;
+                if (useServerPreview) {
+                    JSONObject reqBody = NativeApi.object(
+                            "strategy", choice.optString("id"),
+                            "version", message(choice, "strategy_version", ""),
+                            "instruments", instList.isEmpty() ? JSONObject.NULL : new JSONArray(instList),
+                            "benchmarks", new JSONArray(benchList),
+                            "parameters", params,
+                            "tab_id", tabId,
+                            "action", "start");
+                    if (instList.isEmpty()) reqBody.remove("instruments");
+                    if (!standaloneLaunch && !effectiveGroupId.isBlank()) {
+                        reqBody.put("group_id", effectiveGroupId);
+                        if (effectiveGroupDef.length() > 0 && !memberLaunchOverrides.isEmpty()) {
+                            reqBody.put("overrides", buildOverridesJson());
+                        }
+                    }
+                    v.setEnabled(false);
+                    app.request(api -> {
+                        String diffNote = "";
+                        try {
+                            JSONObject resolveBody = NativeApi.object(
+                                    "strategy", choice.optString("id"),
+                                    "version", message(choice, "strategy_version", ""),
+                                    "benchmarks", new JSONArray(benchList),
+                                    "parameters", params);
+                            if (!instList.isEmpty()) resolveBody.put("instruments", new JSONArray(instList));
+                            if (!standaloneLaunch && effectiveGroupDef.length() > 0 && !effectiveGroupId.isBlank()) {
+                                resolveBody.put("group_id", effectiveGroupId);
+                                resolveBody.put("group_revision", effectiveGroupDef.optString("revision", ""));
+                                if (!memberLaunchOverrides.isEmpty()) {
+                                    resolveBody.put("overrides", buildOverridesJson());
+                                }
+                            }
+                            JSONObject resolved = api.write("POST", RESOLVE + "?mode=online", resolveBody);
+                            JSONArray diffs = resolved.optJSONArray("differences");
+                            if (diffs != null && diffs.length() > 0) diffNote = "模式差异：" + joinArray(diffs);
+                        } catch (NativeApi.ResponseError ignored) { }
+                        JSONObject prev = api.write("POST", PREVIEW, reqBody);
+                        return new Object[]{prev, diffNote};
+                    }, resBundle -> {
+                        v.setEnabled(true);
+                        serverPreview = (JSONObject) resBundle[0];
+                        serverPreviewDiffNote = (String) resBundle[1];
+                        serverPreviewBody = reqBody;
+                        serverPreviewOpId = UUID.randomUUID().toString().replace("-", "");
+                        takeoverInputs.clear();
+                        liveConfirmed = false;
+                        parent.renderAgain();
+                    }, err -> {
+                        v.setEnabled(true);
+                        show(app, "启动预览失败", NativeActivity.error(err));
+                    });
+                    return;
+                }
                 Map<String, String> diffs = new LinkedHashMap<>();
                 JSONObject prevParams = reuseRegistration ? at(at(currentRun, "settings"), "parameters")
                         : (choice.optString("id").equals(currentRun.optString("strategy_id")) ? at(at(currentRun, "settings"), "parameters") : new JSONObject());
                 for (String key : keys(paramDefs)) {
                     JSONObject spec = at(paramDefs, key);
-                    Object value;
-                    if (editableControls.containsKey(key)) {
-                        Object ctrl = editableControls.get(key);
-                        if (ctrl instanceof CheckBox cb) value = cb.isChecked();
-                        else {
-                            EditText ed = (EditText) ctrl;
-                            value = parseTypedParam(ed.getText().toString().strip(), spec);
-                        }
-                        launchParams.put(key, value);
-                    } else {
-                        value = launchParams.containsKey(key) ? launchParams.get(key) : spec.opt("default");
-                    }
-                    params.put(key, value == null ? JSONObject.NULL : value);
+                    Object value = launchParams.containsKey(key) ? launchParams.get(key) : spec.opt("default");
                     Object base = prevParams.has(key) ? prevParams.opt(key) : spec.opt("default");
                     if (!String.valueOf(base).equals(String.valueOf(value))) {
                         diffs.put(message(spec, "label", key), String.valueOf(base) + " → " + value);
                     }
                 }
-                launchInstruments = instEdit.getText().toString();
-                launchBenchmarks = benchEdit.getText().toString();
-                List<String> instList = splitCodes(launchInstruments);
-                List<String> benchList = splitCodes(launchBenchmarks);
-                startDraft = new StartDraft(groupId, choice.optString("id"), message(choice, "strategy_version", ""),
+                startDraft = new StartDraft(effectiveGroupId, choice.optString("id"), message(choice, "strategy_version", ""),
                         message(choice, "entry", ""), instList, benchList, params, target,
-                        groupDef.optString("revision", ""), diffs, reuseRegistration);
+                        effectiveGroupDef.optString("revision", ""), diffs, reuseRegistration);
                 liveConfirmed = false;
                 parent.renderAgain();
             } catch (Exception err) {
                 show(app, "参数校验失败", NativeActivity.error(err));
             }
         });
-        previewBtn.setEnabled(!hasPending && unavail.isBlank());
-        buttonRow(form, previewBtn);
+        saveDraftBtn.setEnabled(!reuseRegistration && unavail.isBlank());
+        previewBtn.setEnabled((standaloneLaunch || !hasPending) && unavail.isBlank());
+        buttonRow(form, saveDraftBtn, previewBtn);
+    }
+
+    private JSONObject buildParamsJson(JSONObject paramDefs) throws JSONException {
+        JSONObject params = new JSONObject();
+        for (String key : keys(paramDefs)) {
+            JSONObject spec = at(paramDefs, key);
+            Object val = launchParams.containsKey(key) ? launchParams.get(key) : spec.opt("default");
+            params.put(key, val == null ? JSONObject.NULL : val);
+        }
+        return params;
+    }
+
+    private void applySavedDraftIfMatching(JSONObject choice, JSONObject groupDef) {
+        if (draftsData == null || choice == null) return;
+        String key = (groupDef != null && !selectedGroup.isBlank()) ? "group:" + selectedGroup : "strategy:" + choice.optString("id");
+        JSONObject d = draftsData.optJSONObject(key);
+        if (d == null) return;
+        if (!choice.optString("strategy_version").equals(d.optString("version"))) return;
+        if (groupDef != null && !groupDef.optString("revision").equals(d.optString("group_revision"))) return;
+        if (d.has("instruments")) launchInstruments = joinArray(d.optJSONArray("instruments"));
+        if (d.has("benchmarks")) launchBenchmarks = joinArray(d.optJSONArray("benchmarks"));
+        JSONObject dp = d.optJSONObject("parameters");
+        if (dp != null) for (String k : keys(dp)) launchParams.put(k, dp.opt(k));
+        loadOverridesFromJson(d.optJSONObject("overrides"));
+    }
+
+    private void renderServerPreview(LinearLayout body) {
+        JSONObject result = serverPreview;
+        String previewGroupId = result.optString("group_id", selectedGroup);
+        String execMode = ParityLogic.validExecutionMode(message(result, "execution_mode", ""));
+        boolean isLive = "qmt_counter".equals(execMode);
+        boolean autoCreate = result.optBoolean("auto_create");
+        boolean reuseAuto = result.optBoolean("reuse_auto");
+        String heading = autoCreate ? "确认时自动建组 · " + previewGroupId
+                : reuseAuto ? "复用自动组 · " + previewGroupId
+                : "使用已登记组合 · " + previewGroupId;
+        warningBanner(body, isLive ? "实盘/柜台启动风险提示 · " + heading : heading,
+                isLive ? "当前路由为柜台执行（qmt_counter），确认后可能向真实或仿真柜台发出委托。"
+                        : "请核对以下服务端预检结果后再确认启动。", isLive ? RED : ACCENT);
+        if (!serverPreviewDiffNote.isBlank()) body.addView(app.hint(serverPreviewDiffNote));
+
+        LinearLayout info = panel(body);
+        JSONObject eff = at(result, "effective");
+        entry(info, "策略", eff.optString("strategy", launchStrategyId) + " @ " + result.optString("strategy_version", ""), null);
+        entry(info, "执行路由", executionModeLabel(execMode), null);
+        entry(info, "脱敏账户", message(result, "binding_id", "未绑定账户"), null);
+        String env = message(result, "account_environment", "");
+        entry(info, "账户环境", "live".equals(env) ? "实盘（配置标记，券商环境未核实）"
+                : "simulation".equals(env) ? "本地仿真（配置标记）" : "账户环境待核验", null);
+        entry(info, "交易路由", message(result, "trade_route", "observe_only"), null);
+        JSONObject conds = at(result, "conditions");
+        entry(info, "执行权限", (conds.optBoolean("writable") ? "允许写入" : "只读") + " · "
+                + (conds.optBoolean("allocation") ? "启用分账" : "无分账"), null);
+        if (!result.isNull("expires_at")) {
+            long expSec = result.optLong("expires_at", 0);
+            if (expSec > 0) entry(info, "确认截止", new java.text.SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(new java.util.Date(expSec * 1000L)), null);
+        }
+        JSONArray liveGroups = result.optJSONArray("live_groups");
+        entry(info, "同策略在线组", liveGroups == null || liveGroups.length() == 0 ? "无" : joinArray(liveGroups), null);
+
+        // Existing groups quick switch
+        List<JSONObject> existingGroups = rows(result, "existing_groups");
+        if (!existingGroups.isEmpty()) {
+            section(body, "改用已有组合");
+            LinearLayout swCard = panel(body);
+            for (JSONObject eg : existingGroups) {
+                String egId = eg.optString("group_id", "");
+                entry(swCard, "改用 " + eg.optString("name", egId), egId, () -> {
+                    standaloneLaunch = false;
+                    selectedGroup = egId;
+                    serverPreview = null;
+                    serverPreviewBody = null;
+                    serverPreviewOpId = "";
+                    takeoverInputs.clear();
+                    parent.renderAgain();
+                });
+            }
+        }
+
+        // Allocation preview & takeover inventory inputs
+        JSONObject alloc = result.optJSONObject("allocation_preview");
+        boolean allocError = false;
+        Map<String, EditText> invEdits = new LinkedHashMap<>();
+        if (alloc != null && alloc.length() > 0) {
+            section(body, "分账资金与持仓接管");
+            LinearLayout aCard = panel(body);
+            String aStatus = alloc.optString("status", "");
+            if ("error".equals(aStatus)) {
+                allocError = true;
+                warningBanner(aCard, "分账预览失败", message(alloc, "error", "请重新预览"), RED);
+            }
+            if (!alloc.isNull("available_cash")) {
+                entry(aCard, "账户可用资金", money(alloc.optDouble("available_cash")) + " 元", null);
+            }
+            double shortfall = alloc.optDouble("cash_shortfall", 0);
+            if (!alloc.has("cash_shortfall") && !alloc.isNull("required_cash") && !alloc.isNull("available_cash")) {
+                shortfall = alloc.optDouble("required_cash") - alloc.optDouble("available_cash");
+            }
+            if (Double.isFinite(shortfall) && shortfall > 0.001) {
+                warningBanner(aCard, "可用资金不足", "分账本金缺口 " + money(shortfall) + " 元。", RED);
+            }
+            if ("existing".equals(aStatus)) aCard.addView(app.hint("沿用已有分账持仓"));
+            List<JSONObject> holdings = rows(alloc, "holdings");
+            for (JSONObject h : holdings) {
+                String sym = h.optString("symbol", "");
+                long qty = h.optLong("quantity", 0);
+                long sellable = h.optLong("sellable", 0);
+                aCard.addView(caption(app, sym + " 持仓 " + qty + " 股 · 可卖 " + sellable + " 股"));
+                for (JSONObject part : rows(h, "parts")) {
+                    String member = part.optString("member", "");
+                    String shortMem = member.contains("/") ? member.substring(member.lastIndexOf('/') + 1) : member;
+                    String key = member + ":" + sym;
+                    EditText ed = app.field(aCard, shortMem + " 接管股数（0–" + qty + "）", InputType.TYPE_CLASS_NUMBER);
+                    ed.setText(takeoverInputs.getOrDefault(key, "0"));
+                    invEdits.put(key, ed);
+                }
+            }
+        }
+
+        Button confirmBtn = button(app, "确认启动在线", true, v -> submitServerPreviewStart(result, alloc, invEdits));
+        boolean needsAck = isLive || (!"read_only".equals(execMode) && !"local_paper".equals(execMode));
+        if (needsAck) {
+            CheckBox ack = new CheckBox(app);
+            ack.setText(isLive
+                    ? "我已核对实盘/柜台账户、标的与参数，确认启动"
+                    : "执行路由未明确（" + executionModeLabel(execMode) + "），我已核对目标环境与参数");
+            ack.setChecked(liveConfirmed);
+            confirmBtn.setEnabled(liveConfirmed && !allocError);
+            ack.setOnCheckedChangeListener((btn, checked) -> {
+                liveConfirmed = checked;
+                confirmBtn.setEnabled(checked && !"error".equals(alloc == null ? "" : alloc.optString("status")));
+            });
+            body.addView(ack);
+        } else {
+            confirmBtn.setEnabled(!allocError);
+        }
+        buttonRow(body, button(app, "返回修改", false, v -> {
+            serverPreview = null;
+            serverPreviewBody = null;
+            serverPreviewOpId = "";
+            takeoverInputs.clear();
+            liveConfirmed = false;
+            parent.renderAgain();
+        }), confirmBtn);
+    }
+
+    private void submitServerPreviewStart(JSONObject result, JSONObject alloc, Map<String, EditText> invEdits) {
+        if (sendingOpId != null) return;
+        String targetGroup = result.optString("group_id", selectedGroup);
+        PendingOp existing = readPending(targetGroup);
+        if (existing != null) {
+            serverPreview = null;
+            show(app, "已有待核对操作", "检测到该策略组存在未核实操作，已切换为先核对原操作编号。");
+            pollOperation(existing);
+            parent.renderAgain();
+            return;
+        }
+        try {
+            JSONObject payload = copyJson(serverPreviewBody);
+            String opId = serverPreviewOpId.isBlank() ? UUID.randomUUID().toString().replace("-", "") : serverPreviewOpId;
+            payload.put("operation_id", opId);
+            payload.put("action", "start");
+            payload.put("tab_id", tabId);
+            payload.put("preview_digest", result.optString("preview_digest", ""));
+            String execMode = ParityLogic.validExecutionMode(message(result, "execution_mode", ""));
+            String depDigest = message(result, "deployment_digest", "");
+            if (!execMode.isEmpty()) payload.put("expected_execution_mode", execMode);
+            if (ParityLogic.isValidHex(depDigest, 64)) payload.put("expected_deployment_digest", depDigest);
+
+            if (alloc != null && alloc.length() > 0) {
+                if ("error".equals(alloc.optString("status"))) {
+                    show(app, "无法启动", message(alloc, "error", "分账预览失败，请重新预览"));
+                    return;
+                }
+                JSONObject quantities = new JSONObject();
+                boolean hasAny = false;
+                for (JSONObject h : rows(alloc, "holdings")) {
+                    String sym = h.optString("symbol", "");
+                    long maxQty = h.optLong("quantity", 0);
+                    long total = 0;
+                    for (JSONObject part : rows(h, "parts")) {
+                        String member = part.optString("member", "");
+                        String key = member + ":" + sym;
+                        EditText ed = invEdits.get(key);
+                        String raw = ed == null ? "0" : ed.getText().toString().strip();
+                        takeoverInputs.put(key, raw);
+                        long q = raw.isEmpty() ? 0 : Long.parseLong(raw);
+                        if (q < 0) throw new IllegalArgumentException(sym + " 接管股数不能为负");
+                        total += q;
+                        if (q > 0) {
+                            JSONObject mq = quantities.optJSONObject(member);
+                            if (mq == null) { mq = new JSONObject(); quantities.put(member, mq); }
+                            mq.put(sym, q);
+                            hasAny = true;
+                        }
+                    }
+                    if (total > maxQty) throw new IllegalArgumentException(sym + " 接管合计超过账户持仓 " + maxQty);
+                }
+                if (alloc.optBoolean("requires_inventory") || hasAny) {
+                    String baseline = alloc.optString("inventory_baseline", "");
+                    if (baseline.isBlank()) throw new IllegalArgumentException("持仓基线缺失，请重新预览");
+                    payload.put("inventory_baseline", baseline);
+                    payload.put("inventory_quantities", quantities);
+                }
+            }
+
+            PendingOp op = new PendingOp(opId, targetGroup, "start", "", "启动 " + payload.optString("strategy", ""), false, "");
+            if (!persistPending(op)) {
+                show(app, "无法发送", "未能保存操作编号，请重试。");
+                return;
+            }
+            sendingOpId = opId;
+            lastOpState = null;
+            pollStoppedOnError = false;
+            lastOpMessage = "正在提交启动请求…";
+            selectedGroup = targetGroup;
+            standaloneLaunch = false;
+            serverPreview = null;
+            serverPreviewBody = null;
+            serverPreviewOpId = "";
+            takeoverInputs.clear();
+            liveConfirmed = false;
+            dispatchOperation(op, payload);
+            parent.renderAgain();
+        } catch (Exception err) {
+            show(app, "无法提交", NativeActivity.error(err));
+        }
     }
 
     private void renderStartPreview(LinearLayout body) {
@@ -905,6 +1388,17 @@ final class NativeStrategyControlView {
         }).toArray(String[]::new);
         app.showDialog(new AlertDialog.Builder(app).setTitle("选择策略组").setItems(labels, (d, i) -> {
             selectedGroup = ids.get(i);
+            standaloneLaunch = false;
+            serverPreview = null;
+            serverPreviewBody = null;
+            serverPreviewOpId = "";
+            takeoverInputs.clear();
+            memberLaunchOverrides.clear();
+            draftExpectedVersion = "";
+            draftExpectedGroupRev = "";
+            launchInstrumentsFromDraft = false;
+            launchBenchmarksFromDraft = false;
+            pendingApplyGroupDraft = false;
             startDraft = null;
             reuseRegistration = false;
             launchDefaultsLoaded = false;

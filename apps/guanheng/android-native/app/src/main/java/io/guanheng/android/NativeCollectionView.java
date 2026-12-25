@@ -193,15 +193,37 @@ final class NativeCollectionView {
 
         section(body, "发起区间补数");
         LinearLayout form = panel(body);
-        entry(form, "开始日期", rangeStart.toString(), () -> pickDate(true));
-        entry(form, "结束日期", rangeEnd.toString(), () -> pickDate(false));
         CheckBox latestBox = new CheckBox(app);
         latestBox.setText("使用最近采集清单全部证券");
         latestBox.setChecked(latestManifest);
-        form.addView(latestBox);
-        EditText symbolsEdit = app.field(form, "证券代码（逗号分隔，如 510300.SH, 000001.SZ）", InputType.TYPE_CLASS_TEXT);
+        EditText symbolsEdit = new EditText(app);
+        symbolsEdit.setContentDescription("证券代码（逗号分隔，如 510300.SH, 000001.SZ）");
+        symbolsEdit.setInputType(InputType.TYPE_CLASS_TEXT);
+        symbolsEdit.setSingleLine();
+        symbolsEdit.setTextColor(INK);
+        symbolsEdit.setMinHeight(dp(app, 48));
         symbolsEdit.setText(rangeSymbols);
         symbolsEdit.setEnabled(!latestManifest);
+        CheckBox cbM1 = new CheckBox(app); cbM1.setText("m1"); cbM1.setChecked(periodM1);
+        CheckBox cbM5 = new CheckBox(app); cbM5.setText("m5"); cbM5.setChecked(periodM5);
+        CheckBox cbD1 = new CheckBox(app); cbD1.setText("d1"); cbD1.setChecked(periodD1);
+        CheckBox overwriteBox = new CheckBox(app);
+        overwriteBox.setText("覆盖已有记录（仅替换来源完整的当日记录）");
+        overwriteBox.setChecked(overwrite);
+        Runnable snapshotForm = () -> {
+            latestManifest = latestBox.isChecked();
+            rangeSymbols = symbolsEdit.getText().toString();
+            periodM1 = cbM1.isChecked();
+            periodM5 = cbM5.isChecked();
+            periodD1 = cbD1.isChecked();
+            overwrite = overwriteBox.isChecked();
+        };
+
+        entry(form, "开始日期", rangeStart.toString(), () -> { snapshotForm.run(); pickDate(true); });
+        entry(form, "结束日期", rangeEnd.toString(), () -> { snapshotForm.run(); pickDate(false); });
+        form.addView(latestBox);
+        form.addView(app.hint("证券代码（逗号分隔，如 510300.SH, 000001.SZ）"));
+        form.addView(symbolsEdit, -1, -2);
         latestBox.setOnCheckedChangeListener((btn, checked) -> {
             latestManifest = checked;
             symbolsEdit.setEnabled(!checked);
@@ -211,16 +233,10 @@ final class NativeCollectionView {
             }
         });
         LinearLayout periodsRow = row(app);
-        CheckBox cbM1 = new CheckBox(app); cbM1.setText("m1"); cbM1.setChecked(periodM1);
-        CheckBox cbM5 = new CheckBox(app); cbM5.setText("m5"); cbM5.setChecked(periodM5);
-        CheckBox cbD1 = new CheckBox(app); cbD1.setText("d1"); cbD1.setChecked(periodD1);
         periodsRow.addView(cbM1, new LinearLayout.LayoutParams(0, -2, 1));
         periodsRow.addView(cbM5, new LinearLayout.LayoutParams(0, -2, 1));
         periodsRow.addView(cbD1, new LinearLayout.LayoutParams(0, -2, 1));
         form.addView(periodsRow);
-        CheckBox overwriteBox = new CheckBox(app);
-        overwriteBox.setText("覆盖已有记录（仅替换来源完整的当日记录）");
-        overwriteBox.setChecked(overwrite);
         form.addView(overwriteBox);
 
         buttonRow(form, button(app, "开始补数", true, v -> {

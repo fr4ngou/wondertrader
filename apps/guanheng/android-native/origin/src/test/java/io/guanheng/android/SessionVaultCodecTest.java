@@ -58,4 +58,36 @@ public class SessionVaultCodecTest {
         assertNull(SessionVaultCodec.decodePayload("s0\n123\ntok"));
         assertNull(SessionVaultCodec.decodePayload("s1\n-5\ntok"));
     }
+
+    @Test
+    public void encodesAndDecodesCredentialsWithOriginIsolation() {
+        String sKey = SessionVaultCodec.originSlotKey("https://a.example");
+        String cKeyA = SessionVaultCodec.credentialSlotKey("https://a.example");
+        String cKeyB = SessionVaultCodec.credentialSlotKey("https://b.example");
+        assertTrue(cKeyA.startsWith("c:") && cKeyA.length() == 66);
+        assertNotEquals(sKey, cKeyA);
+        assertNotEquals(cKeyA, cKeyB);
+        assertEquals(cKeyA, SessionVaultCodec.credentialSlotKey("https://a.example"));
+
+        String complexPass = "P@ss w0rd! #123\nline2 中文";
+        String encoded = SessionVaultCodec.encodeCredentials("admin_01@gh.io", complexPass, 1735000000000L);
+        SessionVaultCodec.Credentials decoded = SessionVaultCodec.decodeCredentials(encoded);
+        assertNotNull(decoded);
+        assertEquals("admin_01@gh.io", decoded.username());
+        assertEquals(complexPass, decoded.password());
+        assertEquals(1735000000000L, decoded.savedAtMs());
+
+        assertFalse(SessionVaultCodec.isValidUsername(""));
+        assertFalse(SessionVaultCodec.isValidUsername("bad user"));
+        assertFalse(SessionVaultCodec.isValidUsername("a".repeat(65)));
+        assertFalse(SessionVaultCodec.isValidPassword(""));
+        assertFalse(SessionVaultCodec.isValidPassword("a".repeat(257)));
+        assertFalse(SessionVaultCodec.isValidPassword("abc\0def"));
+
+        assertThrows(IllegalArgumentException.class, () -> SessionVaultCodec.encodeCredentials("bad user", complexPass, 1L));
+        assertThrows(IllegalArgumentException.class, () -> SessionVaultCodec.encodeCredentials("admin", "", 1L));
+        assertNull(SessionVaultCodec.decodeCredentials("c0\n1\nYQ==\nYg=="));
+        assertNull(SessionVaultCodec.decodeCredentials("c1\n-1\nYQ==\nYg=="));
+        assertNull(SessionVaultCodec.decodeCredentials("c1\n1\n!!!\nYg=="));
+    }
 }

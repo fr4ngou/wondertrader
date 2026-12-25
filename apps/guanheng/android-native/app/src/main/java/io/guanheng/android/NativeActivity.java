@@ -11,6 +11,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputType;
+import android.text.method.PasswordTransformationMethod;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -73,6 +74,7 @@ public final class NativeActivity extends Activity {
     private boolean signedIn;
     private boolean loginInterrupted;
     private boolean loginPending;
+    private boolean autoReloginPending;
     private boolean restoringSession;
     private boolean restoreInterrupted;
     private ServerOrigin pendingRestoreOrigin;
@@ -229,8 +231,7 @@ public final class NativeActivity extends Activity {
         }, failure -> {
             restoringSession = false;
             if (isExpired(failure)) {
-                sessionStore.clear(origin);
-                signIn(origin, "会话已失效，请重新登录");
+                tryAutoRelogin(origin, true, null);
             } else {
                 LinearLayout issue = form("无法核对登录状态", error(failure));
                 issue.addView(button(this, "重试恢复", true, view -> restoreOrSignIn(origin)));
@@ -239,7 +240,7 @@ public final class NativeActivity extends Activity {
                     signIn(origin, "");
                 }));
                 issue.addView(button(this, "更换服务器", false, view -> {
-                    sessionStore.clear(origin);
+                    sessionStore.clearOriginAll(origin);
                     if (api != null) { api.close(); api = null; }
                     getPreferences(MODE_PRIVATE).edit().remove("server").apply();
                     serverForm();
@@ -282,12 +283,20 @@ public final class NativeActivity extends Activity {
         clearFileState();
         timer.removeCallbacksAndMessages(null);
         LinearLayout fields = form("登录观衡", origin.toString());
+        SessionVaultCodec.Credentials savedCreds = sessionStore.loadCredentials(origin);
         EditText user = field(fields, "用户名", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
         user.setAutofillHints(View.AUTOFILL_HINT_USERNAME);
         user.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_YES);
+        user.setText(savedCreds != null ? savedCreds.username() : sessionStore.loadLastUsername(origin));
         EditText password = field(fields, "密码", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         password.setAutofillHints(View.AUTOFILL_HINT_PASSWORD);
         password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_YES);
+        if (savedCreds != null) password.setText(savedCreds.password());
+        android.widget.CheckBox remember = new android.widget.CheckBox(this);
+        remember.setText("记住密码（系统密钥库加密保存，过期自动续登）");
+        remember.setTextColor(INK);
+        remember.setChecked(sessionStore.loadRememberPassword(origin));
+        fields.addView(remember);
         TextView status = hint(message);
         fields.addView(status);
         fields.addView(button(this, "登录", true, view -> {
@@ -301,9 +310,15 @@ public final class NativeActivity extends Activity {
             loginPending = true;
             status.setText("正在登录…");
             hideKeyboard();
+            boolean shouldRemember = remember.isChecked();
             request(client -> client.login(name, credential), result -> {
                 loginPending = false;
+                android.view.autofill.AutofillManager afm = getSystemService(android.view.autofill.AutofillManager.class);
+                if (afm != null) afm.commit();
                 password.setText("");
+                sessionStore.saveLoginPrefs(origin, name, shouldRemember);
+                if (shouldRemember) sessionStore.saveCredentials(origin, name, credential);
+                else sessionStore.clearCredentials(origin);
                 enterSignedIn(result, true);
             }, failure -> {
                 loginPending = false;
@@ -314,10 +329,69 @@ public final class NativeActivity extends Activity {
         fields.addView(button(this, "更换服务器", false, view -> serverForm()));
     }
 
+    private void tryAutoRelogin(ServerOrigin origin, boolean coldRestore, Runnable onRecovered) {
+        sessionStore.clear(origin);
+        SessionVaultCodec.Credentials creds = sessionStore.loadCredentials(origin);
+        if (creds == null || autoReloginPending) {
+            signIn(origin, "会话已失效，请重新登录");
+            return;
+        }
+        autoReloginPending = true;
+        if (coldRestore) {
+            restoringSession = true;
+            LinearLayout box = form("恢复登录会话", origin.toString());
+            box.addView(hint("会话已过期，正在使用已保存凭据自动续登…"));
+        }
+        NativeApi fresh = new NativeApi(origin);
+        requests.execute(() -> {
+            try {
+                JSONObject result = fresh.login(creds.username(), creds.password());
+                runOnUiThread(() -> {
+                    autoReloginPending = false;
+                    if (isDestroyed() || (api != null && !api.origin.equals(origin))) {
+                        fresh.close();
+                        return;
+                    }
+                    NativeApi previous = api;
+                    api = fresh;
+                    if (previous != null && previous != fresh) previous.close();
+                    String tok = fresh.sessionCookie();
+                    if (tok != null) sessionStore.save(origin, tok);
+                    if (coldRestore || !signedIn) {
+                        restoringSession = false;
+                        enterSignedIn(result, false);
+                    } else {
+                        onSession(result);
+                        needsRecheck = false;
+                        if (onRecovered != null) onRecovered.run();
+                        else open(tab);
+                    }
+                });
+            } catch (Exception failure) {
+                runOnUiThread(() -> {
+                    fresh.close();
+                    autoReloginPending = false;
+                    if (isDestroyed() || (api != null && !api.origin.equals(origin))) return;
+                    restoringSession = false;
+                    if (failure instanceof NativeApi.ResponseError resp
+                            && (resp.status == 401 || resp.status == 403 || resp.status == 429)) {
+                        sessionStore.clearCredentials(origin);
+                        signIn(origin, "已保存的登录凭据已失效，请重新登录");
+                    } else {
+                        LinearLayout issue = form("无法恢复登录会话", error(failure));
+                        issue.addView(button(this, "重试", true, view -> restoreOrSignIn(origin)));
+                        issue.addView(button(this, "手动登录", false, view -> signIn(origin, "")));
+                    }
+                });
+            }
+        });
+    }
+
     private void onSession(JSONObject data) {
         username = data.optString("username");
         timer.removeCallbacks(expiry);
-        long delay = Math.max(500L, (long) (data.optDouble("expires_in_seconds", 30) * 1000) + 1000L);
+        long rawMs = (long) (Math.min(data.optDouble("expires_in_seconds", 30), 6 * 3600) * 1000) + 1000L;
+        long delay = Math.max(500L, rawMs);
         if (resumed) timer.postDelayed(expiry, delay);
     }
 
@@ -328,8 +402,11 @@ public final class NativeActivity extends Activity {
             needsRecheck = false;
             success.run();
         }, failure -> {
-            if (isExpired(failure)) expired();
-            else {
+            if (isExpired(failure)) {
+                ServerOrigin target = api == null ? null : api.origin;
+                if (target != null) tryAutoRelogin(target, false, success);
+                else serverForm();
+            } else {
                 if (!foreground) {
                     generation++;
                     needsRecheck = true;
@@ -347,7 +424,7 @@ public final class NativeActivity extends Activity {
                 }));
                 issue.addView(button(this, "更换服务器", false, view -> {
                     ServerOrigin target = api == null ? null : api.origin;
-                    if (target != null) sessionStore.clear(target);
+                    if (target != null) sessionStore.clearOriginAll(target);
                     getPreferences(MODE_PRIVATE).edit().remove("server").apply();
                     serverForm();
                 }));
@@ -410,7 +487,7 @@ public final class NativeActivity extends Activity {
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton("继续", (dialog, which) -> {
                     if (api != null) {
-                        sessionStore.clear(api.origin);
+                        sessionStore.clearOriginAll(api.origin);
                         api.close();
                     }
                     api = null;
@@ -431,7 +508,11 @@ public final class NativeActivity extends Activity {
 
     void logout() {
         ServerOrigin currentOrigin = api == null ? null : api.origin;
-        if (currentOrigin != null) sessionStore.clear(currentOrigin);
+        if (currentOrigin != null) {
+            sessionStore.clear(currentOrigin);
+            sessionStore.clearCredentials(currentOrigin);
+            sessionStore.saveLoginPrefs(currentOrigin, username(), false);
+        }
         requestForSession(client -> client.write("POST", "/v1/auth/logout", new JSONObject()),
                 result -> { if (currentOrigin != null) signIn(currentOrigin, "已退出当前设备"); else serverForm(); },
                 failure -> { if (currentOrigin != null) signIn(currentOrigin, "已清除本机会话。服务端未确认退出。"); else serverForm(); });
@@ -439,7 +520,11 @@ public final class NativeActivity extends Activity {
 
     void logoutAll() {
         ServerOrigin currentOrigin = api == null ? null : api.origin;
-        if (currentOrigin != null) sessionStore.clear(currentOrigin);
+        if (currentOrigin != null) {
+            sessionStore.clear(currentOrigin);
+            sessionStore.clearCredentials(currentOrigin);
+            sessionStore.saveLoginPrefs(currentOrigin, username(), false);
+        }
         requestForSession(client -> client.write("POST", "/v1/auth/logout-all", new JSONObject()),
                 result -> { if (currentOrigin != null) signIn(currentOrigin, "已退出全部设备，请重新登录"); else serverForm(); },
                 failure -> { if (currentOrigin != null) signIn(currentOrigin, "已清除本机会话。服务端未确认全部退出：" + error(failure)); else serverForm(); });
@@ -452,6 +537,7 @@ public final class NativeActivity extends Activity {
                 result -> {
                     if (currentOrigin != null) {
                         sessionStore.clear(currentOrigin);
+                        sessionStore.clearCredentials(currentOrigin);
                         signIn(currentOrigin, "密码已修改，全部设备需重新登录");
                     } else {
                         serverForm();
@@ -486,6 +572,13 @@ public final class NativeActivity extends Activity {
         backtest.newFor(id, version);
         touchSession();
         open(Tab.BACKTEST);
+    }
+
+    void openStrategyLaunch(JSONObject draft) {
+        if (strategy == null) return;
+        strategy.openLaunch(draft);
+        touchSession();
+        open(Tab.STRATEGY);
     }
 
     void openMarket(NativeMarketData.Security security) {
@@ -604,9 +697,17 @@ public final class NativeActivity extends Activity {
         }
     }
 
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        if (signedIn && resumed && ev != null && ev.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
+            touchSession();
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
     void touchSession() {
         long now = SystemClock.elapsedRealtime();
-        if (now - lastActivity < 30_000 && lastActivity != 0) return;
+        if (now - lastActivity < 60_000 && lastActivity != 0) return;
         lastActivity = now;
         NativeApi client = api;
         if (client == null) return;
@@ -702,8 +803,7 @@ public final class NativeActivity extends Activity {
         dismissDialogs();
         ServerOrigin target = api == null ? null : api.origin;
         if (target != null) {
-            sessionStore.clear(target);
-            signIn(target, "会话已失效，请重新登录");
+            tryAutoRelogin(target, false, () -> open(tab));
         } else {
             serverForm();
         }
@@ -737,8 +837,17 @@ public final class NativeActivity extends Activity {
         container.addView(hint(label));
         EditText edit = new EditText(this);
         edit.setContentDescription(label);
-        edit.setInputType(inputType);
         edit.setSingleLine();
+        edit.setInputType(inputType);
+        int cls = inputType & InputType.TYPE_MASK_CLASS;
+        int var = inputType & InputType.TYPE_MASK_VARIATION;
+        if ((cls == InputType.TYPE_CLASS_TEXT
+                && (var == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    || var == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD))
+                || (cls == InputType.TYPE_CLASS_NUMBER
+                    && var == InputType.TYPE_NUMBER_VARIATION_PASSWORD)) {
+            edit.setTransformationMethod(PasswordTransformationMethod.getInstance());
+        }
         edit.setTextColor(INK);
         edit.setMinHeight(dp(this, 48));
         container.addView(edit, -1, -2);

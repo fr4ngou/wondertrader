@@ -21,8 +21,8 @@ from .state import read, write
 COOKIE = 'guanheng_user'
 CHALLENGE = 'guanheng_login'
 CSRF = 'x-guanheng-csrf'
-IDLE = 30 * 60
-LIFETIME = 12 * 3600
+IDLE = 30 * 24 * 3600
+LIFETIME = 90 * 24 * 3600
 SAFE = {'GET', 'HEAD'}
 PAGE_NAMES = {'dashboard', 'market', 'account', 'orders', 'strategies', 'management', 'operations',
          'portfolio', 'backtests', 'observation', 'research', 'news', 'grafana', 'audit'}

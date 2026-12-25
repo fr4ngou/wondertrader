@@ -76,6 +76,13 @@ final class NativeStrategyScreen {
         renderAgain();
     }
 
+    void openLaunch(JSONObject draft) {
+        this.monitorView = null;
+        this.detail = null;
+        this.tab = 0;
+        this.controlView.openWithDraft(draft);
+    }
+
     void render(LinearLayout body) {
         if (monitorView != null) {
             monitorView.render(body);

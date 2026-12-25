@@ -79,6 +79,145 @@ final class NativeBacktestReport {
         metric(second, "成交笔数", number(summary.optDouble("trade_count"), 0), INK, 18);
         metric(second, "费用（元）", money(summary.optDouble("fees_cny")), INK, 18);
         out.addView(second);
+        if (ready() && isWtpy()) {
+            LinearLayout extraBox = column(app);
+            out.addView(extraBox);
+            loadPortfolioAndDatasets(extraBox);
+        }
+    }
+
+    private void loadPortfolioAndDatasets(LinearLayout out) {
+        app.request(api -> api.get(route("/wtpy") + "&limit=1"), data -> {
+            if (!matches(data)) return;
+            JSONObject portfolio = data.optJSONObject("portfolio");
+            if (portfolio != null && portfolio.length() > 0) {
+                renderPortfolio(out, portfolio);
+            }
+            JSONObject datasets = data.optJSONObject("datasets");
+            if (datasets != null && datasets.length() > 0) {
+                List<String> available = new ArrayList<>();
+                for (String key : List.of("positions", "signals", "closes")) {
+                    if (!datasets.isNull(key) && datasets.optInt(key, -1) >= 0) available.add(key);
+                }
+                if (!available.isEmpty()) {
+                    section(out, "附加明细表");
+                    LinearLayout card = panel(out);
+                    for (String key : available) {
+                        String label = switch (key) {
+                            case "positions" -> "持仓明细";
+                            case "signals" -> "信号明细";
+                            case "closes" -> "平仓明细";
+                            default -> key;
+                        };
+                        entry(card, label, datasets.optInt(key) + " 条", () -> openDataset(key, label));
+                    }
+                }
+            }
+        }, ignored -> { });
+    }
+
+    private void renderPortfolio(LinearLayout out, JSONObject portfolio) {
+        section(out, "联合回测组合汇总");
+        LinearLayout card = panel(out);
+        double initialYuan = portfolio.optDouble("initial", 0) / 1000.0;
+        double equityYuan = portfolio.optDouble("equity", 0) / 1000.0;
+        double pnlYuan = portfolio.optDouble("pnl", 0) / 1000.0;
+        double feesYuan = portfolio.optDouble("fees", 0) / 1000.0;
+        double mddPct = portfolio.optDouble("max_drawdown", 0) * 100.0;
+        LinearLayout r1 = row(app);
+        metric(r1, "初始本金", money(initialYuan), INK, 16);
+        metric(r1, "最终权益", money(equityYuan), INK, 16);
+        card.addView(r1);
+        LinearLayout r2 = row(app);
+        metric(r2, "净盈亏", signedMoney(pnlYuan), movement(pnlYuan), 16);
+        metric(r2, "手续费", money(feesYuan), INK, 16);
+        card.addView(r2);
+        entry(card, "最大回撤", percent(-mddPct), null);
+        entry(card, "未成交 / 冲突股数",
+                portfolio.optLong("unexecuted_qty") + " / " + portfolio.optLong("conflict_qty"), null);
+
+        JSONObject recon = at(portfolio, "reconciliation");
+        if (recon.length() > 0) {
+            section(out, "组合对账核验");
+            LinearLayout rCard = panel(out);
+            entry(rCard, "组合成交合计", String.valueOf(recon.optLong("group_total_filled_qty")), null);
+            entry(rCard, "成员分配合计", String.valueOf(recon.optLong("member_allocated_filled_qty")), null);
+            entry(rCard, "权益差额", recon.optLong("residual") + " 厘", null);
+        }
+
+        JSONObject members = at(portfolio, "members");
+        if (members.length() > 0) {
+            section(out, "成员贡献明细");
+            LinearLayout mCard = panel(out);
+            for (String mName : keys(members)) {
+                JSONObject m = at(members, mName);
+                double mPnl = m.optDouble("pnl", 0) / 1000.0;
+                double mFees = m.optDouble("fees", 0) / 1000.0;
+                String retText = !m.isNull("return_pct") && Double.isFinite(m.optDouble("return_pct"))
+                        ? " · " + percent(m.optDouble("return_pct")) : "";
+                entry(mCard, mName, signedMoney(mPnl) + retText, () -> showMemberDetail(mName, m, mPnl, mFees));
+            }
+        }
+    }
+
+    private void showMemberDetail(String name, JSONObject m, double pnlYuan, double feesYuan) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("净盈亏：").append(signedMoney(pnlYuan)).append(" 元\n");
+        sb.append("手续费：").append(money(feesYuan)).append(" 元\n");
+        if (!m.isNull("return_pct") && Double.isFinite(m.optDouble("return_pct"))) {
+            sb.append("收益率：").append(percent(m.optDouble("return_pct"))).append('\n');
+        }
+        sb.append("未成交股数：").append(m.optLong("unexecuted_qty")).append('\n');
+        sb.append("冲突股数：").append(m.optLong("conflict_qty")).append('\n');
+        JSONArray sigs = m.optJSONArray("signals");
+        JSONArray trds = m.optJSONArray("trades");
+        JSONArray excs = m.optJSONArray("exceptions");
+        sb.append("信号：").append(sigs == null ? 0 : sigs.length()).append(" 条\n");
+        sb.append("成交：").append(trds == null ? 0 : trds.length()).append(" 笔\n");
+        sb.append("异常：").append(excs == null ? 0 : excs.length()).append(" 条");
+        if (excs != null && excs.length() > 0) {
+            sb.append("\n\n最近异常：");
+            for (int i = 0; i < Math.min(5, excs.length()); i++) {
+                JSONObject e = excs.optJSONObject(i);
+                if (e == null) continue;
+                sb.append("\n• ").append(e.optLong("time")).append(' ')
+                        .append(e.optString("code", "")).append(' ')
+                        .append(e.optString("reason", ""));
+            }
+        }
+        show(app, "成员贡献 · " + name, sb.toString());
+    }
+
+    private void openDataset(String key, String label) {
+        app.request(api -> api.get(route("/wtpy/" + key) + "&offset=0&limit=50"), data -> {
+            List<JSONObject> items = rows(data, "items");
+            if (items.isEmpty()) { show(app, label, "暂无记录"); return; }
+            StringBuilder sb = new StringBuilder();
+            int count = Math.min(30, items.size());
+            for (int i = 0; i < count; i++) {
+                JSONObject item = items.get(i);
+                if ("positions".equals(key)) {
+                    sb.append(item.optString("date")).append(' ')
+                            .append(item.optString("code")).append(" 持仓 ")
+                            .append(item.optString("volume")).append(" 浮盈 ")
+                            .append(item.optString("dynprofit")).append('\n');
+                } else if ("signals".equals(key)) {
+                    sb.append(item.optString("gentime")).append(' ')
+                            .append(item.optString("code")).append(" 目标 ")
+                            .append(item.optString("target")).append(" @ ")
+                            .append(item.optString("sigprice")).append('\n');
+                } else {
+                    sb.append(item.optString("code")).append(' ')
+                            .append(item.optString("direct")).append(" 盈亏 ")
+                            .append(item.optString("profit")).append(" (")
+                            .append(item.optString("opentime")).append("→")
+                            .append(item.optString("closetime")).append(")\n");
+                }
+            }
+            int total = data.optInt("total", items.size());
+            if (total > count) sb.append("…共 ").append(total).append(" 条，完整表格可在 Web 端查看");
+            show(app, label + "（前 " + count + " 条）", sb.toString().trim());
+        }, err -> show(app, label, NativeActivity.error(err)));
     }
 
     private void loadNativeCurve(LinearLayout out) {

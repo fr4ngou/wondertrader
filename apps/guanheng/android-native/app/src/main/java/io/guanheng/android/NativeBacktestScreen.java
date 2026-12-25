@@ -32,11 +32,14 @@ import static io.guanheng.android.NativePanels.*;
 
 final class NativeBacktestScreen {
     private static final String JOBS = "/v1/ui/backtest-jobs";
+    private static final String GROUPS = "/v1/ui/strategy-control/groups";
     private static final String ARCHIVE = "/v1/ui/backtest/archive-summaries";
     private static final String SHELF = "/v1/ui/backtest-shelf";
     private final NativeActivity app;
     private final Map<String, JSONObject> activeShelfByRun = new LinkedHashMap<>();
     private JSONObject strategy;
+    private String selectedGroupId = "";
+    private JSONObject selectedGroupDef;
     private JSONObject report;
     private LocalDate end;
     private LocalDate start;
@@ -52,6 +55,13 @@ final class NativeBacktestScreen {
     private String units = "ticks";
     private String instruments = "";
     private String benchmark = "";
+    private String jointCapital = "";
+    private String jointCommBps = "0";
+    private String jointMinFee = "0";
+    private String jointSellTaxBps = "0";
+    private boolean jointAllocate;
+    private final Map<String, String> jointWeights = new LinkedHashMap<>();
+    private final Map<String, Map<String, Object>> memberEdited = new LinkedHashMap<>();
     private JSONObject replayConfig;
     private JSONObject replayOptions;
     private boolean replayApplied;
@@ -91,10 +101,19 @@ final class NativeBacktestScreen {
         report = null;
         task = null;
         strategy = null;
+        selectedGroupId = "";
+        selectedGroupDef = null;
         replayConfig = null;
         replayOptions = null;
         replayApplied = false;
         edited.clear();
+        memberEdited.clear();
+        jointCapital = "";
+        jointCommBps = "0";
+        jointMinFee = "0";
+        jointSellTaxBps = "0";
+        jointAllocate = false;
+        jointWeights.clear();
         preferredId = id;
         preferredVersion = version;
         submitError = "";
@@ -322,6 +341,26 @@ final class NativeBacktestScreen {
                 else reuse(visible, new JSONObject());
             }), new LinearLayout.LayoutParams(0, -2, 1));
             body.addView(options);
+            if (content.ready() && content.isWtpy()) {
+                buttonRow(body, button(app, "用本次参数启动在线", false, view ->
+                        app.request(api -> api.get(content.route("/wtpy") + "&limit=1"),
+                                details -> {
+                                    if (!content.matches(details)) {
+                                        show(app, "启动在线", "报告已变化，请重新选择归档");
+                                        return;
+                                    }
+                                    try {
+                                        JSONObject draft = buildOnlineDraft(details);
+                                        if (draft == null) {
+                                            show(app, "启动在线", "当前报告缺少可复用的策略身份信息");
+                                            return;
+                                        }
+                                        app.openStrategyLaunch(draft);
+                                    } catch (JSONException err) {
+                                        show(app, "启动在线", NativeActivity.error(err));
+                                    }
+                                }, failure -> show(app, "启动在线", NativeActivity.error(failure)))));
+            }
             JSONObject shelfEntry = activeShelfByRun.get(runId);
             if (content.ready() && shelfEntry != null && !shelfEntry.optBoolean("archived")) {
                 String shelfKey = shelfEntry.optString("key", "");
@@ -346,6 +385,49 @@ final class NativeBacktestScreen {
         reopen();
     }
 
+    private static JSONObject buildOnlineDraft(JSONObject reportDetails) throws JSONException {
+        JSONObject portfolio = reportDetails.optJSONObject("portfolio");
+        if (portfolio != null && portfolio.optJSONObject("snapshot") != null) {
+            JSONObject snap = portfolio.getJSONObject("snapshot");
+            JSONObject draft = new JSONObject();
+            draft.put("strategy", snap.optString("strategy", ""));
+            draft.put("version", snap.optString("strategy_version", ""));
+            if (snap.has("portfolio_id") && !snap.isNull("portfolio_id")) draft.put("group_id", snap.optString("portfolio_id"));
+            if (snap.has("group_revision") && !snap.isNull("group_revision")) draft.put("group_revision", snap.optString("group_revision"));
+            if (snap.has("instruments")) draft.put("instruments", snap.optJSONArray("instruments"));
+            if (snap.has("benchmarks")) draft.put("benchmarks", snap.optJSONArray("benchmarks"));
+            draft.put("parameters", snap.optJSONObject("parameters") != null ? snap.getJSONObject("parameters") : new JSONObject());
+            JSONArray members = snap.optJSONArray("members");
+            if (members != null && members.length() > 0) {
+                JSONObject overrides = new JSONObject();
+                for (int i = 0; i < members.length(); i++) {
+                    JSONObject m = members.optJSONObject(i);
+                    if (m == null) continue;
+                    String mName = m.optString("instance_name", "");
+                    if (mName.isBlank()) continue;
+                    JSONObject ov = new JSONObject();
+                    if (m.has("instruments")) ov.put("instruments", m.optJSONArray("instruments"));
+                    if (m.has("benchmarks")) ov.put("benchmarks", m.optJSONArray("benchmarks"));
+                    ov.put("parameters", m.optJSONObject("parameters") != null ? m.getJSONObject("parameters") : new JSONObject());
+                    overrides.put(mName, ov);
+                }
+                if (overrides.length() > 0) draft.put("overrides", overrides);
+            }
+            return draft;
+        }
+        JSONObject strat = at(reportDetails, "strategy");
+        String sid = strat.optString("id", "");
+        if (sid.isBlank()) return null;
+        JSONObject prov = at(reportDetails, "provenance");
+        JSONObject draft = new JSONObject();
+        draft.put("strategy", sid);
+        draft.put("version", strat.optString("version", ""));
+        if (prov.has("instruments")) draft.put("instruments", prov.optJSONArray("instruments"));
+        if (prov.has("benchmarks")) draft.put("benchmarks", prov.optJSONArray("benchmarks"));
+        draft.put("parameters", prov.optJSONObject("parameters") != null ? prov.getJSONObject("parameters") : new JSONObject());
+        return draft;
+    }
+
     private void create(LinearLayout body) {
         LinearLayout form = column(app);
         body.addView(form);
@@ -354,13 +436,44 @@ final class NativeBacktestScreen {
         Button submit = button(app, "开始回测", true, view -> confirm(state, view));
         submit.setEnabled(false);
         body.addView(submit);
-        app.request(api -> api.array(JOBS), choices -> {
+        app.request(api -> {
+            JSONArray choices = api.array(JOBS);
+            JSONObject groupsResp = null;
+            try { groupsResp = api.get(GROUPS); }
+            catch (NativeApi.ResponseError err) { if (err.status == 401) throw err; }
+            return new Object[]{choices, groupsResp};
+        }, bundle -> {
+            JSONArray choices = (JSONArray) bundle[0];
+            JSONObject groupsResp = (JSONObject) bundle[1];
             List<JSONObject> available = new ArrayList<>();
+            Map<String, JSONObject> byId = new LinkedHashMap<>();
             for (int i = 0; i < choices.length(); i++) {
                 JSONObject item = choices.optJSONObject(i);
-                if (item != null) available.add(item);
+                if (item != null) {
+                    available.add(item);
+                    byId.put(item.optString("id"), item);
+                }
             }
             if (available.isEmpty()) { state.setText("当前没有可用的回测策略"); return; }
+
+            // Collect CTA-eligible groups for joint backtest
+            List<Map.Entry<String, JSONObject>> ctaGroups = new ArrayList<>();
+            JSONObject groupsMap = groupsResp == null ? new JSONObject() : at(groupsResp, "groups");
+            for (String gid : keys(groupsMap)) {
+                JSONObject gDef = at(groupsMap, gid);
+                String primaryId = gDef.optString("strategy", "");
+                JSONObject pChoice = byId.get(primaryId);
+                if (pChoice == null || !"cta".equals(pChoice.optString("engine"))) continue;
+                boolean allCta = true;
+                for (JSONObject m : rows(gDef, "members")) {
+                    String mStrat = m.optString("strategy", primaryId);
+                    if (mStrat.isBlank()) mStrat = primaryId;
+                    JSONObject mc = byId.get(mStrat);
+                    if (mc == null || !"cta".equals(mc.optString("engine"))) { allCta = false; break; }
+                }
+                if (allCta) ctaGroups.add(Map.entry(gid, gDef));
+            }
+
             if (strategy == null && !preferredId.isBlank()) for (JSONObject choice : available) {
                 if (preferredId.equals(choice.optString("id")) && preferredVersion.equals(choice.optString("strategy_version"))) {
                     applyChoice(choice);
@@ -370,13 +483,35 @@ final class NativeBacktestScreen {
             }
             section(form, "策略与标的");
             LinearLayout scope = panel(form);
-            entry(scope, "策略", strategy == null ? "请选择" : choiceLabel(strategy), () -> {
-                String[] labels = available.stream().map(NativeBacktestScreen::choiceLabel).toArray(String[]::new);
-                app.showDialog(new AlertDialog.Builder(app).setTitle("选择回测策略").setItems(labels, (dialog, index) -> {
+            String targetText = selectedGroupDef != null
+                    ? "组合 · " + message(selectedGroupDef, "name", selectedGroupId) + " · " + selectedGroupId
+                    : (strategy == null ? "请选择" : choiceLabel(strategy));
+            entry(scope, "回测目标", targetText, () -> {
+                List<String> labels = new ArrayList<>();
+                for (JSONObject c : available) labels.add(choiceLabel(c));
+                for (Map.Entry<String, JSONObject> g : ctaGroups) {
+                    labels.add("组合 · " + message(g.getValue(), "name", g.getKey()) + " · " + g.getKey());
+                }
+                app.showDialog(new AlertDialog.Builder(app).setTitle("选择回测目标").setItems(labels.toArray(new String[0]), (dialog, index) -> {
                     replayConfig = null;
                     replayOptions = null;
                     replayApplied = false;
-                    applyChoice(available.get(index));
+                    if (index < available.size()) {
+                        selectedGroupId = "";
+                        selectedGroupDef = null;
+                        memberEdited.clear();
+                        jointWeights.clear();
+                        applyChoice(available.get(index));
+                    } else {
+                        Map.Entry<String, JSONObject> picked = ctaGroups.get(index - available.size());
+                        selectedGroupId = picked.getKey();
+                        selectedGroupDef = picked.getValue();
+                        memberEdited.clear();
+                        jointWeights.clear();
+                        JSONObject primary = byId.get(selectedGroupDef.optString("strategy", ""));
+                        if (primary != null) applyChoice(primary);
+                        initJointWeights(selectedGroupDef);
+                    }
                     reopen();
                 }));
             });
@@ -396,11 +531,110 @@ final class NativeBacktestScreen {
                 if (supportsSlippage()) entry(settings, "模拟滑点", slip + (units.equals("ticks") ? " 跳" : " 万分比"), this::slippage);
                 if (at(strategy, "parameters").length() > 0) entry(settings, "策略参数", edited.isEmpty() ? "默认" : "已编辑", this::parameters);
             }
-            String hint = strategy == null ? (replayConfig == null ? "选择策略后核对历史回测参数" : "当前没有与原报告匹配的策略版本，请选择策略")
+            if (selectedGroupDef != null && strategy != null) {
+                section(form, "CTA 联合回测条件（本地 DSB）");
+                LinearLayout joint = panel(form);
+                EditText capEdit = app.field(joint, "模拟本金（元）", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+                capEdit.setText(jointCapital);
+                EditText commEdit = app.field(joint, "佣金（基点）", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+                commEdit.setText(jointCommBps);
+                EditText minFeeEdit = app.field(joint, "最低佣金（元）", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+                minFeeEdit.setText(jointMinFee);
+                EditText taxEdit = app.field(joint, "卖出税（基点）", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+                taxEdit.setText(jointSellTaxBps);
+                CheckBox allocBox = new CheckBox(app);
+                allocBox.setText("指定成员模拟本金比例（勾选后计算成员收益率）");
+                allocBox.setChecked(jointAllocate);
+                joint.addView(allocBox);
+                List<String> memberNames = jointMemberNames(selectedGroupDef);
+                Map<String, EditText> weightEdits = new LinkedHashMap<>();
+                for (String mn : memberNames) {
+                    EditText we = app.field(joint, mn + " · 模拟权重", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+                    we.setText(jointWeights.getOrDefault(mn, "1"));
+                    we.setEnabled(jointAllocate);
+                    weightEdits.put(mn, we);
+                }
+                allocBox.setOnCheckedChangeListener((btn, checked) -> {
+                    jointAllocate = checked;
+                    for (EditText we : weightEdits.values()) we.setEnabled(checked);
+                });
+                Runnable snapshotJoint = () -> {
+                    jointCapital = capEdit.getText().toString().strip();
+                    jointCommBps = commEdit.getText().toString().strip();
+                    jointMinFee = minFeeEdit.getText().toString().strip();
+                    jointSellTaxBps = taxEdit.getText().toString().strip();
+                    jointAllocate = allocBox.isChecked();
+                    for (Map.Entry<String, EditText> e : weightEdits.entrySet()) {
+                        jointWeights.put(e.getKey(), e.getValue().getText().toString().strip());
+                    }
+                };
+                List<JSONObject> memDefs = rows(selectedGroupDef, "members");
+                if (!memDefs.isEmpty()) {
+                    section(form, "成员参数覆盖");
+                    LinearLayout mCard = panel(form);
+                    for (JSONObject m : memDefs) {
+                        String mn = m.optString("name", "");
+                        String mStrat = m.optString("strategy", strategy.optString("id"));
+                        if (mStrat.isBlank()) mStrat = strategy.optString("id");
+                        JSONObject mc = byId.get(mStrat);
+                        if (mc == null) continue;
+                        entry(mCard, mn, memberEdited.containsKey(mn) ? "已编辑" : "默认", () -> {
+                            snapshotJoint.run();
+                            editMemberParameters(mn, m, mc);
+                        });
+                    }
+                }
+                submit.setOnClickListener(view -> {
+                    snapshotJoint.run();
+                    confirm(state, view);
+                });
+            }
+            String hint = strategy == null ? (replayConfig == null ? "选择策略或 CTA 组合后核对历史回测参数" : "当前没有与原报告匹配的策略版本，请选择策略")
                     : message(strategy, "unavailable", replayApplied ? "已沿用报告区间及可复用参数，请核对其余默认值" : "仅运行历史回测");
             state.setText(submitError.isEmpty() ? hint : submitError);
             submit.setEnabled(strategy != null && strategy.isNull("unavailable"));
         }, failure -> state.setText(NativeActivity.error(failure)));
+    }
+
+    private List<String> jointMemberNames(JSONObject groupDef) {
+        List<String> names = new ArrayList<>();
+        names.add(groupDef.optString("strategy", strategy == null ? "" : strategy.optString("id")));
+        for (JSONObject m : rows(groupDef, "members")) names.add(m.optString("name", ""));
+        return names;
+    }
+
+    private void initJointWeights(JSONObject groupDef) {
+        jointWeights.clear();
+        List<JSONObject> mems = rows(groupDef, "members");
+        boolean allHaveBudget = false;
+        double primaryBudget = groupDef.optDouble("primary_budget", 0);
+        if (Double.isFinite(primaryBudget) && primaryBudget > 0) {
+            allHaveBudget = true;
+            jointWeights.put(groupDef.optString("strategy", ""), String.valueOf(primaryBudget));
+            for (JSONObject m : mems) {
+                double mb = at(m, "parameters").optDouble("initial_cash", 0);
+                if (!Double.isFinite(mb) || mb <= 0) allHaveBudget = false;
+                else jointWeights.put(m.optString("name", ""), String.valueOf(mb));
+            }
+        }
+        if (!allHaveBudget) {
+            jointAllocate = false;
+            for (String mn : jointMemberNames(groupDef)) jointWeights.put(mn, "1");
+        } else {
+            jointAllocate = true;
+        }
+    }
+
+    private void editMemberParameters(String memberName, JSONObject memberDef, JSONObject memberChoice) {
+        JSONObject fields = at(memberChoice, "parameters");
+        Map<String, Object> curMap = new LinkedHashMap<>();
+        JSONObject baseParams = at(memberDef, "parameters");
+        for (String k : keys(baseParams)) curMap.put(k, baseParams.opt(k));
+        if (memberEdited.containsKey(memberName)) curMap.putAll(memberEdited.get(memberName));
+        openParamDialog("成员参数 · " + memberName, fields, curMap, replacement -> {
+            memberEdited.put(memberName, replacement);
+            reopen();
+        });
     }
 
     private static String choiceLabel(JSONObject row) {
@@ -504,18 +738,46 @@ final class NativeBacktestScreen {
     }
 
     private void parameters() {
-        JSONObject fields = at(strategy, "parameters");
+        openParamDialog("策略参数", at(strategy, "parameters"), edited, replacement -> {
+            edited.clear();
+            edited.putAll(replacement);
+            reopen();
+        });
+    }
+
+    private void openParamDialog(String titleText, JSONObject fields, Map<String, Object> currentValues,
+                                 java.util.function.Consumer<Map<String, Object>> onApply) {
+        Map<String, Object> selectedOptions = new LinkedHashMap<>();
         Map<String, View> controls = new LinkedHashMap<>();
         LinearLayout pane = column(app);
         pane.setPadding(dp(app, 20), 0, dp(app, 20), 0);
         for (String key : keys(fields)) {
             JSONObject spec = at(fields, key);
             boolean editable = spec.optBoolean("editable", true);
-            Object rawValue = edited.getOrDefault(key, spec.opt("default"));
+            Object rawValue = currentValues.getOrDefault(key, spec.opt("default"));
             Object value = rawValue == JSONObject.NULL ? null : rawValue;
             String title = message(spec, "label", key);
             if (!editable) { entry(pane, title, value == null ? "—" : String.valueOf(value), null); continue; }
-            if ("boolean".equals(spec.optString("type"))) {
+            JSONArray opts = spec.optJSONArray("options");
+            if (opts != null && opts.length() > 0) {
+                selectedOptions.put(key, value);
+                TextView[] holder = new TextView[1];
+                LinearLayout pick = row(app);
+                pick.setMinimumHeight(dp(app, 48));
+                pick.addView(label(app, title, 14, MUTED, false), new LinearLayout.LayoutParams(0, -2, 1));
+                TextView valView = label(app, value == null ? "—" : String.valueOf(value), 14, INK, true);
+                holder[0] = valView;
+                pick.addView(valView);
+                String[] optLabels = new String[opts.length()];
+                for (int i = 0; i < opts.length(); i++) optLabels[i] = String.valueOf(opts.opt(i));
+                action(pick, title, v -> app.showDialog(new AlertDialog.Builder(app).setTitle(title)
+                        .setItems(optLabels, (d, idx) -> {
+                            Object chosen = opts.opt(idx);
+                            selectedOptions.put(key, chosen);
+                            holder[0].setText(String.valueOf(chosen));
+                        })));
+                pane.addView(pick);
+            } else if ("boolean".equals(spec.optString("type"))) {
                 CheckBox check = new CheckBox(app);
                 check.setText(title);
                 check.setChecked(Boolean.TRUE.equals(value));
@@ -530,10 +792,10 @@ final class NativeBacktestScreen {
         }
         ScrollView scroll = new ScrollView(app);
         scroll.addView(pane);
-        AlertDialog dialog = new AlertDialog.Builder(app).setTitle("策略参数").setView(scroll)
+        AlertDialog dialog = new AlertDialog.Builder(app).setTitle(titleText).setView(scroll)
                 .setNegativeButton("取消", null).setPositiveButton("应用", null).create();
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            Map<String, Object> replacement = new LinkedHashMap<>();
+            Map<String, Object> replacement = new LinkedHashMap<>(selectedOptions);
             for (Map.Entry<String, View> item : controls.entrySet()) {
                 String key = item.getKey();
                 if (item.getValue() instanceof CheckBox check) replacement.put(key, check.isChecked());
@@ -544,10 +806,8 @@ final class NativeBacktestScreen {
                     catch (IllegalArgumentException invalid) { edit.setError("请核对参数类型及允许范围"); return; }
                 }
             }
-            edited.clear();
-            edited.putAll(replacement);
             dialog.dismiss();
-            reopen();
+            onApply.accept(replacement);
         }));
         app.trackDialog(dialog);
         dialog.show();
@@ -603,11 +863,53 @@ final class NativeBacktestScreen {
                 body.put("benchmarks", codes(benchmark));
                 if (supportsSlippage()) body.put("slippage", NativeApi.object("value", slip, "unit", units));
             }
-            String confirmation = choiceLabel(strategy) + "\n" + start + " 至 " + end + "\n"
-                    + (instruments.isBlank() ? "" : "标的  " + instruments + "\n") + "仅运行历史回测";
+            if (selectedGroupDef != null) {
+                double cap = Double.parseDouble(jointCapital);
+                if (!Double.isFinite(cap) || cap <= 0 || Math.abs(Math.rint(cap * 100.0) - cap * 100.0) > 1e-6) {
+                    state.setText("请输入大于 0、最多两位小数的模拟本金");
+                    return;
+                }
+                double commBps = Double.parseDouble(jointCommBps.isBlank() ? "0" : jointCommBps);
+                double minFee = Double.parseDouble(jointMinFee.isBlank() ? "0" : jointMinFee);
+                double taxBps = Double.parseDouble(jointSellTaxBps.isBlank() ? "0" : jointSellTaxBps);
+                if (!Double.isFinite(commBps) || commBps < 0 || !Double.isFinite(minFee) || minFee < 0 || !Double.isFinite(taxBps) || taxBps < 0) {
+                    state.setText("费率须为非负数");
+                    return;
+                }
+                body.put("group_id", selectedGroupId);
+                body.put("group_revision", selectedGroupDef.optString("revision", ""));
+                body.put("initial_capital", Math.rint(cap * 100.0) / 100.0);
+                body.put("fees", NativeApi.object("commission_bps", commBps, "minimum_fee", minFee, "sell_tax_bps", taxBps));
+                body.put("data_source", "wt_local");
+                if (jointAllocate) {
+                    JSONObject wObj = new JSONObject();
+                    for (String mn : jointMemberNames(selectedGroupDef)) {
+                        double w = Double.parseDouble(jointWeights.getOrDefault(mn, "1"));
+                        if (!Double.isFinite(w) || w <= 0) { state.setText(mn + " 模拟权重须大于 0"); return; }
+                        wObj.put(mn, w);
+                    }
+                    body.put("weights", wObj);
+                }
+                JSONObject ovObj = new JSONObject();
+                for (JSONObject m : rows(selectedGroupDef, "members")) {
+                    String mn = m.optString("name", "");
+                    if (memberEdited.containsKey(mn)) {
+                        ovObj.put(mn, NativeApi.object("parameters", new JSONObject(memberEdited.get(mn))));
+                    }
+                }
+                if (ovObj.length() > 0) body.put("overrides", ovObj);
+            }
+            String targetLabel = selectedGroupDef != null
+                    ? "组合 · " + message(selectedGroupDef, "name", selectedGroupId)
+                    : choiceLabel(strategy);
+            String confirmation = targetLabel + "\n" + start + " 至 " + end + "\n"
+                    + (instruments.isBlank() ? "" : "标的  " + instruments + "\n")
+                    + (selectedGroupDef != null ? "模拟本金  " + jointCapital + " 元（本地 DSB）\n" : "")
+                    + "仅运行历史回测";
             app.showDialog(new AlertDialog.Builder(app).setTitle("确认开始回测").setMessage(confirmation).setNegativeButton("取消", null)
                     .setPositiveButton("确认运行回测", (dialog, which) -> submit(state, button, body)));
-        } catch (JSONException invalid) { state.setText("本次回测参数不完整"); }
+        } catch (NumberFormatException badNum) { state.setText("请检查模拟本金、费率或权重数值"); }
+        catch (JSONException invalid) { state.setText("本次回测参数不完整"); }
     }
 
     private void submit(TextView state, View button, JSONObject body) {
