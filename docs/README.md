@@ -12,6 +12,7 @@
 | 从编写 ETF 策略到观衡回测、仿真和实盘 | [ETF CTA 策略开发与观衡接入](etf-cta-strategy-guide.md) |
 | Python 与 Go 同源 `TA-Lib 0.8.4` 流式指标库 | [CTA 有状态指标链指南（Python & Go）](cta-indicator-guide.md) |
 | Go CTA / HFT / SEL 策略编写、FIFO 语义、`wtgo` 构建及观衡回测/在线接入 | [Go 策略开发与观衡接入](go-strategy-guide.md) |
+| Python 与 Go 统一 `ctx` 选股器（策略内与盘后 `WtDtServo` 共用） | [选股器指南（Python & Go）](screener-guide.md) |
 | 盘口策略登记、HFT 回报与 Tick DSB 回测 | [HFT 策略配置与观衡接入](hft-strategy-guide.md) |
 | 单策略自动建组、统一参数入口和 CTA 联合回测 | [观衡策略工作区设计](guanheng-web-design.md#策略管理在线运行与回测) |
 | 开发、发布顺序与代码评审 10 项必查原则 | [开发、发布与代码评审规范](development-and-review.md) |

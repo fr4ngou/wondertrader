@@ -23,6 +23,8 @@ from math import isfinite
 from threading import Lock, RLock
 from typing import Callable, Protocol, runtime_checkable
 
+from strategies.stdcode import strip_exright_suffix
+
 
 @runtime_checkable
 class HostAccountPort(Protocol):
@@ -42,12 +44,6 @@ class HostAwareStrategy(Protocol):
 
 class UnsupportedAllocationApiError(NotImplementedError, ValueError):
     """分账受管子集之外的读/写调用错误（同时满足 NotImplementedError 与 ValueError）。"""
-
-
-def strip_exright_suffix(std_code: str) -> str:
-    if std_code and std_code[-1] in ('+', '-'):
-        return std_code[:-1]
-    return std_code
 
 
 def wt_code_to_qmt_symbol(std_code: str) -> str:
