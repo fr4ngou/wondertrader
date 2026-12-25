@@ -195,3 +195,28 @@ test.each([true, false])('管理页面提供登录设置（本机管理入口 %s
   }
   expect(await screen.findByRole('heading', { name: '登录观衡' })).toBeVisible()
 })
+
+test('30 天长效会话不会因 setTimeout 32 位溢出导致无限核验闪烁', async () => {
+  const MAX_INT32_MS = 2_147_483_647
+  const timeoutSpy = vi.spyOn(window, 'setTimeout')
+  const fetch = vi.fn(async (path: string) => {
+    if (path === '/v1/auth/session') {
+      return Response.json({ username: 'operator', csrf: 'user-proof', expires_in_seconds: 30 * 24 * 3600 })
+    }
+    return Response.json({}, { status: 404 })
+  })
+  vi.stubGlobal('fetch', fetch)
+
+  render(<QueryClientProvider client={new QueryClient()}>
+    <SessionGate><p>业务内容</p></SessionGate>
+  </QueryClientProvider>)
+
+  expect(await screen.findByText('业务内容')).toBeVisible()
+  expect(screen.queryByText('正在核验登录状态…')).toBeNull()
+  const sessionCalls = fetch.mock.calls.filter(([path]) => path === '/v1/auth/session')
+  expect(sessionCalls).toHaveLength(1)
+  for (const [, delay] of timeoutSpy.mock.calls) {
+    if (typeof delay === 'number') expect(delay).toBeLessThanOrEqual(MAX_INT32_MS)
+  }
+  timeoutSpy.mockRestore()
+})

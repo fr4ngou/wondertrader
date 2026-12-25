@@ -8,6 +8,7 @@ type Session = { username: string; csrf: string; expires_in_seconds: number; man
 type State = 'checking' | 'unavailable' | 'sign-in' | 'ready' | 'development'
 
 const rememberKey = 'guanheng.remember-password'
+const MAX_EXPIRY_TIMER_MS = 24 * 60 * 60 * 1000
 
 function prefersPassword() {
   try { return localStorage.getItem(rememberKey) === '1' } catch { return false }
@@ -165,7 +166,19 @@ export default function SessionGate({ children }: { children: ReactNode }) {
           }
         }).catch(() => {})
     }
-    const expiry = window.setTimeout(verify, Math.max(500, expires.current - performance.now() + 1000))
+    let expiry = 0
+    const scheduleExpiry = () => {
+      const remaining = expires.current - performance.now() + 1000
+      if (remaining > MAX_EXPIRY_TIMER_MS) {
+        expiry = window.setTimeout(() => {
+          if (performance.now() >= expires.current) verify()
+          else scheduleExpiry()
+        }, MAX_EXPIRY_TIMER_MS)
+      } else {
+        expiry = window.setTimeout(verify, Math.max(500, remaining))
+      }
+    }
+    scheduleExpiry()
     document.addEventListener('visibilitychange', visibility)
     window.addEventListener('pageshow', restore)
     window.addEventListener('guanheng-native-resume', verify)
