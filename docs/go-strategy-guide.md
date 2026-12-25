@@ -268,7 +268,7 @@ CGO_ENABLED=1 go build -buildvcs=false -o /tmp/wtgo ./cmd/wtgo
 
 1. **编写策略包**：在 `wtgo/strategies/<your_strategy>/strategy.go` 实现 `cta.Strategy` 接口，并导出构造函数。
 2. **注册到内置注册表**：在 `wtgo/pkg/registry/builtins.go` 中登记策略标识 `<name>` 与参数解析/工厂函数。
-3. **编写策略清单**：在 `strategies/<id>/strategy.json` 中创建 Schema v2 清单，声明 `"runtime": "wtgo"` 与 `"entrypoint": "<name>"`（示例见 [strategies/go_macd_etf/strategy.json](../strategies/go_macd_etf/strategy.json) 与 [strategies/go_dual_thrust_demo/strategy.json](../strategies/go_dual_thrust_demo/strategy.json)）：
+3. **编写策略清单**：在 `strategies/<id>/strategy.json`（内置示例统一放在 `strategies/wtgo_demos/<id>/strategy.json`）中创建 Schema v2 清单，声明 `"runtime": "wtgo"` 与 `"entrypoint": "<name>"`（示例见 [strategies/wtgo_demos/go_macd_etf/strategy.json](../strategies/wtgo_demos/go_macd_etf/strategy.json) 与 [strategies/wtgo_demos/go_dual_thrust_demo/strategy.json](../strategies/wtgo_demos/go_dual_thrust_demo/strategy.json)）：
 
 ```json
 {

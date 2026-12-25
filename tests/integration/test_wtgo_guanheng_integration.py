@@ -801,7 +801,7 @@ def test_strategy_control_checks_online_wtporter(tmp_path: Path, monkeypatch: py
     strat_dir = strat_root / 'go_macd_etf'
     strat_dir.mkdir(parents=True)
     (strat_dir / 'strategy.json').write_text(
-        (REPO_ROOT / 'strategies/go_macd_etf/strategy.json').read_text(encoding='utf-8'),
+        (REPO_ROOT / 'strategies/wtgo_demos/go_macd_etf/strategy.json').read_text(encoding='utf-8'),
         encoding='utf-8',
     )
     dep_file = strat_root / 'online.local.json'
@@ -975,7 +975,7 @@ def _make_fake_online_runner_deps(tmp_path: Path, script_body: str, monkeypatch:
     heartbeat.bind_driver_session(driver, session)
     reader_session = SimpleNamespace(closing=lambda starting=False: False)
     runner = OnlineRunner(REPO_ROOT, driver=driver, exit_process=False)
-    manifest = StrategyManifest(REPO_ROOT / 'strategies/go_macd_etf', 'go_macd_etf', 'online')
+    manifest = StrategyManifest(REPO_ROOT / 'strategies/wtgo_demos/go_macd_etf', 'go_macd_etf', 'online')
     market = {'storage_root': tmp_path / 'storage', 'period': 'm5'}
     return SimpleNamespace(
         runner=runner,
@@ -1183,7 +1183,7 @@ strat_out.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv('GUANHENG_WT_RUNTIME_DIR', str(rt_dir))
 
     runner = BacktestRunner(REPO_ROOT)
-    manifest = StrategyManifest(REPO_ROOT / 'strategies/go_dual_thrust_demo', 'go_dual_thrust_demo', 'backtest')
+    manifest = StrategyManifest(REPO_ROOT / 'strategies/wtgo_demos/go_dual_thrust_demo', 'go_dual_thrust_demo', 'backtest')
     resolved = manifest.resolve_settings()
     # Inject invalid bool/NaN-string capital values to verify safe guard skips them without crashing.
     resolved['parameters'] = dict(resolved['parameters'], initial_capital_cny=True, capital='nan')
@@ -1365,7 +1365,7 @@ def test_run_wtgo_backtest_idle_timeout_and_invalid_env(
     monkeypatch.setenv('GUANHENG_WT_RUNTIME_DIR', str(rt_dir))
 
     runner = BacktestRunner(REPO_ROOT)
-    manifest = StrategyManifest(REPO_ROOT / 'strategies/go_dual_thrust_demo', 'go_dual_thrust_demo', 'backtest')
+    manifest = StrategyManifest(REPO_ROOT / 'strategies/wtgo_demos/go_dual_thrust_demo', 'go_dual_thrust_demo', 'backtest')
     resolved = manifest.resolve_settings()
 
     # (a) Invalid timeout env value falls back cleanly without crashing.
@@ -1411,9 +1411,9 @@ spec_path = Path(sys.argv[sys.argv.index('--spec') + 1])
 spec = json.loads(spec_path.read_text(encoding='utf-8'))
 native = Path(spec['out_dir']) / spec['member']['instance_name']
 native.mkdir(parents=True, exist_ok=True)
-for i in range(4):
+for i in range(6):
     print(f'tick {{i}}', flush=True)
-    time.sleep(0.15)
+    time.sleep(0.25)
 (native / 'funds.csv').write_text('date,closeprofit,positionprofit,dynbalance,fee\\n20190102,0,0,0,0\\n', encoding='utf-8')
 (native / 'trades.csv').write_text('code,time,direct,action,price,qty,tag,fee,barno\\n', encoding='utf-8')
 """,
@@ -1421,7 +1421,7 @@ for i in range(4):
     )
     chatty_bin.chmod(0o755)
     monkeypatch.setenv('GUANHENG_WTGO_BIN', str(chatty_bin))
-    monkeypatch.setenv('GUANHENG_WTGO_BACKTEST_IDLE_TIMEOUT_SEC', '0.35')
+    monkeypatch.setenv('GUANHENG_WTGO_BACKTEST_IDLE_TIMEOUT_SEC', '0.8')
     res_chatty = runner._run_wtgo_backtest(
         manifest=manifest,
         resolved=resolved,
